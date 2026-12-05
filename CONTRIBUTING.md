@@ -1,6 +1,6 @@
 # Contributing to Ammqr OS
 
-Thank you for your interest in **Ammqr OS** (maintained by [**`ammqr2011`**](https://github.com/ammqr2011) at [`https://github.com/Ammqr/Ammqr`](https://github.com/Ammqr/Ammqr)). Please read [README.md](README.md) and [docs/adr/0001-kernel-architecture.md](docs/adr/0001-kernel-architecture.md) first: they explain the OSTD Framekernel architecture and invariants every change must uphold.
+Thank you for your interest in **Ammqr OS** (maintained by [**`ammqr2011`**](https://github.com/ammqr2011) at [`https://github.com/ammqr2011/Ammqr`](https://github.com/ammqr2011/Ammqr)). Please read [README.md](README.md) and [docs/adr/0001-kernel-architecture.md](docs/adr/0001-kernel-architecture.md) first: they explain the OSTD Framekernel architecture and invariants every change must uphold.
 
 ## Git LFS Setup
 

@@ -93,7 +93,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
             Read v1.0 Release Notes <ArrowRight size={14} />
           </a>
           <a
-            href="https://github.com/Ammqr/Ammqr/releases"
+            href="https://github.com/ammqr2011/Ammqr/releases"
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-ghost"
@@ -113,10 +113,10 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
             <p style={{ margin: '0 0 14px', color: 'var(--muted)', fontSize: '0.9rem' }}>
               Download signed UEFI release images from GitHub Releases or compile reproducibly from source with Git LFS.
             </p>
-            <pre className="code-box" style={{ marginBlockEnd: 16 }}>{`git lfs install && git clone https://github.com/Ammqr/Ammqr.git
+            <pre className="code-box" style={{ marginBlockEnd: 16 }}>{`git lfs install && git clone https://github.com/ammqr2011/Ammqr.git
 cd Ammqr && cargo run -p xtask -- release`}</pre>
             <a
-              href="https://github.com/Ammqr/Ammqr/releases"
+              href="https://github.com/ammqr2011/Ammqr/releases"
               target="_blank"
               rel="noopener noreferrer"
               className="btn btn-primary"

@@ -17,7 +17,7 @@ import {
 import { ArchFrame } from '../components/CodexOrnaments';
 import { useI18n } from '../i18n/I18nContext';
 
-const GITHUB_URL = 'https://github.com/Ammqr/Ammqr';
+const GITHUB_URL = 'https://github.com/ammqr2011/Ammqr';
 const OWNER_URL = 'https://github.com/ammqr2011';
 
 type CategoryId = 'all' | 'kernel' | 'vm' | 'fs' | 'netsec' | 'sdk' | 'web';
@@ -136,7 +136,7 @@ const HIGHLIGHTS: ReleaseHighlight[] = [
     items: [
       'Atlas v3: CSS3 flexbox/grid/Tailwind JIT, overflow clipping, inline SVG, tables, interactive forms & live onclick JS DOM',
       '391 ms fast bare-metal UEFI desktop boot with double-buffered 6-app suite & Shift/Ctrl/Arrows/Turkish-Q keyboard',
-      'Full Git LFS repository at github.com/Ammqr/Ammqr with nightly dual-arch CI, PR templates & ammqr2011 governance',
+      'Full Git LFS repository at github.com/ammqr2011/Ammqr with nightly dual-arch CI, PR templates & ammqr2011 governance',
       'New /releases & /changelog Release Notes hub, unified v1.0 metrics & 0 external font/analytics beacons',
     ],
   },
@@ -412,7 +412,7 @@ export const ReleaseNotesPage: React.FC = () => {
             Clone with Git LFS and verify all 72/72 dual-arch hardware gates locally.
           </p>
           <pre className="code-box" style={{ fontSize: '0.72rem' }}>{`git lfs install
-git clone https://github.com/Ammqr/Ammqr.git
+git clone https://github.com/ammqr2011/Ammqr.git
 cd Ammqr && cargo run -p xtask -- test`}</pre>
         </div>
 
@@ -462,7 +462,7 @@ cd Ammqr && cargo run -p xtask -- test`}</pre>
             rel="noopener noreferrer"
             className="btn btn-primary"
           >
-            GitHub: Ammqr/Ammqr <ExternalLink size={13} />
+            GitHub: ammqr2011/Ammqr <ExternalLink size={13} />
           </a>
         </div>
       </section>

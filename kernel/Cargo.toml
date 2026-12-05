@@ -8,7 +8,7 @@ version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["ammqr2011 <security@ammqr.org>"]
-repository = "https://github.com/Ammqr/Ammqr"
+repository = "https://github.com/ammqr2011/Ammqr"
 homepage = "https://ammqr.org"
 description = "Ammqr OS v1.0 safe kernel core (#![forbid(unsafe_code)])"
 

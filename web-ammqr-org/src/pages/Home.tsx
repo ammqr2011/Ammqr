@@ -709,7 +709,7 @@ export const Home: React.FC = () => {
                 {isTr ? 'Sürüm Notları' : 'v1.0 Notes'} <ArrowRight size={13} />
               </a>
               <a
-                href="https://github.com/Ammqr/Ammqr"
+                href="https://github.com/ammqr2011/Ammqr"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn-ghost"

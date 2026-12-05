@@ -6,7 +6,7 @@ const THIRD_PARTY_LICENSES = [
   {
     component: 'Ammqr OS 1.0 Kernel, OSTD HAL, ammqr-core, aqc, Prism3D & xtask (by ammqr2011)',
     license: 'GPL-3.0-only',
-    source: 'https://github.com/Ammqr/Ammqr',
+    source: 'https://github.com/ammqr2011/Ammqr',
     notes: 'Original clean-room Rust implementation maintained by ammqr2011. Zero unsafe across all 29 safe kernel files (ADR-0001).',
   },
   {

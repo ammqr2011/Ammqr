@@ -5,7 +5,7 @@
 Please **do not** disclose kernel, sandbox, cryptography, or `ammqr.org` security vulnerabilities in public issues.
 
 - **Security Contact:** `security@ammqr.org` (Project Owner: [`ammqr2011`](https://github.com/ammqr2011))
-- **GitHub Security Advisories:** [`https://github.com/Ammqr/Ammqr/security`](https://github.com/Ammqr/Ammqr/security)
+- **GitHub Security Advisories:** [`https://github.com/ammqr2011/Ammqr/security`](https://github.com/ammqr2011/Ammqr/security)
 - **Advisory / Verification Key (Ed25519 Pinned Root Fingerprint):**
   `d0cce75375f283a2a7ae66274f8af7fa92af5dab9621a3951786dce8c50dc972`
 - **Response SLA:** Acknowledgement within **48 hours**, triage & severity assessment within **5 business days**, and coordinated disclosure after atomic A/B OTA patch availability.

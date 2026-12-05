@@ -6,7 +6,7 @@
 
 **A sovereign, zero-unsafe Rust Framekernel operating system for `x86_64` & `ARM64` — fast by physics, yours by design.**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0%20Project%20Asteria-38bdf8?style=flat-square)](https://github.com/Ammqr/Ammqr/releases)
+[![Release](https://img.shields.io/badge/release-v1.0.0%20Project%20Asteria-38bdf8?style=flat-square)](https://github.com/ammqr2011/Ammqr/releases)
 [![Safe Kernel](https://img.shields.io/badge/kernel%2Fsrc-0%20unsafe%20(29%20files)-10b981?style=flat-square)](docs/adr/0001-kernel-architecture.md)
 [![Dual-Arch QEMU](https://img.shields.io/badge/QEMU%20x86__64%20%26%20ARM64-72%2F72%20PASS-22c55e?style=flat-square)](.github/workflows/ci.yml)
 [![Boot Time](https://img.shields.io/badge/UEFI%20Desktop%20Boot-391%20ms-f59e0b?style=flat-square)](https://ammqr.org/benchmarks)
@@ -135,7 +135,7 @@ Every pull request and release is automatically verified across **host**, **`x86
 ### Clone (with Git LFS) & Verify Everything
 ```bash
 git lfs install
-git clone https://github.com/Ammqr/Ammqr.git
+git clone https://github.com/ammqr2011/Ammqr.git
 cd Ammqr
 git lfs pull
 
@@ -166,7 +166,7 @@ npm start
 ## Project Governance, Security & License
 
 - **Project Owner & Maintainer:** [**`ammqr2011`**](https://github.com/ammqr2011)
-- **Repository:** [`https://github.com/Ammqr/Ammqr`](https://github.com/Ammqr/Ammqr)
+- **Repository:** [`https://github.com/ammqr2011/Ammqr`](https://github.com/ammqr2011/Ammqr)
 - **Security Disclosures:** See [`SECURITY.md`](SECURITY.md) (`security@ammqr.org`)
 - **Contributing:** See [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - **Trademarks:** See [`TRADEMARKS.md`](TRADEMARKS.md)

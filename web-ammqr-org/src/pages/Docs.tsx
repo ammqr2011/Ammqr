@@ -54,10 +54,10 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
       {
         id: 'build-source',
         heading: '1.3 Cloning with Git LFS & Auditing From Source',
-        body: 'The official open-source repository (maintained by ammqr2011 at github.com/Ammqr/Ammqr) tracks binary media and WebAssembly assets via Git LFS. The workspace orchestrator (xtask) enforces ADR-0001 zero-unsafe auditing across all 29 kernel source files, runs 144+ automated host tests, runs clippy with -D warnings across all 4 targets, and verifies all 72/72 dual-arch QEMU gates.',
+        body: 'The official open-source repository (maintained by ammqr2011 at github.com/ammqr2011/Ammqr) tracks binary media and WebAssembly assets via Git LFS. The workspace orchestrator (xtask) enforces ADR-0001 zero-unsafe auditing across all 29 kernel source files, runs 144+ automated host tests, runs clippy with -D warnings across all 4 targets, and verifies all 72/72 dual-arch QEMU gates.',
         code: `# Clone Ammqr OS 1.0 with Git LFS assets
 git lfs install
-git clone https://github.com/Ammqr/Ammqr.git
+git clone https://github.com/ammqr2011/Ammqr.git
 cd Ammqr
 
 # Full audit + 144+ unit tests + clippy + dual-arch 72/72 QEMU gates
@@ -376,7 +376,7 @@ export const DocsPage: React.FC = () => {
               <Sparkles size={14} /> v1.0 Release Notes
             </a>
             <a
-              href="https://github.com/Ammqr/Ammqr"
+              href="https://github.com/ammqr2011/Ammqr"
               target="_blank"
               rel="noopener noreferrer"
               className="btn btn-ghost"

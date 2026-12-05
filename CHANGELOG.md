@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.0.0] — Project Asteria (Public Launch · Build `v11.0.0-asteria`) — 2026-12-05
 
-**First public open-source release of Ammqr OS** at [`https://github.com/Ammqr/Ammqr`](https://github.com/Ammqr/Ammqr) — passing **72/72 Dual-Arch Bare-Metal QEMU Gates** (`x86_64` & `AArch64` + 2-Reboot NVMe Persistence) with **`0 unsafe`** across all 29 safe kernel files and **`0` Clippy warnings** across 4 targets.
+**First public open-source release of Ammqr OS** at [`https://github.com/ammqr2011/Ammqr`](https://github.com/ammqr2011/Ammqr) — passing **72/72 Dual-Arch Bare-Metal QEMU Gates** (`x86_64` & `AArch64` + 2-Reboot NVMe Persistence) with **`0 unsafe`** across all 29 safe kernel files and **`0` Clippy warnings** across 4 targets.
 
 ### Added — OSTD Framekernel, VM & Real Hardware `vDSO` (Phases 59–60)
 - **OSTD HAL Primitives (`hal/`):** Typed reference-counted `Frame<M>` & `UniqueFrame<M>`, untyped `UFrame`/`USegment<N>`, `DmaCoherent` & `DmaStream` (`mfence` / `dc cvac`+`civac`), exclusive interval-checked `IoMem` & `IoPort`, cache-line-padded `CpuLocalU64`, fault-safe `VmReader`/`VmWriter` (`ex_table` fixup counter), and guarded `KVirtArea`.
@@ -33,7 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added — Web Platform (`ammqr.org`) & GitHub Launch Infrastructure
 - Dedicated **Release Notes (`/releases` & `/changelog`)** page with category filters, verified hardware proofs, and `GET /api/v1/changelog`.
-- GitHub links (`https://github.com/Ammqr/Ammqr`) integrated across Navbar, Footer, Home, Download, Docs, Legal, and Report Issue, with `ammqr2011` attribution.
+- GitHub links (`https://github.com/ammqr2011/Ammqr`) integrated across Navbar, Footer, Home, Download, Docs, Legal, and Report Issue, with `ammqr2011` attribution.
 - Full **Git LFS** support (`.gitattributes`), fixed nightly + LFS GitHub Actions CI, and PR/Issue templates.
 - Unified `v1.0.0` / `72/72` / `29 files` / `391 ms` boot metrics across all frontend pages, SSR route SEO, and 10 Tier-1 i18n dictionaries.
 

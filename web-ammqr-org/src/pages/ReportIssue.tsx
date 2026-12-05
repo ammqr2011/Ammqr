@@ -120,12 +120,12 @@ export const ReportIssuePage: React.FC = () => {
           <div>
             Prefer public issue tracking?{' '}
             <a
-              href="https://github.com/Ammqr/Ammqr/issues"
+              href="https://github.com/ammqr2011/Ammqr/issues"
               target="_blank"
               rel="noopener noreferrer"
               style={{ color: '#38BDF8', textDecoration: 'underline' }}
             >
-              Open an issue on GitHub (Ammqr/Ammqr) ↗
+              Open an issue on GitHub (ammqr2011/Ammqr) ↗
             </a>
           </div>
         </div>

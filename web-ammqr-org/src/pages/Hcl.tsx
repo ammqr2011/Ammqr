@@ -65,7 +65,7 @@ const HCL_MATRIX: HclRow[] = [
     boot: 'UEFI GPT + FAT32 ESP + MOK/Shim',
     storage: 'NVMe 1.4 + xHCI USB 3.x',
     network: 'e1000 / RTL8125 / iwlwifi + WPA3',
-    notes: 'Core ACPI/AML, PCIe bridge, NVMe 1.4, AHCI, xHCI USB 3.0, HDA/AC’97, GPT/FAT32, Ext2/exFAT, and WPA3 engines built in v1.0.0; physical board bring-up tracked openly at github.com/Ammqr/Ammqr.',
+    notes: 'Core ACPI/AML, PCIe bridge, NVMe 1.4, AHCI, xHCI USB 3.0, HDA/AC’97, GPT/FAT32, Ext2/exFAT, and WPA3 engines built in v1.0.0; physical board bring-up tracked openly at github.com/ammqr2011/Ammqr.',
   },
 ];
 

@@ -58,7 +58,7 @@ export const BenchmarksPage: React.FC = () => {
             Read v1.0 Release Notes <ArrowRight size={13} />
           </a>
           <a
-            href="https://github.com/Ammqr/Ammqr"
+            href="https://github.com/ammqr2011/Ammqr"
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-ghost"
