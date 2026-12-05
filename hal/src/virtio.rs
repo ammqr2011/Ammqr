@@ -173,24 +173,28 @@ fn parse_modern_caps(dev: &PciDeviceInfo) -> Option<ModernCaps> {
 
     while cap_ptr != 0 && guard < 48 {
         guard += 1;
-        let cap_id = pci::config_read_u8(dev, cap_ptr as u16);
-        let next = pci::config_read_u8(dev, (cap_ptr + 1) as u16) & !3;
-        if cap_id == PCI_CAP_ID_VENDOR {
-            let cfg_type = pci::config_read_u8(dev, (cap_ptr + 3) as u16);
-            let bar = pci::config_read_u8(dev, (cap_ptr + 4) as u16) as usize;
+        let cp = cap_ptr as u16;
+        if cp > 0xFC {
+            break;
+        }
+        let cap_id = pci::config_read_u8(dev, cp);
+        let next = pci::config_read_u8(dev, cp + 1) & !3;
+        if cap_id == PCI_CAP_ID_VENDOR && cp <= 0xF0 {
+            let cfg_type = pci::config_read_u8(dev, cp + 3);
+            let bar = pci::config_read_u8(dev, cp + 4) as usize;
             let offset = pci::config_read_u32(
                 dev.transport,
                 dev.bus,
                 dev.device,
                 dev.function,
-                (cap_ptr + 8) as u16,
+                cp + 8,
             ) as u64;
             let length = pci::config_read_u32(
                 dev.transport,
                 dev.bus,
                 dev.device,
                 dev.function,
-                (cap_ptr + 12) as u16,
+                cp + 12,
             ) as usize;
             if bar < 6 && dev.bars[bar] != 0 {
                 let phys = dev.bars[bar].wrapping_add(offset);
@@ -198,14 +202,14 @@ fn parse_modern_caps(dev: &PciDeviceInfo) -> Option<ModernCaps> {
                 if let Some(va) = ensure_hhdm_mapped(phys, map_len, true) {
                     match cfg_type {
                         VIRTIO_PCI_CAP_COMMON_CFG if common_va == 0 => common_va = va,
-                        VIRTIO_PCI_CAP_NOTIFY_CFG if notify_va == 0 => {
+                        VIRTIO_PCI_CAP_NOTIFY_CFG if notify_va == 0 && cp <= 0xEC => {
                             notify_va = va;
                             notify_mul = pci::config_read_u32(
                                 dev.transport,
                                 dev.bus,
                                 dev.device,
                                 dev.function,
-                                (cap_ptr + 16) as u16,
+                                cp + 16,
                             );
                         }
                         VIRTIO_PCI_CAP_ISR_CFG if isr_va == 0 => isr_va = va,
@@ -1074,7 +1078,7 @@ pub fn net_rx_poll(out: &mut [u8]) -> Option<usize> {
             st.rx_q.last_used_idx = st.rx_q.last_used_idx.wrapping_add(1);
 
             let desc_id = (elem.id as usize) % RX_BUF_COUNT;
-            let total_len = elem.len as usize;
+            let total_len = (elem.len as usize).min(2048);
             let payload_va = st.rx_pages[desc_id / 2].1 + (desc_id % 2) * 2048;
 
             let copied = if total_len > VIRTIO_NET_HDR_LEN {

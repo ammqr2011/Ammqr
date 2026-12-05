@@ -2480,7 +2480,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         Sys::RtSigreturn => {
             let uctx_ptr = proc.threads[tid_idx].sig_uctx_sp;
             if uctx_ptr != 0 {
-                let mut raw = [0u8; 768];
+                let mut raw = [0u8; 832];
                 if copy_from_user_in(proc.aspace, uctx_ptr, &mut raw) {
                     let ok = proc.threads[tid_idx].regs.decode_ucontext(&raw);
                     proc.threads[tid_idx].sig_uctx_sp = 0;

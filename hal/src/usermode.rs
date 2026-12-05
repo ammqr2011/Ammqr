@@ -207,9 +207,9 @@ mod arch_um {
         }
 
         /// Serializes full x86_64 GPRs + RIP + RSP + RFLAGS + FS/GS + 512B FXSAVE state
-        /// into a Linux-compatible `ucontext_t` payload (`768` bytes).
-        pub fn encode_ucontext(&self, fault_addr: u64) -> [u8; 768] {
-            let mut out = [0u8; 768];
+        /// into a Linux-compatible `ucontext_t` payload (`832` bytes).
+        pub fn encode_ucontext(&self, fault_addr: u64) -> [u8; 832] {
+            let mut out = [0u8; 832];
             let gprs: [u64; 22] = [
                 self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15,
                 self.rdi, self.rsi, self.rbp, self.rbx, self.rdx, self.rax, self.rcx, self.rsp,
@@ -589,35 +589,35 @@ mod arch_um {
             self.x[2] = uctx_ptr;
         }
 
-        pub fn encode_ucontext(&self, fault_addr: u64) -> [u8; 768] {
-            let mut out = [0u8; 768];
-            for i in 0..24 {
+        pub fn encode_ucontext(&self, fault_addr: u64) -> [u8; 832] {
+            let mut out = [0u8; 832];
+            for i in 0..31 {
                 let o = i * 8;
                 out[o..o + 8].copy_from_slice(&self.x[i].to_le_bytes());
             }
-            out[192..200].copy_from_slice(&self.sp.to_le_bytes());
-            out[200..208].copy_from_slice(&self.pc.to_le_bytes());
-            out[208..216].copy_from_slice(&self.pstate.to_le_bytes());
-            out[216..224].copy_from_slice(&self.tpidr_el0.to_le_bytes());
-            out[224..232].copy_from_slice(&fault_addr.to_le_bytes());
-            out[256..768].copy_from_slice(&self.v);
+            out[248..256].copy_from_slice(&self.sp.to_le_bytes());
+            out[256..264].copy_from_slice(&self.pc.to_le_bytes());
+            out[264..272].copy_from_slice(&self.pstate.to_le_bytes());
+            out[272..280].copy_from_slice(&self.tpidr_el0.to_le_bytes());
+            out[280..288].copy_from_slice(&fault_addr.to_le_bytes());
+            out[320..832].copy_from_slice(&self.v);
             out
         }
 
         pub fn decode_ucontext(&mut self, raw: &[u8]) -> bool {
-            if raw.len() < 768 {
+            if raw.len() < 832 {
                 return false;
             }
-            for i in 0..24 {
+            for i in 0..31 {
                 let o = i * 8;
                 self.x[i] = u64::from_le_bytes(raw[o..o + 8].try_into().unwrap_or([0; 8]));
             }
-            self.sp = u64::from_le_bytes(raw[192..200].try_into().unwrap_or([0; 8]));
-            self.pc = u64::from_le_bytes(raw[200..208].try_into().unwrap_or([0; 8]));
+            self.sp = u64::from_le_bytes(raw[248..256].try_into().unwrap_or([0; 8]));
+            self.pc = u64::from_le_bytes(raw[256..264].try_into().unwrap_or([0; 8]));
             // Keep only NZCV flags [31:28]; force EL0t mode on rt_sigreturn!
-            self.pstate = u64::from_le_bytes(raw[208..216].try_into().unwrap_or([0; 8])) & 0xF000_0000;
-            self.tpidr_el0 = u64::from_le_bytes(raw[216..224].try_into().unwrap_or([0; 8]));
-            self.v.copy_from_slice(&raw[256..768]);
+            self.pstate = u64::from_le_bytes(raw[264..272].try_into().unwrap_or([0; 8])) & 0xF000_0000;
+            self.tpidr_el0 = u64::from_le_bytes(raw[272..280].try_into().unwrap_or([0; 8]));
+            self.v.copy_from_slice(&raw[320..832]);
             let lim = crate::mm::USER_VA_LIMIT;
             self.pc < lim && self.sp < lim
         }

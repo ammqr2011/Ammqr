@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "ammqr-hal"
-version = "2.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "ammqr-abi",
 ]
 
 [[package]]
 name = "ammqr-kernel"
-version = "2.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "ammqr-abi",

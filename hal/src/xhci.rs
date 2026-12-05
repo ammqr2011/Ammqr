@@ -112,7 +112,7 @@ fn init_inner() -> XhciInfo {
         let cap0 = r32(mmio_va, 0x00);
         let cap_len = (cap0 & 0xFF) as usize;
         let hci_version = ((cap0 >> 16) & 0xFFFF) as u16;
-        if cap_len < 0x20 || cap_len > 0x200 {
+        if cap0 == u32::MAX || hci_version == 0 || hci_version == 0xFFFF || cap_len < 0x20 || cap_len > 0x200 {
             return XhciInfo::ABSENT;
         }
         let hcsparams1 = r32(mmio_va, 0x04);
@@ -120,6 +120,12 @@ fn init_inner() -> XhciInfo {
         let max_ports = ((hcsparams1 >> 24) & 0xFF) as u8;
         let dboff = (r32(mmio_va, 0x14) & !0x3) as usize;
         let rtsoff = (r32(mmio_va, 0x18) & !0x1F) as usize;
+        if rtsoff.checked_add(0x40).is_none_or(|e| e > 0x10000)
+            || dboff.checked_add(4).is_none_or(|e| e > 0x10000)
+            || cap_len.checked_add(0x400).is_none_or(|e| e > 0x10000)
+        {
+            return XhciInfo::ABSENT;
+        }
 
         let op_va = mmio_va + cap_len;
         let rt_va = mmio_va + rtsoff;

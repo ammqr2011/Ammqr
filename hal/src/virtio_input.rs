@@ -121,20 +121,21 @@ fn find_modern_caps(dev: &PciDeviceInfo) -> Option<(usize, usize, u32)> {
         if cap == 0 || cap == 0xFC {
             break;
         }
-        let id = pci::config_read_u8(dev, cap as u16);
-        let next = pci::config_read_u8(dev, (cap + 1) as u16) & 0xFC;
-        if id == PCI_CAP_ID_VENDOR {
-            let cfg_type = pci::config_read_u8(dev, (cap + 3) as u16);
-            let bar = pci::config_read_u8(dev, (cap + 4) as u16) as usize;
-            let off = pci::config_read_u32(dev.transport, dev.bus, dev.device, dev.function, (cap + 8) as u16) as u64;
-            let len = pci::config_read_u32(dev.transport, dev.bus, dev.device, dev.function, (cap + 12) as u16) as usize;
+        let cp = cap as u16;
+        let id = pci::config_read_u8(dev, cp);
+        let next = pci::config_read_u8(dev, cp + 1) & 0xFC;
+        if id == PCI_CAP_ID_VENDOR && cp <= 0xF0 {
+            let cfg_type = pci::config_read_u8(dev, cp + 3);
+            let bar = pci::config_read_u8(dev, cp + 4) as usize;
+            let off = pci::config_read_u32(dev.transport, dev.bus, dev.device, dev.function, cp + 8) as u64;
+            let len = pci::config_read_u32(dev.transport, dev.bus, dev.device, dev.function, cp + 12) as usize;
             if bar < 6 && dev.bars[bar] >= 0x1000 {
                 if let Some(va) = ensure_hhdm_mapped(dev.bars[bar].wrapping_add(off), len.max(0x100), true) {
                     if cfg_type == 1 {
                         common_va = va;
-                    } else if cfg_type == 2 {
+                    } else if cfg_type == 2 && cp <= 0xEC {
                         notify_va = va;
-                        notify_mul = pci::config_read_u32(dev.transport, dev.bus, dev.device, dev.function, (cap + 16) as u16);
+                        notify_mul = pci::config_read_u32(dev.transport, dev.bus, dev.device, dev.function, cp + 16);
                     }
                 }
             }

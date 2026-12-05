@@ -237,8 +237,21 @@ fn init_inner() -> NvmeInfo {
     // SAFETY: `mmio_va` is valid device-mapped BAR0 and all queue pages are 4 KiB zeroed DMA frames.
     unsafe {
         let cap = mmio_r64(mmio_va, REG_CAP);
+        if cap == u64::MAX {
+            return NvmeInfo::ABSENT;
+        }
         let dstrd = ((cap >> 32) & 0xF) as usize;
         let stride = 4usize << dstrd;
+        // Ensure BAR0 mapping covers Admin + I/O queue doorbells even when CAP.DSTRD >= 10
+        let Some(db_end) = 0x1000usize
+            .checked_add(4usize.saturating_mul(stride))
+            .and_then(|v| v.checked_add(4))
+        else {
+            return NvmeInfo::ABSENT;
+        };
+        let Some(mmio_va) = ensure_hhdm_mapped(bar0, db_end.max(0x4000), true) else {
+            return NvmeInfo::ABSENT;
+        };
         let vs = mmio_r32(mmio_va, REG_VS);
         let version_major = (vs >> 16) as u16;
         let version_minor = ((vs >> 8) & 0xFF) as u8;
@@ -413,6 +426,9 @@ pub fn write_sector(lba: u64, data: &[u8; 512]) -> bool {
     lock_nvme();
     let ok = unsafe {
         if let Some(drv) = (*core::ptr::addr_of_mut!(NVME_DRV)).as_mut() {
+            if drv.info.sector_size != 512 {
+                return false;
+            }
             ptr::copy_nonoverlapping(data.as_ptr(), drv.dma_va as *mut u8, 512);
             let mut sqe = NvmeSqe::ZERO;
             sqe.cdw0 = 0x01; // NVM WRITE
