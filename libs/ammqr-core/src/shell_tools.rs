@@ -26,6 +26,7 @@ pub fn calc_eval(input: &str) -> Result<i64, String> {
     let mut p = CalcParser {
         s: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let v = p.or()?;
     p.skip_ws();
@@ -39,9 +40,12 @@ pub fn calc_eval(input: &str) -> Result<i64, String> {
     Ok(v)
 }
 
+const MAX_CALC_DEPTH: u16 = 64;
+
 struct CalcParser<'a> {
     s: &'a [u8],
     pos: usize,
+    depth: u16,
 }
 
 fn overflow() -> String {
@@ -49,6 +53,17 @@ fn overflow() -> String {
 }
 
 impl CalcParser<'_> {
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_CALC_DEPTH {
+            return Err("expression nesting too deep".to_string());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn skip_ws(&mut self) {
         while self.pos < self.s.len() && self.s[self.pos].is_ascii_whitespace() {
             self.pos += 1;
@@ -145,7 +160,8 @@ impl CalcParser<'_> {
     }
 
     fn unary(&mut self) -> Result<i64, String> {
-        if self.eat("-") {
+        self.enter()?;
+        let res = if self.eat("-") {
             self.unary()?.checked_neg().ok_or_else(overflow)
         } else if self.eat("+") {
             self.unary()
@@ -153,7 +169,9 @@ impl CalcParser<'_> {
             Ok(!self.unary()?)
         } else {
             self.power()
-        }
+        };
+        self.leave();
+        res
     }
 
     fn power(&mut self) -> Result<i64, String> {
@@ -169,16 +187,23 @@ impl CalcParser<'_> {
 
     fn primary(&mut self) -> Result<i64, String> {
         if self.eat("(") {
-            let v = self.or()?;
+            self.enter()?;
+            let v = self.or();
+            self.leave();
+            let v = v?;
             if !self.eat(")") {
                 return Err("missing ')'".to_string());
             }
             return Ok(v);
         }
         self.skip_ws();
-        let (radix, skip) = if self.s[self.pos..].starts_with(b"0x") {
+        let (radix, skip) = if self.s[self.pos..].starts_with(b"0x")
+            || self.s[self.pos..].starts_with(b"0X")
+        {
             (16, 2)
-        } else if self.s[self.pos..].starts_with(b"0b") {
+        } else if self.s[self.pos..].starts_with(b"0b")
+            || self.s[self.pos..].starts_with(b"0B")
+        {
             (2, 2)
         } else {
             (10, 0)
@@ -311,9 +336,12 @@ pub fn tokenize_line(line: &str, lang: SyntaxLang) -> Vec<(TokenKind, String)> {
                 TokenKind::Ident
             };
             out.push((kind, word.to_string()));
+        } else if let Some(ch) = line[i..].chars().next() {
+            let step = ch.len_utf8();
+            out.push((TokenKind::Punct, line[i..i + step].to_string()));
+            i += step;
         } else {
-            out.push((TokenKind::Punct, line[i..i + 1].to_string()));
-            i += 1;
+            break;
         }
     }
     out
@@ -362,22 +390,48 @@ pub fn decode_ustar(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
+        // Verify POSIX USTAR header checksum before trusting fields
+        let end_cs = hdr[148..156].iter().position(|&b| b == 0 || b == b' ').unwrap_or(8);
+        let cs_s = core::str::from_utf8(&hdr[148..148 + end_cs]).unwrap_or("").trim();
+        let Ok(stored_cs) = u32::from_str_radix(cs_s, 8) else {
+            break;
+        };
+        let computed_cs: u32 = hdr
+            .iter()
+            .enumerate()
+            .map(|(idx, &b)| if (148..156).contains(&idx) { b' ' as u32 } else { b as u32 })
+            .sum();
+        if stored_cs != computed_cs {
+            break;
+        }
         let end_name = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
         let name = core::str::from_utf8(&hdr[..end_name]).unwrap_or("").trim_start_matches("./");
+        let safe_name = !name.is_empty()
+            && !name.starts_with('/')
+            && !name.contains('\\')
+            && !name.split('/').any(|seg| seg == "..");
         let end_sz = hdr[124..136].iter().position(|&b| b == 0).unwrap_or(12);
         let sz_s = core::str::from_utf8(&hdr[124..124 + end_sz]).unwrap_or("0").trim();
         let Ok(size) = usize::from_str_radix(if sz_s.is_empty() { "0" } else { sz_s }, 8) else {
             break;
         };
         let data_start = off + TAR_BLOCK;
-        let data_end = data_start.saturating_add(size);
+        let Some(data_end) = data_start.checked_add(size) else {
+            break;
+        };
         if data_end > archive.len() {
             break;
         }
-        if !name.is_empty() && matches!(hdr[156], b'0' | 0) {
+        if safe_name && matches!(hdr[156], b'0' | 0) {
             files.push((name.to_string(), archive[data_start..data_end].to_vec()));
         }
-        off = data_start + size.div_ceil(TAR_BLOCK) * TAR_BLOCK;
+        let Some(padded) = size.div_ceil(TAR_BLOCK).checked_mul(TAR_BLOCK) else {
+            break;
+        };
+        let Some(next_off) = data_start.checked_add(padded) else {
+            break;
+        };
+        off = next_off;
     }
     files
 }
@@ -387,15 +441,27 @@ pub fn decode_ustar(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
 // =============================================================================
 
 pub fn encode_bmp_24(fb_w: i32, fb_h: i32, px: &[u32], region: Rect) -> Vec<u8> {
+    if fb_w <= 0 || fb_h <= 0 {
+        return Vec::new();
+    }
     let x0 = region.x.clamp(0, fb_w);
     let y0 = region.y.clamp(0, fb_h);
     let x1 = region.right().clamp(x0, fb_w);
     let y1 = region.bottom().clamp(y0, fb_h);
     let w = (x1 - x0) as u32;
     let h = (y1 - y0) as u32;
-    let row_bytes = (w * 3).div_ceil(4) * 4;
-    let img_bytes = row_bytes * h;
-    let file_size = 54 + img_bytes;
+    let Some(row_raw) = w.checked_mul(3) else {
+        return Vec::new();
+    };
+    let Some(row_bytes) = row_raw.div_ceil(4).checked_mul(4) else {
+        return Vec::new();
+    };
+    let Some(img_bytes) = row_bytes.checked_mul(h) else {
+        return Vec::new();
+    };
+    let Some(file_size) = 54u32.checked_add(img_bytes) else {
+        return Vec::new();
+    };
 
     let mut out = vec![0u8; file_size as usize];
     out[0..2].copy_from_slice(b"BM");
@@ -439,6 +505,7 @@ pub struct ShelfItem {
 pub struct MagneticShelf {
     pub visible: bool,
     pub items: Vec<ShelfItem>,
+    initialized: bool,
     last_x: i32,
     last_dir: i8,
     reversals: u8,
@@ -452,9 +519,15 @@ impl MagneticShelf {
 
     /// Feeds pointer drag motion; summons shelf after `>= 3` horizontal reversals within `450 ms`.
     pub fn on_drag_move(&mut self, x: i32, now_ms: u64) -> bool {
-        let dx = x - self.last_x;
+        if !self.initialized {
+            self.initialized = true;
+            self.last_x = x;
+            self.window_start_ms = now_ms;
+            return self.visible;
+        }
+        let dx = x.saturating_sub(self.last_x);
         self.last_x = x;
-        if dx.abs() < 8 {
+        if dx.saturating_abs() < 8 {
             return self.visible;
         }
         let dir = if dx > 0 { 1 } else { -1 };
@@ -531,5 +604,26 @@ mod tests {
         assert!(shelf.on_drag_move(100, 240)); // 3 reversals -> summoned!
         shelf.stash("shot01.bmp", "/home/user/shots/shot01.bmp", "Shot");
         assert_eq!(shelf.take_all().len(), 1);
+    }
+
+    #[test]
+    fn shell_tools_regression_utf8_calc_depth_tarslip_bmp_bounds() {
+        // 1. Non-ASCII / Turkish characters must NEVER panic tokenize_line
+        let tr_toks = tokenize_line("let şehir = \"İstanbul\" + ğüşıöç;", SyntaxLang::Rust);
+        assert!(!tr_toks.is_empty());
+
+        // 2. Deeply nested calc expression returns Err instead of overflowing stack, and 0X/0B work
+        assert_eq!(calc_eval("0X10 + 0B101").unwrap(), 21);
+        let deep = format!("{}1{}", "(".repeat(100), ")".repeat(100));
+        assert!(calc_eval(&deep).is_err());
+
+        // 3. Corrupted USTAR checksum & path traversal ("../etc/passwd") rejected cleanly
+        let mut bad_tar = encode_ustar(&[("../etc/passwd", b"evil")]);
+        assert!(decode_ustar(&bad_tar).is_empty());
+        bad_tar[10] ^= 0xFF;
+        assert!(decode_ustar(&bad_tar).is_empty());
+
+        // 4. Non-positive BMP framebuffer dimensions return empty instead of panicking in clamp
+        assert!(encode_bmp_24(0, -10, &[], Rect::new(0, 0, 4, 4)).is_empty());
     }
 }
