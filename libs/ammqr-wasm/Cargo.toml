@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[workspace]
+
+[package]
+name = "ammqr-wasm"
+version = "2.6.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Ammqr OS v2.6 HD 1280x720 Anti-Aliased Sequoia Vibrancy WebAssembly Live Desktop"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ammqr-abi = { path = "../ammqr-abi" }
+ammqr-core = { path = "../ammqr-core" }
+fontdue = "0.9"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

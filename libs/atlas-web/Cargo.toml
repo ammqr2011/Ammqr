@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "atlas-web"
+version = "3.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Ladybird-modeled pure #![no_std] #![forbid(unsafe_code)] HTML5, CSS3, Tailwind JIT, BFC/IFC/Flex/Grid Layout & Paint Web Engine for Ammqr OS Atlas v3"
+
+[lib]
+path = "src/lib.rs"

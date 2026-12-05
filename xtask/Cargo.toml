@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Ammqr OS v1.0 dual-arch build, UEFI ISO, QEMU test, benchmark & CI runner"
+
+[dependencies]
+ammqr-abi = { path = "../libs/ammqr-abi" }
+ammqr-core = { path = "../libs/ammqr-core" }
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"

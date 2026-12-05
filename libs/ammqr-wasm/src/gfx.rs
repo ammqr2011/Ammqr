@@ -1,0 +1,2763 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! macOS Sequoia Dark Vibrancy Glass & Anti-Aliased SDF Graphics Primitives (`1280x720` HD).
+//!
+//! Precomputes a genuine dual-pass blurred backdrop (`blur_bg`) from the live
+//! obsidian-gold silk wallpaper so every frosted window, `Vault` vibrancy sidebar,
+//! `Pulse` palette, and floating `Deck` dock composites true backdrop glass at 60 FPS!
+
+pub const WIDTH: usize = 1280;
+pub const HEIGHT: usize = 720;
+pub const FB_LEN: usize = WIDTH * HEIGHT * 4;
+
+/// 27 sculpted 64x64 RGBA app icons packed into a `576x192` (`9x3`) sprite atlas:
+/// `[0..6: Core 6 Apps, 6: Atrium Launcher, 7..27: 20 Sovereign First-Party Apps]`.
+pub const ICON_TILE: usize = 64;
+pub const ICON_COLS: usize = 9;
+pub const ICON_ROWS: usize = 3;
+pub const ICON_COUNT: usize = ICON_COLS * ICON_ROWS;
+pub const ICON_ATLAS_W: usize = ICON_TILE * ICON_COLS;
+pub const ICON_ATLAS_H: usize = ICON_TILE * ICON_ROWS;
+pub const ICON_ATLAS_LEN: usize = ICON_ATLAS_W * ICON_ATLAS_H * 4;
+
+/// Analytical serene macOS Sequoia / Windows 11 Fluent Midnight Slate & Cobalt-Silver Silk wallpaper.
+pub fn synthesize_silk_wallpaper(dst: &mut [u8; FB_LEN]) {
+    let mut x_sin = [0.0f32; WIDTH];
+    let mut x_cos = [0.0f32; WIDTH];
+    for x in 0..WIDTH {
+        let xf = (x as f32) / (WIDTH as f32);
+        x_sin[x] = (xf * 4.4 - 0.6).sin();
+        x_cos[x] = (xf * 2.8 + 0.9).cos();
+    }
+
+    for y in 0..HEIGHT {
+        let yf = (y as f32) / (HEIGHT as f32);
+        let row_off = y * WIDTH * 4;
+        for x in 0..WIDTH {
+            let xf = (x as f32) / (WIDTH as f32);
+            // Calm sweeping dark-slate & midnight-sapphire Fluent Bloom ribbons
+            let wave1 = 0.54 + 0.18 * x_sin[x] - 0.10 * xf;
+            let wave2 = 0.30 - 0.14 * x_cos[x] + 0.14 * xf;
+
+            let d1 = (yf - wave1).abs();
+            let d2 = (yf - wave2).abs();
+
+            let fold1 = (1.0 - (d1 * 3.0).min(1.0)).powi(2);
+            let fold2 = (1.0 - (d2 * 2.6).min(1.0)).powi(2);
+            let bloom = (1.0 - (((xf - 0.52).powi(2) * 1.4 + (yf - 0.44).powi(2) * 1.8).sqrt() * 1.35).min(1.0)).powi(2);
+            let sheen = (1.0 - (d1 * 9.5).min(1.0)).powi(3) * 0.42;
+
+            let r = (12.0 + fold2 * 16.0 + fold1 * 18.0 + bloom * 18.0 + sheen * 44.0).clamp(0.0, 255.0) as u8;
+            let g = (13.0 + fold2 * 19.0 + fold1 * 24.0 + bloom * 28.0 + sheen * 64.0).clamp(0.0, 255.0) as u8;
+            let b = (18.0 + fold2 * 28.0 + fold1 * 42.0 + bloom * 56.0 + sheen * 102.0).clamp(0.0, 255.0) as u8;
+
+            let off = row_off + x * 4;
+            dst[off] = r;
+            dst[off + 1] = g;
+            dst[off + 2] = b;
+            dst[off + 3] = 255;
+        }
+    }
+}
+
+/// Computes a smooth 2-pass separable box blur (radius 12) for real backdrop vibrancy glass.
+pub fn compute_blurred_backdrop(src: &[u8; FB_LEN], dst: &mut [u8; FB_LEN]) {
+    const R: usize = 12;
+    const WIN: u32 = (2 * R + 1) as u32;
+    let mut tmp = vec![0u8; FB_LEN];
+
+    // Horizontal pass
+    for y in 0..HEIGHT {
+        let row = y * WIDTH * 4;
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        for dx in 0..=R {
+            let off = row + dx * 4;
+            let weight = if dx == 0 { (R + 1) as u32 } else { 1 };
+            sr += (src[off] as u32) * weight;
+            sg += (src[off + 1] as u32) * weight;
+            sb += (src[off + 2] as u32) * weight;
+        }
+        for x in 0..WIDTH {
+            let out = row + x * 4;
+            tmp[out] = (sr / WIN) as u8;
+            tmp[out + 1] = (sg / WIN) as u8;
+            tmp[out + 2] = (sb / WIN) as u8;
+            tmp[out + 3] = 255;
+
+            let left_x = x.saturating_sub(R);
+            let right_x = (x + R + 1).min(WIDTH - 1);
+            let lo = row + left_x * 4;
+            let ro = row + right_x * 4;
+            sr = sr + (src[ro] as u32) - (src[lo] as u32);
+            sg = sg + (src[ro + 1] as u32) - (src[lo + 1] as u32);
+            sb = sb + (src[ro + 2] as u32) - (src[lo + 2] as u32);
+        }
+    }
+
+    // Vertical pass
+    for x in 0..WIDTH {
+        let col = x * 4;
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        for dy in 0..=R {
+            let off = dy * WIDTH * 4 + col;
+            let weight = if dy == 0 { (R + 1) as u32 } else { 1 };
+            sr += (tmp[off] as u32) * weight;
+            sg += (tmp[off + 1] as u32) * weight;
+            sb += (tmp[off + 2] as u32) * weight;
+        }
+        for y in 0..HEIGHT {
+            let out = y * WIDTH * 4 + col;
+            dst[out] = (sr / WIN) as u8;
+            dst[out + 1] = (sg / WIN) as u8;
+            dst[out + 2] = (sb / WIN) as u8;
+            dst[out + 3] = 255;
+
+            let top_y = y.saturating_sub(R);
+            let bot_y = (y + R + 1).min(HEIGHT - 1);
+            let to = top_y * WIDTH * 4 + col;
+            let bo = bot_y * WIDTH * 4 + col;
+            sr = sr + (tmp[bo] as u32) - (tmp[to] as u32);
+            sg = sg + (tmp[bo + 1] as u32) - (tmp[to + 1] as u32);
+            sb = sb + (tmp[bo + 2] as u32) - (tmp[to + 2] as u32);
+        }
+    }
+}
+
+/// Signed distance to a rounded rectangle centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn blend_px(fb: &mut [u8; FB_LEN], off: usize, sr: u32, sg: u32, sb: u32, alpha: u32) {
+    if alpha == 0 {
+        return;
+    }
+    if alpha >= 255 {
+        fb[off] = sr as u8;
+        fb[off + 1] = sg as u8;
+        fb[off + 2] = sb as u8;
+        fb[off + 3] = 255;
+        return;
+    }
+    let inv = 255 - alpha;
+    fb[off] = ((sr * alpha + (fb[off] as u32) * inv) / 255) as u8;
+    fb[off + 1] = ((sg * alpha + (fb[off + 1] as u32) * inv) / 255) as u8;
+    fb[off + 2] = ((sb * alpha + (fb[off + 2] as u32) * inv) / 255) as u8;
+    fb[off + 3] = 255;
+}
+
+pub fn fill_rect_alpha(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: u8) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let a = alpha as u32;
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    for py in y0..y1 {
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            blend_px(fb, row + px * 4, sr, sg, sb, a);
+        }
+    }
+}
+
+/// Draws a soft multi-step ambient drop shadow beneath a floating rounded surface.
+pub fn draw_soft_shadow(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, h: i32, radius: f32) {
+    let spread = 24i32;
+    let sy = y + 12;
+    let x0 = (x - spread).max(0) as usize;
+    let y0 = (sy - spread).max(0) as usize;
+    let x1 = (x + w + spread).min(WIDTH as i32).max(0) as usize;
+    let y1 = (sy + h + spread).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = sy as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+
+    let ix0 = (x + 14).max(0) as usize;
+    let iy0 = (y + 14).max(0) as usize;
+    let ix1 = (x + w - 14).max(0) as usize;
+    let iy1 = (y + h - 14).max(0) as usize;
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let in_y = py >= iy0 && py < iy1;
+        for px in x0..x1 {
+            if in_y && px >= ix0 && px < ix1 {
+                continue;
+            }
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, radius);
+            if d < 24.0 {
+                let norm = (1.0 - (d.max(0.0) / 24.0)).powi(2);
+                let a = (norm * 135.0) as u32;
+                if a > 0 {
+                    let off = row + px * 4;
+                    let inv = 255 - a;
+                    fb[off] = ((fb[off] as u32 * inv) / 255) as u8;
+                    fb[off + 1] = ((fb[off + 1] as u32 * inv) / 255) as u8;
+                    fb[off + 2] = ((fb[off + 2] as u32 * inv) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased rounded rectangle filled with `rgb` at `alpha`.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_rect(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+
+    let pad = (r.ceil() as usize) + 2;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let ix1 = x1.saturating_sub(pad).max(ix0);
+    let iy0 = y0.saturating_add(pad).min(y1);
+    let iy1 = y1.saturating_sub(pad).max(iy0);
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let in_y = py >= iy0 && py < iy1;
+        for px in x0..x1 {
+            if in_y && px >= ix0 && px < ix1 {
+                blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
+                continue;
+            }
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let a = (cov * base_a) as u32;
+                blend_px(fb, row + px * 4, sr, sg, sb, a);
+            }
+        }
+    }
+}
+
+/// Draws a genuine Prism 2D **Obsidian-Sapphire Frosted Glass** rounded surface:
+/// composites the pre-blurred backdrop + multi-stop sapphire-obsidian gradient (`#0B1220` -> `#111C30`)
+/// + ordered Bayer 2x2 dithering + `1px` `135deg` diagonal sapphire-white-cyan specular rim!
+#[allow(clippy::too_many_arguments)]
+pub fn fill_vibrancy_glass(
+    fb: &mut [u8; FB_LEN],
+    blur_bg: &[u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    tint_rgb: u32,
+    tint_alpha: u8,
+    rim_rgb: u32,
+    rim_alpha: u8,
+) {
+    // Shift neutral charcoal tints gently into deep obsidian-sapphire (`#0B1220 -> #111C30`)
+    let raw_r = ((tint_rgb >> 16) & 0xFF) as i32;
+    let raw_g = ((tint_rgb >> 8) & 0xFF) as i32;
+    let raw_b = (tint_rgb & 0xFF) as i32;
+    let is_neutral_dark = raw_r <= 44 && raw_g <= 44 && raw_b <= 52;
+    let (top_r, top_g, top_b, bot_r, bot_g, bot_b) = if is_neutral_dark {
+        (11i32, 18i32, 32i32, 17i32, 28i32, 48i32)
+    } else {
+        (
+            raw_r.saturating_sub(3),
+            raw_g.saturating_sub(1),
+            (raw_b + 4).min(255),
+            (raw_r + 6).min(255),
+            (raw_g + 10).min(255),
+            (raw_b + 18).min(255),
+        )
+    };
+    let ta = (tint_alpha as u32).min(228);
+    let inv_t = 255 - ta;
+
+    let rr_in = (rim_rgb >> 16) & 0xFF;
+    let rg_in = (rim_rgb >> 8) & 0xFF;
+    let rb_in = rim_rgb & 0xFF;
+    let use_sapphire_rim = rr_in == 0xFF && rg_in == 0xFF && rb_in == 0xFF;
+    let ra_base = (rim_alpha as u32).max(46);
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+    let h_div = (h - 1).max(1) as f32;
+    let diag_div = (w + h - 2).max(1) as f32;
+
+    let pad = (r.ceil() as usize) + 3;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let ix1 = x1.saturating_sub(pad).max(ix0);
+    let iy0 = y0.saturating_add(pad).min(y1);
+    let iy1 = y1.saturating_sub(pad).max(iy0);
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let ly = (py as i32 - y).max(0);
+        let ty = (ly as f32 / h_div).clamp(0.0, 1.0);
+        let gr_base = top_r + ((bot_r - top_r) as f32 * ty) as i32;
+        let gg_base = top_g + ((bot_g - top_g) as f32 * ty) as i32;
+        let gb_base = top_b + ((bot_b - top_b) as f32 * ty) as i32;
+        let is_top_edge = ly <= 1;
+        let in_y = py >= iy0 && py < iy1;
+
+        for px in x0..x1 {
+            let off = row + px * 4;
+            let lx = (px as i32 - x).max(0);
+            let dither = (((px & 1) + ((py & 1) << 1)) as i32 - 1) >> 1;
+            let tr = (gr_base + dither).clamp(0, 255) as u32;
+            let tg = (gg_base + dither).clamp(0, 255) as u32;
+            let tb = (gb_base + dither).clamp(0, 255) as u32;
+
+            if in_y && px >= ix0 && px < ix1 {
+                fb[off] = ((tr * ta + (blur_bg[off] as u32) * inv_t) / 255) as u8;
+                fb[off + 1] = ((tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255) as u8;
+                fb[off + 2] = ((tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255) as u8;
+                fb[off + 3] = 255;
+                continue;
+            }
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let mut gr = (tr * ta + (blur_bg[off] as u32) * inv_t) / 255;
+                let mut gg = (tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255;
+                let mut gb = (tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255;
+
+                // 1px diagonal 135deg sapphire-white-cyan specular glass refraction rim!
+                if d > -1.45 {
+                    let diag = ((lx + ly) as f32 / diag_div).clamp(0.0, 1.0);
+                    let (rr, rg, rb, rim_a) = if use_sapphire_rim {
+                        if diag < 0.45 {
+                            // Top-left bright glacier cyan -> ice white
+                            let u = diag / 0.45;
+                            let r_c = 56.0 + (224.0 - 56.0) * u;
+                            let g_c = 189.0 + (242.0 - 189.0) * u;
+                            let b_c = 248.0 + (254.0 - 248.0) * u;
+                            let a_c = if is_top_edge || lx <= 1 { 172.0 } else { 118.0 };
+                            (r_c as u32, g_c as u32, b_c as u32, a_c as u32)
+                        } else {
+                            // Mid soft white -> bottom-right deep azure refraction
+                            let u = (diag - 0.45) / 0.55;
+                            let r_c = 224.0 + (14.0 - 224.0) * u;
+                            let g_c = 242.0 + (165.0 - 242.0) * u;
+                            let b_c = 254.0 + (233.0 - 254.0) * u;
+                            (r_c as u32, g_c as u32, b_c as u32, (92.0 - u * 24.0) as u32)
+                        }
+                    } else {
+                        let boost = if is_top_edge { (ra_base * 15 / 10).min(210) } else { ra_base };
+                        (rr_in, rg_in, rb_in, boost)
+                    };
+                    let inv_r = 255 - rim_a;
+                    gr = (rr * rim_a + gr * inv_r) / 255;
+                    gg = (rg * rim_a + gg * inv_r) / 255;
+                    gb = (rb * rim_a + gb * inv_r) / 255;
+                }
+
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+            }
+        }
+    }
+}
+
+/// Draws a crisp anti-aliased `1px` rounded outline ring.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_border(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+
+    let pad = (r.ceil() as usize) + 2;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let ix1 = x1.saturating_sub(pad).max(ix0);
+    let iy0 = y0.saturating_add(pad).min(y1);
+    let iy1 = y1.saturating_sub(pad).max(iy0);
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let in_y = py >= iy0 && py < iy1;
+        for px in x0..x1 {
+            if in_y && px >= ix0 && px < ix1 {
+                continue;
+            }
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            let ring = 1.0 - (d + 0.5).abs();
+            if ring > 0.0 {
+                blend_px(fb, row + px * 4, sr, sg, sb, (ring * base_a) as u32);
+            }
+        }
+    }
+}
+
+/// Draws a smooth anti-aliased circle (used for macOS traffic lights, avatars, badges).
+pub fn fill_aa_circle(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, radius: f32, rgb: u32, alpha: u8) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+
+    let x0 = ((cx - radius - 2.0).floor() as i32).max(0) as usize;
+    let y0 = ((cy - radius - 2.0).floor() as i32).max(0) as usize;
+    let x1 = ((cx + radius + 2.0).ceil() as i32).min(WIDTH as i32).max(0) as usize;
+    let y1 = ((cy + radius + 2.0).ceil() as i32).min(HEIGHT as i32).max(0) as usize;
+
+    for py in y0..y1 {
+        let dy = (py as f32 + 0.5) - cy;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let dx = (px as f32 + 0.5) - cx;
+            let d = (dx * dx + dy * dy).sqrt() - radius;
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+            }
+        }
+    }
+}
+
+/// Draws the minimalist engraved geometric Ammqr diamond mark (`◈`) cleanly with anti-aliasing.
+pub fn draw_ammqr_diamond(fb: &mut [u8; FB_LEN], cx: i32, cy: i32, r: i32, rgb: u32) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let rf = r as f32;
+    for dy in -r - 1..=r + 1 {
+        let py = cy + dy;
+        if py < 0 || py >= HEIGHT as i32 {
+            continue;
+        }
+        let row = (py as usize) * WIDTH * 4;
+        for dx in -r - 1..=r + 1 {
+            let px = cx + dx;
+            if px < 0 || px >= WIDTH as i32 {
+                continue;
+            }
+            let manhattan = (dx.abs() + dy.abs()) as f32;
+            // Outer diamond stroke + inner solid core
+            let outer_ring = (1.35 - (manhattan - rf).abs()).clamp(0.0, 1.0);
+            let inner_core = (rf * 0.36 - manhattan).clamp(0.0, 1.0);
+            let cov = outer_ring.max(inner_core);
+            if cov > 0.0 {
+                blend_px(fb, row + (px as usize) * 4, sr, sg, sb, (cov * 255.0) as u32);
+            }
+        }
+    }
+}
+
+/// Draws a luminous Glacier Blue (`#0A84FF` / `#38BDF8`) folder with frosted Crystal White (`#F8FAFC`) glass pocket.
+pub fn draw_folder_icon(fb: &mut [u8; FB_LEN], x: i32, y: i32, silver: bool) {
+    draw_folder_icon_scaled(fb, x, y, 64, silver);
+}
+
+/// Draws a crisp high-contrast dark-glass document sheet icon with Crystal White (`#F8FAFC`) accent lines.
+pub fn draw_file_icon(fb: &mut [u8; FB_LEN], x: i32, y: i32, accent: u32) {
+    draw_file_icon_scaled(fb, x, y, 64, accent);
+}
+
+/// Draws a scalable Windows 11 Fluent Freeform folder icon:
+/// vibrant Cobalt-Sky (`#1D4ED8` -> `#0EA5E9`) back flap + translucent frosted acrylic white pocket + `1px` specular rim.
+pub fn draw_folder_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, silver: bool) {
+    let (back_top, back_mid, pocket, rim, glow) = if silver {
+        (0x38BDF8u32, 0x1D4ED8u32, 0xE0F2FEu32, 0xF8FAFCu32, 0x0EA5E9u32)
+    } else {
+        (0x0EA5E9u32, 0x1D4ED8u32, 0xD8F1FFu32, 0xFFFFFFu32, 0x06B6D4u32)
+    };
+    let s = (sz as f32) / 64.0;
+    let sc = |v: f32| (v * s).round() as i32;
+    let r = (7.5 * s).max(4.0);
+    let fy = y + ((sz - sc(52.0)) / 2).max(0);
+    // Soft tinted ambient drop shadow (zero dark box!)
+    fill_aa_circle(fb, (x + sz / 2) as f32, (fy + sc(45.0)) as f32, (sz as f32) * 0.38, glow, 38);
+    fill_rounded_rect(fb, x + sc(3.0), fy + sc(22.0), sc(58.0), sc(31.0), r, 0x040B1A, 92);
+    // Vibrant Cobalt-Sky back folder flap + rounded tab
+    fill_rounded_rect(fb, x, fy + sc(3.0), sc(26.0), sc(15.0), (4.5 * s).max(2.5), back_top, 255);
+    fill_rounded_rect(fb, x, fy + sc(8.0), sz, sc(41.0), r, back_mid, 255);
+    // Crisp white inner document page peeking between flaps
+    fill_rounded_rect(fb, x + sc(8.0), fy + sc(11.0), (sz - sc(16.0)).max(8), sc(16.0).max(5), (3.0 * s).max(1.5), 0xE2F1FF, 230);
+    // Translucent Fluent Frosted Acrylic front pocket refracting cobalt underneath
+    fill_rounded_rect(fb, x, fy + sc(16.0), sz, sc(35.0), r, pocket, 198);
+    fill_rounded_rect(fb, x + sc(2.0), fy + sc(17.0), (sz - sc(4.0)).max(8), sc(14.0).max(4), r * 0.65, 0xF0F9FF, 118);
+    // Sharp 1px glossy top edge reflection + sky-aqua acrylic rim
+    fill_rounded_rect(fb, x + sc(4.0), fy + sc(16.0), (sz - sc(8.0)).max(8), 2, 1.0, rim, 225);
+    draw_rounded_border(fb, x, fy + sc(16.0), sz, sc(35.0), r, 0x7DD3FC, 185);
+}
+
+/// Draws a scalable frosted-glass folded-corner document icon (`Design Notes.md`, code files)
+/// with 1px specular refraction rim and soft syntax/prose preview lines!
+pub fn draw_file_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32) {
+    let s = (sz as f32) / 64.0;
+    let sc = |v: f32| (v * s).round() as i32;
+    let fw = sc(46.0).max(26);
+    let fh = sc(56.0).max(32);
+    let fx = x + (sz - fw) / 2;
+    let fy = y + (sz - fh) / 2;
+    let r = (8.0 * s).max(4.0);
+    let hdr_col = if accent == 0 { 0x38BDF8 } else { accent };
+    // Soft sapphire ambient drop shadow
+    fill_aa_circle(fb, (fx + fw / 2) as f32, (fy + fh - sc(8.0)) as f32, (fw as f32) * 0.56, 0x0EA5E9, 32);
+    fill_rounded_rect(fb, fx + 2, fy + 4, fw, fh, r, 0x030814, 118);
+    // Frosted sapphire-obsidian glass body + glossy top highlight sheen
+    fill_rounded_rect(fb, fx, fy, fw, fh, r, 0x101E36, 232);
+    fill_rounded_rect(fb, fx + 1, fy + 1, (fw - 2).max(8), fh / 2, r * 0.85, 0x38BDF8, 34);
+    draw_rounded_border(fb, fx, fy, fw, fh, r, 0xBAE6FD, 145);
+    // Folded frosted-glass dog-ear corner (top-right)
+    let ear = sc(14.0).max(8);
+    fill_rounded_rect(fb, fx + fw - ear - 1, fy + 1, ear, ear, (3.5 * s).max(2.0), 0x38BDF8, 92);
+    fill_rounded_rect(fb, fx + fw - ear, fy + 2, (ear - 2).max(4), (ear - 2).max(4), 2.0, 0xE0F2FE, 128);
+    draw_aa_line(fb, (fx + fw - ear) as f32, (fy + ear) as f32, (fx + fw - 1) as f32, (fy + ear) as f32, 0.7, 0x7DD3FC, 180);
+    // Crisp glowing accent title line + frosted prose preview lines
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(16.0), (fw / 2).max(10), 3, 1.5, hdr_col, 250);
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(25.0), (fw - sc(16.0)).max(12), 2, 1.0, 0xF0F9FF, 225);
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(32.0), (fw - sc(22.0)).max(10), 2, 1.0, 0xBAE6FD, 185);
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(39.0), (fw - sc(18.0)).max(10), 2, 1.0, 0x94A3B8, 160);
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(45.0), (fw - sc(26.0)).max(8), 2, 1.0, 0x64748B, 140);
+}
+
+/// Draws a sleek translucent frosted circular glass shortcut badge (replaces crude white square arrow boxes!).
+pub fn draw_shortcut_arrow_badge(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32) {
+    let rad = ((sz as f32) * 0.145).clamp(6.5, 9.5);
+    let cx = x as f32 + rad + 2.0;
+    let cy = (y + sz) as f32 - rad - 2.0;
+    fill_aa_circle(fb, cx, cy + 1.0, rad + 1.2, 0x020612, 115);
+    fill_aa_circle(fb, cx, cy, rad, 0x0F223D, 218);
+    draw_ring_glow(fb, cx, cy, rad, 1.0, 0x7DD3FC, 195);
+    let d = rad * 0.42;
+    draw_aa_line(fb, cx - d, cy + d, cx + d, cy - d, 0.9, 0xF0F9FF, 245);
+    draw_aa_line(fb, cx + d - 3.2, cy - d, cx + d, cy - d, 0.85, 0xF0F9FF, 245);
+    draw_aa_line(fb, cx + d, cy - d, cx + d, cy - d + 3.2, 0.85, 0xF0F9FF, 245);
+}
+
+/// Draws a vibrant freeform Windows 11 Fluent 4-pane glass icon for Windows `.exe` apps (zero dull grey box!).
+pub fn draw_win_exe_icon(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    sz: i32,
+    _accent: u32,
+    is_shortcut: bool,
+) {
+    let cx = x as f32 + sz as f32 * 0.5;
+    let cy = y as f32 + sz as f32 * 0.5;
+    fill_aa_circle(fb, cx, cy + sz as f32 * 0.08, sz as f32 * 0.36, 0x05142B, 64);
+    fill_aa_circle(fb, cx, cy, sz as f32 * 0.32, 0x0EA5E9, 34);
+
+    let gap = (sz / 14).max(2);
+    let pane = ((sz as f32) * 0.32).round().max(4.0) as i32;
+    let grid_w = pane * 2 + gap;
+    let gx = x + (sz - grid_w) / 2;
+    let gy = y + (sz - grid_w) / 2;
+    let pr = (pane as f32 * 0.22).max(2.0);
+    fill_rounded_rect(fb, gx, gy, pane, pane, pr, 0x38BDF8, 250);
+    fill_rounded_rect(fb, gx + pane + gap, gy, pane, pane, pr, 0x0EA5E9, 250);
+    fill_rounded_rect(fb, gx, gy + pane + gap, pane, pane, pr, 0x2563EB, 250);
+    fill_rounded_rect(fb, gx + pane + gap, gy + pane + gap, pane, pane, pr, 0x1D4ED8, 250);
+    draw_rounded_border(fb, gx, gy, pane, pane, pr, 0xFFFFFF, 120);
+    draw_rounded_border(fb, gx + pane + gap, gy, pane, pane, pr, 0xE0F2FE, 110);
+
+    if is_shortcut {
+        draw_shortcut_arrow_badge(fb, x, y, sz);
+    }
+}
+
+/// Draws a crisp macOS Sequoia rounded checkbox (`16x16`) with checkmark when `checked`.
+pub fn draw_checkbox(fb: &mut [u8; FB_LEN], x: i32, y: i32, checked: bool, accent: u32) {
+    fill_rounded_rect(
+        fb,
+        x,
+        y,
+        16,
+        16,
+        4.5,
+        if checked { accent } else { 0x22222C },
+        248,
+    );
+    draw_rounded_border(
+        fb,
+        x,
+        y,
+        16,
+        16,
+        4.5,
+        if checked { accent } else { 0xFFFFFF },
+        if checked { 190 } else { 42 },
+    );
+    if checked {
+        draw_icon_check(fb, (x + 3) as f32, (y + 3) as f32, 0x09090B, 255);
+    }
+}
+
+/// Draws an anti-aliased capsule line segment from `(x0, y0)` to `(x1, y1)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_aa_line(
+    fb: &mut [u8; FB_LEN],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+
+    let pad = radius + 2.0;
+    let min_x = (x0.min(x1) - pad).floor().max(0.0) as usize;
+    let max_x = (x0.max(x1) + pad).ceil().min(WIDTH as f32) as usize;
+    let min_y = (y0.min(y1) - pad).floor().max(0.0) as usize;
+    let max_y = (y0.max(y1) + pad).ceil().min(HEIGHT as f32) as usize;
+
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len_sq = vx * vx + vy * vy;
+
+    for py in min_y..max_y {
+        let pfy = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        for px in min_x..max_x {
+            let pfx = px as f32 + 0.5;
+            let t = if len_sq > 1e-4 {
+                (((pfx - x0) * vx + (pfy - y0) * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + t * vx;
+            let cy = y0 + t * vy;
+            let d = ((pfx - cx) * (pfx - cx) + (pfy - cy) * (pfy - cy)).sqrt() - radius;
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+            }
+        }
+    }
+}
+
+/// Draws a sculpted **12:1 Crystal White (`#F8FAFC`) + Glacier Blue (`#0A84FF` & `#38BDF8`) + Brushed Platinum**
+/// app squircle (`22.5%` radius). When `atlas_ready` is true and the v3 icon atlas slot is populated,
+/// performs high-precision bilinear sprite blitting with crisp SDF anti-aliased squircle edges;
+/// otherwise renders crisp high-contrast procedural Crystal White + Glacier Blue vector icons (ZERO dull grey, ZERO orange!).
+/// Renders a vibrant **Windows 11 Fluent Design Freeform Layered Acrylic** application icon:
+/// - ZERO dark grey squircle boxes or rectangular cages!
+/// - When `atlas_ready` is true and the `v4` freeform alpha sprite is populated, composites with
+///   **premultiplied-alpha bilinear filtering** (zero dark edge halos, zero aliasing) + soft colored ambient shadow.
+/// - When `atlas_ready` is false, renders crisp freeform multi-layer cobalt/sky/cyan/turquoise (`#1D4ED8`,
+///   `#0EA5E9`, `#06B6D4`, `#2DD4BF`) + frosted acrylic glass (`rgba(240,249,255,0.72)`) vector silhouettes!
+#[allow(clippy::too_many_arguments)]
+pub fn blit_squircle_icon(
+    fb: &mut [u8; FB_LEN],
+    dst_x: i32,
+    dst_y: i32,
+    dst_sz: i32,
+    _radius: f32,
+    atlas: &[u8; ICON_ATLAS_LEN],
+    icon_idx: usize,
+    atlas_ready: bool,
+    _rim_rgb: u32,
+    _rim_alpha: u8,
+) {
+    if dst_sz <= 0 || icon_idx >= ICON_COUNT {
+        return;
+    }
+
+    let x0 = dst_x.max(0) as usize;
+    let y0 = dst_y.max(0) as usize;
+    let x1 = (dst_x + dst_sz).min(WIDTH as i32).max(0) as usize;
+    let y1 = (dst_y + dst_sz).min(HEIGHT as i32).max(0) as usize;
+
+    let szf = dst_sz as f32;
+    let cx = dst_x as f32 + szf * 0.5;
+    let cy = dst_y as f32 + szf * 0.5;
+
+    // 0. Always render our signature 4x MSAA Fluent Terminal (`cmd`) icon directly matching the launch film:
+    //    midnight-sapphire plate + bright electric-cyan -> azure (`#00E5FF -> #0A84FF`) header bar
+    //    with `- □ ×` micro controls + glowing turquoise `>_` prompt!
+    if icon_idx == 0 {
+        draw_terminal_fluent_icon(fb, dst_x, dst_y, dst_sz);
+        return;
+    }
+
+    // 1. Freeform Windows 11 Fluent v4 RGBA Atlas (multi-point alpha probe handles open-center icons like `Code`!)
+    if atlas_ready {
+        let tile_col = icon_idx % ICON_COLS;
+        let tile_row = icon_idx / ICON_COLS;
+        let tx0 = tile_col * ICON_TILE;
+        let ty0 = tile_row * ICON_TILE;
+        let populated = [
+            (32usize, 32usize),
+            (18, 32),
+            (46, 32),
+            (32, 18),
+            (32, 46),
+            (22, 22),
+            (42, 42),
+        ]
+        .iter()
+        .any(|&(px, py)| atlas[((ty0 + py) * ICON_ATLAS_W + (tx0 + px)) * 4 + 3] > 80);
+
+        if populated {
+            // Subtle organic colored ambient shadow beneath floating freeform silhouette (zero box!)
+            if dst_sz >= 28 {
+                fill_aa_circle(fb, cx, cy + szf * 0.10, szf * 0.36, 0x05142B, 56);
+                fill_aa_circle(fb, cx, cy + szf * 0.06, szf * 0.32, 0x0EA5E9, 20);
+            }
+
+            let max_s = (ICON_TILE - 1) as f32;
+            for py in y0..y1 {
+                let pfy = py as f32 + 0.5;
+                let row = py * WIDTH * 4;
+                let v = (((pfy - dst_y as f32) / szf).clamp(0.0, 1.0)) * max_s;
+                let sy0 = (v.floor() as usize).min(ICON_TILE - 1);
+                let sy1 = (sy0 + 1).min(ICON_TILE - 1);
+                let fy = v - sy0 as f32;
+                let row0 = (ty0 + sy0) * ICON_ATLAS_W;
+                let row1 = (ty0 + sy1) * ICON_ATLAS_W;
+
+                for px in x0..x1 {
+                    let pfx = px as f32 + 0.5;
+                    let u = (((pfx - dst_x as f32) / szf).clamp(0.0, 1.0)) * max_s;
+                    let sx0 = (u.floor() as usize).min(ICON_TILE - 1);
+                    let sx1 = (sx0 + 1).min(ICON_TILE - 1);
+                    let fx = u - sx0 as f32;
+
+                    let o00 = (row0 + tx0 + sx0) * 4;
+                    let o10 = (row0 + tx0 + sx1) * 4;
+                    let o01 = (row1 + tx0 + sx0) * 4;
+                    let o11 = (row1 + tx0 + sx1) * 4;
+
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+
+                    // Premultiplied-alpha bilinear interpolation: zero dark fringes along transparent edges!
+                    let a00 = atlas[o00 + 3] as f32;
+                    let a10 = atlas[o10 + 3] as f32;
+                    let a01 = atlas[o01 + 3] as f32;
+                    let a11 = atlas[o11 + 3] as f32;
+
+                    let wa00 = w00 * a00;
+                    let wa10 = w10 * a10;
+                    let wa01 = w01 * a01;
+                    let wa11 = w11 * a11;
+                    let sum_a = wa00 + wa10 + wa01 + wa11;
+
+                    if sum_a > 1.0 {
+                        let inv_a = 1.0 / sum_a;
+                        let sr = ((atlas[o00] as f32 * wa00
+                            + atlas[o10] as f32 * wa10
+                            + atlas[o01] as f32 * wa01
+                            + atlas[o11] as f32 * wa11)
+                            * inv_a)
+                            .clamp(0.0, 255.0) as u32;
+                        let sg = ((atlas[o00 + 1] as f32 * wa00
+                            + atlas[o10 + 1] as f32 * wa10
+                            + atlas[o01 + 1] as f32 * wa01
+                            + atlas[o11 + 1] as f32 * wa11)
+                            * inv_a)
+                            .clamp(0.0, 255.0) as u32;
+                        let sb = ((atlas[o00 + 2] as f32 * wa00
+                            + atlas[o10 + 2] as f32 * wa10
+                            + atlas[o01 + 2] as f32 * wa01
+                            + atlas[o11 + 2] as f32 * wa11)
+                            * inv_a)
+                            .clamp(0.0, 255.0) as u32;
+                        let a = sum_a.clamp(0.0, 255.0) as u32;
+                        blend_px(fb, row + px * 4, sr, sg, sb, a);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    // 2. Freeform Windows 11 Fluent Layered Acrylic Procedural Fallback (ZERO dark grey squircle boxes!)
+    let sc = (szf / 48.0).max(0.32);
+    let sw = (1.15 * sc).clamp(0.75, 2.0);
+    let cobalt = 0x1D4ED8u32;
+    let sky = 0x0EA5E9u32;
+    let cyan = 0x06B6D4u32;
+    let aqua = 0x2DD4BFu32;
+    let frost = 0xF0F9FFu32;
+    let white = 0xFFFFFFu32;
+
+    // Soft colored ambient glow floating behind every freeform silhouette
+    fill_aa_circle(fb, cx, cy + 3.0 * sc, 18.0 * sc, 0x071836, 62);
+    fill_aa_circle(fb, cx, cy + 1.5 * sc, 15.0 * sc, sky, 28);
+
+    match icon_idx {
+        // 0: Terminal — deep midnight-cobalt console plate + glowing aqua top tab + turquoise `>_`
+        0 => {
+            let w = (40.0 * sc).round().max(12.0) as i32;
+            let h = (34.0 * sc).round().max(10.0) as i32;
+            let x = (cx - w as f32 * 0.5).round() as i32;
+            let y = (cy - h as f32 * 0.5).round() as i32;
+            let rad = (6.0 * sc).max(2.5);
+            fill_rounded_rect(fb, x, y, w, h, rad, 0x0C1A3A, 248);
+            fill_rounded_rect(fb, x, y, w, (9.0 * sc).max(3.0) as i32, rad, 0x2563EB, 248);
+            fill_rounded_rect(fb, x, y, (w * 34) / 100, (9.0 * sc).max(3.0) as i32, rad, aqua, 255);
+            draw_rounded_border(fb, x, y, w, h, rad, 0x38BDF8, 175);
+            draw_aa_line(fb, cx - 12.0 * sc, cy - 2.0 * sc, cx - 5.0 * sc, cy + 3.0 * sc, sw * 1.4, aqua, 255);
+            draw_aa_line(fb, cx - 5.0 * sc, cy + 3.0 * sc, cx - 12.0 * sc, cy + 8.0 * sc, sw * 1.4, aqua, 255);
+            draw_aa_line(fb, cx - 1.0 * sc, cy + 8.0 * sc, cx + 8.0 * sc, cy + 8.0 * sc, sw * 1.35, 0x38BDF8, 255);
+        }
+        // 1: Files — freeform cobalt-sky folder silhouette + tilted frosted acrylic white front pocket
+        1 => {
+            draw_folder_icon_scaled(fb, dst_x + (2.0 * sc) as i32, dst_y + (2.0 * sc) as i32, (dst_sz - (4.0 * sc) as i32).max(10), false);
+        }
+        // 2 & 19: Settings — Windows 11 soft 6-lobe cobalt-cyan Fluent gear + frosted glass center lens
+        2 | 19 => {
+            for k in 0..6 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 6.0) - std::f32::consts::FRAC_PI_2;
+                let lx = cx + ang.cos() * 14.5 * sc;
+                let ly = cy + ang.sin() * 14.5 * sc;
+                let lobe_col = if k == 0 || k == 1 || k == 5 { sky } else { cobalt };
+                fill_aa_circle(fb, lx, ly, 6.2 * sc, lobe_col, 252);
+            }
+            fill_aa_circle(fb, cx, cy, 15.2 * sc, cobalt, 255);
+            fill_aa_circle(fb, cx, cy - 2.0 * sc, 13.5 * sc, sky, 175);
+            fill_aa_circle(fb, cx, cy, 9.2 * sc, frost, 215);
+            fill_aa_circle(fb, cx, cy, 7.0 * sc, 0x1E3A5F, 240);
+            fill_aa_circle(fb, cx, cy, 5.2 * sc, frost, 245);
+            draw_rounded_border(fb, (cx - 9.2 * sc) as i32, (cy - 9.2 * sc) as i32, (18.4 * sc) as i32, (18.4 * sc) as i32, 9.2 * sc, white, 215);
+        }
+        // 3: Store — frosted acrylic shopping bag with luminous sky-turquoise arched handle
+        3 => {
+            let hw = (16.0 * sc).round().max(6.0) as i32;
+            let hh = (16.0 * sc).round().max(6.0) as i32;
+            draw_rounded_border(fb, (cx - hw as f32 * 0.5) as i32, (cy - 18.0 * sc) as i32, hw, hh, hw as f32 * 0.5, aqua, 255);
+            let bw = (32.0 * sc).round().max(10.0) as i32;
+            let bh = (28.0 * sc).round().max(10.0) as i32;
+            let bx = (cx - bw as f32 * 0.5) as i32;
+            let by = (cy - 8.5 * sc) as i32;
+            let br = (6.0 * sc).max(2.5);
+            fill_rounded_rect(fb, bx, by, bw, bh, br, sky, 225);
+            fill_rounded_rect(fb, bx + 1, by + 1, bw - 2, bh - 2, br, frost, 178);
+            fill_rounded_rect(fb, bx + 3, by + 1, (bw - 6).max(4), 2, 1.0, white, 235);
+            draw_rounded_border(fb, bx, by, bw, bh, br, 0xBAE6FD, 200);
+            // Refracted cobalt-aqua inner loop visible through acrylic glass
+            draw_rounded_border(fb, (cx - 7.5 * sc) as i32, (cy - 4.5 * sc) as i32, (15.0 * sc) as i32, (14.0 * sc) as i32, 7.0 * sc, cobalt, 235);
+        }
+        // 4, 5, 18: Activity — translucent turquoise-sky acrylic square + glowing white ECG pulse
+        4 | 5 | 18 => {
+            let s = (38.0 * sc).round().max(12.0) as i32;
+            let x = (cx - s as f32 * 0.5) as i32;
+            let y = (cy - s as f32 * 0.5) as i32;
+            let rad = (7.5 * sc).max(3.0);
+            fill_rounded_rect(fb, x, y, s, s, rad, cyan, 235);
+            fill_rounded_rect(fb, x + 2, y + 2, s - 4, s / 2, rad * 0.8, frost, 105);
+            draw_rounded_border(fb, x, y, s, s, rad, white, 195);
+            draw_aa_line(fb, cx - 17.0 * sc, cy, cx - 7.0 * sc, cy, sw * 1.25, white, 255);
+            draw_aa_line(fb, cx - 7.0 * sc, cy, cx - 3.0 * sc, cy - 12.0 * sc, sw * 1.35, white, 255);
+            draw_aa_line(fb, cx - 3.0 * sc, cy - 12.0 * sc, cx + 3.0 * sc, cy + 11.0 * sc, sw * 1.35, white, 255);
+            draw_aa_line(fb, cx + 3.0 * sc, cy + 11.0 * sc, cx + 7.5 * sc, cy, sw * 1.25, white, 255);
+            draw_aa_line(fb, cx + 7.5 * sc, cy, cx + 17.0 * sc, cy, sw * 1.25, white, 255);
+        }
+        // 7: Notes — frosted ice-white sheet + electric aqua-cyan top bar
+        7 => {
+            let nw = (32.0 * sc).round().max(11.0) as i32;
+            let nh = (38.0 * sc).round().max(12.0) as i32;
+            let nx = (cx - nw as f32 * 0.5) as i32;
+            let ny = (cy - nh as f32 * 0.5) as i32;
+            let rad = (6.0 * sc).max(2.5);
+            fill_rounded_rect(fb, nx, ny, nw, nh, rad, frost, 248);
+            fill_rounded_rect(fb, nx, ny, nw, (10.5 * sc).max(4.0) as i32, rad, cyan, 255);
+            fill_rounded_rect(fb, nx + 2, ny + 1, (nw - 4).max(4), 2, 1.0, white, 210);
+            draw_rounded_border(fb, nx, ny, nw, nh, rad, 0xBAE6FD, 185);
+            for ly in [1.0f32, 6.0, 11.0] {
+                draw_aa_line(fb, cx - 9.0 * sc, cy + ly * sc, cx + 9.0 * sc, cy + ly * sc, sw * 0.85, 0x94A3B8, 215);
+            }
+        }
+        // 8: Calculator — frosted slate-blue body + crisp white keys + electric cobalt `=` pill
+        8 => {
+            let cw = (30.0 * sc).round().max(10.0) as i32;
+            let ch = (38.0 * sc).round().max(12.0) as i32;
+            let x = (cx - cw as f32 * 0.5) as i32;
+            let y = (cy - ch as f32 * 0.5) as i32;
+            let rad = (6.0 * sc).max(2.5);
+            fill_rounded_rect(fb, x, y, cw, ch, rad, 0xCBD5E1, 240);
+            draw_rounded_border(fb, x, y, cw, ch, rad, white, 200);
+            fill_rounded_rect(fb, x + (4.0 * sc) as i32, y + (4.0 * sc) as i32, (cw - (8.0 * sc) as i32).max(4), (8.0 * sc).max(3.0) as i32, 2.5, frost, 255);
+            let ks = (6.0 * sc).round().max(3.0) as i32;
+            for r_i in 0..3 {
+                for c_i in 0..3 {
+                    let kx = x + (4.0 * sc) as i32 + c_i * (ks + (2.0 * sc) as i32);
+                    let ky = y + (14.5 * sc) as i32 + r_i * (ks + (2.0 * sc) as i32);
+                    let col = if c_i == 2 && r_i >= 1 { cobalt } else if r_i == 0 { 0x334155 } else { white };
+                    fill_rounded_rect(fb, kx, ky, ks, ks, 1.8, col, 250);
+                }
+            }
+        }
+        // 10 & 21: Preview — overlapping turquoise & cobalt cards + translucent frosted glass magnifier lens
+        10 | 21 => {
+            fill_rounded_rect(fb, (cx - 17.0 * sc) as i32, (cy - 12.0 * sc) as i32, (20.0 * sc) as i32, (24.0 * sc) as i32, 4.5 * sc, aqua, 245);
+            fill_rounded_rect(fb, (cx - 11.0 * sc) as i32, (cy - 16.0 * sc) as i32, (22.0 * sc) as i32, (28.0 * sc) as i32, 4.5 * sc, cobalt, 248);
+            draw_aa_line(fb, cx + 7.5 * sc, cy + 7.5 * sc, cx + 17.0 * sc, cy + 17.0 * sc, sw * 2.2, 0xCBD5E1, 250);
+            fill_aa_circle(fb, cx + 1.5 * sc, cy - 1.5 * sc, 11.5 * sc, frost, 195);
+            fill_aa_circle(fb, cx - 2.0 * sc, cy - 5.0 * sc, 4.2 * sc, white, 215);
+            draw_rounded_border(fb, (cx - 10.0 * sc) as i32, (cy - 13.0 * sc) as i32, (23.0 * sc) as i32, (23.0 * sc) as i32, 11.5 * sc, white, 235);
+        }
+        // 11: Reminders — frosted acrylic card + glowing aqua-sky checkmark badge bottom-right
+        11 => {
+            let rw = (30.0 * sc).round().max(10.0) as i32;
+            let rh = (34.0 * sc).round().max(11.0) as i32;
+            let rx = (cx - rw as f32 * 0.5 - 2.0 * sc) as i32;
+            let ry = (cy - rh as f32 * 0.5) as i32;
+            fill_rounded_rect(fb, rx, ry, rw, rh, 5.5 * sc, frost, 198);
+            draw_rounded_border(fb, rx, ry, rw, rh, 5.5 * sc, white, 200);
+            for ly in [-8.0f32, -1.0, 6.0] {
+                draw_aa_line(fb, rx as f32 + 10.0 * sc, cy + ly * sc, rx as f32 + rw as f32 - 6.0 * sc, cy + ly * sc, sw * 0.9, white, 210);
+            }
+            fill_aa_circle(fb, cx + 10.5 * sc, cy + 9.5 * sc, 9.5 * sc, aqua, 252);
+            draw_rounded_border(fb, (cx + 1.0 * sc) as i32, (cy) as i32, (19.0 * sc) as i32, (19.0 * sc) as i32, 9.5 * sc, white, 225);
+            draw_aa_line(fb, cx + 6.5 * sc, cy + 9.5 * sc, cx + 9.5 * sc, cy + 12.8 * sc, sw * 1.15, white, 255);
+            draw_aa_line(fb, cx + 9.5 * sc, cy + 12.8 * sc, cx + 14.8 * sc, cy + 6.5 * sc, sw * 1.15, white, 255);
+        }
+        // 12 & 13: Code — floating `<` (electric cobalt-sky) & `>` (frosted crystal acrylic), ZERO box!
+        12 | 13 => {
+            let bw = (sw * 3.1).clamp(1.8, 5.0);
+            draw_aa_line(fb, cx - 4.0 * sc, cy - 11.5 * sc, cx - 15.5 * sc, cy, bw, sky, 255);
+            draw_aa_line(fb, cx - 15.5 * sc, cy, cx - 4.0 * sc, cy + 11.5 * sc, bw, cobalt, 255);
+            draw_aa_line(fb, cx + 4.0 * sc, cy - 11.5 * sc, cx + 15.5 * sc, cy, bw, frost, 232);
+            draw_aa_line(fb, cx + 15.5 * sc, cy, cx + 4.0 * sc, cy + 11.5 * sc, bw, 0xBAE6FD, 225);
+        }
+        // 20: Atlas — vibrant cobalt-turquoise circular compass + frosted outer ring + glowing needle
+        20 => {
+            fill_aa_circle(fb, cx, cy, 19.0 * sc, frost, 228);
+            fill_aa_circle(fb, cx, cy, 15.0 * sc, sky, 255);
+            fill_aa_circle(fb, cx - 3.5 * sc, cy - 3.5 * sc, 11.5 * sc, aqua, 155);
+            draw_rounded_border(fb, (cx - 19.0 * sc) as i32, (cy - 19.0 * sc) as i32, (38.0 * sc) as i32, (38.0 * sc) as i32, 19.0 * sc, white, 225);
+            draw_aa_line(fb, cx, cy, cx + 8.5 * sc, cy - 8.5 * sc, sw * 1.8, cobalt, 255);
+            draw_aa_line(fb, cx, cy, cx - 8.0 * sc, cy + 8.0 * sc, sw * 1.8, white, 255);
+            fill_aa_circle(fb, cx, cy, (2.4 * sc).max(1.3), white, 255);
+        }
+        // 23: Music — indigo-cyan radiant disc + frosted glass center waveform badge
+        23 => {
+            fill_aa_circle(fb, cx, cy, 19.0 * sc, 0x4F46E5, 255);
+            fill_aa_circle(fb, cx + 4.0 * sc, cy - 5.0 * sc, 14.0 * sc, aqua, 175);
+            fill_aa_circle(fb, cx - 5.0 * sc, cy + 5.0 * sc, 12.0 * sc, sky, 170);
+            fill_aa_circle(fb, cx, cy, 9.8 * sc, frost, 215);
+            draw_rounded_border(fb, (cx - 9.8 * sc) as i32, (cy - 9.8 * sc) as i32, (19.6 * sc) as i32, (19.6 * sc) as i32, 9.8 * sc, white, 220);
+            for (bi, &hp) in [2.5f32, 5.2, 3.4, 6.2, 3.8, 5.0, 2.5].iter().enumerate() {
+                let bx = cx - 6.0 * sc + (bi as f32) * 2.0 * sc;
+                draw_aa_line(fb, bx, cy - hp * sc, bx, cy + hp * sc, (0.75 * sc).max(0.6), 0x1E3A8A, 240);
+            }
+        }
+        // All other auxiliary tools: crisp translucent cobalt-aqua glass badge (zero muddy dark grey!)
+        _ => {
+            let s = (34.0 * sc).round().max(11.0) as i32;
+            let x = (cx - s as f32 * 0.5) as i32;
+            let y = (cy - s as f32 * 0.5) as i32;
+            let rad = (8.0 * sc).max(3.0);
+            fill_rounded_rect(fb, x, y, s, s, rad, cobalt, 238);
+            fill_rounded_rect(fb, x + 2, y + 2, s - 4, s / 2, rad * 0.8, frost, 110);
+            draw_rounded_border(fb, x, y, s, s, rad, 0x7DD3FC, 200);
+            draw_sym_diamond(fb, cx, cy, 7.0 * sc, white, 245);
+        }
+    }
+}
+
+// ============================================================================
+// 1.5px Monochrome SF Symbols / Segoe Fluent Line Icon Library (`v3.8.0-fluent`)
+// ============================================================================
+
+/// Clean `1.5px` monochrome Wi-Fi arc symbol.
+pub fn draw_sym_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    fill_aa_circle(fb, cx, cy + 4.2, 1.35, rgb, alpha);
+    for (rad, a) in [(4.2f32, alpha), (7.4f32, (alpha as u32 * 85 / 100) as u8)] {
+        let mut prev = None;
+        for step in 0..=8 {
+            let ang = -std::f32::consts::PI * 0.78 + (step as f32 / 8.0) * (std::f32::consts::PI * 0.56);
+            let px = cx + ang.cos() * rad;
+            let py = cy + 4.2 + ang.sin() * rad;
+            if let Some((lx, ly)) = prev {
+                draw_aa_line(fb, lx, ly, px, py, 0.78, rgb, a);
+            }
+            prev = Some((px, py));
+        }
+    }
+}
+
+/// Clean `1.5px` monochrome speaker + sound waves symbol.
+pub fn draw_sym_sound(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    // Speaker cone outline
+    draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 3.2, cy - 2.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 6.0, cy + 2.0, cx - 3.2, cy + 2.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 6.0, cy + 2.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 3.2, cy - 2.0, cx + 0.5, cy - 5.2, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 3.2, cy + 2.0, cx + 0.5, cy + 5.2, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 0.5, cy - 5.2, cx + 0.5, cy + 5.2, 0.78, rgb, alpha);
+    // Sound arcs
+    draw_aa_line(fb, cx + 3.0, cy - 2.5, cx + 4.0, cy, 0.75, rgb, alpha);
+    draw_aa_line(fb, cx + 4.0, cy, cx + 3.0, cy + 2.5, 0.75, rgb, alpha);
+    draw_aa_line(fb, cx + 5.2, cy - 4.4, cx + 6.6, cy, 0.72, rgb, (alpha as u32 * 80 / 100) as u8);
+    draw_aa_line(fb, cx + 6.6, cy, cx + 5.2, cy + 4.4, 0.72, rgb, (alpha as u32 * 80 / 100) as u8);
+}
+
+/// Clean `1.5px` monochrome battery outline with proportional monochrome charge fill.
+pub fn draw_sym_battery(fb: &mut [u8; FB_LEN], x: i32, y: i32, pct: u8, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, x, y, 21, 11, 2.8, rgb, alpha);
+    fill_rect_alpha(fb, x + 21, y + 3, 2, 5, rgb, (alpha as u32 * 85 / 100) as u8);
+    let fill_w = (((15 * (pct.min(100) as i32)) + 50) / 100).clamp(2, 15);
+    fill_rounded_rect(fb, x + 3, y + 3, fill_w, 5, 1.2, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome macOS Control Center dual toggle sliders symbol.
+pub fn draw_sym_sliders(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, x, y + 1, 14, 5, 2.5, rgb, alpha);
+    fill_aa_circle(fb, (x + 11) as f32, (y + 3) as f32 + 0.5, 2.2, rgb, alpha);
+    draw_rounded_border(fb, x, y + 8, 14, 5, 2.5, rgb, alpha);
+    fill_aa_circle(fb, (x + 3) as f32, (y + 10) as f32 + 0.5, 2.2, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome left chevron `<`.
+pub fn draw_sym_chevron_left(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx + 2.5, cy - 4.5, cx - 2.5, cy, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 2.5, cy, cx + 2.5, cy + 4.5, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome right chevron `>`.
+pub fn draw_sym_chevron_right(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 2.5, cy - 4.5, cx + 2.5, cy, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 2.5, cy, cx - 2.5, cy + 4.5, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome down chevron `v` (for dropdown pills).
+pub fn draw_sym_chevron_down(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 3.6, cy - 1.8, cx, cy + 2.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx, cy + 2.0, cx + 3.6, cy - 1.8, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome 2x2 grid icon.
+pub fn draw_sym_grid(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, x, y, 5, 5, 1.2, rgb, alpha);
+    draw_rounded_border(fb, x + 7, y, 5, 5, 1.2, rgb, alpha);
+    draw_rounded_border(fb, x, y + 7, 5, 5, 1.2, rgb, alpha);
+    draw_rounded_border(fb, x + 7, y + 7, 5, 5, 1.2, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome list lines icon.
+pub fn draw_sym_list(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+    for row in [2, 6, 10] {
+        draw_aa_line(fb, (x + 1) as f32, (y + row) as f32, (x + 12) as f32, (y + row) as f32, 0.78, rgb, alpha);
+    }
+}
+
+/// Clean `1.5px` monochrome Applications (`square.grid.2x2`) symbol.
+pub fn draw_sym_apps(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_sym_grid(fb, (cx - 6.0) as i32, (cy - 6.0) as i32, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Desktop (`display`) symbol.
+pub fn draw_sym_desktop(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 7.0) as i32, (cy - 5.5) as i32, 14, 10, 2.0, rgb, alpha);
+    draw_aa_line(fb, cx - 3.5, cy + 6.5, cx + 3.5, cy + 6.5, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx, cy + 4.5, cx, cy + 6.5, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Document outline symbol.
+pub fn draw_sym_doc(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 5.5) as i32, (cy - 7.0) as i32, 11, 14, 2.0, rgb, alpha);
+    draw_aa_line(fb, cx - 2.8, cy - 2.0, cx + 2.8, cy - 2.0, 0.72, rgb, alpha);
+    draw_aa_line(fb, cx - 2.8, cy + 1.8, cx + 2.2, cy + 1.8, 0.72, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Downloads (`arrow.down.circle`) symbol.
+pub fn draw_sym_download(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 6.5) as i32, (cy - 6.5) as i32, 13, 13, 6.5, rgb, alpha);
+    draw_aa_line(fb, cx, cy - 3.5, cx, cy + 3.2, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 2.8, cy + 0.6, cx, cy + 3.4, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 2.8, cy + 0.6, cx, cy + 3.4, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Trash can outline symbol.
+pub fn draw_sym_trash(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 6.0, cy - 4.2, cx + 6.0, cy - 4.2, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 2.2, cy - 6.2, cx + 2.2, cy - 6.2, 0.78, rgb, alpha);
+    draw_rounded_border(fb, (cx - 4.5) as i32, (cy - 4.0) as i32, 9, 11, 1.8, rgb, alpha);
+    draw_aa_line(fb, cx - 1.5, cy - 1.2, cx - 1.5, cy + 4.2, 0.68, rgb, alpha);
+    draw_aa_line(fb, cx + 1.5, cy - 1.2, cx + 1.5, cy + 4.2, 0.68, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Apple Notes `square.and.pencil` symbol.
+pub fn draw_sym_new_note(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 6.0, cy - 5.0, cx + 0.5, cy - 5.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 6.0, cy - 5.0, cx - 6.0, cy + 6.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 6.0, cy + 6.0, cx + 5.0, cy + 6.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 5.0, cy + 6.0, cx + 5.0, cy - 0.5, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 1.5, cy + 1.5, cx + 6.2, cy - 6.2, 0.82, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Checklist symbol.
+pub fn draw_sym_checklist(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 6.0, cy - 3.0, cx - 4.2, cy - 1.2, 0.75, rgb, alpha);
+    draw_aa_line(fb, cx - 4.2, cy - 1.2, cx - 1.8, cy - 4.5, 0.75, rgb, alpha);
+    draw_aa_line(fb, cx + 0.5, cy - 2.8, cx + 6.5, cy - 2.8, 0.78, rgb, alpha);
+    draw_rounded_border(fb, (cx - 6.0) as i32, (cy + 1.0) as i32, 4, 4, 1.0, rgb, alpha);
+    draw_aa_line(fb, cx + 0.5, cy + 3.0, cx + 6.5, cy + 3.0, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Sun / Display Brightness symbol.
+pub fn draw_sym_display(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 3.5) as i32, (cy - 3.5) as i32, 7, 7, 3.5, rgb, alpha);
+    for k in 0..8 {
+        let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+        draw_aa_line(
+            fb,
+            cx + ang.cos() * 5.2,
+            cy + ang.sin() * 5.2,
+            cx + ang.cos() * 7.0,
+            cy + ang.sin() * 7.0,
+            0.72,
+            rgb,
+            alpha,
+        );
+    }
+}
+
+/// Clean `1.5px` monochrome Bluetooth rune symbol.
+pub fn draw_sym_bluetooth(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx, cy - 6.5, cx, cy + 6.5, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx, cy - 6.5, cx + 4.2, cy - 3.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 4.2, cy - 3.0, cx - 4.0, cy + 3.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx, cy + 6.5, cx + 4.2, cy + 3.0, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 4.2, cy + 3.0, cx - 4.0, cy - 3.0, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Shield outline symbol.
+pub fn draw_sym_shield(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_sym_shield_scaled(fb, cx, cy, 6.8, 0.78, rgb, alpha);
+}
+
+fn draw_sym_shield_scaled(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    sw: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let pts = [
+        (cx, cy - r),
+        (cx + r * 0.82, cy - r * 0.56),
+        (cx + r * 0.76, cy + r * 0.28),
+        (cx, cy + r),
+        (cx - r * 0.76, cy + r * 0.28),
+        (cx - r * 0.82, cy - r * 0.56),
+    ];
+    for i in 0..6 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 6];
+        draw_aa_line(fb, a.0, a.1, b.0, b.1, sw, rgb, alpha);
+    }
+}
+
+/// Clean `1.5px` monochrome circular update / refresh arrow (`arrow.triangle.2.circlepath`).
+pub fn draw_sym_refresh(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    let r = 5.8f32;
+    let mut prev = None;
+    for step in 0..=14 {
+        let ang = -std::f32::consts::FRAC_PI_2 + (step as f32 / 14.0) * (std::f32::consts::TAU * 0.78);
+        let px = cx + ang.cos() * r;
+        let py = cy + ang.sin() * r;
+        if let Some((lx, ly)) = prev {
+            draw_aa_line(fb, lx, ly, px, py, 0.78, rgb, alpha);
+        }
+        prev = Some((px, py));
+    }
+    draw_aa_line(fb, cx + 1.2, cy - 6.0, cx + 4.4, cy - 5.2, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 4.4, cy - 5.2, cx + 3.2, cy - 2.0, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Appearance (`circle.lefthalf.filled`) symbol.
+pub fn draw_sym_palette(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 6.0) as i32, (cy - 6.0) as i32, 12, 12, 6.0, rgb, alpha);
+    draw_aa_line(fb, cx, cy - 5.5, cx, cy + 5.5, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 2.4, cy - 3.6, cx - 2.4, cy + 3.6, 1.3, rgb, (alpha as u32 * 70 / 100) as u8);
+}
+
+/// Clean `1.5px` monochrome General / Settings gear ring symbol.
+pub fn draw_sym_general(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_sym_general_scaled(fb, cx, cy, 6.2, 0.78, rgb, alpha);
+}
+
+fn draw_sym_general_scaled(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    sw: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let outer = (r * 1.45).round().max(6.0) as i32;
+    draw_rounded_border(
+        fb,
+        (cx - outer as f32 * 0.5) as i32,
+        (cy - outer as f32 * 0.5) as i32,
+        outer,
+        outer,
+        outer as f32 * 0.5,
+        rgb,
+        alpha,
+    );
+    let inner = (r * 0.65).round().max(3.0) as i32;
+    draw_rounded_border(
+        fb,
+        (cx - inner as f32 * 0.5) as i32,
+        (cy - inner as f32 * 0.5) as i32,
+        inner,
+        inner,
+        inner as f32 * 0.5,
+        rgb,
+        alpha,
+    );
+    for k in 0..8 {
+        let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+        draw_aa_line(
+            fb,
+            cx + ang.cos() * (r * 0.76),
+            cy + ang.sin() * (r * 0.76),
+            cx + ang.cos() * r,
+            cy + ang.sin() * r,
+            sw * 1.05,
+            rgb,
+            alpha,
+        );
+    }
+}
+
+/// Clean `1.5px` monochrome Pulse / Activity waveform symbol.
+pub fn draw_sym_pulse(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 6.5, cy + 0.5, cx - 3.0, cy + 0.5, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 3.0, cy + 0.5, cx - 1.2, cy - 4.8, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx - 1.2, cy - 4.8, cx + 1.4, cy + 4.8, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 1.4, cy + 4.8, cx + 3.2, cy + 0.5, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx + 3.2, cy + 0.5, cx + 6.5, cy + 0.5, 0.78, rgb, alpha);
+}
+
+/// Ultra-refined thin circular macOS/Windows 11 spinning progress ring (for Software Update checking).
+pub fn draw_sym_spinner(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, tick_ms: u64, rgb: u32) {
+    let base_ang = ((tick_ms % 1000) as f32 / 1000.0) * std::f32::consts::TAU;
+    let segs = 20usize;
+    let sweep = std::f32::consts::TAU * 0.72;
+    let mut prev = None;
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let ang = base_ang + t * sweep;
+        let px = cx + ang.cos() * r;
+        let py = cy + ang.sin() * r;
+        if let Some((lx, ly)) = prev {
+            let a = (25.0 + t * 230.0) as u8;
+            draw_aa_line(fb, lx, ly, px, py, 1.05, rgb, a);
+        }
+        prev = Some((px, py));
+    }
+}
+
+/// Clean `1.5px` monochrome Miller Columns (3 vertical panes) view icon.
+pub fn draw_sym_columns(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, x, y, 13, 12, 2.0, rgb, alpha);
+    fill_rect_alpha(fb, x + 4, y + 1, 1, 10, rgb, alpha);
+    fill_rect_alpha(fb, x + 8, y + 1, 1, 10, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Gallery View (stage + bottom filmstrip) icon.
+pub fn draw_sym_gallery(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, x, y, 13, 8, 1.8, rgb, alpha);
+    fill_rect_alpha(fb, x + 1, y + 10, 3, 2, rgb, alpha);
+    fill_rect_alpha(fb, x + 5, y + 10, 3, 2, rgb, alpha);
+    fill_rect_alpha(fb, x + 9, y + 10, 3, 2, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Recents clock icon.
+pub fn draw_sym_clock_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 5.5) as i32, (cy - 5.5) as i32, 11, 11, 5.5, rgb, alpha);
+    draw_aa_line(fb, cx, cy, cx, cy - 3.2, 0.78, rgb, alpha);
+    draw_aa_line(fb, cx, cy, cx + 2.6, cy + 1.4, 0.78, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Disk / Drive icon for `Locations`.
+pub fn draw_sym_drive(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 6.0) as i32, (cy - 4.0) as i32, 12, 8, 2.0, rgb, alpha);
+    fill_aa_circle(fb, cx + 3.0, cy + 0.5, 1.1, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Remote Server / SFTP globe icon for `Locations`.
+pub fn draw_sym_server(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 5.5) as i32, (cy - 5.5) as i32, 11, 11, 5.5, rgb, alpha);
+    draw_aa_line(fb, cx - 5.0, cy, cx + 5.0, cy, 0.72, rgb, alpha);
+    draw_aa_line(fb, cx, cy - 5.0, cx, cy + 5.0, 0.72, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome macOS Eject (`⏏`) symbol.
+pub fn draw_sym_eject(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 4.0, cy + 0.5, cx, cy - 3.8, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx, cy - 3.8, cx + 4.0, cy + 0.5, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 4.0, cy + 3.4, cx + 4.0, cy + 3.4, 0.95, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Smart Folder (gear-badge folder) icon.
+pub fn draw_sym_smart_folder(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 6.0) as i32, (cy - 4.0) as i32, 12, 9, 2.0, rgb, alpha);
+    draw_aa_line(fb, cx - 5.5, cy - 4.0, cx - 1.5, cy - 4.0, 0.9, rgb, alpha);
+    draw_rounded_border(fb, (cx - 2.0) as i32, (cy - 1.0) as i32, 4, 4, 2.0, rgb, alpha);
+}
+
+/// Minimal `18px` macOS Finder circular Progress Pie shown in the top toolbar ONLY while transfers run!
+pub fn draw_progress_pie(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, pct: u8, rgb: u32) {
+    let d = (r * 2.0).round() as i32;
+    draw_rounded_border(fb, (cx - r) as i32, (cy - r) as i32, d, d, r, rgb, 195);
+    let sweep = (pct.min(100) as f32 / 100.0) * std::f32::consts::TAU;
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let inner_r = (r - 2.2).max(2.0);
+    let x0 = (cx - inner_r - 1.0).floor().max(0.0) as usize;
+    let y0 = (cy - inner_r - 1.0).floor().max(0.0) as usize;
+    let x1 = (cx + inner_r + 1.0).ceil().min(WIDTH as f32) as usize;
+    let y1 = (cy + inner_r + 1.0).ceil().min(HEIGHT as f32) as usize;
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= inner_r {
+                // Angle starting at 12 o'clock clockwise
+                let mut ang = dx.atan2(-dy);
+                if ang < 0.0 {
+                    ang += std::f32::consts::TAU;
+                }
+                if ang <= sweep {
+                    let cov = ((inner_r - dist + 0.5).clamp(0.0, 1.0) * 235.0) as u32;
+                    blend_px(fb, row + px * 4, sr, sg, sb, cov);
+                }
+            }
+        }
+    }
+}
+
+/// Clean `1.5px` monochrome Keyboard & Mouse icon for Settings sidebar.
+pub fn draw_sym_keyboard(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 6.5) as i32, (cy - 4.0) as i32, 13, 8, 2.0, rgb, alpha);
+    fill_aa_circle(fb, cx - 3.5, cy - 1.2, 0.85, rgb, alpha);
+    fill_aa_circle(fb, cx, cy - 1.2, 0.85, rgb, alpha);
+    fill_aa_circle(fb, cx + 3.5, cy - 1.2, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 3.5, cy + 1.6, cx + 3.5, cy + 1.6, 0.85, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Power / Energy bolt icon for Settings sidebar.
+pub fn draw_sym_bolt(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx + 1.0, cy - 5.5, cx - 3.2, cy + 0.4, 0.88, rgb, alpha);
+    draw_aa_line(fb, cx - 3.2, cy + 0.4, cx + 0.8, cy + 0.4, 0.88, rgb, alpha);
+    draw_aa_line(fb, cx + 0.8, cy + 0.4, cx - 1.2, cy + 5.5, 0.88, rgb, alpha);
+    draw_aa_line(fb, cx - 1.2, cy + 5.5, cx + 3.2, cy - 0.5, 0.88, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome User Silhouette inside ring for signed-out Ammqr Account card.
+pub fn draw_sym_user(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 2.6) as i32, (cy - 5.2) as i32, 6, 6, 3.0, rgb, alpha);
+    draw_aa_line(fb, cx - 5.0, cy + 5.2, cx - 3.0, cy + 2.4, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 3.0, cy + 2.4, cx + 3.0, cy + 2.4, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 3.0, cy + 2.4, cx + 5.0, cy + 5.2, 0.85, rgb, alpha);
+}
+
+/// Clean `1.5px` monochrome Search magnifying glass for Settings pill input.
+pub fn draw_sym_search_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 4.8) as i32, (cy - 4.8) as i32, 9, 9, 4.5, rgb, alpha);
+    draw_aa_line(fb, cx + 2.4, cy + 2.4, cx + 5.4, cy + 5.4, 0.9, rgb, alpha);
+}
+
+/// Crisp geometric Diamond (`◈`) vector glyph — zero tofu boxes in any font.
+pub fn draw_sym_diamond(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx, cy - r, cx + r, cy, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + r, cy, cx, cy + r, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx, cy + r, cx - r, cy, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - r, cy, cx, cy - r, 0.85, rgb, alpha);
+    fill_aa_circle(fb, cx, cy, (r * 0.34).max(1.2), rgb, alpha);
+}
+
+/// Ribbon-less Brushed Platinum & Sapphire Blue Precision Engineering Seal (`0..12`).
+/// Renders brushed silver/platinum outer bevel + deep sapphire blue enamel core (`#0E284C` → `#0A84FF`)
+/// with luminous `#F8FAFC` / `#38BDF8` architectural geometry (ZERO coarse yellow medals!).
+pub fn draw_sym_signet_seal(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    variant: u8,
+    metal_rgb: u32,
+    unlocked: bool,
+) {
+    let d = (r * 2.0).round() as i32;
+    let ox = (cx - r).round() as i32;
+    let oy = (cy - r).round() as i32;
+    if unlocked {
+        // Brushed platinum outer ring + deep sapphire enamel interior + luminous glacier-blue sheen
+        fill_aa_circle(fb, cx, cy, r, 0xCBD5E1, 250);
+        fill_aa_circle(fb, cx, cy, (r - 2.6).max(4.0), 0x10274A, 255);
+        fill_aa_circle(fb, cx, cy - r * 0.16, (r * 0.72).max(3.0), metal_rgb, 96);
+        draw_rounded_border(fb, ox, oy, d, d, r, 0xF8FAFC, 215);
+        let ir = (r - 3.0).max(4.0);
+        let id = (ir * 2.0).round() as i32;
+        draw_rounded_border(fb, (cx - ir).round() as i32, (cy - ir).round() as i32, id, id, ir, 0x38BDF8, 165);
+    } else {
+        fill_aa_circle(fb, cx, cy, r, 0x171B24, 215);
+        draw_rounded_border(fb, ox, oy, d, d, r, 0x94A3B8, 42);
+    }
+
+    let ink = if unlocked { 0xF8FAFC } else { 0x64748B };
+    let a: u8 = if unlocked { 250 } else { 125 };
+    let s = r * 0.48;
+    match variant % 12 {
+        0 => {
+            // First Light: 4-point star + sun core
+            draw_aa_line(fb, cx, cy - s, cx, cy + s, 0.9, ink, a);
+            draw_aa_line(fb, cx - s, cy, cx + s, cy, 0.9, ink, a);
+            draw_aa_line(fb, cx - s * 0.55, cy - s * 0.55, cx + s * 0.55, cy + s * 0.55, 0.72, ink, a);
+            draw_aa_line(fb, cx + s * 0.55, cy - s * 0.55, cx - s * 0.55, cy + s * 0.55, 0.72, ink, a);
+            fill_aa_circle(fb, cx, cy, s * 0.28, ink, a);
+        }
+        1 => {
+            // Bare-Metal Sovereign: octagonal monolith diamond + inner pillar
+            draw_sym_diamond(fb, cx, cy, s, ink, a);
+            draw_aa_line(fb, cx, cy - s * 0.65, cx, cy + s * 0.65, 0.85, ink, a);
+        }
+        2 => {
+            // Alchemist: inverted geometric triangles (transmutation crest)
+            draw_aa_line(fb, cx, cy - s, cx + s * 0.88, cy + s * 0.55, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.88, cy + s * 0.55, cx - s * 0.88, cy + s * 0.55, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.88, cy + s * 0.55, cx, cy - s, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.65, cy - s * 0.15, cx + s * 0.65, cy - s * 0.15, 0.75, ink, a);
+        }
+        3 => {
+            // Bridge Builder: Roman arch span + keystone
+            draw_aa_line(fb, cx - s, cy + s * 0.55, cx + s, cy + s * 0.55, 0.9, ink, a);
+            draw_aa_line(fb, cx - s * 0.85, cy + s * 0.55, cx - s * 0.5, cy - s * 0.45, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.5, cy - s * 0.45, cx + s * 0.5, cy - s * 0.45, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.5, cy - s * 0.45, cx + s * 0.85, cy + s * 0.55, 0.85, ink, a);
+            draw_aa_line(fb, cx, cy - s * 0.45, cx, cy + s * 0.55, 0.75, ink, a);
+        }
+        4 => {
+            // Timekeeper: geometric hourglass
+            draw_aa_line(fb, cx - s * 0.75, cy - s * 0.8, cx + s * 0.75, cy - s * 0.8, 0.9, ink, a);
+            draw_aa_line(fb, cx - s * 0.75, cy + s * 0.8, cx + s * 0.75, cy + s * 0.8, 0.9, ink, a);
+            draw_aa_line(fb, cx - s * 0.7, cy - s * 0.8, cx + s * 0.7, cy + s * 0.8, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.7, cy - s * 0.8, cx - s * 0.7, cy + s * 0.8, 0.85, ink, a);
+        }
+        5 => {
+            // Remote Navigator: compass rose / orbital meridian
+            draw_rounded_border(fb, (cx - s * 0.85) as i32, (cy - s * 0.85) as i32, (s * 1.7) as i32, (s * 1.7) as i32, s * 0.85, ink, a);
+            draw_aa_line(fb, cx - s, cy, cx + s, cy, 0.78, ink, a);
+            draw_aa_line(fb, cx, cy - s, cx, cy + s, 0.78, ink, a);
+            fill_aa_circle(fb, cx + s * 0.42, cy - s * 0.42, 1.8, ink, a);
+        }
+        6 => {
+            // Artisan: twin chiselled cube prism
+            draw_aa_line(fb, cx, cy - s, cx + s * 0.85, cy - s * 0.4, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.85, cy - s * 0.4, cx + s * 0.85, cy + s * 0.5, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.85, cy + s * 0.5, cx, cy + s, 0.85, ink, a);
+            draw_aa_line(fb, cx, cy + s, cx - s * 0.85, cy + s * 0.5, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.85, cy + s * 0.5, cx - s * 0.85, cy - s * 0.4, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.85, cy - s * 0.4, cx, cy - s, 0.85, ink, a);
+            draw_aa_line(fb, cx, cy, cx, cy + s, 0.75, ink, a);
+        }
+        7 => {
+            // Lean Purist: minimalist razor feather / concentric pure circle
+            draw_rounded_border(fb, (cx - s * 0.72) as i32, (cy - s * 0.72) as i32, (s * 1.44) as i32, (s * 1.44) as i32, s * 0.72, ink, a);
+            draw_aa_line(fb, cx - s * 0.45, cy + s * 0.45, cx + s * 0.45, cy - s * 0.45, 0.9, ink, a);
+        }
+        8 => {
+            // Iron Stability: classical Roman shield + vertical bar
+            draw_aa_line(fb, cx - s * 0.75, cy - s * 0.7, cx + s * 0.75, cy - s * 0.7, 0.9, ink, a);
+            draw_aa_line(fb, cx - s * 0.75, cy - s * 0.7, cx - s * 0.65, cy + s * 0.2, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.75, cy - s * 0.7, cx + s * 0.65, cy + s * 0.2, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.65, cy + s * 0.2, cx, cy + s * 0.9, 0.9, ink, a);
+            draw_aa_line(fb, cx + s * 0.65, cy + s * 0.2, cx, cy + s * 0.9, 0.9, ink, a);
+            draw_aa_line(fb, cx, cy - s * 0.5, cx, cy + s * 0.6, 0.78, ink, a);
+        }
+        9 => {
+            // Vanguard: forward double-chevron spearhead
+            draw_aa_line(fb, cx - s * 0.75, cy + s * 0.25, cx, cy - s * 0.75, 0.9, ink, a);
+            draw_aa_line(fb, cx + s * 0.75, cy + s * 0.25, cx, cy - s * 0.75, 0.9, ink, a);
+            draw_aa_line(fb, cx - s * 0.55, cy + s * 0.75, cx, cy + s * 0.05, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.55, cy + s * 0.75, cx, cy + s * 0.05, 0.85, ink, a);
+        }
+        10 => {
+            // Open Beacon: radiant lighthouse tower + 3 beacon beams
+            draw_aa_line(fb, cx, cy - s * 0.1, cx, cy + s * 0.85, 0.95, ink, a);
+            draw_aa_line(fb, cx - s * 0.5, cy + s * 0.85, cx + s * 0.5, cy + s * 0.85, 0.9, ink, a);
+            fill_aa_circle(fb, cx, cy - s * 0.35, s * 0.26, ink, a);
+            draw_aa_line(fb, cx - s * 0.9, cy - s * 0.6, cx - s * 0.45, cy - s * 0.4, 0.8, ink, a);
+            draw_aa_line(fb, cx + s * 0.9, cy - s * 0.6, cx + s * 0.45, cy - s * 0.4, 0.8, ink, a);
+            draw_aa_line(fb, cx, cy - s * 1.0, cx, cy - s * 0.68, 0.8, ink, a);
+        }
+        _ => {
+            // Founding Citizen (MMXXVI): imperial twin-diamond laurel seal
+            draw_sym_diamond(fb, cx, cy, s * 0.92, ink, a);
+            draw_sym_diamond(fb, cx, cy, s * 0.48, ink, a);
+        }
+    }
+}
+
+/// Centered Brushed-Platinum + Glacier-Blue Circular Emblem for `Settings -> Software Update`.
+pub fn draw_software_update_emblem(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    tick_ms: u64,
+    spinning: bool,
+) {
+    // Outer brushed platinum metallic bezel
+    fill_aa_circle(fb, cx, cy, r, 0xCBD5E1, 245);
+    fill_aa_circle(fb, cx, cy - r * 0.14, r * 0.92, 0xF8FAFC, 110);
+    // Deep sapphire-slate machined core
+    fill_aa_circle(fb, cx, cy, r * 0.80, 0x111A2B, 255);
+    // Inner glowing Glacier Blue halo ring
+    draw_ring_glow(fb, cx, cy, r * 0.78, 2.2, 0x38BDF8, 195);
+    // Crisp machined circular refresh arrow inside
+    let ar = r * 0.44;
+    let base_ang = if spinning {
+        ((tick_ms % 900) as f32 / 900.0) * std::f32::consts::TAU
+    } else {
+        0.0
+    };
+    let start_a = base_ang - 0.55;
+    let sweep = 4.95;
+    let segs = 28usize;
+    for i in 0..segs {
+        let t0 = start_a + (i as f32 / segs as f32) * sweep;
+        let t1 = start_a + ((i + 1) as f32 / segs as f32) * sweep;
+        draw_aa_line(
+            fb,
+            cx + t0.cos() * ar,
+            cy + t0.sin() * ar,
+            cx + t1.cos() * ar,
+            cy + t1.sin() * ar,
+            2.2,
+            0xF8FAFC,
+            252,
+        );
+    }
+    // Tangent-aligned sharp arrowhead at the clockwise tip (`start_a + sweep`)
+    let tip_a = start_a + sweep;
+    let tx = cx + tip_a.cos() * ar;
+    let ty = cy + tip_a.sin() * ar;
+    let tang_x = -tip_a.sin();
+    let tang_y = tip_a.cos();
+    let norm_x = tip_a.cos();
+    let norm_y = tip_a.sin();
+    let back_x = tx - tang_x * 6.5;
+    let back_y = ty - tang_y * 6.5;
+    let w1x = back_x + norm_x * 4.6;
+    let w1y = back_y + norm_y * 4.6;
+    let w2x = back_x - norm_x * 4.6;
+    let w2y = back_y - norm_y * 4.6;
+    draw_aa_line(fb, tx, ty, w1x, w1y, 2.0, 0xF8FAFC, 255);
+    draw_aa_line(fb, tx, ty, w2x, w2y, 2.0, 0xF8FAFC, 255);
+    draw_aa_line(fb, w1x, w1y, w2x, w2y, 1.5, 0x38BDF8, 220);
+}
+
+/// Crisp vector magnifying glass search glyph.
+pub fn draw_icon_search(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
+    let x0 = (cx - r) as i32;
+    let y0 = (cy - r) as i32;
+    let d = (r * 2.0) as i32;
+    draw_rounded_border(fb, x0, y0, d, d, r, rgb, alpha);
+    let h0 = r * 0.72;
+    let h1 = r * 1.48;
+    draw_aa_line(fb, cx + h0, cy + h0, cx + h1, cy + h1, 1.15, rgb, alpha);
+}
+
+/// Crisp 16x13 vector folder glyph for sidebars and list rows.
+pub fn draw_icon_folder_sm(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+    fill_rounded_rect(fb, x, y, 7, 4, 1.5, rgb, alpha);
+    fill_rounded_rect(fb, x, y + 3, 16, 10, 2.5, rgb, alpha);
+    fill_rounded_rect(fb, x + 1, y + 5, 14, 1, 0.5, 0xFFFFFF, 70);
+}
+
+/// Crisp 13x15 vector file document glyph.
+pub fn draw_icon_file_sm(fb: &mut [u8; FB_LEN], x: i32, y: i32, accent: u32, alpha: u8) {
+    fill_rounded_rect(fb, x, y, 13, 15, 2.5, 0x26262F, alpha);
+    draw_rounded_border(fb, x, y, 13, 15, 2.5, accent, alpha);
+    fill_rect_alpha(fb, x + 3, y + 5, 7, 1, accent, alpha);
+    fill_rect_alpha(fb, x + 3, y + 8, 6, 1, 0xD0CCC4, 190);
+    fill_rect_alpha(fb, x + 3, y + 11, 5, 1, 0x9C9890, 170);
+}
+
+/// Crisp 15x15 vector package cube glyph for `.deb`/`.rpm`/`.aqp` rows.
+pub fn draw_icon_pkg_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    let r = 6.5;
+    let top = (cx, cy - r);
+    let bot = (cx, cy + r);
+    let tl = (cx - r * 0.88, cy - r * 0.44);
+    let tr = (cx + r * 0.88, cy - r * 0.44);
+    let bl = (cx - r * 0.88, cy + r * 0.44);
+    let br = (cx + r * 0.88, cy + r * 0.44);
+    draw_aa_line(fb, top.0, top.1, tr.0, tr.1, 0.95, rgb, alpha);
+    draw_aa_line(fb, tr.0, tr.1, br.0, br.1, 0.95, rgb, alpha);
+    draw_aa_line(fb, br.0, br.1, bot.0, bot.1, 0.95, rgb, alpha);
+    draw_aa_line(fb, bot.0, bot.1, bl.0, bl.1, 0.95, rgb, alpha);
+    draw_aa_line(fb, bl.0, bl.1, tl.0, tl.1, 0.95, rgb, alpha);
+    draw_aa_line(fb, tl.0, tl.1, top.0, top.1, 0.95, rgb, alpha);
+    draw_aa_line(fb, tl.0, tl.1, cx, cy, 0.85, rgb, 180);
+    draw_aa_line(fb, tr.0, tr.1, cx, cy, 0.85, rgb, 180);
+    draw_aa_line(fb, cx, cy, bot.0, bot.1, 0.9, rgb, 210);
+}
+
+/// Crisp vector hexagonal security shield with inner telemetry check/pulse accent.
+pub fn draw_icon_shield_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rim: u32, pulse: u32) {
+    let pts = [
+        (cx, cy - r),
+        (cx + r * 0.86, cy - r * 0.48),
+        (cx + r * 0.86, cy + r * 0.48),
+        (cx, cy + r),
+        (cx - r * 0.86, cy + r * 0.48),
+        (cx - r * 0.86, cy - r * 0.48),
+    ];
+    for i in 0..6 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 6];
+        draw_aa_line(fb, a.0, a.1, b.0, b.1, 1.05, rim, 240);
+    }
+    draw_aa_line(fb, cx - r * 0.48, cy, cx - r * 0.16, cy, 0.95, pulse, 240);
+    draw_aa_line(fb, cx - r * 0.16, cy, cx, cy - r * 0.42, 0.95, pulse, 240);
+    draw_aa_line(fb, cx, cy - r * 0.42, cx + r * 0.18, cy + r * 0.34, 0.95, pulse, 240);
+    draw_aa_line(fb, cx + r * 0.18, cy + r * 0.34, cx + r * 0.48, cy, 0.95, pulse, 240);
+}
+
+/// Crisp padlock vector glyph.
+pub fn draw_icon_lock(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_rounded_border(fb, (cx - 3.5) as i32, (cy - 6.5) as i32, 7, 7, 3.0, rgb, alpha);
+    fill_rounded_rect(fb, (cx - 5.0) as i32, (cy - 1.0) as i32, 10, 8, 2.0, rgb, alpha);
+    fill_aa_circle(fb, cx, cy + 3.0, 1.2, 0x141418, 255);
+}
+
+/// Delegates to the clean `1.5px` monochrome Wi-Fi symbol.
+pub fn draw_icon_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_sym_wifi(fb, cx, cy, rgb, alpha);
+}
+
+/// Crisp checkmark glyph.
+pub fn draw_icon_check(fb: &mut [u8; FB_LEN], x: f32, y: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, x, y + 3.5, x + 3.2, y + 6.8, 1.1, rgb, alpha);
+    draw_aa_line(fb, x + 3.2, y + 6.8, x + 9.2, y + 0.6, 1.1, rgb, alpha);
+}
+
+/// Crisp live animated area sparkline / oscilloscope graph.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    samples: &[f32],
+    stroke_rgb: u32,
+    fill_rgb: u32,
+) {
+    if samples.len() < 2 || w <= 4 || h <= 4 {
+        return;
+    }
+    // Subtle horizontal grid lines
+    fill_rect_alpha(fb, x, y + h / 3, w, 1, 0xFFFFFF, 12);
+    fill_rect_alpha(fb, x, y + (h * 2) / 3, w, 1, 0xFFFFFF, 12);
+
+    let n = samples.len();
+    let step = (w as f32) / ((n - 1) as f32);
+    // Soft vertical area fill columns
+    for col in 0..w {
+        let pos = (col as f32) / step;
+        let i0 = (pos.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = pos - i0 as f32;
+        let val = (samples[i0] * (1.0 - frac) + samples[i1] * frac).clamp(0.0, 1.0);
+        let top_y = y + ((1.0 - val) * (h as f32)) as i32;
+        let col_h = (y + h - top_y).max(0);
+        if col_h > 0 {
+            fill_rect_alpha(fb, x + col, top_y, 1, col_h, fill_rgb, 34);
+        }
+    }
+    // Anti-aliased glowing trace line
+    for i in 0..(n - 1) {
+        let x0 = x as f32 + (i as f32) * step;
+        let y0 = y as f32 + (1.0 - samples[i].clamp(0.0, 1.0)) * (h as f32);
+        let x1 = x as f32 + ((i + 1) as f32) * step;
+        let y1 = y as f32 + (1.0 - samples[i + 1].clamp(0.0, 1.0)) * (h as f32);
+        draw_aa_line(fb, x0, y0, x1, y1, 1.35, stroke_rgb, 245);
+    }
+}
+
+/// Draws a sculpted obsidian-and-gold analog horology watch dial (used by `Chronos`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_analog_clock_face(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    hours: f32,
+    minutes: f32,
+    seconds: f32,
+    accent: u32,
+) {
+    fill_aa_circle(fb, cx, cy, r + 3.0, accent, 175);
+    fill_aa_circle(fb, cx, cy, r, 0x0F0F15, 250);
+    // 12 minimalist baton hour markers
+    for k in 0..12 {
+        let ang = (k as f32) * (std::f32::consts::TAU / 12.0) - std::f32::consts::FRAC_PI_2;
+        let inner = if k % 3 == 0 { r * 0.72 } else { r * 0.82 };
+        let outer = r * 0.90;
+        let col = if k % 3 == 0 { accent } else { 0x9C9890 };
+        draw_aa_line(
+            fb,
+            cx + ang.cos() * inner,
+            cy + ang.sin() * inner,
+            cx + ang.cos() * outer,
+            cy + ang.sin() * outer,
+            if k % 3 == 0 { 1.4 } else { 0.9 },
+            col,
+            235,
+        );
+    }
+    let h_ang = ((hours % 12.0) / 12.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let m_ang = ((minutes % 60.0) / 60.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let s_ang = ((seconds % 60.0) / 60.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    draw_aa_line(fb, cx, cy, cx + h_ang.cos() * (r * 0.50), cy + h_ang.sin() * (r * 0.50), 2.3, 0xF2EFEA, 250);
+    draw_aa_line(fb, cx, cy, cx + m_ang.cos() * (r * 0.72), cy + m_ang.sin() * (r * 0.72), 1.6, accent, 250);
+    draw_aa_line(fb, cx, cy, cx + s_ang.cos() * (r * 0.78), cy + s_ang.sin() * (r * 0.78), 0.9, 0x73B885, 250);
+    fill_aa_circle(fb, cx, cy, 3.2, accent, 255);
+}
+
+/// Draws a live animated bar FFT audio spectrum (used by `Sonata Audio`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bar_spectrum(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bars: &[f32],
+    gold: u32,
+    emerald: u32,
+) {
+    if bars.is_empty() || w <= 8 || h <= 8 {
+        return;
+    }
+    let n = bars.len() as i32;
+    let slot = (w / n).max(4);
+    let bw = (slot - 4).max(2);
+    for (i, &amp) in bars.iter().enumerate() {
+        let bh = ((amp.clamp(0.04, 1.0)) * (h as f32)) as i32;
+        let bx = x + (i as i32) * slot + 2;
+        let by = y + h - bh;
+        let col = if i >= (bars.len() * 2) / 3 {
+            emerald
+        } else if i >= bars.len() / 3 {
+            gold
+        } else {
+            0x9AA0AE
+        };
+        fill_rounded_rect(fb, bx, by, bw, bh, 2.0, col, 240);
+    }
+}
+
+/// Blits an interactive RGBA pixel buffer (used by `Canvas Studio`) clipped cleanly inside `(dst_x, dst_y)`.
+pub fn blit_rgba_canvas(
+    fb: &mut [u8; FB_LEN],
+    dst_x: i32,
+    dst_y: i32,
+    cw: usize,
+    ch: usize,
+    pixels: &[u8],
+) {
+    if pixels.len() < cw * ch * 4 {
+        return;
+    }
+    for sy in 0..ch {
+        let py = dst_y + sy as i32;
+        if py < 0 || py >= HEIGHT as i32 {
+            continue;
+        }
+        let dst_row = (py as usize) * WIDTH * 4;
+        let src_row = sy * cw * 4;
+        for sx in 0..cw {
+            let px = dst_x + sx as i32;
+            if px < 0 || px >= WIDTH as i32 {
+                continue;
+            }
+            let so = src_row + sx * 4;
+            let doff = dst_row + (px as usize) * 4;
+            fb[doff] = pixels[so];
+            fb[doff + 1] = pixels[so + 1];
+            fb[doff + 2] = pixels[so + 2];
+            fb[doff + 3] = 255;
+        }
+    }
+}
+
+/// Draws a soft anti-aliased glowing ring (used for Dock launch & genie absorb ripples).
+pub fn draw_ring_glow(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    if alpha == 0 || radius <= 1.0 {
+        return;
+    }
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let pad = (radius + thickness + 2.0).ceil() as i32;
+    let x0 = (cx as i32 - pad).max(0) as usize;
+    let y0 = (cy as i32 - pad).max(0) as usize;
+    let x1 = (cx as i32 + pad + 1).min(WIDTH as i32).max(0) as usize;
+    let y1 = (cy as i32 + pad + 1).min(HEIGHT as i32).max(0) as usize;
+    let half_t = (thickness * 0.5).max(0.6);
+    let base_a = alpha as f32;
+
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = ((dx * dx + dy * dy).sqrt() - radius).abs();
+            if dist < half_t + 1.2 {
+                let cov = (1.0 - ((dist - half_t).max(0.0) / 1.2)).clamp(0.0, 1.0);
+                let a = (base_a * cov) as u32;
+                if a > 0 {
+                    blend_px(fb, row + px * 4, sr, sg, sb, a);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn smoothstep01(x: f32) -> f32 {
+    let c = x.clamp(0.0, 1.0);
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Composites a captured window RGBA snapshot using authentic macOS Genie / Spring-Scale animation.
+///
+/// `mode`:
+/// - `0`: `OpenFromDock` (spring-genie emerge from Dock icon)
+/// - `1`: `MinimizeGenie` (classic 2-phase macOS Genie S-curve funnel into Dock icon)
+/// - `2`: `CloseToDock` (macOS Sequoia genie-scale shrink + fade into Dock icon)
+#[allow(clippy::too_many_arguments)]
+pub fn blit_genie_window(
+    fb: &mut [u8; FB_LEN],
+    snap: &[u8],
+    snap_w: usize,
+    snap_h: usize,
+    rect: (i32, i32, i32, i32),
+    dock_cx: f32,
+    dock_cy: f32,
+    progress: f32,
+    mode: u8,
+    accent_rgb: u32,
+) {
+    if snap_w < 4 || snap_h < 4 || snap.len() < snap_w * snap_h * 4 {
+        return;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    let wx = rect.0 as f32;
+    let wy = rect.1 as f32;
+    let ww = rect.2 as f32;
+    let wh = rect.3 as f32;
+    let half_dock = 20.0f32;
+
+    let (cur_top, cur_bot, base_lx, base_rx, t_pinch, global_alpha, full_funnel) = match mode {
+        1 => {
+            // Classic 2-phase macOS Genie Funnel into Dock
+            let tp = smoothstep01(p / 0.42);
+            let tb = smoothstep01(p / 0.56);
+            let tt = smoothstep01((p - 0.14) / 0.86);
+            let top = wy + (dock_cy - 6.0 - wy) * tt;
+            let bot = (wy + wh) + (dock_cy + 8.0 - (wy + wh)) * tb;
+            let ga = if p > 0.80 {
+                (1.0 - (p - 0.80) / 0.20).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (top, bot, wx, wx + ww, tp, ga, true)
+        }
+        2 => {
+            // macOS Sequoia Genie-Scale Close into Dock
+            let e = smoothstep01(p);
+            let tp = smoothstep01(p / 0.65) * 0.72;
+            let scale = 1.0 - 0.84 * e;
+            let cx = (wx + ww * 0.5) + (dock_cx - (wx + ww * 0.5)) * (e * e * 0.88 + e * 0.12);
+            let cy = (wy + wh * 0.5) + (dock_cy - 10.0 - (wy + wh * 0.5)) * (e * e * 0.78 + e * 0.22);
+            let top = cy - wh * scale * 0.5;
+            let bot = cy + wh * scale * 0.5;
+            let ga = (1.0 - p * p).clamp(0.0, 1.0);
+            (top, bot, cx - ww * scale * 0.5, cx + ww * scale * 0.5, tp, ga, false)
+        }
+        _ => {
+            // Reverse macOS Spring-Genie Emerge from Dock
+            let inv = 1.0 - p;
+            let ease = 1.0 - inv * inv * inv;
+            let spring = ease + 0.028 * (p * std::f32::consts::PI).sin() * (1.0 - p * 0.4);
+            let scale = (0.16 + 0.84 * spring).clamp(0.16, 1.025);
+            let cx = dock_cx + (wx + ww * 0.5 - dock_cx) * ease;
+            let cy = (dock_cy - 12.0) + (wy + wh * 0.5 - (dock_cy - 12.0)) * ease;
+            let top = cy - wh * scale * 0.5;
+            let bot = cy + wh * scale * 0.5;
+            let tp = (1.0 - ease) * (1.0 - ease) * 0.65;
+            let ga = (p / 0.30).clamp(0.0, 1.0);
+            (top, bot, cx - ww * scale * 0.5, cx + ww * scale * 0.5, tp, ga, false)
+        }
+    };
+
+    if global_alpha <= 0.01 || cur_bot <= cur_top + 1.0 {
+        return;
+    }
+
+    let y0 = (cur_top.floor() as i32).max(0) as usize;
+    let y1 = (cur_bot.ceil() as i32).min(HEIGHT as i32).max(0) as usize;
+    let span_y = (cur_bot - cur_top).max(1.0);
+    let sw_f = snap_w as f32;
+    let sh_f = snap_h as f32;
+    let hx = sw_f * 0.5;
+    let hy = sh_f * 0.5;
+    let ar = (accent_rgb >> 16) & 0xFF;
+    let ag = (accent_rgb >> 8) & 0xFF;
+    let ab = accent_rgb & 0xFF;
+
+    for py in y0..y1 {
+        let py_f = py as f32 + 0.5;
+        let v = ((py_f - cur_top) / span_y).clamp(0.0, 1.0);
+        let s = if full_funnel {
+            let fy = ((py_f - wy) / (dock_cy - wy).max(1.0)).clamp(0.0, 1.0);
+            (fy * fy * (3.0 - 2.0 * fy)) * t_pinch
+        } else {
+            (v * v * (3.0 - 2.0 * v)) * t_pinch
+        };
+
+        let lx = base_lx + (dock_cx - half_dock - base_lx) * s;
+        let rx = base_rx + (dock_cx + half_dock - base_rx) * s;
+        let span_x = rx - lx;
+        if span_x <= 1.0 {
+            continue;
+        }
+
+        let x0 = (lx.floor() as i32).max(0) as usize;
+        let x1 = (rx.ceil() as i32).min(WIDTH as i32).max(0) as usize;
+        let sy_f = v * (sh_f - 1.0);
+        let sy = (sy_f as usize).min(snap_h - 1);
+        let src_row = sy * snap_w * 4;
+        let dst_row = py * WIDTH * 4;
+        let check_corner = sy < 18 || sy + 18 >= snap_h;
+        let inv_span_x = 1.0 / span_x;
+
+        for px in x0..x1 {
+            let px_f = px as f32 + 0.5;
+            let u = ((px_f - lx) * inv_span_x).clamp(0.0, 1.0);
+            let sx_f = u * (sw_f - 1.0);
+            let sx = (sx_f as usize).min(snap_w - 1);
+
+            let mut cov = global_alpha;
+            // Anti-aliased horizontal genie edge feathering
+            let edge_l = (px_f - lx).clamp(0.0, 1.2) / 1.2;
+            let edge_r = (rx - px_f).clamp(0.0, 1.2) / 1.2;
+            cov *= edge_l.min(edge_r);
+
+            // Preserve crisp rounded 16px corners in source window space
+            if check_corner && (sx < 18 || sx + 18 >= snap_w) {
+                let d = rounded_rect_sdf(sx_f, sy_f, hx, hy, hx, hy, 16.0);
+                if d >= 0.8 {
+                    continue;
+                }
+                if d > -0.8 {
+                    cov *= (0.5 - d / 1.6).clamp(0.0, 1.0);
+                }
+            }
+
+            let a = (cov * 255.0) as u32;
+            if a == 0 {
+                continue;
+            }
+            let so = src_row + sx * 4;
+            let mut r = snap[so] as u32;
+            let mut g = snap[so + 1] as u32;
+            let mut b = snap[so + 2] as u32;
+
+            // Subtle obsidian-gold light glint along the curving genie edges
+            if t_pinch > 0.08 && (px_f - lx < 1.8 || rx - px_f < 1.8) {
+                let rim = ((t_pinch * 0.55) * 255.0) as u32;
+                let inv_r = 255 - rim;
+                r = (r * inv_r + ar * rim) / 255;
+                g = (g * inv_r + ag * rim) / 255;
+                b = (b * inv_r + ab * rim) / 255;
+            }
+            blend_px(fb, dst_row + px * 4, r, g, b, a);
+        }
+    }
+}
+
+/// Renders the signature launch-film **Windows 11 Fluent `Terminal` (`cmd`)** icon at 4x AA quality:
+/// deep midnight-sapphire rounded glass body, bright electric-cyan -> azure (`#00E5FF -> #0A84FF`)
+/// top titlebar strip with crisp `- □ ×` micro window glyphs, and glowing turquoise `>_` prompt!
+pub fn draw_terminal_fluent_icon(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, dst_sz: i32) {
+    if dst_sz < 10 {
+        return;
+    }
+    let szf = dst_sz as f32;
+    let cx = dst_x as f32 + szf * 0.5;
+    let cy = dst_y as f32 + szf * 0.5;
+    let sc = (szf / 48.0).max(0.28);
+    let w = (42.0 * sc).round().max(10.0) as i32;
+    let h = (36.0 * sc).round().max(9.0) as i32;
+    let x = (cx - w as f32 * 0.5).round() as i32;
+    let y = (cy - h as f32 * 0.5).round() as i32;
+    let rad = (7.0 * sc).max(2.5);
+    let bar_h = (10.5 * sc).round().max(3.0) as i32;
+
+    // Soft sapphire ambient bloom beneath floating Terminal glass plate
+    fill_aa_circle(fb, cx, cy + 3.0 * sc, 20.0 * sc, 0x031126, 78);
+    fill_aa_circle(fb, cx, cy + 1.5 * sc, 17.0 * sc, 0x00E5FF, 34);
+
+    // Deep midnight-sapphire gradient glass body
+    draw_glass_panel_specular(fb, x, y, w, h, rad, 0x0B1A34, 0x060D1D, 248, 0x38BDF8, 195);
+
+    // Electric-cyan -> azure top window header strip (`#00E5FF` -> `#0A84FF`)
+    let x0 = x.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let y1 = (y + bar_h).min(HEIGHT as i32).max(0) as usize;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let w_div = (w - 1).max(1) as f32;
+    for py in y0..y1 {
+        let pfy = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let pfx = px as f32 + 0.5;
+            let d = rounded_rect_sdf(pfx, pfy, cx, cy, hx, hy, rad);
+            if d < 0.65 {
+                let t = ((px as i32 - x) as f32 / w_div).clamp(0.0, 1.0);
+                // Bright electric cyan tab on left (`0..36%`) smoothly transitioning into azure cobalt
+                let (sr, sg, sb) = if t < 0.36 {
+                    let u = t / 0.36;
+                    ((0.0 + 36.0 * u) as u32, (238.0 - 12.0 * u) as u32, 255u32)
+                } else {
+                    let u = (t - 0.36) / 0.64;
+                    ((14.0 + 24.0 * u) as u32, (165.0 - 52.0 * u) as u32, (245.0 - 18.0 * u) as u32)
+                };
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * 246.0) as u32);
+            }
+        }
+    }
+    // Glossy 1px top highlight along header
+    fill_rect_alpha(fb, x + (rad as i32).min(w / 3), y + 1, (w - 2 * (rad as i32).min(w / 3)).max(4), 1, 0xE0F2FE, 210);
+
+    // Crisp `- □ ×` micro window symbols on top-right of titlebar strip
+    if dst_sz >= 26 {
+        let my = y as f32 + bar_h as f32 * 0.54;
+        let rx = (x + w) as f32;
+        let ms = (sc * 0.92).max(0.5);
+        // Minimize `-`
+        draw_aa_line(fb, rx - 18.5 * ms, my, rx - 15.0 * ms, my, 0.7 * ms, 0xE0F2FE, 235);
+        // Maximize `□`
+        let bx = (rx - 12.5 * ms).round() as i32;
+        let by = (my - 1.9 * ms).round() as i32;
+        let bs = (3.8 * ms).round().max(3.0) as i32;
+        draw_rounded_border(fb, bx, by, bs, bs, 0.8, 0xE0F2FE, 235);
+        // Close `×`
+        draw_aa_line(fb, rx - 6.8 * ms, my - 1.8 * ms, rx - 3.6 * ms, my + 1.8 * ms, 0.7 * ms, 0xF0F9FF, 245);
+        draw_aa_line(fb, rx - 3.6 * ms, my - 1.8 * ms, rx - 6.8 * ms, my + 1.8 * ms, 0.7 * ms, 0xF0F9FF, 245);
+    }
+
+    // Glowing turquoise `>_` prompt with subtle bloom aura
+    let sw = (1.6 * sc).clamp(0.85, 2.8);
+    let gx0 = x as f32 + 9.0 * sc;
+    let gx1 = x as f32 + 17.5 * sc;
+    let gy0 = y as f32 + 16.0 * sc;
+    let gy_mid = y as f32 + 21.8 * sc;
+    let gy1 = y as f32 + 27.6 * sc;
+    // Soft bloom pass
+    draw_aa_line(fb, gx0, gy0, gx1, gy_mid, sw * 2.1, 0x00F0FF, 68);
+    draw_aa_line(fb, gx1, gy_mid, gx0, gy1, sw * 2.1, 0x00F0FF, 68);
+    draw_aa_line(fb, gx1 + 3.2 * sc, gy1, gx1 + 13.5 * sc, gy1, sw * 2.1, 0x00F0FF, 72);
+    // Crisp bright foreground strokes
+    draw_aa_line(fb, gx0, gy0, gx1, gy_mid, sw, 0xF0F9FF, 255);
+    draw_aa_line(fb, gx1, gy_mid, gx0, gy1, sw, 0xE0F2FE, 255);
+    draw_aa_line(fb, gx1 + 3.2 * sc, gy1, gx1 + 13.5 * sc, gy1, sw, 0x2DD4BF, 255);
+}
+
+/// Renders a multi-stop vertical gradient glass card with Bayer dithering and `1px` diagonal
+/// `135deg` sapphire-white-cyan specular refraction rim (zero flat grey boxes!).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glass_panel_specular(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    top_rgb: u32,
+    bot_rgb: u32,
+    alpha: u8,
+    rim_rgb: u32,
+    rim_alpha: u8,
+) {
+    if w <= 1 || h <= 1 || alpha == 0 {
+        return;
+    }
+    let tr0 = ((top_rgb >> 16) & 0xFF) as f32;
+    let tg0 = ((top_rgb >> 8) & 0xFF) as f32;
+    let tb0 = (top_rgb & 0xFF) as f32;
+    let br0 = ((bot_rgb >> 16) & 0xFF) as f32;
+    let bg0 = ((bot_rgb >> 8) & 0xFF) as f32;
+    let bb0 = (bot_rgb & 0xFF) as f32;
+    let rr = ((rim_rgb >> 16) & 0xFF) as f32;
+    let rg = ((rim_rgb >> 8) & 0xFF) as f32;
+    let rb = (rim_rgb & 0xFF) as f32;
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+    let h_div = (h - 1).max(1) as f32;
+    let diag_div = (w + h - 2).max(1) as f32;
+    let base_a = alpha as f32;
+    let rim_a_f = rim_alpha as f32;
+
+    for py in y0..y1 {
+        let pfy = py as f32 + 0.5;
+        let ly = (py as i32 - y).max(0);
+        let ty = (ly as f32 / h_div).clamp(0.0, 1.0);
+        let row = py * WIDTH * 4;
+        let gr = tr0 + (br0 - tr0) * ty;
+        let gg = tg0 + (bg0 - tg0) * ty;
+        let gb = tb0 + (bb0 - tb0) * ty;
+        for px in x0..x1 {
+            let pfx = px as f32 + 0.5;
+            let d = rounded_rect_sdf(pfx, pfy, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let dither = (((px & 1) + ((py & 1) << 1)) as f32 - 1.5) * 0.4;
+                let mut sr = (gr + dither).clamp(0.0, 255.0) as u32;
+                let mut sg = (gg + dither).clamp(0.0, 255.0) as u32;
+                let mut sb = (gb + dither).clamp(0.0, 255.0) as u32;
+                let mut a = (cov * base_a) as u32;
+
+                if d > -1.45 && rim_alpha > 0 {
+                    let lx = (px as i32 - x).max(0);
+                    let diag = ((lx + ly) as f32 / diag_div).clamp(0.0, 1.0);
+                    let edge_boost = if diag < 0.35 { 1.35 } else { 0.85 - diag * 0.25 };
+                    let ra = (rim_a_f * edge_boost).clamp(0.0, 240.0) as u32;
+                    let inv = 255 - ra;
+                    sr = ((rr as u32) * ra + sr * inv) / 255;
+                    sg = ((rg as u32) * ra + sg * inv) / 255;
+                    sb = ((rb as u32) * ra + sb * inv) / 255;
+                    a = a.max((cov * (ra as f32)) as u32);
+                }
+                blend_px(fb, row + px * 4, sr, sg, sb, a);
+            }
+        }
+    }
+}
+
+/// Renders a 4x-quality radial-shaded 3D glass Accent Color sphere with outer radial bloom,
+/// top-left glossy crescent reflection, Fresnel rim, and optional selection halo + crisp `✓`!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_glass_orb_3d(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    core_rgb: u32,
+    edge_rgb: u32,
+    selected: bool,
+) {
+    let cr = ((core_rgb >> 16) & 0xFF) as f32;
+    let cg = ((core_rgb >> 8) & 0xFF) as f32;
+    let cb = (core_rgb & 0xFF) as f32;
+    let er = ((edge_rgb >> 16) & 0xFF) as f32;
+    let eg = ((edge_rgb >> 8) & 0xFF) as f32;
+    let eb = (edge_rgb & 0xFF) as f32;
+
+    let glow_r = radius * (if selected { 1.85 } else { 1.5 });
+    let x0 = ((cx - glow_r - 2.0).floor() as i32).max(0) as usize;
+    let y0 = ((cy - glow_r - 2.0).floor() as i32).max(0) as usize;
+    let x1 = ((cx + glow_r + 2.0).ceil() as i32).min(WIDTH as i32).max(0) as usize;
+    let y1 = ((cy + glow_r + 2.0).ceil() as i32).min(HEIGHT as i32).max(0) as usize;
+
+    let lx = cx - radius * 0.34;
+    let ly = cy - radius * 0.36;
+
+    for py in y0..y1 {
+        let pfy = py as f32 + 0.5;
+        let dy = pfy - cy;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let pfx = px as f32 + 0.5;
+            let dx = pfx - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= glow_r {
+                continue;
+            }
+            if dist > radius + 0.75 {
+                let t = ((glow_r - dist) / (glow_r - radius).max(1.0)).clamp(0.0, 1.0);
+                let halo_a = (t * t * (if selected { 130.0 } else { 72.0 })) as u32;
+                if halo_a > 0 {
+                    blend_px(fb, row + px * 4, cr as u32, cg as u32, cb as u32, halo_a);
+                }
+                continue;
+            }
+            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            let sdx = pfx - lx;
+            let sdy = pfy - ly;
+            let sdist = (sdx * sdx + sdy * sdy).sqrt();
+            let shade = (sdist / (radius * 1.65)).clamp(0.0, 1.0);
+            let mut r = cr + (er - cr) * shade;
+            let mut g = cg + (eg - cg) * shade;
+            let mut b = cb + (eb - cb) * shade;
+            // Top-left glossy specular glass highlight
+            if sdist < radius * 0.48 {
+                let sp = (1.0 - sdist / (radius * 0.48)).powi(2) * 185.0;
+                r = (r + sp).min(255.0);
+                g = (g + sp).min(255.0);
+                b = (b + sp).min(255.0);
+            }
+            // Fresnel glass rim glow
+            if dist > radius * 0.80 {
+                let fr = ((dist - radius * 0.80) / (radius * 0.20)).clamp(0.0, 1.0) * 115.0;
+                r = (r + fr).min(255.0);
+                g = (g + fr).min(255.0);
+                b = (b + fr).min(255.0);
+            }
+            blend_px(fb, row + px * 4, r as u32, g as u32, b as u32, (cov * 255.0) as u32);
+        }
+    }
+
+    if selected {
+        draw_ring_glow(fb, cx, cy, radius + 4.5, 1.6, 0xE0F2FE, 235);
+        // Crisp centered checkmark
+        let dark_ink = (cr * 0.3 + cg * 0.59 + cb * 0.11) > 190.0;
+        let chk_col = if dark_ink { 0x0B1220 } else { 0xFFFFFF };
+        let s = radius * 0.36;
+        draw_aa_line(fb, cx - s * 0.9, cy + s * 0.05, cx - s * 0.15, cy + s * 0.85, 1.4, chk_col, 255);
+        draw_aa_line(fb, cx - s * 0.15, cy + s * 0.85, cx + s * 1.0, cy - s * 0.72, 1.4, chk_col, 255);
+    }
+}
+
+/// Evaluates & draws a smooth quadratic Bezier calligraphic stroke with variable pressure width.
+#[allow(clippy::too_many_arguments)]
+fn draw_calligraphic_quad(
+    fb: &mut [u8; FB_LEN],
+    ox: f32,
+    oy: f32,
+    sc: f32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    w0: f32,
+    w1: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    let steps = 14usize;
+    let mut lx = ox + p0.0 * sc;
+    let mut ly = oy + p0.1 * sc;
+    for i in 1..=steps {
+        let t = (i as f32) / (steps as f32);
+        let u = 1.0 - t;
+        let nx = ox + (u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0) * sc;
+        let ny = oy + (u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1) * sc;
+        let w = (w0 + (w1 - w0) * t) * sc;
+        draw_aa_line(fb, lx, ly, nx, ny, w.max(0.55), rgb, alpha);
+        lx = nx;
+        ly = ny;
+    }
+}
+
+/// Draws the flowing silver-ice calligraphic Bezier vector **`Ammqr OS`** signature wordmark
+/// (matching the exact top-left handwritten signature in Launch Film Scene 2!).
+pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32, rgb: u32) {
+    // Subtle cyan glow underneath signature strokes
+    type QuadStroke = ((f32, f32), (f32, f32), (f32, f32), f32, f32);
+    let strokes: &[QuadStroke] = &[
+        // Flowing calligraphic 'A'
+        ((2.0, 22.0), (10.0, 4.0), (16.5, 2.0), 0.85, 1.15),
+        ((16.5, 2.0), (16.0, 12.0), (17.5, 21.5), 1.15, 0.85),
+        ((3.5, 15.0), (12.5, 12.0), (22.5, 13.5), 0.75, 0.65),
+        // Connected cursive 'm'
+        ((23.0, 19.0), (25.5, 10.5), (28.5, 18.0), 0.8, 0.8),
+        ((28.5, 18.0), (31.5, 10.5), (34.5, 18.0), 0.8, 0.8),
+        ((34.5, 18.0), (37.5, 11.0), (40.0, 18.5), 0.8, 0.8),
+        // Connected cursive 'm'
+        ((40.0, 18.5), (43.0, 10.5), (46.0, 18.0), 0.8, 0.8),
+        ((46.0, 18.0), (49.0, 10.5), (52.0, 18.0), 0.8, 0.8),
+        ((52.0, 18.0), (55.0, 11.0), (57.5, 18.5), 0.8, 0.8),
+        // Cursive 'q' (oval + graceful descender loop)
+        ((67.0, 12.5), (58.0, 11.0), (61.0, 18.5), 0.8, 0.85),
+        ((61.0, 18.5), (67.0, 19.5), (67.5, 12.0), 0.85, 0.9),
+        ((67.5, 12.0), (65.0, 24.5), (63.5, 27.0), 0.9, 0.7),
+        ((63.5, 27.0), (67.0, 24.0), (70.0, 18.5), 0.65, 0.7),
+        // Crisp cursive 'r' (stem + clean arched shoulder so "Ammqr OS" reads effortlessly!)
+        ((71.5, 19.0), (73.0, 14.5), (74.0, 11.5), 0.8, 0.9),
+        ((74.0, 11.5), (77.5, 10.5), (81.5, 12.5), 0.9, 0.75),
+        ((81.5, 12.5), (82.5, 16.5), (85.0, 18.5), 0.75, 0.7),
+        // Space + Flowing 'O'
+        ((101.0, 4.5), (90.0, 3.0), (89.5, 14.5), 0.9, 1.05),
+        ((89.5, 14.5), (90.5, 23.0), (101.5, 19.5), 1.05, 0.9),
+        ((101.5, 19.5), (108.0, 14.0), (101.0, 4.5), 0.9, 0.75),
+        // Flowing 'S'
+        ((120.5, 5.5), (112.0, 2.5), (111.5, 10.0), 0.85, 0.95),
+        ((111.5, 10.0), (113.0, 14.0), (120.0, 15.5), 0.95, 1.0),
+        ((120.0, 15.5), (121.0, 22.5), (110.5, 21.5), 1.0, 0.75),
+    ];
+    for &(p0, p1, p2, w0, w1) in strokes {
+        draw_calligraphic_quad(fb, x, y, scale, p0, p1, p2, w0 * 1.9, w1 * 1.9, 0x38BDF8, 42);
+    }
+    for &(p0, p1, p2, w0, w1) in strokes {
+        draw_calligraphic_quad(fb, x, y, scale, p0, p1, p2, w0, w1, rgb, 245);
+    }
+}
+
+/// Renders the signature Scene-3 **glowing bidirectional turquoise-sapphire acoustic/oscilloscope
+/// CPU waveform** over a crisp dark navy telemetry grid (`1px rgba(56,189,248,0.08)`):
+/// `#00F0FF` bright center trace + mirrored sapphire/aqua vertical bloom envelope!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_oscilloscope_wave(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    samples: &[f32],
+    phase_ms: u64,
+    accent: u32,
+) {
+    if samples.len() < 4 || w <= 12 || h <= 16 {
+        return;
+    }
+    // Deep midnight telemetry surface
+    draw_glass_panel_specular(fb, x, y, w, h, 10.0, 0x07101E, 0x0A1629, 245, 0x38BDF8, 92);
+
+    // Precision 1px dark navy telemetry grid (`rgba(56,189,248,0.08)`)
+    let gx_step = (w / 10).max(24);
+    let mut gx = x + gx_step;
+    while gx < x + w - 4 {
+        fill_rect_alpha(fb, gx, y + 2, 1, h - 4, 0x38BDF8, 22);
+        gx += gx_step;
+    }
+    let gy_step = (h / 4).max(16);
+    let mut gy = y + gy_step;
+    while gy < y + h - 4 {
+        fill_rect_alpha(fb, x + 2, gy, w - 4, 1, 0x38BDF8, 22);
+        gy += gy_step;
+    }
+
+    let mid_y = y + h / 2;
+    let max_amp = ((h / 2) - 8).max(8) as f32;
+    let n = samples.len();
+    let phase = (phase_ms as f32) * 0.0042;
+    let inner_x = x + 6;
+    let inner_w = (w - 12).max(4);
+
+    // Subtle horizontal zero-axis glow line
+    fill_rect_alpha(fb, inner_x, mid_y, inner_w, 1, 0x00F0FF, 72);
+
+    // Mirrored vertical oscilloscope bars + glowing `#00F0FF` acoustic harmonic envelope
+    let mut prev_top: Option<(f32, f32)> = None;
+    let mut prev_bot: Option<(f32, f32)> = None;
+    for col in (0..inner_w).step_by(2) {
+        let u = (col as f32) / (inner_w as f32);
+        let idx_f = u * ((n - 1) as f32);
+        let i0 = (idx_f.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = idx_f - i0 as f32;
+        let base_s = samples[i0] * (1.0 - frac) + samples[i1] * frac;
+
+        // Multi-harmonic acoustic envelope peaking smoothly in the active center
+        let window = (u * std::f32::consts::PI).sin().powf(0.65);
+        let carrier = (u * 38.0 + phase).sin().abs() * 0.62
+            + (u * 82.0 - phase * 1.4).sin().abs() * 0.38;
+        let amp = ((0.14 + base_s * 0.86) * (0.35 + 0.65 * carrier) * window).clamp(0.06, 0.96);
+        let half_h = (amp * max_amp).round() as i32;
+
+        let px = inner_x + col;
+        if half_h > 1 {
+            // Outer sapphire vertical bloom glow
+            fill_rect_alpha(fb, px, mid_y - half_h - 3, 2, (half_h + 3) * 2, accent, 38);
+            // Mid turquoise-cyan glowing fill
+            fill_rect_alpha(fb, px, mid_y - half_h, 1, half_h * 2, 0x00E5FF, 165);
+            // Bright inner core spine
+            let core_h = (half_h * 45) / 100;
+            if core_h > 0 {
+                fill_rect_alpha(fb, px, mid_y - core_h, 1, core_h * 2, 0xE0F2FE, 215);
+            }
+        }
+        let top_pt = (px as f32, (mid_y - half_h) as f32);
+        let bot_pt = (px as f32, (mid_y + half_h) as f32);
+        if col % 4 == 0 {
+            if let Some((ptx, pty)) = prev_top {
+                draw_aa_line(fb, ptx, pty, top_pt.0, top_pt.1, 0.9, 0x00F0FF, 220);
+            }
+            if let Some((pbx, pby)) = prev_bot {
+                draw_aa_line(fb, pbx, pby, bot_pt.0, bot_pt.1, 0.9, 0x38BDF8, 170);
+            }
+            prev_top = Some(top_pt);
+            prev_bot = Some(bot_pt);
+        }
+    }
+}
+
+/// Renders one of the 4 rounded `12px` volumetric sapphire silk-wave wallpaper thumbnail cards (`idx = 0..4`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wallpaper_thumb(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    idx: usize,
+    selected: bool,
+) {
+    let (r0, g0, b0, r1, g1, b1, rib_r, rib_g, rib_b) = match idx % 4 {
+        0 => (5.0f32, 12.0, 28.0, 13.0, 34.0, 68.0, 34.0f32, 152.0, 248.0), // Sapphire Silk Waves
+        1 => (5.0, 7.0, 13.0, 15.0, 21.0, 34.0, 48.0, 96.0, 158.0),         // Obsidian Prism Fold
+        2 => (7.0, 15.0, 48.0, 20.0, 46.0, 118.0, 64.0, 168.0, 255.0),      // Royal Cobalt Bloom
+        _ => (12.0, 40.0, 76.0, 36.0, 110.0, 174.0, 170.0, 232.0, 255.0),   // Glacier Horizon Wave
+    };
+    if selected {
+        fill_rounded_rect(fb, x - 3, y - 3, w + 6, h + 6, 13.0, 0x38BDF8, 60);
+    }
+    let rad = 10.0f32.min((w as f32) * 0.5).min((h as f32) * 0.5);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(WIDTH as i32);
+    let y1 = (y + h).min(HEIGHT as i32);
+    let wf = (w.max(1)) as f32;
+    let hf = (h.max(1)) as f32;
+
+    for py in y0..y1 {
+        let ly = (py - y) as f32;
+        let ny = ly / hf;
+        let cy_off = if ly < rad {
+            rad - ly
+        } else if ly > hf - rad {
+            ly - (hf - rad)
+        } else {
+            0.0
+        };
+        let row = (py as usize) * WIDTH * 4;
+        for px in x0..x1 {
+            let lx = (px - x) as f32;
+            let cx_off = if lx < rad {
+                rad - lx
+            } else if lx > wf - rad {
+                lx - (wf - rad)
+            } else {
+                0.0
+            };
+            let cov = if cx_off == 0.0 || cy_off == 0.0 {
+                1.0
+            } else {
+                let d = (cx_off * cx_off + cy_off * cy_off).sqrt();
+                (rad + 0.5 - d).clamp(0.0, 1.0)
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let nx = lx / wf;
+            let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
+            let wave1 = (nx * 4.4 + ny * 1.9).sin() * 0.17;
+            let dist1 = ((ny - (0.58 - nx * 0.28 + wave1)).abs() * 5.0).min(1.0);
+            let glow1 = (1.0 - dist1).powi(3);
+            let dist2 = ((ny - (0.34 + nx * 0.22 - wave1 * 0.65)).abs() * 6.0).min(1.0);
+            let glow2 = (1.0 - dist2).powi(3) * 0.65;
+            let g_sum = (glow1 + glow2).min(1.25);
+
+            let sr = (r0 + (r1 - r0) * diag + rib_r * g_sum * 0.68).clamp(0.0, 255.0) as u32;
+            let sg = (g0 + (g1 - g0) * diag + rib_g * g_sum * 0.68).clamp(0.0, 255.0) as u32;
+            let sb = (b0 + (b1 - b0) * diag + rib_b * g_sum * 0.74).clamp(0.0, 255.0) as u32;
+            let a = (cov * 255.0).round() as u32;
+            let off = row + (px as usize) * 4;
+            if a >= 254 {
+                fb[off] = sr as u8;
+                fb[off + 1] = sg as u8;
+                fb[off + 2] = sb as u8;
+                fb[off + 3] = 255;
+            } else {
+                let inv = 255 - a;
+                fb[off] = ((sr * a + fb[off] as u32 * inv) / 255) as u8;
+                fb[off + 1] = ((sg * a + fb[off + 1] as u32 * inv) / 255) as u8;
+                fb[off + 2] = ((sb * a + fb[off + 2] as u32 * inv) / 255) as u8;
+                fb[off + 3] = 255;
+            }
+        }
+    }
+    draw_rounded_border(
+        fb,
+        x,
+        y,
+        w,
+        h,
+        10.0,
+        if selected { 0x38BDF8 } else { 0x94A3B8 },
+        if selected { 245 } else { 88 },
+    );
+}
+
+/// Synthesizes one of the 4 luminous 4K-style sapphire/obsidian wallpapers directly into `dst`
+/// so clicking a wallpaper in `"Make It Yours"` transforms the live OS desktop immediately!
+pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
+    let (r0, g0, b0, r1, g1, b1, rib_r, rib_g, rib_b) = match preset % 4 {
+        0 => (5.0f32, 11.0, 24.0, 12.0, 30.0, 58.0, 22.0f32, 125.0, 225.0),  // Sapphire Silk Waves
+        1 => (5.0, 7.0, 12.0, 14.0, 19.0, 30.0, 34.0, 72.0, 128.0),          // Obsidian Prism
+        2 => (6.0, 14.0, 44.0, 18.0, 42.0, 108.0, 46.0, 152.0, 248.0),       // Royal Cobalt Bloom
+        _ => (12.0, 36.0, 68.0, 34.0, 98.0, 158.0, 145.0, 222.0, 255.0),     // Glacier Horizon
+    };
+    for py in 0..HEIGHT {
+        let ny = py as f32 / HEIGHT as f32;
+        let row = py * WIDTH * 4;
+        for px in 0..WIDTH {
+            let nx = px as f32 / WIDTH as f32;
+            let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
+            // Sweeping volumetric aurora ribbon wave
+            let wave1 = (nx * 4.2 + ny * 1.8).sin() * 0.16;
+            let dist1 = ((ny - (0.56 - nx * 0.24 + wave1)).abs() * 5.2).min(1.0);
+            let glow1 = (1.0 - dist1).powi(3);
+            let dist2 = ((ny - (0.34 + nx * 0.18 - wave1 * 0.7)).abs() * 6.5).min(1.0);
+            let glow2 = (1.0 - dist2).powi(3) * 0.55;
+            let g_sum = (glow1 + glow2).min(1.1);
+
+            let r = (r0 + (r1 - r0) * diag + rib_r * g_sum * 0.58).clamp(0.0, 255.0) as u8;
+            let g = (g0 + (g1 - g0) * diag + rib_g * g_sum * 0.58).clamp(0.0, 255.0) as u8;
+            let b = (b0 + (b1 - b0) * diag + rib_b * g_sum * 0.64).clamp(0.0, 255.0) as u8;
+            let off = row + px * 4;
+            dst[off] = r;
+            dst[off + 1] = g;
+            dst[off + 2] = b;
+            dst[off + 3] = 255;
+        }
+    }
+}
+
+/// Synthesizes a bright luminous **Glacier White / Ice Silk** desktop wallpaper for Light Mode
+/// (macOS Sequoia Light + Windows 11 Light Bloom crystalline white-sky silk ribbons).
+pub fn synthesize_light_wallpaper(dst: &mut [u8; FB_LEN]) {
+    for py in 0..HEIGHT {
+        let ny = py as f32 / HEIGHT as f32;
+        let row = py * WIDTH * 4;
+        for px in 0..WIDTH {
+            let nx = px as f32 / WIDTH as f32;
+            let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
+            // Base bright porcelain white -> crystalline ice sky
+            let base_r = 247.0 - 24.0 * diag;
+            let base_g = 250.0 - 13.0 * diag;
+            let base_b = 255.0 - 1.0 * diag;
+
+            // Flowing sky-sapphire silk ribbon waves
+            let wave1 = (nx * 4.0 + ny * 1.7).sin() * 0.15;
+            let dist1 = ((ny - (0.58 - nx * 0.24 + wave1)).abs() * 4.8).min(1.0);
+            let glow1 = (1.0 - dist1).powi(3);
+            let dist2 = ((ny - (0.30 + nx * 0.18 - wave1 * 0.7)).abs() * 6.0).min(1.0);
+            let glow2 = (1.0 - dist2).powi(3) * 0.55;
+
+            // Blend cool sky sapphire tint subtly into luminous white
+            let r = (base_r - 92.0 * glow1 - 54.0 * glow2).clamp(168.0, 255.0) as u8;
+            let g = (base_g - 32.0 * glow1 - 18.0 * glow2).clamp(210.0, 255.0) as u8;
+            let b = (base_b + 4.0 * glow1).clamp(235.0, 255.0) as u8;
+
+            let off = row + px * 4;
+            dst[off] = r;
+            dst[off + 1] = g;
+            dst[off + 2] = b;
+            dst[off + 3] = 255;
+        }
+    }
+}
+
+/// Chromatic-preserving Glacier Light perceptual tone mapper for rendered window/overlay interiors.
+/// Converts dark obsidian/slate neutral UI backgrounds into pure `#FFFFFF`/`#F1F5F9` porcelain
+/// surfaces and white text into `#0F172A` deep slate ink while preserving saturated Fluent icons,
+/// photo thumbnails, sapphire blue buttons, emerald toggles, and status colors untouched!
+pub fn remap_rect_to_glacier_light(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(WIDTH as i32);
+    let y1 = (y + h).min(HEIGHT as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let rx = x as f32;
+    let ry = y as f32;
+    let rw = w as f32;
+    let rh = h as f32;
+    let r_clamped = radius.max(0.0).min(rw * 0.5).min(rh * 0.5);
+
+    for py in y0..y1 {
+        let fy = (py as f32 + 0.5) - (ry + rh * 0.5);
+        let row = (py as usize) * WIDTH * 4;
+        for px in x0..x1 {
+            if r_clamped > 0.5 {
+                let fx = (px as f32 + 0.5) - (rx + rw * 0.5);
+                let qx = fx.abs() - (rw * 0.5 - r_clamped);
+                let qy = fy.abs() - (rh * 0.5 - r_clamped);
+                let r_in = (r_clamped - 0.75).max(0.0);
+                if qx > 0.0 && qy > 0.0 && (qx * qx + qy * qy) > (r_in * r_in) {
+                    continue;
+                }
+            }
+            let off = row + (px as usize) * 4;
+            let r = fb[off] as i32;
+            let g = fb[off + 1] as i32;
+            let b = fb[off + 2] as i32;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let lum = (r * 77 + g * 150 + b * 29) >> 8;
+
+            // 1. Deep dark neutral/navy window & card surfaces -> crisp pure `#FFFFFF` / `#F8FAFC` porcelain (NO pale-blue wash!)
+            if lum < 24 && chroma <= 32 {
+                let v = (255 - (24 - lum) / 5).clamp(248, 255) as u8;
+                fb[off] = v;
+                fb[off + 1] = v;
+                fb[off + 2] = 255;
+                continue;
+            }
+            if lum < 42 && chroma <= 36 {
+                let v = (248 - ((lum - 24) * 8) / 18).clamp(238, 249) as u8;
+                fb[off] = v;
+                fb[off + 1] = (v + 2).min(252);
+                fb[off + 2] = v.saturating_add(6);
+                continue;
+            }
+
+            // 2. Genuine dark sapphire selection pills (`#0E284B`, `#112C4E`, `#133460` where b - r >= 34) ->
+            // luminous Glacier Ice selection tint (`#DBEAFE`) with 11:1 dark text contrast!
+            if lum < 92 && b > r + 32 && chroma < 130 {
+                fb[off] = (218 + lum / 8).clamp(216, 236) as u8;
+                fb[off + 1] = (236 + lum / 10).clamp(234, 247) as u8;
+                fb[off + 2] = 254;
+                continue;
+            }
+
+            // 3. Preserve saturated colorful artwork, buttons, icons, toggles, and thumbnails!
+            if chroma >= 48 {
+                // Smoothly deepen bright cyan/sky accents on white so antialiased text stays razor-sharp & readable
+                if b > r + 36 && g > 130 && lum > 120 {
+                    let scale = if lum > 165 { 56 } else { 70 };
+                    fb[off] = ((r * 28) / 100).clamp(0, 255) as u8;
+                    fb[off + 1] = ((g * scale) / 100).clamp(0, 255) as u8;
+                    fb[off + 2] = ((b * 82) / 100).clamp(0, 255) as u8;
+                } else if g > r + 34 && g > 145 && lum > 135 {
+                    fb[off] = ((r * 35) / 100).clamp(0, 255) as u8;
+                    fb[off + 1] = ((g * 62) / 100).clamp(0, 255) as u8;
+                    fb[off + 2] = ((b * 64) / 100).clamp(0, 255) as u8;
+                }
+                continue;
+            }
+
+            // 4. Neutral text & slate dividers -> crisp Apple Light ramp (`#0F172A` ink, `#475569` muted, `#CBD5E1` hairlines)
+            let inv = 255 - lum;
+            let mapped = if lum < 74 {
+                // Subtle borders & dividers -> `#CBD5E1`..`#E2E8F0`
+                234 - ((lum - 40).max(0) * 40) / 34
+            } else if lum > 192 {
+                // Bright white text -> razor-sharp `#0F172A` deep slate ink
+                15 + ((255 - lum) * 34) / 63
+            } else {
+                // Muted secondary text -> crisp readable `#475569`..`#64748B`
+                (inv * 78 / 100).clamp(26, 152)
+            };
+
+            let nr = mapped.clamp(15, 255) as u8;
+            let ng = (mapped + 4).clamp(23, 255) as u8;
+            let nb = (mapped + 14).clamp(42, 255) as u8;
+            fb[off] = nr;
+            fb[off + 1] = ng;
+            fb[off + 2] = nb;
+        }
+    }
+}

@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#![forbid(unsafe_code)]
+
+//! Native Read-Write **`exFAT`** Filesystem Driver (`EXFAT   `, Feature `#28`, `#![no_std]`, `#![forbid(unsafe_code)]`).
+//!
+//! Operates directly over any `aqfs_disk::BlockDevice` (4 KiB clusters):
+//! - Valid exFAT Volume Boot Record (`EXFAT   ` OEM signature + `0x55AA`)
+//! - FAT Cluster Chain table (`0xFFFF_FFFF` EOC)
+//! - Allocation Bitmap cluster + Case-insensitive Up-case Table
+//! - Standard 32-byte Directory Entry Sets (`0x85` File, `0xC0` Stream Extension, `0xC1` UTF-16LE FileName)
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use ammqr_abi::Errno;
+
+use crate::aqfs_disk::{AQFS3_BLOCK_SIZE, BlockDevice};
+
+const BLK_VBR: u64 = 0;
+const BLK_FAT: u64 = 1;
+const BLK_BITMAP: u64 = 2; // Cluster 2: Allocation Bitmap
+const BLK_UPCASE: u64 = 3; // Cluster 3: Up-case Table
+const BLK_ROOT_DIR: u64 = 4; // Cluster 4: Root Directory
+const CLUSTER_FIRST_DATA: u32 = 5;
+const EXFAT_EOC: u32 = 0xFFFF_FFFF;
+
+#[derive(Clone, Debug)]
+pub struct ExFatEntryInfo {
+    pub name: String,
+    pub first_cluster: u32,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// Real on-disk Read-Write exFAT Filesystem over a `BlockDevice`.
+pub struct ExFatFs {
+    pub cluster_count: u32,
+    fat: Box<[u32; 1024]>,
+    bitmap: Box<[u8; AQFS3_BLOCK_SIZE]>,
+}
+
+impl ExFatFs {
+    /// Formats a valid exFAT volume with VBR (`EXFAT   `), FAT, Allocation Bitmap & Up-case Table.
+    pub fn format<D: BlockDevice>(dev: &mut D) -> Result<Self, Errno> {
+        let cluster_count = dev.block_count().min(1024) as u32;
+        if cluster_count < 16 {
+            return Err(Errno::NoSpace);
+        }
+        let mut scratch = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        scratch[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        scratch[3..11].copy_from_slice(b"EXFAT   ");
+        scratch[72..80].copy_from_slice(&(cluster_count as u64 * 8).to_le_bytes()); // volume length in 512B sectors
+        scratch[80..84].copy_from_slice(&8u32.to_le_bytes()); // FatOffset (sectors)
+        scratch[84..88].copy_from_slice(&8u32.to_le_bytes()); // FatLength
+        scratch[88..92].copy_from_slice(&16u32.to_le_bytes()); // ClusterHeapOffset
+        scratch[92..96].copy_from_slice(&cluster_count.to_le_bytes());
+        scratch[96..100].copy_from_slice(&4u32.to_le_bytes()); // FirstClusterOfRootDirectory = 4
+        scratch[108] = 9; // BytesPerSectorShift = 512
+        scratch[109] = 3; // SectorsPerClusterShift = 8 (4096 B cluster)
+        scratch[110] = 1; // NumberOfFats
+        scratch[510] = 0x55;
+        scratch[511] = 0xAA;
+        dev.write_block(BLK_VBR, &scratch)?;
+
+        let mut fat = Box::new([0u32; 1024]);
+        fat[0] = 0xFFFF_FFF8;
+        fat[1] = EXFAT_EOC;
+        fat[2] = EXFAT_EOC; // Bitmap
+        fat[3] = EXFAT_EOC; // Upcase
+        fat[4] = EXFAT_EOC; // Root dir
+
+        let mut bitmap = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        // Mark clusters 2, 3, 4 allocated (bit 0 = cluster 2)
+        bitmap[0] = 0b0000_0111;
+
+        // Build standard ASCII/Latin Up-case Table in Cluster 3
+        scratch.fill(0);
+        for cp in 0u16..128 {
+            let up = if (b'a' as u16..=b'z' as u16).contains(&cp) { cp - 32 } else { cp };
+            let o = (cp as usize) * 2;
+            scratch[o..o + 2].copy_from_slice(&up.to_le_bytes());
+        }
+        dev.write_block(BLK_UPCASE, &scratch)?;
+
+        // Seed Root Directory with Volume Label (0x83), Allocation Bitmap (0x81), Up-case (0x82)
+        scratch.fill(0);
+        scratch[0] = 0x81; // Allocation Bitmap entry
+        scratch[20..24].copy_from_slice(&2u32.to_le_bytes());
+        scratch[24..32].copy_from_slice(&(AQFS3_BLOCK_SIZE as u64).to_le_bytes());
+        scratch[32] = 0x82; // Up-case Table entry
+        scratch[52..56].copy_from_slice(&3u32.to_le_bytes());
+        scratch[56..64].copy_from_slice(&(AQFS3_BLOCK_SIZE as u64).to_le_bytes());
+        dev.write_block(BLK_ROOT_DIR, &scratch)?;
+
+        let fs = Self {
+            cluster_count,
+            fat,
+            bitmap,
+        };
+        fs.sync_tables(dev)?;
+        Ok(fs)
+    }
+
+    pub fn mount<D: BlockDevice>(dev: &mut D) -> Result<Self, Errno> {
+        let mut scratch = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        dev.read_block(BLK_VBR, &mut scratch)?;
+        if &scratch[3..11] != b"EXFAT   " || scratch[510] != 0x55 || scratch[511] != 0xAA {
+            return Err(Errno::Inval);
+        }
+        let cluster_count = u32::from_le_bytes(scratch[92..96].try_into().unwrap_or([0; 4]));
+        dev.read_block(BLK_FAT, &mut scratch)?;
+        let mut fat = Box::new([0u32; 1024]);
+        for (i, slot) in fat.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes([
+                scratch[i * 4],
+                scratch[i * 4 + 1],
+                scratch[i * 4 + 2],
+                scratch[i * 4 + 3],
+            ]);
+        }
+        let mut bitmap = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        dev.read_block(BLK_BITMAP, &mut bitmap)?;
+        Ok(Self {
+            cluster_count,
+            fat,
+            bitmap,
+        })
+    }
+
+    fn sync_tables<D: BlockDevice>(&self, dev: &mut D) -> Result<(), Errno> {
+        let mut fat_raw = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        for (i, &v) in self.fat.iter().enumerate() {
+            fat_raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        dev.write_block(BLK_FAT, &fat_raw)?;
+        dev.write_block(BLK_BITMAP, &self.bitmap)?;
+        dev.flush()
+    }
+
+    fn alloc_cluster(&mut self) -> Result<u32, Errno> {
+        for c in CLUSTER_FIRST_DATA..self.cluster_count {
+            let bit_idx = (c - 2) as usize;
+            if (self.bitmap[bit_idx / 8] & (1 << (bit_idx % 8))) == 0 {
+                self.bitmap[bit_idx / 8] |= 1 << (bit_idx % 8);
+                self.fat[c as usize] = EXFAT_EOC;
+                return Ok(c);
+            }
+        }
+        Err(Errno::NoSpace)
+    }
+
+    /// Writes a UTF-16LE named file into the root directory with full FAT chain allocation.
+    pub fn write_file<D: BlockDevice>(&mut self, dev: &mut D, name: &str, data: &[u8]) -> Result<(), Errno> {
+        let fname = name.trim_start_matches('/');
+        let utf16: Vec<u16> = fname.encode_utf16().collect();
+        if utf16.is_empty() || utf16.len() > 45 {
+            return Err(Errno::Inval);
+        }
+        let name_entries = utf16.len().div_ceil(15);
+        let total_slots = 2 + name_entries;
+
+        let n_clusters = data.len().div_ceil(AQFS3_BLOCK_SIZE).max(1);
+        let mut chain = Vec::with_capacity(n_clusters);
+        for _ in 0..n_clusters {
+            chain.push(self.alloc_cluster()?);
+        }
+        for i in 0..chain.len() {
+            let next = if i + 1 < chain.len() { chain[i + 1] } else { EXFAT_EOC };
+            self.fat[chain[i] as usize] = next;
+            let mut page = [0u8; AQFS3_BLOCK_SIZE];
+            let s = i * AQFS3_BLOCK_SIZE;
+            if s < data.len() {
+                let e = (s + AQFS3_BLOCK_SIZE).min(data.len());
+                page[..e - s].copy_from_slice(&data[s..e]);
+            }
+            dev.write_block(chain[i] as u64, &page)?;
+        }
+
+        // Append directory entry set (0x85 File + 0xC0 Stream + N * 0xC1 FileName)
+        let mut root = [0u8; AQFS3_BLOCK_SIZE];
+        dev.read_block(BLK_ROOT_DIR, &mut root)?;
+        let mut slot = 0usize;
+        while slot + total_slots <= 128 {
+            if (0..total_slots).all(|k| root[(slot + k) * 32] == 0x00) {
+                let o0 = slot * 32;
+                root[o0] = 0x85; // File entry
+                root[o0 + 1] = (1 + name_entries) as u8;
+                root[o0 + 4..o0 + 6].copy_from_slice(&0x0020u16.to_le_bytes()); // Archive attr
+
+                let o1 = (slot + 1) * 32;
+                root[o1] = 0xC0; // Stream Extension
+                root[o1 + 3] = utf16.len() as u8;
+                root[o1 + 8..o1 + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                root[o1 + 20..o1 + 24].copy_from_slice(&chain[0].to_le_bytes());
+                root[o1 + 24..o1 + 32].copy_from_slice(&(data.len() as u64).to_le_bytes());
+
+                for (ni, chunk) in utf16.chunks(15).enumerate() {
+                    let on = (slot + 2 + ni) * 32;
+                    root[on] = 0xC1; // File Name entry
+                    for (ci, &u) in chunk.iter().enumerate() {
+                        root[on + 2 + ci * 2..on + 4 + ci * 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                }
+                dev.write_block(BLK_ROOT_DIR, &root)?;
+                self.sync_tables(dev)?;
+                return Ok(());
+            }
+            slot += 1;
+        }
+        Err(Errno::NoSpace)
+    }
+
+    pub fn list_root<D: BlockDevice>(&self, dev: &mut D) -> Result<Vec<ExFatEntryInfo>, Errno> {
+        let mut root = [0u8; AQFS3_BLOCK_SIZE];
+        dev.read_block(BLK_ROOT_DIR, &mut root)?;
+        let mut out = Vec::new();
+        let mut slot = 0usize;
+        while slot < 128 {
+            let etype = root[slot * 32];
+            if etype == 0x00 {
+                break;
+            }
+            if etype == 0x85 && slot + 2 < 128 {
+                let sec_cnt = root[slot * 32 + 1] as usize;
+                let attrs = u16::from_le_bytes([root[slot * 32 + 4], root[slot * 32 + 5]]);
+                let o1 = (slot + 1) * 32;
+                let name_len = root[o1 + 3] as usize;
+                let first_cluster = u32::from_le_bytes(root[o1 + 20..o1 + 24].try_into().unwrap_or([0; 4]));
+                let size = u64::from_le_bytes(root[o1 + 24..o1 + 32].try_into().unwrap_or([0; 8]));
+                let mut u16s = Vec::with_capacity(name_len);
+                for k in 1..sec_cnt {
+                    let on = (slot + 1 + k) * 32;
+                    if on + 32 > AQFS3_BLOCK_SIZE || root[on] != 0xC1 {
+                        break;
+                    }
+                    for ci in 0..15 {
+                        if u16s.len() >= name_len {
+                            break;
+                        }
+                        u16s.push(u16::from_le_bytes([root[on + 2 + ci * 2], root[on + 3 + ci * 2]]));
+                    }
+                }
+                let name = String::from_utf16_lossy(&u16s);
+                out.push(ExFatEntryInfo {
+                    name,
+                    first_cluster,
+                    size,
+                    is_dir: (attrs & 0x10) != 0,
+                });
+                slot += 1 + sec_cnt;
+            } else {
+                slot += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn read_file<D: BlockDevice>(&self, dev: &mut D, name: &str) -> Result<Vec<u8>, Errno> {
+        let want = name.trim_start_matches('/');
+        let entries = self.list_root(dev)?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(want))
+            .ok_or(Errno::NoEnt)?;
+        let total = entry.size as usize;
+        let mut out = Vec::with_capacity(total);
+        let mut cur = entry.first_cluster;
+        let mut page = [0u8; AQFS3_BLOCK_SIZE];
+        while cur >= CLUSTER_FIRST_DATA && cur < self.cluster_count && out.len() < total {
+            dev.read_block(cur as u64, &mut page)?;
+            let take = (total - out.len()).min(AQFS3_BLOCK_SIZE);
+            out.extend_from_slice(&page[..take]);
+            let next = self.fat[cur as usize];
+            if next == EXFAT_EOC || next == 0 {
+                break;
+            }
+            cur = next;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use crate::aqfs_disk::MemBlockDevice;
+
+    #[test]
+    fn exfat_format_utf16_chain_case_insensitive_and_remount() {
+        let mut dev = MemBlockDevice::new(64);
+        let mut fs = ExFatFs::format(&mut dev).unwrap();
+        let data = vec![0x5Au8; 10_000]; // spans 3 FAT clusters!
+        fs.write_file(&mut dev, "/Ammqr_USB_Drive.txt", &data).unwrap();
+
+        let fs2 = ExFatFs::mount(&mut dev).unwrap();
+        let got = fs2.read_file(&mut dev, "/ammqr_usb_drive.txt").unwrap();
+        assert_eq!(got, data);
+    }
+}

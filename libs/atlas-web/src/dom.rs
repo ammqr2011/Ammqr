@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Ladybird `LibWeb/HTML` + `LibWeb/DOM` modeled HTML5 Tokenizer, Entity Decoder & DOM Tree.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Element {
+        tag: String,
+        attrs: BTreeMap<String, String>,
+        classes: Vec<String>,
+    },
+    Text(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct DomNode {
+    pub id: usize,
+    pub parent: Option<usize>,
+    pub kind: NodeKind,
+    pub children: Vec<usize>,
+}
+
+impl DomNode {
+    pub fn tag(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Element { tag, .. } => Some(tag.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn attr(&self, key: &str) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Element { attrs, .. } => attrs.get(key).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    pub fn dom_id(&self) -> Option<&str> {
+        self.attr("id")
+    }
+
+    pub fn classes(&self) -> &[String] {
+        match &self.kind {
+            NodeKind::Element { classes, .. } => classes.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn has_class(&self, cls: &str) -> bool {
+        self.classes().iter().any(|c| c == cls)
+    }
+
+    pub fn data_lucide(&self) -> Option<&str> {
+        self.attr("data-lucide")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DomTree {
+    pub nodes: Vec<DomNode>,
+}
+
+impl DomTree {
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![DomNode {
+                id: 0,
+                parent: None,
+                kind: NodeKind::Document,
+                children: Vec::new(),
+            }],
+        }
+    }
+
+    pub fn push_node(&mut self, parent: usize, kind: NodeKind) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id,
+            parent: Some(parent),
+            kind,
+            children: Vec::new(),
+        });
+        if let Some(p) = self.nodes.get_mut(parent) {
+            p.children.push(id);
+        }
+        id
+    }
+
+    pub fn get_element_by_id(&self, target_id: &str) -> Option<usize> {
+        self.nodes
+            .iter()
+            .find(|n| n.dom_id() == Some(target_id))
+            .map(|n| n.id)
+    }
+
+    pub fn find_first_tag(&self, target_tag: &str) -> Option<usize> {
+        self.nodes
+            .iter()
+            .find(|n| n.tag() == Some(target_tag))
+            .map(|n| n.id)
+    }
+
+    pub fn text_content(&self, nid: usize) -> String {
+        let mut out = String::new();
+        self.collect_text_rec(nid, &mut out);
+        collapse_whitespace(&out)
+    }
+
+    fn collect_text_rec(&self, nid: usize, out: &mut String) {
+        let Some(n) = self.nodes.get(nid) else { return };
+        match &n.kind {
+            NodeKind::Text(t) => {
+                if !out.is_empty() && !out.ends_with(' ') && !t.starts_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(t);
+            }
+            NodeKind::Element { tag, .. } if matches!(tag.as_str(), "script" | "style" | "noscript") => {}
+            NodeKind::Element { tag, .. } if tag == "br" => out.push('\n'),
+            _ => {
+                for &cid in &n.children {
+                    self.collect_text_rec(cid, out);
+                }
+            }
+        }
+    }
+
+    pub fn raw_text_content(&self, nid: usize) -> String {
+        let mut out = String::new();
+        let Some(n) = self.nodes.get(nid) else { return out };
+        for &cid in &n.children {
+            if let Some(DomNode { kind: NodeKind::Text(t), .. }) = self.nodes.get(cid) {
+                out.push_str(t);
+            }
+        }
+        out
+    }
+
+    pub fn collect_tag_raw_text(&self, target_tag: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            if n.tag() == Some(target_tag) {
+                let raw = self.raw_text_content(n.id);
+                if !raw.trim().is_empty() {
+                    out.push(raw);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn title(&self) -> String {
+        for n in &self.nodes {
+            if n.tag() == Some("title") {
+                let t = self.text_content(n.id);
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        String::from("New Tab")
+    }
+
+    /// Replaces the children of an element by parsing an HTML fragment (`element.innerHTML = ...`).
+    pub fn set_inner_html(&mut self, target_nid: usize, html_fragment: &str) {
+        if target_nid >= self.nodes.len() {
+            return;
+        }
+        self.nodes[target_nid].children.clear();
+        let sub = parse_html5(html_fragment);
+        self.import_children_from(&sub, 0, target_nid);
+    }
+
+    /// Replaces the text content of the element with `id == target_id` (`el.textContent = ...`).
+    pub fn set_text_by_id(&mut self, target_id: &str, new_text: &str) -> bool {
+        let Some(nid) = self.get_element_by_id(target_id) else {
+            return false;
+        };
+        self.nodes[nid].children.clear();
+        self.push_node(nid, NodeKind::Text(new_text.to_string()));
+        true
+    }
+
+    /// Toggles a CSS class on the element with `id == target_id` (`el.classList.toggle(cls)`).
+    pub fn toggle_class_by_id(&mut self, target_id: &str, cls: &str) -> bool {
+        let Some(nid) = self.get_element_by_id(target_id) else {
+            return false;
+        };
+        if let NodeKind::Element { classes, attrs, .. } = &mut self.nodes[nid].kind {
+            if let Some(pos) = classes.iter().position(|c| c == cls) {
+                classes.remove(pos);
+            } else {
+                classes.push(cls.to_string());
+            }
+            attrs.insert(String::from("class"), classes.join(" "));
+            return true;
+        }
+        false
+    }
+
+    /// Adds or removes a CSS class on the element with `id == target_id`.
+    pub fn set_class_by_id(&mut self, target_id: &str, cls: &str, add: bool) -> bool {
+        let Some(nid) = self.get_element_by_id(target_id) else {
+            return false;
+        };
+        if let NodeKind::Element { classes, attrs, .. } = &mut self.nodes[nid].kind {
+            if add {
+                if !classes.iter().any(|c| c == cls) {
+                    classes.push(cls.to_string());
+                }
+            } else {
+                classes.retain(|c| c != cls);
+            }
+            attrs.insert(String::from("class"), classes.join(" "));
+            return true;
+        }
+        false
+    }
+
+    /// Executes inline DOM JavaScript statements (e.g. `onclick="..."` or `<script>`) directly
+    /// against this `atlas-web` `DomTree` (`getElementById(...).textContent = '...'`,
+    /// `.innerHTML = '...'`, `.classList.toggle/add/remove('...')`, `.style.display = '...'`).
+    pub fn execute_inline_js(&mut self, js: &str) -> bool {
+        let mut mutated = false;
+        for stmt in js.split(';') {
+            let s = stmt.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let Some(id_pos) = s.find("getElementById(") else {
+                continue;
+            };
+            let after_call = &s[id_pos + "getElementById(".len()..];
+            let Some((target_id, after_id)) = extract_quoted_arg(after_call) else {
+                continue;
+            };
+            if let Some(eq) = after_id.find(".textContent")
+                && let Some(rhs) = after_id[eq..].split_once('=')
+                && let Some((val, _)) = extract_quoted_arg(rhs.1.trim())
+            {
+                mutated |= self.set_text_by_id(target_id, val);
+            } else if let Some(eq) = after_id.find(".innerHTML")
+                && let Some(rhs) = after_id[eq..].split_once('=')
+                && let Some((val, _)) = extract_quoted_arg(rhs.1.trim())
+                && let Some(nid) = self.get_element_by_id(target_id)
+            {
+                self.set_inner_html(nid, val);
+                mutated = true;
+            } else if let Some(pos) = after_id.find(".classList.toggle(")
+                && let Some((cls, _)) = extract_quoted_arg(&after_id[pos + ".classList.toggle(".len()..])
+            {
+                mutated |= self.toggle_class_by_id(target_id, cls);
+            } else if let Some(pos) = after_id.find(".classList.add(")
+                && let Some((cls, _)) = extract_quoted_arg(&after_id[pos + ".classList.add(".len()..])
+            {
+                mutated |= self.set_class_by_id(target_id, cls, true);
+            } else if let Some(pos) = after_id.find(".classList.remove(")
+                && let Some((cls, _)) = extract_quoted_arg(&after_id[pos + ".classList.remove(".len()..])
+            {
+                mutated |= self.set_class_by_id(target_id, cls, false);
+            }
+        }
+        mutated
+    }
+
+    fn import_children_from(&mut self, other: &DomTree, other_parent: usize, dst_parent: usize) {
+        let Some(op) = other.nodes.get(other_parent) else { return };
+        for &ocid in &op.children {
+            let Some(onode) = other.nodes.get(ocid) else { continue };
+            let new_id = self.push_node(dst_parent, onode.kind.clone());
+            self.import_children_from(other, ocid, new_id);
+        }
+    }
+
+    pub fn toggle_class(&mut self, nid: usize, cls: &str) {
+        if let Some(DomNode {
+            kind: NodeKind::Element { classes, attrs, .. },
+            ..
+        }) = self.nodes.get_mut(nid)
+        {
+            if let Some(pos) = classes.iter().position(|c| c == cls) {
+                classes.remove(pos);
+            } else {
+                classes.push(cls.to_string());
+            }
+            attrs.insert(String::from("class"), classes.join(" "));
+        }
+    }
+}
+
+impl Default for DomTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn extract_quoted_arg(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    let quote = trimmed.as_bytes().first().copied()?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end = rest.find(quote as char)?;
+    Some((&rest[..end], &rest[end + 1..]))
+}
+
+fn is_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+            | "path"
+            | "rect"
+            | "circle"
+            | "line"
+            | "polygon"
+            | "polyline"
+            | "ellipse"
+    )
+}
+
+fn is_raw_text_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "textarea" | "title")
+}
+
+/// Fault-tolerant HTML5 tokenizer & tree builder (zero panics, UTF-8 safe).
+pub fn parse_html5(input: &str) -> DomTree {
+    let mut tree = DomTree::new();
+    let mut stack: Vec<usize> = vec![0];
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] == b'<' {
+            // Comment `<!-- ... -->`
+            if input[i..].starts_with("<!--") {
+                if let Some(end) = input[i + 4..].find("-->") {
+                    i = i + 4 + end + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            // Doctype / Processing instruction `<!...>` or `<?...>`
+            if i + 1 < n && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
+                if let Some(gt) = input[i..].find('>') {
+                    i += gt + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            // Closing tag `</tag>`
+            if i + 1 < n && bytes[i + 1] == b'/' {
+                let start = i + 2;
+                let mut end = start;
+                while end < n && bytes[end] != b'>' {
+                    end += 1;
+                }
+                let close_tag = input[start..end].trim().to_ascii_lowercase();
+                if let Some(pos) = stack
+                    .iter()
+                    .rposition(|&nid| tree.nodes[nid].tag() == Some(close_tag.as_str()))
+                    && pos > 0
+                {
+                    stack.truncate(pos);
+                }
+                i = (end + 1).min(n);
+                continue;
+            }
+            // Opening tag `<tag ...>`
+            let tag_start = i + 1;
+            let mut j = tag_start;
+            while j < n && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' && bytes[j] != b'/' {
+                j += 1;
+            }
+            if j == tag_start {
+                // Stray `<` in text
+                let parent = *stack.last().unwrap_or(&0);
+                tree.push_node(parent, NodeKind::Text(String::from("<")));
+                i += 1;
+                continue;
+            }
+            let tag = input[tag_start..j].to_ascii_lowercase();
+            // Parse attributes up to `>` respecting quotes
+            let mut attrs = BTreeMap::new();
+            let mut self_closing = false;
+            while j < n {
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= n {
+                    break;
+                }
+                if bytes[j] == b'>' {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == b'/' && j + 1 < n && bytes[j + 1] == b'>' {
+                    self_closing = true;
+                    j += 2;
+                    break;
+                }
+                if bytes[j] == b'/' {
+                    j += 1;
+                    continue;
+                }
+                let k_start = j;
+                while j < n
+                    && !bytes[j].is_ascii_whitespace()
+                    && bytes[j] != b'='
+                    && bytes[j] != b'>'
+                    && bytes[j] != b'/'
+                {
+                    j += 1;
+                }
+                let key = input[k_start..j].to_ascii_lowercase();
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let val = if j < n && bytes[j] == b'=' {
+                    j += 1;
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < n && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let q = bytes[j];
+                        j += 1;
+                        let v_start = j;
+                        while j < n && bytes[j] != q {
+                            j += 1;
+                        }
+                        let raw_v = &input[v_start..j];
+                        if j < n {
+                            j += 1;
+                        }
+                        decode_html_entities(raw_v)
+                    } else {
+                        let v_start = j;
+                        while j < n && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                            j += 1;
+                        }
+                        decode_html_entities(&input[v_start..j])
+                    }
+                } else {
+                    String::new()
+                };
+                if !key.is_empty() {
+                    attrs.insert(key, val);
+                }
+            }
+
+            // Implicitly close `<p>` before block elements or `<li>` before sibling `<li>`
+            if matches!(
+                tag.as_str(),
+                "div" | "p" | "section" | "article" | "header" | "footer" | "main" | "nav" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "form" | "table"
+            ) && stack.last().and_then(|&id| tree.nodes[id].tag()) == Some("p")
+            {
+                stack.pop();
+            }
+            if tag == "li" && stack.last().and_then(|&id| tree.nodes[id].tag()) == Some("li") {
+                stack.pop();
+            }
+
+            let classes: Vec<String> = attrs
+                .get("class")
+                .map(|c| c.split_whitespace().map(ToString::to_string).collect())
+                .unwrap_or_default();
+
+            let parent = *stack.last().unwrap_or(&0);
+            let nid = tree.push_node(
+                parent,
+                NodeKind::Element {
+                    tag: tag.clone(),
+                    attrs,
+                    classes,
+                },
+            );
+
+            i = j;
+            if is_raw_text_tag(&tag) && !self_closing {
+                let close_needle = alloc::format!("</{tag}");
+                let raw_start = i;
+                let mut raw_end = n;
+                let search_pos = i;
+                if let Some(rel) = find_ascii_case_insensitive(&input[search_pos..], &close_needle) {
+                    raw_end = search_pos + rel;
+                    let after = raw_end + close_needle.len();
+                    if let Some(gt) = input[after..].find('>') {
+                        i = after + gt + 1;
+                    } else {
+                        i = n;
+                    }
+                } else {
+                    i = n;
+                }
+                let raw_text = if tag == "title" {
+                    decode_html_entities(&input[raw_start..raw_end])
+                } else {
+                    input[raw_start..raw_end].to_string()
+                };
+                if !raw_text.is_empty() {
+                    tree.push_node(nid, NodeKind::Text(raw_text));
+                }
+            } else if !self_closing && !is_void_tag(&tag) {
+                stack.push(nid);
+            }
+        } else {
+            let start = i;
+            while i < n && bytes[i] != b'<' {
+                i += 1;
+            }
+            let raw = &input[start..i];
+            if !raw.is_empty() {
+                let decoded = decode_html_entities(raw);
+                if !decoded.trim().is_empty() {
+                    let parent = *stack.last().unwrap_or(&0);
+                    tree.push_node(parent, NodeKind::Text(decoded));
+                }
+            }
+        }
+    }
+    tree
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    for i in 0..=(hb.len() - nb.len()) {
+        if hb[i..i + nb.len()]
+            .iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = input[i + 1..].find(';')
+            && rel_semi <= 10
+        {
+            let ent = &input[i + 1..i + 1 + rel_semi];
+            let rep: Option<char> = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" | "#x27" => Some('\''),
+                "nbsp" => Some(' '),
+                "middot" | "bull" => Some('·'),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "rarr" => Some('→'),
+                "larr" => Some('←'),
+                "copy" => Some('©'),
+                "reg" => Some('®'),
+                "trade" => Some('™'),
+                "hellip" => Some('…'),
+                "laquo" => Some('«'),
+                "raquo" => Some('»'),
+                "times" => Some('×'),
+                "check" => Some('✓'),
+                s if s.starts_with("#x") || s.starts_with("#X") => {
+                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                }
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = rep {
+                out.push(ch);
+                i = i + 1 + rel_semi + 1;
+                continue;
+            }
+        }
+        // Advance safely by full UTF-8 character!
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_ws = true;
+    for ch in input.chars() {
+        if ch == '\n' {
+            if !out.ends_with('\n') && !out.is_empty() {
+                out.push('\n');
+            }
+            prev_ws = true;
+        } else if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "ammqr-hal"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["ammqr2011 <security@ammqr.org>"]
+repository = "https://github.com/Ammqr/Ammqr"
+homepage = "https://ammqr.org"
+description = "Ammqr OS v1.0 Thin OSTD Hardware Abstraction Layer (sole unsafe boundary)"
+
+[dependencies]
+ammqr-abi = { path = "../libs/ammqr-abi" }

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[workspace]
+resolver = "3"
+
+[package]
+name = "ammqr-kernel"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["ammqr2011 <security@ammqr.org>"]
+repository = "https://github.com/Ammqr/Ammqr"
+homepage = "https://ammqr.org"
+description = "Ammqr OS v1.0 safe kernel core (#![forbid(unsafe_code)])"
+
+[[bin]]
+name = "ammqr-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ammqr-hal = { path = "../hal" }
+ammqr-abi = { path = "../libs/ammqr-abi" }
+ammqr-core = { path = "../libs/ammqr-core" }
+ab_glyph = { version = "0.2", default-features = false, features = ["libm"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1

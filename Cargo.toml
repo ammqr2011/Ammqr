@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Host workspace for Ammqr OS v1.0 (Project Asteria) build tooling, shared ABI, and host/Miri tests.
+# Bare-metal kernel/HAL crates (hal/, kernel/) build with -Zbuild-std for
+# x86_64-unknown-none and aarch64-unknown-none via their own workspace.
+
+[workspace]
+resolver = "3"
+members = [
+    "xtask",
+    "libs/ammqr-abi",
+    "libs/ammqr-core",
+    "libs/atlas-web",
+    "tools/orb-alchemy",
+]
+exclude = [
+    "kernel",
+    "hal",
+    "userland",
+    "libs/ammqr-wasm",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["ammqr2011 <security@ammqr.org>"]
+repository = "https://github.com/Ammqr/Ammqr"
+homepage = "https://ammqr.org"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "orb-alchemy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust APT (.deb) & DNF (.rpm) -> .aqp v2 Converter, Live Repo Client & AQFS Rootfs Stager"
+
+[dependencies]
+ammqr-abi = { path = "../../libs/ammqr-abi" }
+ammqr-core = { path = "../../libs/ammqr-core" }
+flate2 = "1"
+lzma-rs = "0.3"
+ruzstd = "0.7"
+ureq = "2"
