@@ -159,7 +159,9 @@ export function classifySpdxLicense(raw) {
     ['public-domain', 'Unlicense'],
   ];
   for (const [needle, norm] of allowed) {
-    if (low.includes(needle)) {
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+    if (re.test(low)) {
       return {
         spdx: norm,
         cloud_cacheable: true,
@@ -209,7 +211,8 @@ async function fetchBuffer(url) {
     signal: AbortSignal.timeout(60000),
   });
   if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
-    const redir = assertOfficialMirrorUrl(res.headers.get('location'));
+    const resolvedLoc = new URL(res.headers.get('location'), safeUrl).toString();
+    const redir = assertOfficialMirrorUrl(resolvedLoc);
     const r2 = await fetch(redir, {
       headers: { 'User-Agent': 'Ammqr-Alchemy-Notary/4.5.0' },
       redirect: 'error',
@@ -513,7 +516,7 @@ export async function notarizeUpstreamPackage(db, { manager = 'apt', pkg, arch =
       upstreamUrl = `${DEBIAN_MIRROR}/${rec.filename}`;
       rawBuf = await fetchBuffer(upstreamUrl);
       const actualSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
-      if (rec.sha256 && actualSha !== rec.sha256) {
+      if (!rec.sha256 || actualSha !== rec.sha256) {
         throw new Error(`Upstream SHA-256 verification failed for ${slug}!`);
       }
       const tmpDeb = path.join(idxDir(), `tmp-${slug}-${normArch}.deb`);
@@ -534,7 +537,7 @@ export async function notarizeUpstreamPackage(db, { manager = 'apt', pkg, arch =
       upstreamUrl = `${baseUrl}/${rec.filename}`;
       rawBuf = await fetchBuffer(upstreamUrl);
       const actualSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
-      if (rec.sha256 && actualSha !== rec.sha256) {
+      if (!rec.sha256 || actualSha !== rec.sha256) {
         throw new Error(`Upstream SHA-256 verification failed for ${slug}!`);
       }
       licenseRaw = rec.license;

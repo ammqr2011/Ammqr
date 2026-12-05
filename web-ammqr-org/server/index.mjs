@@ -662,6 +662,9 @@ function handleDeviceAuthApprove(req, res) {
     recordDeviceCodeFailure(ip, code);
     return res.status(404).json({ error: 'Invalid, revoked, or unknown AQR code.' });
   }
+  if (row.status !== 'pending') {
+    return res.status(409).json({ error: 'Device code has already been used.' });
+  }
   const now = Math.floor(Date.now() / 1000);
   if (row.expires_at < now) {
     recordDeviceCodeFailure(ip, code);
@@ -727,7 +730,17 @@ function handleListDevices(req, res) {
 function handleDeleteDevice(req, res) {
   const user = getAuthUser(req);
   if (!user) return res.status(401).json({ error: 'Authentication required' });
-  db.prepare('DELETE FROM device_links WHERE id = ? AND user_id = ?').run(Number(req.params.id), user.id);
+  const devId = Number(req.params.id);
+  const existing = db
+    .prepare('SELECT device_token_hash FROM device_links WHERE id = ? AND user_id = ?')
+    .get(devId, user.id);
+  if (existing?.device_token_hash) {
+    db.prepare('DELETE FROM api_tokens WHERE user_id = ? AND token_hash = ?').run(
+      user.id,
+      existing.device_token_hash
+    );
+  }
+  db.prepare('DELETE FROM device_links WHERE id = ? AND user_id = ?').run(devId, user.id);
   res.json({ ok: true });
 }
 
@@ -1016,6 +1029,16 @@ app.post('/api/v1/converter/convert', convertUpload.single('file'), (req, res) =
   let manager = String(req.body?.manager || parsed?.manager || '').trim().toLowerCase();
   let rawName = String(req.body?.name || parsed?.rawName || req.file?.originalname || '').trim();
   const version = String(req.body?.version || '1.0.0').trim().replace(/[^0-9a-zA-Z._-]/g, '').slice(0, 24) || '1.0.0';
+  if (version.includes('..')) {
+    return res.status(400).json({ error: 'Invalid package version.' });
+  }
+  if (req.file?.buffer) {
+    const secErr = inspectPackageUploadSecurity(req.file.buffer);
+    if (secErr) {
+      wafStats.blocked_malware_uploads += 1;
+      return res.status(400).json({ error: secErr, security_blocked: true });
+    }
+  }
   const customSource = String(req.body?.source_url || req.body?.url || '').trim().slice(0, 240);
 
   // Strict Anti-SSRF Guard: reject ANY arbitrary/private/metadata URL passed via `url`, `source_url`, `command`, or `name`!
@@ -1130,12 +1153,21 @@ app.post('/api/v1/converter/convert', convertUpload.single('file'), (req, res) =
   const desc = `Auto-converted to .aqp v2 from ${spec.label} (${originFormat}). Runtime: ${runtimeBridge}. Source: ${originUrl}`;
   const longDesc = `Automatically converted by Ammqr Universal Package Converter from ${spec.label} (.${originFormat}) into an isolated, SHA-256 verified .aqp v2 package running via ${runtimeBridge} with 0 B boot overhead. Upstream Source: ${originUrl}`;
 
+  if (slug.includes('..') || version.includes('..')) {
+    return res.status(400).json({ error: 'Invalid package identifier.' });
+  }
+  const existingOfficial = db
+    .prepare('SELECT verified, auto_converted FROM packages WHERE name = ? AND version = ? AND arch = ?')
+    .get(slug, version, 'universal');
+  if (existingOfficial && (existingOfficial.verified === 1 || existingOfficial.auto_converted === 0)) {
+    return res.status(409).json({ error: 'Package namespace is already published by an official or verified maintainer.' });
+  }
   db.prepare(`
     INSERT INTO packages (
       name, version, arch, description, author, color, kind, size, sha256,
       filename, display_name, category, long_description, verified, ed25519_verified,
       origin_manager, origin_format, origin_url, runtime_bridge, auto_converted
-    ) VALUES (?, ?, 'universal', ?, ?, ?, 'converted', ?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, 1)
+    ) VALUES (?, ?, 'universal', ?, ?, ?, 'converted', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, 1)
     ON CONFLICT(name, version, arch) DO UPDATE SET
       size = excluded.size,
       sha256 = excluded.sha256,
@@ -1144,6 +1176,7 @@ app.post('/api/v1/converter/convert', convertUpload.single('file'), (req, res) =
       origin_format = excluded.origin_format,
       origin_url = excluded.origin_url,
       runtime_bridge = excluded.runtime_bridge,
+      ed25519_verified = 0,
       auto_converted = 1
   `).run(
     slug,
@@ -1188,7 +1221,7 @@ app.post('/api/v1/auth/register', (req, res) => {
       .prepare('INSERT INTO users (email, username, password_hash, email_verified) VALUES (?, ?, ?, 1)')
       .run(cleanEmail, cleanUser, hashPassword(cleanPass));
     const user = { id: Number(info.lastInsertRowid), email: cleanEmail, username: cleanUser, role: 'developer' };
-    grantBadge(user.id, 'early-pioneer', { source: 'registration' });
+    grantBadge(user.id, 'founding-citizen', { source: 'registration' });
     const token = signSession(user);
     res.cookie('ammqr_session', token, {
       httpOnly: true,
@@ -1279,7 +1312,9 @@ app.get('/api/v1/auth/github/callback', (req, res) => {
   const qState = String(req.query.state || '');
   const cState = String(req.cookies?.ammqr_oauth_state || '');
   res.clearCookie('ammqr_oauth_state');
-  if (!qState || !cState || qState.length !== cState.length || !crypto.timingSafeEqual(Buffer.from(qState), Buffer.from(cState))) {
+  const qBuf = Buffer.from(qState, 'utf8');
+  const cBuf = Buffer.from(cState, 'utf8');
+  if (!qBuf.length || qBuf.length !== cBuf.length || !crypto.timingSafeEqual(qBuf, cBuf)) {
     return res.status(403).json({ error: 'Invalid or expired OAuth CSRF state parameter.' });
   }
   return res.redirect('/en/auth?oauth=state_verified');
@@ -1770,7 +1805,16 @@ app.post('/api/v1/packages/publish', upload.single('package'), (req, res) => {
   const category = String(req.body?.category || 'Developer').slice(0, 32);
   const description = String(req.body?.description || 'Community .aqp v2 package').slice(0, 240);
 
-  if (!name || !version) return res.status(400).json({ error: 'Valid name and version required.' });
+  if (!name || !version || name.includes('..') || version.includes('..')) {
+    return res.status(400).json({ error: 'Valid name and version required.' });
+  }
+  // Ownership check: prevent overwriting Official/DevUp/other developers' package namespaces!
+  const existingNs = db
+    .prepare('SELECT user_id, verified FROM packages WHERE name = ? LIMIT 1')
+    .get(name);
+  if (existingNs && user.role !== 'admin' && (existingNs.user_id === null || existingNs.user_id !== user.id)) {
+    return res.status(403).json({ error: 'Package namespace is owned by another publisher.' });
+  }
   const filename = `${name}-${version}-${arch}.aqp`;
   const dst = path.join(CONFIG.dataDir, 'packages', filename);
   fs.writeFileSync(dst, buf);

@@ -502,15 +502,15 @@ export function registerPraetoriumRoutes(app, db, getClientIp) {
       );
     }
 
-    // OTA CIRCUIT BREAKER: Check if this crash impacts an active OTA rollout (> 1.0% panic rate -> AUTO-HALT!)
+    // OTA CIRCUIT BREAKER: Only verified crash-vault/qr-panic telemetry with >= 5 reports & > 1.0% rate trips auto-halt!
     let circuitBreakerTripped = false;
     const activeOta = db
       .prepare("SELECT * FROM praetorium_ota_rollouts WHERE version = ? AND arch = ? AND status = 'active' ORDER BY id DESC LIMIT 1")
       .get(osVer, arch);
-    if (activeOta && (payload.source === 'qr-panic' || payload.source === 'crash-vault' || payload.is_panic)) {
+    if (activeOta && (payload.source === 'qr-panic' || payload.source === 'crash-vault')) {
       const nextPanics = activeOta.panic_reports + 1;
-      const panicRate = (nextPanics / Math.max(1, activeOta.total_installs)) * 100;
-      if (panicRate > 1.0) {
+      const panicRate = (nextPanics / Math.max(100, activeOta.total_installs)) * 100;
+      if (nextPanics >= 5 && panicRate > 1.0) {
         circuitBreakerTripped = true;
         db.prepare(
           "UPDATE praetorium_ota_rollouts SET panic_reports = ?, status = 'halted', rollout_pct = 0, halted_reason = ? WHERE id = ?"
@@ -541,12 +541,32 @@ export function registerPraetoriumRoutes(app, db, getClientIp) {
     };
   }
 
+  const reportRateMap = new Map();
+  function allowReportRate(req) {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const recent = (reportRateMap.get(ip) || []).filter((ts) => now - ts < 5 * 60 * 1000);
+    if (recent.length >= 10) {
+      wafStats.blocked_rate_limit += 1;
+      return false;
+    }
+    recent.push(now);
+    reportRateMap.set(ip, recent);
+    return true;
+  }
+
   app.post('/api/v1/reports/submit', (req, res) => {
+    if (!allowReportRate(req)) {
+      return res.status(429).json({ ok: false, error: 'Too many reports submitted. Please retry later.' });
+    }
     const out = persistReport(req, req.body || {});
     res.status(201).json(out);
   });
 
   app.post('/api/v1/reports/qr-decode', (req, res) => {
+    if (!allowReportRate(req)) {
+      return res.status(429).json({ ok: false, error: 'Too many QR decode requests. Please retry later.' });
+    }
     const rawFrag = String(req.body?.fragment || req.body?.url || '').trim();
     const b64url = rawFrag.includes('#') ? rawFrag.split('#')[1] : rawFrag;
     if (!b64url || b64url.length > 2048) {
