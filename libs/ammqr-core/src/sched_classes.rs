@@ -48,16 +48,15 @@ impl SchedEntity {
     }
 
     pub fn weight(&self) -> u64 {
-        // Approximate Linux `sched_prio_to_weight` (nice 0 = 1024, nice -20 = 88761, nice +19 = 15)
-        match self.nice {
-            n if n <= -15 => 33554,
-            n if n <= -10 => 9548,
-            n if n <= -5 => 3121,
-            0 => 1024,
-            n if n <= 5 => 335,
-            n if n <= 10 => 110,
-            _ => 29,
-        }
+        // Exact Linux `sched_prio_to_weight` table for nice -20..=+19 (strictly monotonic; nice 0 = 1024)
+        const PRIO_TO_WEIGHT: [u64; 40] = [
+            88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+            9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+            1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+            110,   87,    70,    56,    45,    36,    29,    23,    18,    15,
+        ];
+        let idx = (self.nice.clamp(-20, 19) + 20) as usize;
+        PRIO_TO_WEIGHT[idx]
     }
 }
 
@@ -247,5 +246,15 @@ mod tests {
         prof.record(1, 120);
         prof.record(228, 35);
         assert_eq!(prof.unique_syscalls_hit(), 2);
+
+        // Regression: nice -20..+19 weights must be strictly decreasing (no -4..-1 inversion!)
+        for n in -20i8..19 {
+            assert!(
+                SchedEntity::fair(1, n).weight() > SchedEntity::fair(2, n + 1).weight(),
+                "priority inversion between nice {n} and {}",
+                n + 1
+            );
+        }
+        assert_eq!(SchedEntity::fair(1, 0).weight(), 1024);
     }
 }

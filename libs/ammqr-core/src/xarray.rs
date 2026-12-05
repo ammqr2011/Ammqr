@@ -130,7 +130,7 @@ impl<T> XArray<T> {
 pub struct SparseIdAlloc {
     min_id: u32,
     max_id: u32,
-    next_fresh: u32,
+    next_fresh: Option<u32>,
     freed: BTreeSet<u32>,
     in_use: BTreeSet<u32>,
 }
@@ -140,7 +140,7 @@ impl SparseIdAlloc {
         Self {
             min_id,
             max_id,
-            next_fresh: min_id,
+            next_fresh: (min_id <= max_id).then_some(min_id),
             freed: BTreeSet::new(),
             in_use: BTreeSet::new(),
         }
@@ -151,9 +151,8 @@ impl SparseIdAlloc {
             self.in_use.insert(id);
             return Some(id);
         }
-        while self.next_fresh <= self.max_id {
-            let id = self.next_fresh;
-            self.next_fresh = self.next_fresh.saturating_add(1);
+        while let Some(id) = self.next_fresh {
+            self.next_fresh = id.checked_add(1).filter(|&n| n <= self.max_id);
             if self.in_use.insert(id) {
                 return Some(id);
             }
@@ -520,5 +519,10 @@ mod tests {
         assert!(rb.push(30).is_err());
         assert_eq!(rb.pop(), Some(10));
         assert_eq!(rb.pop(), Some(20));
+
+        // Regression: max_id == u32::MAX must never infinite-loop!
+        let mut edge = SparseIdAlloc::new(u32::MAX, u32::MAX);
+        assert_eq!(edge.alloc(), Some(u32::MAX));
+        assert_eq!(edge.alloc(), None);
     }
 }

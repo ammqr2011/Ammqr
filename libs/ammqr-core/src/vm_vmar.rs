@@ -199,15 +199,36 @@ impl Vmo {
         child
     }
 
-    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> usize {
-        let p_idx = (offset / PAGE_SIZE) as u64;
-        if self.cache.pages.load(p_idx).is_some() {
-            self.cache.read_at(offset, dst)
+    fn lookup_cow_page(&self, page_idx: u64) -> Option<&[u8]> {
+        if let Some(p) = self.cache.pages.load(page_idx) {
+            Some(p.data.as_slice())
         } else if let Some(parent) = &self.cow_parent {
-            parent.read_at(offset, dst)
+            parent.lookup_cow_page(page_idx)
         } else {
-            self.cache.read_at(offset, dst)
+            None
         }
+    }
+
+    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> usize {
+        let total = self.cache.size_bytes();
+        if offset >= total || dst.is_empty() {
+            return 0;
+        }
+        let to_read = dst.len().min(total - offset);
+        let mut done = 0usize;
+        while done < to_read {
+            let cur = offset + done;
+            let p_idx = (cur / PAGE_SIZE) as u64;
+            let p_off = cur % PAGE_SIZE;
+            let chunk = (to_read - done).min(PAGE_SIZE - p_off);
+            if let Some(page) = self.lookup_cow_page(p_idx) {
+                dst[done..done + chunk].copy_from_slice(&page[p_off..p_off + chunk]);
+            } else {
+                dst[done..done + chunk].fill(0);
+            }
+            done += chunk;
+        }
+        to_read
     }
 
     pub fn write_at(&mut self, offset: usize, src: &[u8]) -> usize {
@@ -465,7 +486,7 @@ pub fn inspect_elf64_interp(elf: &[u8]) -> Option<ElfInterpPlan> {
 
     for i in 0..(phnum as usize) {
         let off = phoff.checked_add(i.checked_mul(phent as usize)?)?;
-        if off + 56 > elf.len() {
+        if off.checked_add(56).is_none_or(|end| end > elf.len()) {
             break;
         }
         let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().ok()?);
@@ -474,10 +495,13 @@ pub fn inspect_elf64_interp(elf: &[u8]) -> Option<ElfInterpPlan> {
         let p_filesz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().ok()?) as usize;
         if p_type == 6 {
             phdr_va = p_vaddr;
-        } else if p_type == 3 && p_offset + p_filesz <= elf.len() {
-            let raw = &elf[p_offset..p_offset + p_filesz];
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            interp_path = core::str::from_utf8(&raw[..end]).ok().map(ToString::to_string);
+        } else if p_type == 3
+            && let Some(end) = p_offset.checked_add(p_filesz)
+            && end <= elf.len()
+        {
+            let raw = &elf[p_offset..end];
+            let end_nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            interp_path = core::str::from_utf8(&raw[..end_nul]).ok().map(ToString::to_string);
         }
     }
 
@@ -574,5 +598,40 @@ mod tests {
             parse_shebang(b"#!/usr/bin/env python3\nprint(1)\n"),
             Some(("/usr/bin/env".into(), Some("python3".into())))
         );
+    }
+
+    #[test]
+    fn vm_vmar_regression_cross_page_cow_and_crafted_pt_interp_overflow() {
+        let mut parent = Vmo::new(10, 8192, false);
+        parent.write_at(0, b"PAGE0");
+        parent.write_at(4096, b"PAGE1");
+
+        // Child mutates ONLY page 0 -> reading [0..8192] must see child page 0 AND parent page 1!
+        let mut child_a = parent.clone_cow(11);
+        child_a.write_at(0, b"CHILD");
+        let mut buf = vec![0u8; 8192];
+        assert_eq!(child_a.read_at(0, &mut buf), 8192);
+        assert_eq!(&buf[0..5], b"CHILD");
+        assert_eq!(&buf[4096..4101], b"PAGE1");
+
+        // Child mutates ONLY page 1 -> reading [0..8192] must see parent page 0 AND child page 1!
+        let mut child_b = parent.clone_cow(12);
+        child_b.write_at(4096, b"NEW_1");
+        assert_eq!(child_b.read_at(0, &mut buf), 8192);
+        assert_eq!(&buf[0..5], b"PAGE0");
+        assert_eq!(&buf[4096..4101], b"NEW_1");
+
+        // Crafted PT_INTERP with p_offset = u64::MAX must never overflow/panic
+        let mut elf = vec![0u8; 120];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 2;
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf[64..68].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        elf[72..80].copy_from_slice(&u64::MAX.to_le_bytes()); // p_offset
+        elf[96..104].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
+        let plan = inspect_elf64_interp(&elf).unwrap();
+        assert_eq!(plan.interp_path, None);
     }
 }
