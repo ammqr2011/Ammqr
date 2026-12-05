@@ -155,19 +155,23 @@ impl IoMem {
     }
 
     pub fn read_u32(&self, offset: usize) -> Option<u32> {
-        if self.vaddr == 0 || offset.checked_add(4)? > self.len {
+        let addr = self.vaddr.checked_add(offset)?;
+        if self.vaddr == 0 || (addr & 3) != 0 || offset.checked_add(4)? > self.len {
             return None;
         }
-        // SAFETY: `self` exclusively owns `[paddr, paddr + len)` mapped at `vaddr`.
-        Some(unsafe { core::ptr::read_volatile((self.vaddr + offset) as *const u32) })
+        // SAFETY: `self` exclusively owns `[paddr, paddr + len)` mapped at 4-byte aligned `addr`.
+        Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
     }
 
     pub fn write_u32(&self, offset: usize, val: u32) -> bool {
-        if self.vaddr == 0 || offset.checked_add(4).is_none_or(|e| e > self.len) {
+        let Some(addr) = self.vaddr.checked_add(offset) else {
+            return false;
+        };
+        if self.vaddr == 0 || (addr & 3) != 0 || offset.checked_add(4).is_none_or(|e| e > self.len) {
             return false;
         }
-        // SAFETY: `self` exclusively owns `[paddr, paddr + len)` mapped at `vaddr`.
-        unsafe { core::ptr::write_volatile((self.vaddr + offset) as *mut u32, val) };
+        // SAFETY: `self` exclusively owns `[paddr, paddr + len)` mapped at 4-byte aligned `addr`.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) };
         true
     }
 }

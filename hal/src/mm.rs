@@ -232,6 +232,9 @@ pub fn map_4k<F: FnMut() -> Option<u64>>(
             // SAFETY: Installing newly zeroed intermediate page table.
             unsafe { core::ptr::write_volatile(entry_ptr, (new_tbl & ADDR_MASK) | tbl_flags) };
             table_phys = new_tbl;
+        } else if (entry & (1 << 7)) != 0 {
+            // Do not dereference a 1 GiB / 2 MiB leaf hugepage descriptor as a page table
+            return false;
         } else {
             table_phys = entry & ADDR_MASK;
         }
@@ -276,7 +279,7 @@ pub fn unmap_4k(virt: u64) -> Option<u64> {
         let entry_ptr = (hhdm.wrapping_add(table_phys) as *const u64).wrapping_add(idx);
         // SAFETY: Valid HHDM-mapped page table page.
         let entry = unsafe { core::ptr::read_volatile(entry_ptr) };
-        if (entry & P) == 0 {
+        if (entry & P) == 0 || (entry & (1 << 7)) != 0 {
             return None;
         }
         table_phys = entry & ADDR_MASK;
@@ -404,6 +407,9 @@ pub fn map_4k<F: FnMut() -> Option<u64>>(
                 core::ptr::write_volatile(entry_ptr, (new_tbl & ADDR_MASK) | VALID | TABLE_OR_PAGE);
             }
             table_phys = new_tbl;
+        } else if (entry & TABLE_OR_PAGE) == 0 {
+            // Do not descend into an AArch64 1 GiB / 2 MiB block descriptor as a table
+            return false;
         } else {
             table_phys = entry & ADDR_MASK;
         }
@@ -466,7 +472,7 @@ pub fn unmap_4k(virt: u64) -> Option<u64> {
         let entry_ptr = (hhdm.wrapping_add(table_phys) as *const u64).wrapping_add(idx);
         // SAFETY: Valid HHDM-mapped translation table page.
         let entry = unsafe { core::ptr::read_volatile(entry_ptr) };
-        if (entry & VALID) == 0 {
+        if (entry & VALID) == 0 || (entry & (1 << 1)) == 0 {
             return None;
         }
         table_phys = entry & ADDR_MASK;
@@ -652,6 +658,9 @@ pub fn map_user_4k_in(
                 // SAFETY: Installing newly zeroed user intermediate table with P|W|U.
                 unsafe { core::ptr::write_volatile(entry_ptr, (new_tbl & ADDR_MASK) | P | W | U) };
                 table_phys = new_tbl;
+            } else if (entry & (1 << 7)) != 0 {
+                // Reject descending through a 2 MiB / 1 GiB leaf hugepage descriptor
+                return false;
             } else {
                 if (entry & U) == 0 {
                     // Ensure intermediate entry permits Ring-3 walk
@@ -725,6 +734,9 @@ pub fn map_user_4k_in(
                     core::ptr::write_volatile(entry_ptr, (new_tbl & ADDR_MASK) | VALID | TABLE_OR_PAGE);
                 }
                 table_phys = new_tbl;
+            } else if (entry & TABLE_OR_PAGE) == 0 {
+                // Reject descending through a 2 MiB / 1 GiB leaf block descriptor
+                return false;
             } else {
                 table_phys = entry & ADDR_MASK;
             }
@@ -798,6 +810,9 @@ pub fn unmap_user_4k_in(root_phys: u64, virt: u64) -> Option<u64> {
                 }
                 return Some(entry & ADDR_MASK);
             }
+            if (entry & (1 << 7)) != 0 {
+                return None;
+            }
             table_phys = entry & ADDR_MASK;
         }
         None
@@ -839,6 +854,9 @@ pub fn unmap_user_4k_in(root_phys: u64, virt: u64) -> Option<u64> {
                     );
                 }
                 return Some(entry & ADDR_MASK);
+            }
+            if (entry & (1 << 1)) == 0 {
+                return None;
             }
             table_phys = entry & ADDR_MASK;
         }
@@ -1206,8 +1224,12 @@ pub fn flush_icache_range(start: u64, len: u64) {
 /// On `x86_64`, executes `invlpg` per page (up to 64 pages, or full CR3 reload for larger ranges);
 /// on `AArch64`, broadcasts inner-shareable `tlbi vaae1is` + `dsb ish` + `isb`.
 pub fn tlb_shootdown_range(start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
     let aligned = start & !0xFFF;
-    let pages = len.div_ceil(4096);
+    let end = start.saturating_add(len);
+    let pages = end.saturating_sub(aligned).div_ceil(4096);
     #[cfg(target_arch = "x86_64")]
     {
         if pages > 64 {
@@ -1368,7 +1390,8 @@ pub fn tlb_shootdown_targeted(
     len: u64,
 ) -> TlbShootdownReport {
     let aligned = start & !0xFFF;
-    let pages = len.div_ceil(4096).max(1);
+    let end = start.saturating_add(len);
+    let pages = end.saturating_sub(aligned).div_ceil(4096).max(1);
     #[cfg(target_arch = "x86_64")]
     {
         if pages > 32 {

@@ -55,6 +55,9 @@ impl DmaCoherent {
     }
 
     pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> bool {
+        if offset.saturating_add(dst.len()) > PAGE_SIZE {
+            return false;
+        }
         flush_cache_range(self.frame.paddr(), offset, dst.len(), false);
         fence(Ordering::SeqCst);
         self.frame.read_bytes(offset, dst)
@@ -135,10 +138,10 @@ fn flush_cache_range(paddr: u64, offset: usize, len: usize, clean_only: bool) {
         if hhdm == 0 {
             return;
         }
-        let start = (hhdm.wrapping_add(paddr).wrapping_add(offset as u64)) & !63u64;
+        let start = (hhdm.wrapping_add(paddr).wrapping_add(offset.min(PAGE_SIZE) as u64)) & !63u64;
         let end = hhdm
             .wrapping_add(paddr)
-            .wrapping_add((offset + len) as u64);
+            .wrapping_add(offset.saturating_add(len).min(PAGE_SIZE) as u64);
         let mut cur = start;
         while cur < end {
             // SAFETY: `cur` points inside a valid HHDM-mapped DMA frame owned by the caller.
