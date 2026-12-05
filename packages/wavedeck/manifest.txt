@@ -1,0 +1,10 @@
+name=wavedeck
+display_name=WaveDeck
+version=1.0.0
+category=Design
+description=Hardware synthesizer and 24-band live spectrum analyzer for Intel HDA and AC'97 audio
+long_description=WaveDeck drives Ammqr OS's native Intel HDA and AC'97 audio hardware directly through SYS_AUDIO_PLAY, combining an 8-key playable synth, arpeggiator sequencer, and real-time 24-band spectrum visualizer.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

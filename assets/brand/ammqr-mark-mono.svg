@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>Ammqr OS — Pure Monochrome Iconic Silhouette</title>
+  <defs>
+    <clipPath id="horizonCutMono">
+      <path d="M0 0 H512 V512 H0 Z M100 344 Q256 266 412 344 L412 368 Q256 290 100 368 Z" clip-rule="evenodd"/>
+    </clipPath>
+  </defs>
+  <!-- Pure 1-color iconic silhouette (16px favicon to hardware engraving) -->
+  <g clip-path="url(#horizonCutMono)">
+    <path d="M250 76 L124 342 Q140 388 176 422 C212 376 244 290 249 152 Z" fill="currentColor"/>
+    <path d="M262 76 L388 342 Q372 388 336 422 C300 376 268 290 263 152 Z" fill="currentColor"/>
+  </g>
+  <path d="M256 328 Q264 354 282 364 Q264 374 256 400 Q248 374 230 364 Q248 354 256 328 Z" fill="currentColor"/>
+</svg>

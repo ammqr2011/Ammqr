@@ -1,0 +1,2232 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Ladybird `LibWeb/CSS` modeled CSS3 Cascade, Specificity, `@media`, `:root`/`var()`,
+//! and Built-In **Tailwind CSS JIT + `tailwind.config`** Utility Compiler.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::dom::{DomNode, DomTree, NodeKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const WHITE: Self = Self { r: 255, g: 255, b: 255, a: 255 };
+    pub const BLACK: Self = Self { r: 0, g: 0, b: 0, a: 255 };
+    pub const TRANSPARENT: Self = Self { r: 0, g: 0, b: 0, a: 0 };
+
+    pub const fn rgb(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xFF) as u8,
+            g: ((hex >> 8) & 0xFF) as u8,
+            b: (hex & 0xFF) as u8,
+            a: 255,
+        }
+    }
+
+    pub const fn from_hex_alpha(hex: u32, a: u8) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xFF) as u8,
+            g: ((hex >> 8) & 0xFF) as u8,
+            b: (hex & 0xFF) as u8,
+            a,
+        }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    InlineFlex,
+    Grid,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlexDir {
+    Row,
+    Column,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Sticky,
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub flex_dir: FlexDir,
+    pub flex_wrap: bool,
+    pub justify: Justify,
+    pub align_items: AlignItems,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub grid_cols: usize,
+    pub col_span: usize, // 0 = auto (1); 99 = full span (`col-span-full`)
+    pub gap_x: i32,
+    pub gap_y: i32,
+    pub space_y: i32,
+    pub position: Position,
+    pub top: Option<i32>,
+    pub right: Option<i32>,
+    pub bottom: Option<i32>,
+    pub left: Option<i32>,
+    pub width_px: Option<i32>,
+    pub width_pct: Option<f32>,
+    pub max_width_px: Option<i32>,
+    pub min_width_px: Option<i32>,
+    pub height_px: Option<i32>,
+    pub min_height_px: Option<i32>,
+    pub aspect_ratio: Option<f32>,
+    pub pad_t: i32,
+    pub pad_r: i32,
+    pub pad_b: i32,
+    pub pad_l: i32,
+    pub mar_t: i32,
+    pub mar_r: i32,
+    pub mar_b: i32,
+    pub mar_l: i32,
+    pub margin_auto_x: bool,
+    pub bg: Option<Rgba>,
+    pub bg_gradient: Option<(Rgba, Rgba, bool)>,
+    pub grad_dir_up: bool,
+    pub grad_from: Option<Rgba>,
+    pub grad_to: Option<Rgba>,
+    pub opacity: u8,
+    pub color: Rgba,
+    pub font_size: u16,
+    pub font_weight: u16,
+    pub line_height_x10: u16,
+    pub text_align: TextAlign,
+    pub text_upper: bool,
+    pub underline: bool,
+    pub monospace: bool,
+    pub nowrap: bool,
+    pub border_t: i32,
+    pub border_r: i32,
+    pub border_b: i32,
+    pub border_l: i32,
+    pub border_color: Option<Rgba>,
+    pub border_l_color: Option<Rgba>,
+    pub border_radius: i32,
+    pub shadow_level: u8,
+    pub overflow_hidden: bool,
+    pub object_cover: bool,
+    pub z_index: i32,
+}
+
+impl ComputedStyle {
+    /// Inherited defaults from parent computed style (true CSS inheritance!).
+    pub fn inherit_from(parent: Option<&Self>) -> Self {
+        let (color, font_size, font_weight, line_height_x10, text_align, monospace, text_upper) =
+            if let Some(p) = parent {
+                (
+                    p.color,
+                    p.font_size,
+                    p.font_weight,
+                    p.line_height_x10,
+                    p.text_align,
+                    p.monospace,
+                    p.text_upper,
+                )
+            } else {
+                (Rgba::rgb(0x1C1713), 14, 400, 15, TextAlign::Left, false, false)
+            };
+        Self {
+            display: Display::Block,
+            flex_dir: FlexDir::Row,
+            flex_wrap: false,
+            justify: Justify::Start,
+            align_items: AlignItems::Stretch,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            grid_cols: 1,
+            col_span: 0,
+            gap_x: 0,
+            gap_y: 0,
+            space_y: 0,
+            position: Position::Static,
+            top: None,
+            right: None,
+            bottom: None,
+            left: None,
+            width_px: None,
+            width_pct: None,
+            max_width_px: None,
+            min_width_px: None,
+            height_px: None,
+            min_height_px: None,
+            aspect_ratio: None,
+            pad_t: 0,
+            pad_r: 0,
+            pad_b: 0,
+            pad_l: 0,
+            mar_t: 0,
+            mar_r: 0,
+            mar_b: 0,
+            mar_l: 0,
+            margin_auto_x: false,
+            bg: None,
+            bg_gradient: None,
+            grad_dir_up: false,
+            grad_from: None,
+            grad_to: None,
+            opacity: 255,
+            color,
+            font_size,
+            font_weight,
+            line_height_x10,
+            text_align,
+            text_upper,
+            underline: false,
+            monospace,
+            nowrap: false,
+            border_t: 0,
+            border_r: 0,
+            border_b: 0,
+            border_l: 0,
+            border_color: None,
+            border_l_color: None,
+            border_radius: 0,
+            shadow_level: 0,
+            overflow_hidden: false,
+            object_cover: false,
+            z_index: 0,
+        }
+    }
+
+    pub fn is_inline_level(&self) -> bool {
+        matches!(self.display, Display::Inline | Display::InlineBlock | Display::InlineFlex)
+    }
+
+    pub fn has_visual_box(&self) -> bool {
+        self.bg.is_some_and(|c| c.a > 0)
+            || self.bg_gradient.is_some()
+            || self.border_t > 0
+            || self.border_r > 0
+            || self.border_b > 0
+            || self.border_l > 0
+            || self.shadow_level > 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SelectorPart {
+    pub tag: Option<String>,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub direct_child: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CssRule {
+    pub chain: Vec<SelectorPart>,
+    pub specificity: (u16, u16, u16),
+    pub order: u32,
+    pub decls: Vec<(String, String)>,
+}
+
+/// Complete style context for a document: CSS rules + `:root` CSS vars + Tailwind custom theme colors.
+#[derive(Clone, Debug)]
+pub struct StyleContext {
+    pub viewport_w: i32,
+    pub rules: Vec<CssRule>,
+    pub vars: BTreeMap<String, String>,
+    pub tw_colors: BTreeMap<String, Rgba>,
+    next_order: u32,
+}
+
+impl StyleContext {
+    pub fn new(viewport_w: i32) -> Self {
+        Self {
+            viewport_w: viewport_w.max(320),
+            rules: Vec::new(),
+            vars: BTreeMap::new(),
+            tw_colors: BTreeMap::new(),
+            next_order: 0,
+        }
+    }
+
+    /// Parses inline `<script>tailwind.config = { theme: { extend: { colors: { ... } } } }</script>`
+    /// so custom Tailwind brand palettes (e.g. `mbaai-brand: #C2410C`, `mbaai-surface: #FBF8F4`)
+    /// work automatically on ANY Tailwind site!
+    pub fn parse_tailwind_config(&mut self, script: &str) {
+        if !script.contains("tailwind.config") {
+            return;
+        }
+        let Some(pos) = script.find("colors") else { return };
+        let Some(brace_rel) = script[pos..].find('{') else { return };
+        let body = &script[pos + brace_rel + 1..];
+        let mut prefix_stack: Vec<String> = Vec::new();
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        let mut depth = 1i32;
+
+        while i < bytes.len() && depth > 0 {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'}' {
+                depth -= 1;
+                if !prefix_stack.is_empty() {
+                    prefix_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            // Skip `//` line comments
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Read key (quoted or bare identifier)
+            let key = if bytes[i] == b'\'' || bytes[i] == b'"' {
+                let q = bytes[i];
+                i += 1;
+                let s = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let k = &body[s..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                k.trim().to_string()
+            } else {
+                let s = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_') {
+                    i += 1;
+                }
+                body[s..i].trim().to_string()
+            };
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b':' {
+                if i < bytes.len() {
+                    i += body[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'{' {
+                depth += 1;
+                prefix_stack.push(key);
+                i += 1;
+            } else if bytes[i] == b'\'' || bytes[i] == b'"' {
+                let q = bytes[i];
+                i += 1;
+                let s = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let val = body[s..i].trim();
+                if i < bytes.len() {
+                    i += 1;
+                }
+                if let Some(col) = parse_color(val) {
+                    let full_key = if prefix_stack.is_empty() {
+                        key.to_ascii_lowercase()
+                    } else if key.eq_ignore_ascii_case("default") {
+                        prefix_stack.join("-").to_ascii_lowercase()
+                    } else {
+                        format!("{}-{}", prefix_stack.join("-"), key).to_ascii_lowercase()
+                    };
+                    self.tw_colors.insert(full_key, col);
+                }
+            } else {
+                while i < bytes.len() && bytes[i] != b',' && bytes[i] != b'}' {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    pub fn add_stylesheet(&mut self, css: &str) {
+        let cleaned = strip_css_comments(css);
+        self.parse_block(&cleaned);
+    }
+
+    fn parse_block(&mut self, css: &str) {
+        let bytes = css.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+
+        while i < n {
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            if bytes[i] == b'@' {
+                // At-rule (`@media`, `@keyframes`, `@font-face`, `@import`, etc.)
+                let at_start = i;
+                while i < n && bytes[i] != b'{' && bytes[i] != b';' {
+                    i += 1;
+                }
+                if i >= n {
+                    break;
+                }
+                if bytes[i] == b';' {
+                    i += 1;
+                    continue;
+                }
+                let header = css[at_start..i].trim();
+                let block_start = i + 1;
+                let block_end = find_matching_brace(css, i);
+                let inner = &css[block_start..block_end];
+                i = (block_end + 1).min(n);
+
+                let low_hdr = header.to_ascii_lowercase();
+                if low_hdr.starts_with("@media") && eval_media_query(&low_hdr, self.viewport_w) {
+                    self.parse_block(inner);
+                }
+                continue;
+            }
+
+            let sel_start = i;
+            while i < n && bytes[i] != b'{' {
+                i += 1;
+            }
+            if i >= n {
+                break;
+            }
+            let sel_raw = css[sel_start..i].trim();
+            let body_end = find_matching_brace(css, i);
+            let decl_raw = &css[i + 1..body_end];
+            i = (body_end + 1).min(n);
+
+            let decls = parse_declarations(decl_raw);
+            if decls.is_empty() {
+                continue;
+            }
+
+            for sel_item in sel_raw.split(',') {
+                let s = sel_item.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                // Extract `:root` CSS custom properties
+                if s == ":root" || s == "html" {
+                    for (k, v) in &decls {
+                        if k.starts_with("--") {
+                            self.vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                // Ignore dynamic pseudo-states (`:hover`, `:focus`, `:active`, `::before`, `::after`)
+                if s.contains(":hover")
+                    || s.contains(":focus")
+                    || s.contains(":active")
+                    || s.contains("::before")
+                    || s.contains("::after")
+                    || s.contains(":before")
+                    || s.contains(":after")
+                    || s.contains("::placeholder")
+                {
+                    continue;
+                }
+                if let Some((chain, spec)) = parse_selector_chain(s) {
+                    let order = self.next_order;
+                    self.next_order = self.next_order.saturating_add(1);
+                    self.rules.push(CssRule {
+                        chain,
+                        specificity: spec,
+                        order,
+                        decls: decls.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Computes final `ComputedStyle` for `nid` using full CSS cascade:
+    /// 1. Inherited properties + HTML5 User-Agent defaults
+    /// 2. Matched CSS3 stylesheet rules ordered by `(specificity, order)`
+    /// 3. Tailwind JIT utility classes (with `sm:`/`md:`/`lg:`/`xl:` responsive checks & `!important`)
+    /// 4. Inline `style="..."` attribute declarations
+    pub fn compute_style(
+        &self,
+        dom: &DomTree,
+        nid: usize,
+        parent_style: Option<&ComputedStyle>,
+    ) -> ComputedStyle {
+        let mut st = ComputedStyle::inherit_from(parent_style);
+        let Some(node) = dom.nodes.get(nid) else { return st };
+        let Some(tag) = node.tag() else { return st };
+
+        // 1. User-Agent defaults
+        apply_ua_defaults(&mut st, tag, node);
+
+        // 2. Match CSS3 rules and sort by `(specificity, order)`
+        let mut matched: Vec<&CssRule> = self
+            .rules
+            .iter()
+            .filter(|r| selector_chain_matches(dom, nid, &r.chain))
+            .collect();
+        matched.sort_by_key(|r| (r.specificity, r.order));
+        for rule in matched {
+            for (k, v) in &rule.decls {
+                let resolved = self.resolve_vars(v);
+                apply_css_decl(&mut st, k, &resolved);
+            }
+        }
+
+        // 3. Apply Tailwind JIT utility classes in declaration order (with `!important` pass after)
+        let classes = node.classes();
+        let mut important_tw: Vec<&str> = Vec::new();
+        for cls in classes {
+            if cls.starts_with('!') || cls.contains(":!") {
+                important_tw.push(cls.as_str());
+            } else {
+                self.apply_tailwind_class(&mut st, cls);
+            }
+        }
+        for cls in important_tw {
+            self.apply_tailwind_class(&mut st, cls);
+        }
+
+        // 4. Inline `style="..."` attribute overrides normal rules
+        if let Some(inline_css) = node.attr("style") {
+            for (k, v) in parse_declarations(inline_css) {
+                let resolved = self.resolve_vars(&v);
+                apply_css_decl(&mut st, &k, &resolved);
+            }
+        }
+
+        // Assemble Tailwind `bg-gradient-to-*` + `from-*` + `to-*` into `bg_gradient`
+        if st.bg_gradient.is_none()
+            && let Some(from_c) = st.grad_from
+        {
+            let to_c = st.grad_to.unwrap_or(Rgba::TRANSPARENT);
+            if st.grad_dir_up {
+                st.bg_gradient = Some((to_c, from_c, false));
+            } else {
+                st.bg_gradient = Some((from_c, to_c, false));
+            }
+        }
+
+        // HTML `hidden` boolean attribute
+        if let NodeKind::Element { attrs, .. } = &node.kind
+            && attrs.contains_key("hidden")
+        {
+            st.display = Display::None;
+        }
+
+        // Accessibility off-screen skip-links (`position: absolute; top: -100px`) stay off-screen
+        if st.position == Position::Absolute && st.top.is_some_and(|t| t < -20) {
+            st.display = Display::None;
+        }
+
+        st
+    }
+
+    fn resolve_vars(&self, val: &str) -> String {
+        if !val.contains("var(") {
+            return val.to_string();
+        }
+        let mut out = val.to_string();
+        for _ in 0..4 {
+            let Some(start) = out.find("var(") else { break };
+            let Some(rel_end) = out[start..].find(')') else { break };
+            let inner = out[start + 4..start + rel_end].trim();
+            let (name, fallback) = match inner.split_once(',') {
+                Some((n, f)) => (n.trim(), Some(f.trim())),
+                None => (inner, None),
+            };
+            let rep = self
+                .vars
+                .get(name)
+                .map(String::as_str)
+                .or(fallback)
+                .unwrap_or("");
+            let mut next = String::with_capacity(out.len());
+            next.push_str(&out[..start]);
+            next.push_str(rep);
+            next.push_str(&out[start + rel_end + 1..]);
+            out = next;
+        }
+        out
+    }
+
+    fn resolve_tw_color(&self, token: &str) -> Option<Rgba> {
+        let (base, alpha_pct) = match token.rsplit_once('/') {
+            Some((b, a)) => (b, a.parse::<u16>().ok()),
+            None => (token, None),
+        };
+        let mut col = if base.starts_with('[') && base.ends_with(']') {
+            parse_color(&base[1..base.len() - 1])?
+        } else if let Some(&custom) = self.tw_colors.get(base) {
+            custom
+        } else {
+            tailwind_palette_color(base)?
+        };
+        if let Some(pct) = alpha_pct {
+            col.a = ((pct.min(100) as u32 * 255) / 100) as u8;
+        }
+        Some(col)
+    }
+
+    fn apply_tailwind_class(&self, st: &mut ComputedStyle, raw_cls: &str) {
+        let mut cls = raw_cls.trim();
+        // Strip leading `!` important
+        if let Some(r) = cls.strip_prefix('!') {
+            cls = r;
+        }
+        // Parse variant prefixes (`sm:`, `md:`, `lg:`, `xl:`, `hover:`, etc.)
+        while let Some((prefix, rest)) = cls.split_once(':') {
+            match prefix {
+                "sm" => {
+                    if self.viewport_w < 540 {
+                        return;
+                    }
+                }
+                "md" => {
+                    if self.viewport_w < 720 {
+                        return;
+                    }
+                }
+                "lg" => {
+                    if self.viewport_w < 920 {
+                        return;
+                    }
+                }
+                "xl" => {
+                    if self.viewport_w < 1080 {
+                        return;
+                    }
+                }
+                "2xl" => {
+                    if self.viewport_w < 1380 {
+                        return;
+                    }
+                }
+                _ => {
+                    // Interaction/dark/pseudo variants (`hover:`, `focus:`, `dark:`, `group-hover:`, etc.)
+                    return;
+                }
+            }
+            cls = rest.strip_prefix('!').unwrap_or(rest);
+        }
+
+        // Display & visibility
+        match cls {
+            "hidden" | "sr-only" => {
+                st.display = Display::None;
+                return;
+            }
+            "block" => {
+                st.display = Display::Block;
+                return;
+            }
+            "inline" => {
+                st.display = Display::Inline;
+                return;
+            }
+            "inline-block" => {
+                st.display = Display::InlineBlock;
+                return;
+            }
+            "flex" => {
+                st.display = Display::Flex;
+                return;
+            }
+            "inline-flex" => {
+                st.display = Display::InlineFlex;
+                return;
+            }
+            "grid" | "inline-grid" => {
+                st.display = Display::Grid;
+                return;
+            }
+            "flex-row" => {
+                st.flex_dir = FlexDir::Row;
+                return;
+            }
+            "flex-col" => {
+                st.flex_dir = FlexDir::Column;
+                return;
+            }
+            "flex-wrap" => {
+                st.flex_wrap = true;
+                return;
+            }
+            "flex-nowrap" => {
+                st.flex_wrap = false;
+                return;
+            }
+            "flex-1" | "flex-auto" | "grow" => {
+                st.flex_grow = 1.0;
+                return;
+            }
+            "shrink-0" | "flex-none" => {
+                st.flex_shrink = 0.0;
+                return;
+            }
+            "items-start" => {
+                st.align_items = AlignItems::Start;
+                return;
+            }
+            "items-center" | "items-baseline" => {
+                st.align_items = AlignItems::Center;
+                return;
+            }
+            "items-end" => {
+                st.align_items = AlignItems::End;
+                return;
+            }
+            "items-stretch" => {
+                st.align_items = AlignItems::Stretch;
+                return;
+            }
+            "justify-start" => {
+                st.justify = Justify::Start;
+                return;
+            }
+            "justify-center" => {
+                st.justify = Justify::Center;
+                return;
+            }
+            "justify-end" => {
+                st.justify = Justify::End;
+                return;
+            }
+            "justify-between" => {
+                st.justify = Justify::SpaceBetween;
+                return;
+            }
+            "justify-around" | "justify-evenly" => {
+                st.justify = Justify::SpaceAround;
+                return;
+            }
+            "static" => {
+                st.position = Position::Static;
+                return;
+            }
+            "relative" => {
+                st.position = Position::Relative;
+                return;
+            }
+            "absolute" => {
+                st.position = Position::Absolute;
+                return;
+            }
+            "sticky" => {
+                st.position = Position::Sticky;
+                return;
+            }
+            "fixed" => {
+                st.position = Position::Fixed;
+                return;
+            }
+            "inset-0" => {
+                st.top = Some(0);
+                st.right = Some(0);
+                st.bottom = Some(0);
+                st.left = Some(0);
+                return;
+            }
+            "inset-x-0" => {
+                st.left = Some(0);
+                st.right = Some(0);
+                return;
+            }
+            "inset-y-0" => {
+                st.top = Some(0);
+                st.bottom = Some(0);
+                return;
+            }
+            "mx-auto" => {
+                st.margin_auto_x = true;
+                return;
+            }
+            "w-full" | "w-screen" => {
+                st.width_pct = Some(100.0);
+                return;
+            }
+            "w-auto" | "w-fit" => {
+                st.width_px = None;
+                st.width_pct = None;
+                return;
+            }
+            "w-1/2" => {
+                st.width_pct = Some(50.0);
+                return;
+            }
+            "w-1/3" => {
+                st.width_pct = Some(33.3);
+                return;
+            }
+            "w-2/3" => {
+                st.width_pct = Some(66.6);
+                return;
+            }
+            "h-auto" | "h-fit" => {
+                st.height_px = None;
+                return;
+            }
+            "overflow-hidden" | "overflow-x-hidden" => {
+                st.overflow_hidden = true;
+                return;
+            }
+            "object-cover" => {
+                st.object_cover = true;
+                return;
+            }
+            "object-contain" => {
+                st.object_cover = false;
+                return;
+            }
+            "uppercase" => {
+                st.text_upper = true;
+                return;
+            }
+            "normal-case" => {
+                st.text_upper = false;
+                return;
+            }
+            "underline" => {
+                st.underline = true;
+                return;
+            }
+            "no-underline" => {
+                st.underline = false;
+                return;
+            }
+            "whitespace-nowrap" | "truncate" => {
+                st.nowrap = true;
+                return;
+            }
+            "font-mono" => {
+                st.monospace = true;
+                return;
+            }
+            "font-sans" | "font-display" => {
+                st.monospace = false;
+                return;
+            }
+            "font-normal" => {
+                st.font_weight = 400;
+                return;
+            }
+            "font-medium" => {
+                st.font_weight = 500;
+                return;
+            }
+            "font-semibold" => {
+                st.font_weight = 600;
+                return;
+            }
+            "font-bold" => {
+                st.font_weight = 700;
+                return;
+            }
+            "font-extrabold" | "font-black" => {
+                st.font_weight = 800;
+                return;
+            }
+            "text-left" => {
+                st.text_align = TextAlign::Left;
+                return;
+            }
+            "text-center" => {
+                st.text_align = TextAlign::Center;
+                return;
+            }
+            "text-right" => {
+                st.text_align = TextAlign::Right;
+                return;
+            }
+            "aspect-square" => {
+                st.aspect_ratio = Some(1.0);
+                return;
+            }
+            "aspect-video" => {
+                st.aspect_ratio = Some(16.0 / 9.0);
+                return;
+            }
+            "col-span-full" => {
+                st.col_span = 99;
+                return;
+            }
+            "border" => {
+                st.border_t = 1;
+                st.border_r = 1;
+                st.border_b = 1;
+                st.border_l = 1;
+                if st.border_color.is_none() {
+                    st.border_color = Some(Rgba::rgb(0xE5E7EB));
+                }
+                return;
+            }
+            "border-0" => {
+                st.border_t = 0;
+                st.border_r = 0;
+                st.border_b = 0;
+                st.border_l = 0;
+                return;
+            }
+            "border-2" => {
+                st.border_t = 2;
+                st.border_r = 2;
+                st.border_b = 2;
+                st.border_l = 2;
+                return;
+            }
+            "border-t" => {
+                st.border_t = 1;
+                if st.border_color.is_none() {
+                    st.border_color = Some(Rgba::rgb(0xE5E7EB));
+                }
+                return;
+            }
+            "border-b" => {
+                st.border_b = 1;
+                if st.border_color.is_none() {
+                    st.border_color = Some(Rgba::rgb(0xE5E7EB));
+                }
+                return;
+            }
+            "border-l" => {
+                st.border_l = 1;
+                if st.border_color.is_none() {
+                    st.border_color = Some(Rgba::rgb(0xE5E7EB));
+                }
+                return;
+            }
+            "border-l-2" => {
+                st.border_l = 2;
+                if st.border_color.is_none() {
+                    st.border_color = Some(Rgba::rgb(0xE5E7EB));
+                }
+                return;
+            }
+            "border-r" => {
+                st.border_r = 1;
+                return;
+            }
+            "border-y" => {
+                st.border_t = 1;
+                st.border_b = 1;
+                if st.border_color.is_none() {
+                    st.border_color = Some(Rgba::rgb(0xE5E7EB));
+                }
+                return;
+            }
+            "border-x" => {
+                st.border_l = 1;
+                st.border_r = 1;
+                return;
+            }
+            "rounded-none" => {
+                st.border_radius = 0;
+                return;
+            }
+            "rounded-sm" => {
+                st.border_radius = 3;
+                return;
+            }
+            "rounded" => {
+                st.border_radius = 5;
+                return;
+            }
+            "rounded-md" => {
+                st.border_radius = 7;
+                return;
+            }
+            "rounded-lg" => {
+                st.border_radius = 9;
+                return;
+            }
+            "rounded-xl" => {
+                st.border_radius = 12;
+                return;
+            }
+            "rounded-2xl" => {
+                st.border_radius = 16;
+                return;
+            }
+            "rounded-3xl" => {
+                st.border_radius = 22;
+                return;
+            }
+            "rounded-full" => {
+                st.border_radius = 999;
+                return;
+            }
+            "shadow-none" => {
+                st.shadow_level = 0;
+                return;
+            }
+            "shadow-sm" | "shadow" => {
+                st.shadow_level = 1;
+                return;
+            }
+            "shadow-md" | "shadow-soft" => {
+                st.shadow_level = 2;
+                return;
+            }
+            "shadow-lg" | "shadow-xl" | "shadow-2xl" => {
+                st.shadow_level = 3;
+                return;
+            }
+            "leading-none" => {
+                st.line_height_x10 = 11;
+                return;
+            }
+            "leading-tight" => {
+                st.line_height_x10 = 12;
+                return;
+            }
+            "leading-snug" => {
+                st.line_height_x10 = 13;
+                return;
+            }
+            "leading-normal" => {
+                st.line_height_x10 = 15;
+                return;
+            }
+            "leading-relaxed" => {
+                st.line_height_x10 = 16;
+                return;
+            }
+            _ => {}
+        }
+
+        // Prefix-parameterized Tailwind classes
+        if let Some(rest) = cls.strip_prefix("grid-cols-") {
+            if let Ok(n) = rest.parse::<usize>() {
+                st.grid_cols = n.clamp(1, 12);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("col-span-") {
+            if let Ok(n) = rest.parse::<usize>() {
+                st.col_span = n.clamp(1, 12);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("gap-x-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.gap_x = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("gap-y-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.gap_y = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("gap-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.gap_x = px;
+                st.gap_y = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("space-y-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.space_y = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("aspect-[")
+            && let Some(inner) = rest.strip_suffix(']')
+            && let Some((a, b)) = inner.split_once('/')
+            && let (Ok(an), Ok(bn)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>())
+            && bn > 0.0
+        {
+            st.aspect_ratio = Some((an / bn).clamp(0.25, 4.0));
+            return;
+        }
+
+        // Padding (`p-`, `px-`, `py-`, `pt-`, `pr-`, `pb-`, `pl-`)
+        if let Some(rest) = cls.strip_prefix("px-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_l = px;
+                st.pad_r = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("py-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_t = px;
+                st.pad_b = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("pt-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_t = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("pr-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_r = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("pb-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_b = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("pl-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_l = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("p-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.pad_t = px;
+                st.pad_r = px;
+                st.pad_b = px;
+                st.pad_l = px;
+            }
+            return;
+        }
+
+        // Margin (`m-`, `mx-`, `my-`, `mt-`, `mr-`, `mb-`, `ml-`)
+        if let Some(rest) = cls.strip_prefix("mx-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_l = px;
+                st.mar_r = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("my-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_t = px;
+                st.mar_b = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("mt-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_t = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("mr-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_r = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("mb-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_b = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("ml-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_l = px;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("m-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.mar_t = px;
+                st.mar_r = px;
+                st.mar_b = px;
+                st.mar_l = px;
+            }
+            return;
+        }
+
+        // Max width (`max-w-*`)
+        if let Some(rest) = cls.strip_prefix("max-w-") {
+            let mw = match rest {
+                "xs" => Some(320),
+                "sm" => Some(384),
+                "md" => Some(448),
+                "lg" => Some(512),
+                "xl" => Some(576),
+                "2xl" => Some(672),
+                "3xl" => Some(768),
+                "4xl" => Some(896),
+                "5xl" => Some(1024),
+                "6xl" => Some(1152),
+                "7xl" => Some(1280),
+                "full" | "none" => None,
+                other => parse_tw_arbitrary_px(other),
+            };
+            st.max_width_px = mw;
+            return;
+        }
+
+        // Width & Height (`w-*`, `h-*`, `min-h-*`, `size-*`)
+        if let Some(rest) = cls.strip_prefix("w-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.width_px = Some(px);
+                st.width_pct = None;
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("h-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.height_px = Some(px);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("size-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.width_px = Some(px);
+                st.height_px = Some(px);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("min-h-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.min_height_px = Some(px);
+            }
+            return;
+        }
+
+        // Position offsets (`top-*`, `bottom-*`, `left-*`, `right-*`, `z-*`)
+        if let Some(rest) = cls.strip_prefix("top-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.top = Some(px);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("bottom-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.bottom = Some(px);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("left-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.left = Some(px);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("right-") {
+            if let Some(px) = parse_tw_spacing(rest) {
+                st.right = Some(px);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("z-") {
+            if let Ok(z) = rest.parse::<i32>() {
+                st.z_index = z;
+            }
+            return;
+        }
+
+        // Text size OR text color (`text-*`)
+        if let Some(rest) = cls.strip_prefix("text-") {
+            let sz = match rest {
+                "xs" => Some(12u16),
+                "sm" => Some(13),
+                "base" => Some(14),
+                "lg" => Some(16),
+                "xl" => Some(19),
+                "2xl" => Some(22),
+                "3xl" => Some(26),
+                "4xl" => Some(32),
+                "5xl" => Some(38),
+                "6xl" => Some(44),
+                other if other.starts_with('[') && other.ends_with(']') => {
+                    let inner = &other[1..other.len() - 1];
+                    if inner.starts_with('#') || inner.starts_with("rgb") {
+                        None
+                    } else {
+                        parse_length_px(inner).map(|v| v.clamp(10, 48) as u16)
+                    }
+                }
+                _ => None,
+            };
+            if let Some(f) = sz {
+                st.font_size = f;
+            } else if let Some(col) = self.resolve_tw_color(rest) {
+                st.color = col;
+            }
+            return;
+        }
+
+        // Background color (`bg-*`) and Tailwind gradients (`bg-gradient-to-*`, `from-*`, `to-*`)
+        if let Some(rest) = cls.strip_prefix("bg-") {
+            if rest == "gradient-to-t" {
+                st.grad_dir_up = true;
+                return;
+            }
+            if rest.starts_with("gradient-") {
+                st.grad_dir_up = false;
+                return;
+            }
+            if let Some(col) = self.resolve_tw_color(rest) {
+                st.bg = Some(col);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("from-") {
+            if let Some(col) = self.resolve_tw_color(rest) {
+                st.grad_from = Some(col);
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("to-") {
+            if let Some(col) = self.resolve_tw_color(rest) {
+                st.grad_to = Some(col);
+            }
+            return;
+        }
+
+        // Border left color (`border-l-*`) and border color (`border-*`)
+        if let Some(rest) = cls.strip_prefix("border-l-") {
+            if let Some(col) = self.resolve_tw_color(rest) {
+                st.border_l_color = Some(col);
+                if st.border_l == 0 {
+                    st.border_l = 2;
+                }
+            }
+            return;
+        }
+        if let Some(rest) = cls.strip_prefix("border-") {
+            if let Some(col) = self.resolve_tw_color(rest) {
+                st.border_color = Some(col);
+            }
+            return;
+        }
+
+        // Opacity (`opacity-80`, etc.)
+        if let Some(rest) = cls.strip_prefix("opacity-")
+            && let Ok(pct) = rest.parse::<u16>()
+        {
+            st.opacity = ((pct.min(100) as u32 * 255) / 100) as u8;
+        }
+    }
+}
+
+fn apply_ua_defaults(st: &mut ComputedStyle, tag: &str, node: &DomNode) {
+    match tag {
+        "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template" => {
+            st.display = Display::None;
+        }
+        "html" => {
+            st.display = Display::Block;
+            st.bg = Some(Rgba::WHITE);
+            st.color = Rgba::rgb(0x111827);
+            st.font_size = 14;
+        }
+        "body" => {
+            st.display = Display::Block;
+            st.bg = Some(Rgba::WHITE);
+            st.color = Rgba::rgb(0x111827);
+            st.font_size = 14;
+            st.line_height_x10 = 15;
+        }
+        "span" | "strong" | "b" | "em" | "i" | "small" | "mark" | "code" | "label" | "time" | "abbr" => {
+            st.display = Display::Inline;
+            if matches!(tag, "strong" | "b") {
+                st.font_weight = 700;
+            }
+            if tag == "code" {
+                st.monospace = true;
+            }
+            if tag == "small" {
+                st.font_size = st.font_size.saturating_sub(2).max(11);
+            }
+        }
+        "a" => {
+            st.display = Display::Inline;
+            if node.classes().is_empty() && node.attr("style").is_none() {
+                st.color = Rgba::rgb(0x1D4ED8);
+                st.underline = true;
+            }
+        }
+        "button" => {
+            st.display = Display::InlineFlex;
+            st.align_items = AlignItems::Center;
+            st.justify = Justify::Center;
+            st.pad_t = 7;
+            st.pad_b = 7;
+            st.pad_l = 14;
+            st.pad_r = 14;
+            st.border_radius = 8;
+            st.font_weight = 600;
+        }
+        "img" | "svg" => {
+            st.display = Display::InlineBlock;
+        }
+        "input" | "select" | "textarea" => {
+            st.display = Display::InlineBlock;
+            st.pad_t = 8;
+            st.pad_b = 8;
+            st.pad_l = 12;
+            st.pad_r = 12;
+            st.border_t = 1;
+            st.border_r = 1;
+            st.border_b = 1;
+            st.border_l = 1;
+            st.border_color = Some(Rgba::rgb(0xCBD5E1));
+            st.border_radius = 8;
+            st.bg = Some(Rgba::WHITE);
+            st.color = Rgba::rgb(0x0F172A);
+        }
+        "h1" => {
+            st.font_size = 32;
+            st.font_weight = 800;
+            st.line_height_x10 = 12;
+            st.mar_b = 10;
+        }
+        "h2" => {
+            st.font_size = 24;
+            st.font_weight = 700;
+            st.line_height_x10 = 12;
+            st.mar_b = 8;
+        }
+        "h3" => {
+            st.font_size = 18;
+            st.font_weight = 700;
+            st.line_height_x10 = 13;
+            st.mar_b = 6;
+        }
+        "h4" => {
+            st.font_size = 15;
+            st.font_weight = 600;
+            st.mar_b = 4;
+        }
+        "p" => {
+            st.mar_b = 8;
+        }
+        "pre" => {
+            st.monospace = true;
+            st.pad_t = 10;
+            st.pad_b = 10;
+            st.pad_l = 12;
+            st.pad_r = 12;
+            st.border_radius = 8;
+            st.bg = Some(Rgba::rgb(0xF1F5F9));
+        }
+        "ul" | "ol" => {
+            st.mar_b = 8;
+        }
+        "hr" => {
+            st.border_b = 1;
+            st.border_color = Some(Rgba::rgb(0xE2E8F0));
+            st.mar_t = 10;
+            st.mar_b = 10;
+        }
+        _ => {
+            st.display = Display::Block;
+        }
+    }
+}
+
+fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
+    let v = val.trim().trim_end_matches("!important").trim();
+    match key {
+        "display" => match v {
+            "none" => st.display = Display::None,
+            "block" => st.display = Display::Block,
+            "inline" => st.display = Display::Inline,
+            "inline-block" => st.display = Display::InlineBlock,
+            "flex" => st.display = Display::Flex,
+            "inline-flex" => st.display = Display::InlineFlex,
+            "grid" | "inline-grid" => st.display = Display::Grid,
+            _ => {}
+        },
+        "flex-direction" => {
+            st.flex_dir = if v.starts_with("column") { FlexDir::Column } else { FlexDir::Row };
+        }
+        "flex-wrap" => {
+            st.flex_wrap = v.starts_with("wrap");
+        }
+        "justify-content" => match v {
+            "center" => st.justify = Justify::Center,
+            "flex-end" | "end" | "right" => st.justify = Justify::End,
+            "space-between" => st.justify = Justify::SpaceBetween,
+            "space-around" | "space-evenly" => st.justify = Justify::SpaceAround,
+            _ => st.justify = Justify::Start,
+        },
+        "align-items" => match v {
+            "center" | "baseline" => st.align_items = AlignItems::Center,
+            "flex-start" | "start" => st.align_items = AlignItems::Start,
+            "flex-end" | "end" => st.align_items = AlignItems::End,
+            _ => st.align_items = AlignItems::Stretch,
+        },
+        "grid-template-columns" => {
+            if let Some(r) = v.strip_prefix("repeat(") {
+                if let Some(num) = r.split(',').next().and_then(|s| s.trim().parse::<usize>().ok()) {
+                    st.grid_cols = num.clamp(1, 12);
+                }
+            } else {
+                let cnt = v.split_whitespace().count();
+                if cnt >= 1 {
+                    st.grid_cols = cnt.clamp(1, 12);
+                }
+            }
+        }
+        "gap" => {
+            if let Some(px) = parse_length_px(v.split_whitespace().next().unwrap_or(v)) {
+                st.gap_x = px;
+                st.gap_y = px;
+            }
+        }
+        "column-gap" => {
+            if let Some(px) = parse_length_px(v) {
+                st.gap_x = px;
+            }
+        }
+        "row-gap" => {
+            if let Some(px) = parse_length_px(v) {
+                st.gap_y = px;
+            }
+        }
+        "position" => match v {
+            "static" => st.position = Position::Static,
+            "relative" => st.position = Position::Relative,
+            "absolute" => st.position = Position::Absolute,
+            "sticky" => st.position = Position::Sticky,
+            "fixed" => st.position = Position::Fixed,
+            _ => {}
+        },
+        "top" => if let Some(px) = parse_length_px(v) { st.top = Some(px); },
+        "bottom" => if let Some(px) = parse_length_px(v) { st.bottom = Some(px); },
+        "left" => if let Some(px) = parse_length_px(v) { st.left = Some(px); },
+        "right" => if let Some(px) = parse_length_px(v) { st.right = Some(px); },
+        "color" => {
+            if let Some(c) = parse_color(v) {
+                st.color = c;
+            }
+        }
+        "background" | "background-color" => {
+            if v.contains("linear-gradient") {
+                if let Some(grad) = parse_linear_gradient(v) {
+                    st.bg_gradient = Some(grad);
+                    st.bg = Some(grad.0);
+                }
+            } else if let Some(c) = parse_color(v) {
+                st.bg = Some(c);
+                st.bg_gradient = None;
+            } else {
+                // Shorthand like `background: #fff url(...) no-repeat`
+                for tok in v.split_whitespace() {
+                    if let Some(c) = parse_color(tok) {
+                        st.bg = Some(c);
+                        break;
+                    }
+                }
+            }
+        }
+        "background-image" => {
+            if let Some(grad) = parse_linear_gradient(v) {
+                st.bg_gradient = Some(grad);
+            }
+        }
+        "font-size" => {
+            if let Some(px) = parse_length_px(v) {
+                st.font_size = px.clamp(10, 48) as u16;
+            }
+        }
+        "font-weight" => {
+            st.font_weight = match v {
+                "bold" => 700,
+                "semibold" => 600,
+                "medium" => 500,
+                "normal" => 400,
+                other => other.parse::<u16>().unwrap_or(400),
+            };
+        }
+        "font-family" => {
+            let low = v.to_ascii_lowercase();
+            st.monospace = low.contains("mono") || low.contains("courier") || low.contains("consolas");
+        }
+        "text-align" => match v {
+            "center" => st.text_align = TextAlign::Center,
+            "right" => st.text_align = TextAlign::Right,
+            _ => st.text_align = TextAlign::Left,
+        },
+        "text-transform" => {
+            st.text_upper = v == "uppercase";
+        }
+        "text-decoration" => {
+            st.underline = v.contains("underline") && !v.contains("none");
+        }
+        "line-height" => {
+            if let Ok(f) = v.parse::<f32>() {
+                st.line_height_x10 = ((f * 10.0) as u16).clamp(10, 24);
+            }
+        }
+        "padding" => {
+            let nums: Vec<i32> = v.split_whitespace().filter_map(parse_length_px).collect();
+            match nums.as_slice() {
+                [a] => {
+                    st.pad_t = *a;
+                    st.pad_r = *a;
+                    st.pad_b = *a;
+                    st.pad_l = *a;
+                }
+                [y, x] => {
+                    st.pad_t = *y;
+                    st.pad_b = *y;
+                    st.pad_l = *x;
+                    st.pad_r = *x;
+                }
+                [t, x, b] => {
+                    st.pad_t = *t;
+                    st.pad_l = *x;
+                    st.pad_r = *x;
+                    st.pad_b = *b;
+                }
+                [t, r, b, l, ..] => {
+                    st.pad_t = *t;
+                    st.pad_r = *r;
+                    st.pad_b = *b;
+                    st.pad_l = *l;
+                }
+                _ => {}
+            }
+        }
+        "padding-top" => if let Some(px) = parse_length_px(v) { st.pad_t = px; },
+        "padding-right" => if let Some(px) = parse_length_px(v) { st.pad_r = px; },
+        "padding-bottom" => if let Some(px) = parse_length_px(v) { st.pad_b = px; },
+        "padding-left" => if let Some(px) = parse_length_px(v) { st.pad_l = px; },
+        "margin" => {
+            let parts: Vec<&str> = v.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1] == "auto" {
+                st.margin_auto_x = true;
+            }
+            let nums: Vec<Option<i32>> = parts.iter().map(|p| parse_length_px(p)).collect();
+            match nums.as_slice() {
+                [Some(a)] => {
+                    st.mar_t = *a;
+                    st.mar_r = *a;
+                    st.mar_b = *a;
+                    st.mar_l = *a;
+                }
+                [Some(y), x] => {
+                    st.mar_t = *y;
+                    st.mar_b = *y;
+                    if let Some(xv) = x {
+                        st.mar_l = *xv;
+                        st.mar_r = *xv;
+                    }
+                }
+                [Some(t), x, Some(b)] => {
+                    st.mar_t = *t;
+                    st.mar_b = *b;
+                    if let Some(xv) = x {
+                        st.mar_l = *xv;
+                        st.mar_r = *xv;
+                    }
+                }
+                [Some(t), Some(r), Some(b), Some(l), ..] => {
+                    st.mar_t = *t;
+                    st.mar_r = *r;
+                    st.mar_b = *b;
+                    st.mar_l = *l;
+                }
+                _ => {}
+            }
+        }
+        "margin-top" => if let Some(px) = parse_length_px(v) { st.mar_t = px; },
+        "margin-bottom" => if let Some(px) = parse_length_px(v) { st.mar_b = px; },
+        "margin-left" => {
+            if v == "auto" {
+                st.margin_auto_x = true;
+            } else if let Some(px) = parse_length_px(v) {
+                st.mar_l = px;
+            }
+        }
+        "margin-right" => {
+            if v == "auto" {
+                st.margin_auto_x = true;
+            } else if let Some(px) = parse_length_px(v) {
+                st.mar_r = px;
+            }
+        }
+        "width" => {
+            if let Some(pct) = v.strip_suffix('%').and_then(|s| s.parse::<f32>().ok()) {
+                st.width_pct = Some(pct.clamp(1.0, 100.0));
+                st.width_px = None;
+            } else if let Some(px) = parse_length_px(v) {
+                st.width_px = Some(px);
+                st.width_pct = None;
+            }
+        }
+        "max-width" => {
+            if let Some(px) = parse_length_px(v) {
+                st.max_width_px = Some(px);
+            }
+        }
+        "min-width" => {
+            if let Some(px) = parse_length_px(v) {
+                st.min_width_px = Some(px);
+            }
+        }
+        "height" => {
+            if let Some(px) = parse_length_px(v) {
+                st.height_px = Some(px);
+            }
+        }
+        "min-height" => {
+            if let Some(px) = parse_length_px(v) {
+                st.min_height_px = Some(px);
+            }
+        }
+        "border" => {
+            if v == "none" || v == "0" {
+                st.border_t = 0;
+                st.border_r = 0;
+                st.border_b = 0;
+                st.border_l = 0;
+            } else {
+                let bw = v.split_whitespace().next().and_then(parse_length_px).unwrap_or(1).clamp(1, 6);
+                st.border_t = bw;
+                st.border_r = bw;
+                st.border_b = bw;
+                st.border_l = bw;
+                if let Some(c) = parse_color_in_shorthand(v) {
+                    st.border_color = Some(c);
+                }
+            }
+        }
+        "border-top" => {
+            st.border_t = v.split_whitespace().next().and_then(parse_length_px).unwrap_or(1).clamp(0, 6);
+            if let Some(c) = parse_color_in_shorthand(v) {
+                st.border_color = Some(c);
+            }
+        }
+        "border-bottom" => {
+            st.border_b = v.split_whitespace().next().and_then(parse_length_px).unwrap_or(1).clamp(0, 6);
+            if let Some(c) = parse_color_in_shorthand(v) {
+                st.border_color = Some(c);
+            }
+        }
+        "border-left" => {
+            st.border_l = v.split_whitespace().next().and_then(parse_length_px).unwrap_or(1).clamp(0, 6);
+            if let Some(c) = parse_color_in_shorthand(v) {
+                st.border_l_color = Some(c);
+            }
+        }
+        "border-color" => {
+            if let Some(c) = parse_color(v) {
+                st.border_color = Some(c);
+            }
+        }
+        "border-radius" => {
+            if let Some(px) = parse_length_px(v.split_whitespace().next().unwrap_or(v)) {
+                st.border_radius = px.clamp(0, 999);
+            }
+        }
+        "box-shadow" => {
+            st.shadow_level = if v == "none" { 0 } else { 2 };
+        }
+        "overflow" => {
+            st.overflow_hidden = v.contains("hidden");
+        }
+        "object-fit" => {
+            st.object_cover = v == "cover";
+        }
+        "opacity" => {
+            if let Ok(f) = v.parse::<f32>() {
+                st.opacity = ((f.clamp(0.0, 1.0)) * 255.0) as u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_color_in_shorthand(v: &str) -> Option<Rgba> {
+    if let Some(idx) = v.find("rgb")
+        && let Some(end) = v[idx..].find(')')
+    {
+        return parse_color(&v[idx..=idx + end]);
+    }
+    for tok in v.split_whitespace().rev() {
+        if let Some(c) = parse_color(tok) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn parse_linear_gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
+    let idx = v.find("linear-gradient(")?;
+    let inner_start = idx + "linear-gradient(".len();
+    let mut depth = 1i32;
+    let mut end = inner_start;
+    let b = v.as_bytes();
+    while end < b.len() && depth > 0 {
+        if b[end] == b'(' {
+            depth += 1;
+        } else if b[end] == b')' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        end += 1;
+    }
+    let inner = &v[inner_start..end];
+    let horizontal = inner.contains("to right") || inner.contains("90deg");
+    let mut colors = Vec::new();
+    // Split by top-level commas
+    let mut cur = 0usize;
+    let mut d = 0i32;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => d += 1,
+            ')' => d -= 1,
+            ',' if d == 0 => {
+                if let Some(c) = parse_color_in_shorthand(inner[cur..i].trim()) {
+                    colors.push(c);
+                }
+                cur = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if cur < inner.len()
+        && let Some(c) = parse_color_in_shorthand(inner[cur..].trim())
+    {
+        colors.push(c);
+    }
+    if colors.len() >= 2 {
+        Some((colors[0], *colors.last().unwrap(), horizontal))
+    } else {
+        None
+    }
+}
+
+fn parse_tw_spacing(tok: &str) -> Option<i32> {
+    if let Some(px) = parse_tw_arbitrary_px(tok) {
+        return Some(px);
+    }
+    if tok == "px" {
+        return Some(1);
+    }
+    if let Ok(f) = tok.parse::<f32>() {
+        return Some((f * 4.0) as i32);
+    }
+    None
+}
+
+fn parse_tw_arbitrary_px(tok: &str) -> Option<i32> {
+    let inner = tok.strip_prefix('[')?.strip_suffix(']')?;
+    parse_length_px(inner)
+}
+
+pub fn parse_length_px(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if s == "0" {
+        return Some(0);
+    }
+    if let Some(v) = s.strip_suffix("px") {
+        return v.trim().parse::<f32>().ok().map(|f| f as i32);
+    }
+    if let Some(v) = s.strip_suffix("rem") {
+        return v.trim().parse::<f32>().ok().map(|f| (f * 16.0) as i32);
+    }
+    if let Some(v) = s.strip_suffix("em") {
+        return v.trim().parse::<f32>().ok().map(|f| (f * 14.0) as i32);
+    }
+    if let Some(v) = s.strip_suffix("vh") {
+        return v.trim().parse::<f32>().ok().map(|f| (f * 6.0) as i32);
+    }
+    None
+}
+
+pub fn parse_color(raw: &str) -> Option<Rgba> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "transparent" {
+        return Some(Rgba::TRANSPARENT);
+    }
+    if s == "white" {
+        return Some(Rgba::WHITE);
+    }
+    if s == "black" {
+        return Some(Rgba::BLACK);
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 3 && hex.is_ascii() {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some(Rgba { r, g, b, a: 255 });
+        }
+        if hex.len() == 6 {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            return Some(Rgba::rgb(v));
+        }
+        if hex.len() == 8 {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            return Some(Rgba {
+                r: ((v >> 24) & 0xFF) as u8,
+                g: ((v >> 16) & 0xFF) as u8,
+                b: ((v >> 8) & 0xFF) as u8,
+                a: (v & 0xFF) as u8,
+            });
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("rgba(")
+        .or_else(|| s.strip_prefix("rgb("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        let normalized = inner.replace(['/', ','], " ");
+        let nums: Vec<f32> = normalized
+            .split_whitespace()
+            .filter_map(|p| p.trim_end_matches('%').parse::<f32>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            let a = if nums.len() >= 4 {
+                if nums[3] <= 1.0 {
+                    (nums[3].clamp(0.0, 1.0) * 255.0) as u8
+                } else {
+                    nums[3].clamp(0.0, 255.0) as u8
+                }
+            } else {
+                255
+            };
+            return Some(Rgba {
+                r: nums[0].clamp(0.0, 255.0) as u8,
+                g: nums[1].clamp(0.0, 255.0) as u8,
+                b: nums[2].clamp(0.0, 255.0) as u8,
+                a,
+            });
+        }
+    }
+    None
+}
+
+fn tailwind_palette_color(name: &str) -> Option<Rgba> {
+    let hex: u32 = match name {
+        "white" => 0xFFFFFF,
+        "black" => 0x000000,
+        "transparent" => return Some(Rgba::TRANSPARENT),
+        // Stone
+        "stone-50" => 0xFAFAF9,
+        "stone-100" => 0xF5F5F4,
+        "stone-200" => 0xE7E5E4,
+        "stone-300" => 0xD6D3D1,
+        "stone-400" => 0xA8A29E,
+        "stone-500" => 0x78716C,
+        "stone-600" => 0x57534E,
+        "stone-700" => 0x44403C,
+        "stone-800" => 0x292524,
+        "stone-900" => 0x1C1917,
+        "stone-950" => 0x0C0A09,
+        // Slate / Gray / Zinc / Neutral
+        "slate-50" | "gray-50" | "zinc-50" | "neutral-50" => 0xF8FAFC,
+        "slate-100" | "gray-100" | "zinc-100" | "neutral-100" => 0xF1F5F9,
+        "slate-200" | "gray-200" | "zinc-200" | "neutral-200" => 0xE2E8F0,
+        "slate-300" | "gray-300" | "zinc-300" | "neutral-300" => 0xCBD5E1,
+        "slate-400" | "gray-400" | "zinc-400" | "neutral-400" => 0x94A3B8,
+        "slate-500" | "gray-500" | "zinc-500" | "neutral-500" => 0x64748B,
+        "slate-600" | "gray-600" | "zinc-600" | "neutral-600" => 0x475569,
+        "slate-700" | "gray-700" | "zinc-700" | "neutral-700" => 0x334155,
+        "slate-800" | "gray-800" | "zinc-800" | "neutral-800" => 0x1E293B,
+        "slate-900" | "gray-900" | "zinc-900" | "neutral-900" => 0x0F172A,
+        "slate-950" | "gray-950" | "zinc-950" | "neutral-950" => 0x020617,
+        // Orange / Amber
+        "orange-50" | "amber-50" => 0xFFF7ED,
+        "orange-100" | "amber-100" => 0xFFEDD5,
+        "orange-200" | "amber-200" => 0xFED7AA,
+        "orange-500" | "amber-500" => 0xF97316,
+        "orange-600" | "amber-600" => 0xEA580C,
+        "orange-700" | "amber-700" => 0xC2410C,
+        // Emerald / Green / Teal
+        "emerald-50" | "green-50" => 0xECFDF5,
+        "emerald-100" | "green-100" => 0xD1FAE5,
+        "emerald-200" | "green-200" => 0xA7F3D0,
+        "emerald-500" | "green-500" => 0x10B981,
+        "emerald-600" | "green-600" => 0x059669,
+        "emerald-700" | "green-700" => 0x047857,
+        "emerald-800" | "green-800" => 0x065F46,
+        // Rose / Red
+        "rose-50" | "red-50" => 0xFFF1F2,
+        "rose-100" | "red-100" => 0xFFE4E6,
+        "rose-200" | "red-200" => 0xFECDD3,
+        "rose-600" | "red-600" => 0xE11D48,
+        "rose-700" | "red-700" => 0xBE123C,
+        // Sky / Blue / Cyan / Indigo
+        "sky-50" | "blue-50" => 0xF0F9FF,
+        "sky-100" | "blue-100" => 0xE0F2FE,
+        "sky-200" | "blue-200" => 0xBAE6FD,
+        "sky-400" | "cyan-400" => 0x38BDF8,
+        "sky-500" | "blue-500" => 0x0EA5E9,
+        "sky-600" | "blue-600" => 0x0284C7,
+        "blue-700" | "indigo-700" => 0x1D4ED8,
+        "indigo-600" => 0x4F46E5,
+        "violet-600" | "purple-600" => 0x7C3AED,
+        _ => return None,
+    };
+    Some(Rgba::rgb(hex))
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rem = css;
+    while let Some(s) = rem.find("/*") {
+        out.push_str(&rem[..s]);
+        if let Some(e) = rem[s + 2..].find("*/") {
+            rem = &rem[s + 2 + e + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rem);
+    out
+}
+
+fn find_matching_brace(s: &str, open_idx: usize) -> usize {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open_idx;
+    while i < b.len() {
+        if b[i] == b'{' {
+            depth += 1;
+        } else if b[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+fn eval_media_query(hdr: &str, viewport_w: i32) -> bool {
+    if hdr.contains("prefers-color-scheme: dark") || hdr.contains("print") {
+        return false;
+    }
+    if let Some(pos) = hdr.find("min-width:") {
+        let rest = &hdr[pos + "min-width:".len()..];
+        let num_str = rest.split([')', ';', ' ']).find(|s| !s.is_empty()).unwrap_or("");
+        if let Some(min_px) = parse_length_px(num_str)
+            && viewport_w < min_px
+        {
+            return false;
+        }
+    }
+    if let Some(pos) = hdr.find("max-width:") {
+        let rest = &hdr[pos + "max-width:".len()..];
+        let num_str = rest.split([')', ';', ' ']).find(|s| !s.is_empty()).unwrap_or("");
+        if let Some(max_px) = parse_length_px(num_str)
+            && viewport_w > max_px
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_declarations(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.split_once(':') {
+            let kk = k.trim().to_ascii_lowercase();
+            let vv = v.trim().to_string();
+            if !kk.is_empty() && !vv.is_empty() {
+                out.push((kk, vv));
+            }
+        }
+    }
+    out
+}
+
+fn parse_selector_chain(sel: &str) -> Option<(Vec<SelectorPart>, (u16, u16, u16))> {
+    let norm = sel.replace('>', " > ");
+    let mut chain = Vec::new();
+    let mut next_direct = false;
+    let mut ids = 0u16;
+    let mut classes = 0u16;
+    let mut tags = 0u16;
+
+    for raw_tok in norm.split_whitespace() {
+        if raw_tok == ">" {
+            next_direct = true;
+            continue;
+        }
+        if raw_tok == "+" || raw_tok == "~" {
+            return None;
+        }
+        // Strip attribute `[...]` or benign pseudo-classes (`:root`, `:first-child`)
+        let tok = raw_tok.split(['[', ':']).next().unwrap_or("");
+        if tok.is_empty() || tok == "*" {
+            if raw_tok == ":root" {
+                chain.push(SelectorPart {
+                    tag: Some(String::from("html")),
+                    id: None,
+                    classes: Vec::new(),
+                    direct_child: next_direct,
+                });
+                classes += 1;
+                next_direct = false;
+            }
+            continue;
+        }
+        let mut part = SelectorPart {
+            tag: None,
+            id: None,
+            classes: Vec::new(),
+            direct_child: next_direct,
+        };
+        next_direct = false;
+
+        let mut cur_kind = 't'; // t=tag, #=id, .=class
+        let mut buf = String::new();
+        let flush = |kind: char, buf: &mut String, part: &mut SelectorPart, ids: &mut u16, classes: &mut u16, tags: &mut u16| {
+            if buf.is_empty() {
+                return;
+            }
+            let s = buf.to_ascii_lowercase();
+            buf.clear();
+            match kind {
+                '#' => {
+                    part.id = Some(s);
+                    *ids += 1;
+                }
+                '.' => {
+                    part.classes.push(s);
+                    *classes += 1;
+                }
+                _ => {
+                    part.tag = Some(s);
+                    *tags += 1;
+                }
+            }
+        };
+        for c in tok.chars() {
+            if c == '#' || c == '.' {
+                flush(cur_kind, &mut buf, &mut part, &mut ids, &mut classes, &mut tags);
+                cur_kind = c;
+            } else {
+                buf.push(c);
+            }
+        }
+        flush(cur_kind, &mut buf, &mut part, &mut ids, &mut classes, &mut tags);
+        chain.push(part);
+    }
+
+    if chain.is_empty() {
+        None
+    } else {
+        Some((chain, (ids, classes, tags)))
+    }
+}
+
+fn selector_part_matches(node: &DomNode, part: &SelectorPart) -> bool {
+    if let Some(ref req_tag) = part.tag
+        && node.tag() != Some(req_tag.as_str())
+    {
+        return false;
+    }
+    if let Some(ref req_id) = part.id
+        && !node.dom_id().is_some_and(|i| i.eq_ignore_ascii_case(req_id))
+    {
+        return false;
+    }
+    for req_cls in &part.classes {
+        if !node.classes().iter().any(|c| c.eq_ignore_ascii_case(req_cls)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn selector_chain_matches(dom: &DomTree, nid: usize, chain: &[SelectorPart]) -> bool {
+    let Some(last) = chain.last() else { return false };
+    let Some(node) = dom.nodes.get(nid) else { return false };
+    if !selector_part_matches(node, last) {
+        return false;
+    }
+    if chain.len() == 1 {
+        return true;
+    }
+    let mut cur_nid = nid;
+    let mut idx = chain.len() - 1;
+    while idx > 0 {
+        let must_be_direct = chain[idx].direct_child;
+        idx -= 1;
+        let target = &chain[idx];
+        let mut p = dom.nodes[cur_nid].parent;
+        let mut matched = false;
+        while let Some(pid) = p {
+            if selector_part_matches(&dom.nodes[pid], target) {
+                cur_nid = pid;
+                matched = true;
+                break;
+            }
+            if must_be_direct {
+                return false;
+            }
+            p = dom.nodes[pid].parent;
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}

@@ -1,0 +1,6 @@
+name=hello
+version=1.0
+description=Console demo: system calls, files and memory from ring 3
+kind=console
+color=2f6bff
+author=Ammqr

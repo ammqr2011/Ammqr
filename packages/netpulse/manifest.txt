@@ -1,0 +1,10 @@
+name=netpulse
+display_name=NetPulse
+version=1.0.0
+category=Network
+description=Live NIC packet counters, microsecond ICMP ping, port probing, and HTTP/1.1 inspector
+long_description=NetPulse reads live IPv4, TCP, UDP, and ICMP telemetry directly from VirtIO-Net and Intel e1000 drivers, measures microsecond-grade ICMP ping latency to gateways and remote hosts, and inspects HTTP/1.1 API responses.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

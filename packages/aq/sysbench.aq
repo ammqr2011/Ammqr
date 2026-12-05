@@ -1,0 +1,27 @@
+// @name sysbench
+// @version 1.0.0
+// @color #22d3ee
+// @desc Integer arithmetic micro-benchmark for x86_64 and ARM64
+// @author Ammqr SDK
+
+fn bench(iters) {
+    let acc = 1;
+    let i = 1;
+    while i <= iters {
+        acc = (acc * 31 + i) % 1000000007;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let t0 = uptime();
+    let checksum = bench(200000);
+    let dt = uptime() - t0;
+    println("Ammqr aqc Native CPU Benchmark");
+    print("Checksum: ");
+    println_int(checksum);
+    print("Elapsed (ms): ");
+    println_int(dt);
+    return 0;
+}

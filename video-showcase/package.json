@@ -1,0 +1,14 @@
+{
+  "name": "ammqr-os-launch-film",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ammqr OS 1.0 Official 60fps Cinematic Launch Film built with heygen-com/hyperframes",
+  "scripts": {
+    "check": "npx hyperframes check --json",
+    "render": "npx hyperframes render --fps 60 --quality high --workers 4 -o dist/ammqr-intro.mp4",
+    "render:webm": "npx hyperframes render --fps 60 --format webm --quality high --workers 4 -o dist/ammqr-intro.webm"
+  },
+  "dependencies": {
+    "gsap": "^3.12.7"
+  }
+}

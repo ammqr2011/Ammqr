@@ -1,0 +1,199 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse 88% 72% at 50% 42%, #0c2c58 0%, #040d1e 56%, #02050b 100%);
+      font-family: 'Outfit', 'Inter', sans-serif;
+      color: #f8fafc;
+    }
+    .s6-stage {
+      position: absolute;
+      inset: 0;
+      perspective: 1800px;
+    }
+    .s6-halo {
+      position: absolute;
+      left: 360px;
+      top: 40px;
+      width: 1200px;
+      height: 760px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.52) 0%, rgba(10, 132, 255, 0.28) 42%, rgba(0, 0, 0, 0) 74%);
+      filter: blur(62px);
+    }
+    .s6-ribbon-svg {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s6-floor {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 292px;
+      background: linear-gradient(180deg, rgba(8, 20, 38, 0.72) 0%, rgba(3, 8, 18, 0.96) 100%);
+      border-top: 1px solid rgba(125, 211, 252, 0.24);
+      z-index: 12;
+    }
+    /* Ultra-Thin Dark Titanium Laptop Hero Silhouette (Storyboard 5!) */
+    .s6-laptop {
+      position: absolute;
+      left: 420px;
+      top: 112px;
+      width: 1080px;
+      height: 676px;
+      z-index: 20;
+    }
+    .s6-lid {
+      position: relative;
+      margin: 0 auto;
+      width: 940px;
+      height: 556px;
+      border-radius: 26px 26px 10px 10px;
+      padding: 16px 16px 18px;
+      background: linear-gradient(160deg, #334155 0%, #1e293b 45%, #0f172a 100%);
+      border: 2px solid rgba(203, 213, 225, 0.42);
+      box-shadow: 0 34px 96px rgba(0, 0, 0, 0.82), 0 0 85px rgba(56, 189, 248, 0.36);
+    }
+    .s6-notch {
+      position: absolute;
+      left: 50%;
+      top: 14px;
+      margin-left: -48px;
+      width: 96px;
+      height: 14px;
+      border-radius: 0 0 10px 10px;
+      background: #060a12;
+      z-index: 6;
+    }
+    .s6-bezel {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: 14px;
+      overflow: hidden;
+      background: #040914;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .s6-desktop-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .s6-base {
+      position: relative;
+      margin: -2px auto 0;
+      width: 1060px;
+      height: 28px;
+      border-radius: 4px 4px 20px 20px;
+      background: linear-gradient(180deg, #475569 0%, #1e293b 52%, #0f172a 100%);
+      border: 1px solid rgba(226, 232, 240, 0.38);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.9), 0 4px 24px rgba(56, 189, 248, 0.25);
+    }
+    .s6-lip {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      margin-left: -68px;
+      width: 136px;
+      height: 8px;
+      border-radius: 0 0 8px 8px;
+      background: #0f172a;
+    }
+    /* Hero Wordmark Finale */
+    .s6-brand {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 78px;
+      text-align: center;
+      z-index: 30;
+    }
+    #s6-title {
+      font-size: 92px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: #f8fafc;
+      text-shadow: 0 0 48px rgba(56, 189, 248, 0.65), 0 4px 18px rgba(0, 0, 0, 0.8);
+    }
+    #s6-cta {
+      margin-top: 14px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 28px;
+      letter-spacing: 0.2em;
+      color: #7dd3fc;
+      text-transform: uppercase;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene-06" data-width="1920" data-height="1080">
+    <div class="s6-stage">
+      <div id="s6-halo" class="s6-halo" data-layout-ignore></div>
+
+      <svg id="s6-ribbons" class="s6-ribbon-svg" viewBox="0 0 1920 1080" data-layout-ignore>
+        <defs>
+          <linearGradient id="s6g" x1="0%" y1="100%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#0284c7" stop-opacity="0" />
+            <stop offset="40%" stop-color="#0ea5e9" stop-opacity="0.52" />
+            <stop offset="72%" stop-color="#38bdf8" stop-opacity="0.65" />
+            <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0" />
+          </linearGradient>
+        </defs>
+        <path d="M -120 740 C 320 460, 740 820, 1280 560 C 1640 380, 1820 120, 2060 -20 L 2080 220 C 1760 440, 1480 680, 1080 760 C 640 840, 260 640, -120 920 Z" fill="url(#s6g)" />
+        <path d="M -80 620 C 400 380, 920 740, 1480 420 C 1740 270, 1900 120, 2060 20" stroke="rgba(224,242,254,0.42)" stroke-width="2.5" fill="none" />
+      </svg>
+
+      <div class="s6-floor" data-layout-ignore></div>
+
+      <div id="s6-laptop" class="s6-laptop">
+        <div class="s6-lid">
+          <div class="s6-notch" data-layout-ignore></div>
+          <div class="s6-bezel">
+            <img id="s6-img-desktop" class="s6-desktop-img" data-start="0" data-duration="8" src="assets/screens/01-desktop-fluent.png" alt="Ammqr OS 1.0 Live Desktop" />
+          </div>
+        </div>
+        <div class="s6-base">
+          <div class="s6-lip" data-layout-ignore></div>
+        </div>
+      </div>
+
+      <div class="s6-brand">
+        <div id="s6-title">Ammqr OS 1.0</div>
+        <div id="s6-cta">ammqr.org · Sovereign · Zero Bloat · x86_64 &amp; ARM64</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo('#s6-halo', { opacity: 0.2, scale: 0.78 }, { opacity: 1, scale: 1.08, duration: 7.2, ease: 'power1.inOut' }, 0);
+    tl.fromTo('#s6-ribbons', { opacity: 0, x: -70 }, { opacity: 1, x: 40, duration: 7.5, ease: 'power2.out' }, 0);
+
+    // Dark Titanium Laptop glides smoothly forward out of sapphire glow
+    tl.fromTo(
+      '#s6-laptop',
+      { opacity: 0, y: 110, scale: 0.84, rotationX: 12, rotationY: -6 },
+      { opacity: 1, y: 0, scale: 0.98, rotationX: 2, rotationY: 0, duration: 2.0, ease: 'power3.out' },
+      0.2,
+    );
+    tl.to(
+      '#s6-laptop',
+      { scale: 1.02, y: -10, duration: 5.5, ease: 'sine.inOut' },
+      2.2,
+    );
+
+    tl.fromTo('#s6-title', { opacity: 0, y: 36, scale: 0.92 }, { opacity: 1, y: 0, scale: 1, duration: 1.4, ease: 'power3.out' }, 1.2);
+    tl.fromTo('#s6-cta', { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 1.2, ease: 'power2.out' }, 2.0);
+
+    window.__timelines['scene-06'] = tl;
+    tl.seek(0);
+  </script>
+</template>

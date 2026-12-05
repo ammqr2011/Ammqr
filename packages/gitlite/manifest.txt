@@ -1,0 +1,10 @@
+name=gitlite
+display_name=GitLite
+version=1.0.0
+category=Developer
+description=Lightweight local version control, commit log, unified diff viewer, and HTTP remote sync
+long_description=GitLite computes FNV-1a commit hashes over your AQFS workspace, renders commit history and unified diffs, and synchronizes branches over live HTTP/1.1 with ammqr.org and remote Git endpoints.
+kind=gui
+color=e85d04
+author=@ammqr
+verified=true

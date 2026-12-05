@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "ammqr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure #![no_std] #![forbid(unsafe_code)] kernel algorithms shared with host & Miri tests"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+ammqr-abi = { path = "../ammqr-abi" }
+atlas-web = { path = "../atlas-web" }

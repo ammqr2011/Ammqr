@@ -1,0 +1,38 @@
+// @name primes
+// @version 1.0.0
+// @color #8b5cf6
+// @desc Prime number sieve & counter compiled with aqc
+// @author Ammqr SDK
+
+fn is_prime(n) {
+    if n < 2 {
+        return 0;
+    }
+    let d = 2;
+    while d * d <= n {
+        if n % d == 0 {
+            return 0;
+        }
+        d = d + 1;
+    }
+    return 1;
+}
+
+fn main() {
+    println("Ammqr Prime Counter (2..200)");
+    let n = 2;
+    let count = 0;
+    let last = 2;
+    while n <= 200 {
+        if is_prime(n) {
+            count = count + 1;
+            last = n;
+        }
+        n = n + 1;
+    }
+    print("Primes found: ");
+    println_int(count);
+    print("Largest prime <= 200: ");
+    println_int(last);
+    return 0;
+}

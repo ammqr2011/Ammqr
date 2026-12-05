@@ -1,0 +1,285 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse 90% 80% at 50% 50%, #071936 0%, #030916 58%, #02050c 100%);
+      font-family: 'Outfit', 'Inter', sans-serif;
+      color: #f8fafc;
+    }
+    .s1-stage {
+      position: absolute;
+      inset: 0;
+      perspective: 1600px;
+    }
+    .s1-beam {
+      position: absolute;
+      left: -180px;
+      top: 120px;
+      width: 2300px;
+      height: 520px;
+      border-radius: 50%;
+      background: linear-gradient(105deg, rgba(10,132,255,0) 0%, rgba(14,165,233,0.48) 38%, rgba(56,189,248,0.68) 54%, rgba(45,212,191,0.34) 70%, rgba(10,132,255,0) 100%);
+      filter: blur(56px);
+    }
+    .s1-ribbon-svg {
+      position: absolute;
+      inset: 0;
+      width: 1920px;
+      height: 1080px;
+      pointer-events: none;
+    }
+    .s1-plate {
+      position: absolute;
+      border-radius: 26px;
+      background: linear-gradient(135deg, rgba(148, 210, 255, 0.14) 0%, rgba(15, 36, 68, 0.26) 55%, rgba(56, 189, 248, 0.08) 100%);
+      border: 1.5px solid rgba(186, 230, 253, 0.34);
+      box-shadow: 0 32px 90px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.36);
+      backdrop-filter: blur(22px);
+    }
+    #s1-plate-back {
+      left: 260px;
+      top: 230px;
+      width: 1380px;
+      height: 560px;
+    }
+    #s1-plate-front {
+      left: 340px;
+      top: 330px;
+      width: 1260px;
+      height: 490px;
+    }
+    .s1-center-wordmark {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 468px;
+      text-align: center;
+      z-index: 20;
+    }
+    #s1-title {
+      font-size: 98px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: #f8fafc;
+      text-shadow: 0 8px 42px rgba(56, 189, 248, 0.55), 0 2px 14px rgba(0, 0, 0, 0.7);
+    }
+    #s1-sub {
+      margin-top: 18px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 28px;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: #7dd3fc;
+    }
+    .s1-icon-wrap {
+      position: absolute;
+      width: 208px;
+      height: 208px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 24;
+      filter: drop-shadow(0 28px 36px rgba(2, 132, 199, 0.45));
+    }
+    #s1-ic-files { left: 486px; top: 274px; }
+    #s1-ic-atlas { left: 856px; top: 152px; }
+    #s1-ic-code { left: 1206px; top: 272px; }
+    #s1-ic-term { left: 576px; top: 610px; }
+    #s1-ic-set { left: 1124px; top: 604px; }
+    .s1-kicker {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 66px;
+      text-align: center;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.34em;
+      color: rgba(186, 230, 253, 0.72);
+      z-index: 30;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene-01" data-width="1920" data-height="1080">
+    <div class="s1-stage">
+      <div id="s1-beam-1" class="s1-beam" data-layout-ignore></div>
+
+      <!-- Sweeping Volumetric Sapphire Silk Ribbons -->
+      <svg id="s1-ribbons" class="s1-ribbon-svg" viewBox="0 0 1920 1080" data-layout-ignore>
+        <defs>
+          <linearGradient id="s1g1" x1="0%" y1="100%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#0284c7" stop-opacity="0.0" />
+            <stop offset="35%" stop-color="#0ea5e9" stop-opacity="0.55" />
+            <stop offset="65%" stop-color="#38bdf8" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0.0" />
+          </linearGradient>
+          <linearGradient id="s1g2" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.0" />
+            <stop offset="50%" stop-color="#60a5fa" stop-opacity="0.32" />
+            <stop offset="100%" stop-color="#0a84ff" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
+        <path d="M -120 880 C 320 620, 620 420, 1080 390 C 1480 365, 1740 160, 2060 -60 L 2080 180 C 1720 420, 1460 540, 1020 570 C 600 600, 320 800, -100 1080 Z" fill="url(#s1g1)" />
+        <path d="M -80 510 C 380 320, 820 790, 1340 670 C 1660 595, 1840 340, 2040 240" stroke="url(#s1g2)" stroke-width="52" fill="none" stroke-linecap="round" />
+        <path d="M -60 540 C 380 350, 820 820, 1340 700 C 1660 625, 1840 370, 2040 270" stroke="rgba(224,242,254,0.38)" stroke-width="2" fill="none" />
+      </svg>
+
+      <!-- Frosted Acrylic Glass Plates -->
+      <div id="s1-plate-back" class="s1-plate" data-layout-ignore></div>
+      <div id="s1-plate-front" class="s1-plate" data-layout-ignore></div>
+
+      <div id="s1-kicker" class="s1-kicker">CHAPTER I · LIGHT FROM OBSIDIAN</div>
+
+      <!-- Floating 2.5D Freeform Windows 11 Fluent Layered Acrylic Icons -->
+      <!-- 1. Files -->
+      <div id="s1-ic-files" class="s1-icon-wrap">
+        <svg width="176" height="176" viewBox="0 0 180 180">
+          <defs>
+            <linearGradient id="fBack" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#38bdf8" />
+              <stop offset="100%" stop-color="#1d4ed8" />
+            </linearGradient>
+            <linearGradient id="fFront" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.88" />
+              <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.65" />
+              <stop offset="100%" stop-color="#0284c7" stop-opacity="0.72" />
+            </linearGradient>
+          </defs>
+          <path d="M22 44 C22 34 30 26 40 26 L74 26 L88 40 L146 40 C156 40 164 48 164 58 L164 136 C164 146 156 154 146 154 L40 154 C30 154 22 146 22 136 Z" fill="url(#fBack)" />
+          <rect x="44" y="48" width="96" height="72" rx="10" fill="rgba(248,250,252,0.85)" />
+          <line x1="60" y1="68" x2="122" y2="68" stroke="#94a3b8" stroke-width="6" stroke-linecap="round" />
+          <line x1="60" y1="84" x2="106" y2="84" stroke="#94a3b8" stroke-width="6" stroke-linecap="round" />
+          <path d="M18 74 C18 66 25 60 33 60 L155 60 C163 60 169 67 167 75 L155 144 C153 151 147 156 140 156 L36 156 C27 156 20 149 20 140 Z" fill="url(#fFront)" stroke="rgba(255,255,255,0.65)" stroke-width="2" />
+        </svg>
+      </div>
+
+      <!-- 2. Atlas Compass -->
+      <div id="s1-ic-atlas" class="s1-icon-wrap">
+        <svg width="182" height="182" viewBox="0 0 180 180">
+          <defs>
+            <linearGradient id="aRing" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#e0f2fe" />
+              <stop offset="50%" stop-color="#38bdf8" />
+              <stop offset="100%" stop-color="#0369a1" />
+            </linearGradient>
+            <radialGradient id="aFace" cx="42%" cy="35%" r="65%">
+              <stop offset="0%" stop-color="#38bdf8" />
+              <stop offset="65%" stop-color="#0a84ff" />
+              <stop offset="100%" stop-color="#1e3a8a" />
+            </radialGradient>
+          </defs>
+          <circle cx="90" cy="90" r="78" fill="url(#aRing)" />
+          <circle cx="90" cy="90" r="64" fill="url(#aFace)" stroke="rgba(255,255,255,0.5)" stroke-width="2" />
+          <polygon points="90,40 105,90 90,104 75,90" fill="#e0f2fe" />
+          <polygon points="90,140 75,90 90,76 105,90" fill="#2dd4bf" opacity="0.9" />
+          <circle cx="90" cy="90" r="9" fill="#0f172a" stroke="#f8fafc" stroke-width="3" />
+        </svg>
+      </div>
+
+      <!-- 3. Code Chevrons -->
+      <div id="s1-ic-code" class="s1-icon-wrap">
+        <svg width="180" height="180" viewBox="0 0 180 180">
+          <defs>
+            <linearGradient id="cL" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#38bdf8" />
+              <stop offset="100%" stop-color="#1d4ed8" />
+            </linearGradient>
+            <linearGradient id="cR" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#f8fafc" />
+              <stop offset="100%" stop-color="#7dd3fc" />
+            </linearGradient>
+          </defs>
+          <path d="M78 38 L28 90 L78 142" stroke="url(#cL)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+          <path d="M106 38 L156 90 L106 142" stroke="url(#cR)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+        </svg>
+      </div>
+
+      <!-- 4. Terminal -->
+      <div id="s1-ic-term" class="s1-icon-wrap">
+        <svg width="180" height="180" viewBox="0 0 180 180">
+          <defs>
+            <linearGradient id="tBg" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#0f294a" />
+              <stop offset="100%" stop-color="#091326" />
+            </linearGradient>
+            <linearGradient id="tTop" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#2dd4bf" />
+              <stop offset="45%" stop-color="#0ea5e9" />
+              <stop offset="100%" stop-color="#1d4ed8" />
+            </linearGradient>
+          </defs>
+          <rect x="18" y="26" width="144" height="128" rx="20" fill="url(#tBg)" stroke="rgba(125,211,252,0.55)" stroke-width="2.5" />
+          <path d="M18 46 C18 35 27 26 38 26 L142 26 C153 26 162 35 162 46 L162 56 L18 56 Z" fill="url(#tTop)" />
+          <path d="M46 80 L76 102 L46 124" stroke="#f8fafc" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+          <line x1="88" y1="124" x2="128" y2="124" stroke="#2dd4bf" stroke-width="11" stroke-linecap="round" />
+        </svg>
+      </div>
+
+      <!-- 5. Settings Fluent Gear -->
+      <div id="s1-ic-set" class="s1-icon-wrap">
+        <svg width="180" height="180" viewBox="0 0 180 180">
+          <defs>
+            <linearGradient id="gOuter" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#38bdf8" />
+              <stop offset="55%" stop-color="#0a84ff" />
+              <stop offset="100%" stop-color="#1e40af" />
+            </linearGradient>
+            <linearGradient id="gInner" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#f8fafc" />
+              <stop offset="100%" stop-color="#94a3b8" />
+            </linearGradient>
+          </defs>
+          <path d="M74 18 L106 18 L113 36 C119 38 124 41 129 45 L147 38 L163 66 L149 80 C150 86 150 94 149 100 L163 114 L147 142 L129 135 C124 139 119 142 113 144 L106 162 L74 162 L67 144 C61 142 56 139 51 135 L33 142 L17 114 L31 100 C30 94 30 86 31 80 L17 66 L33 38 L51 45 C56 41 61 38 67 36 Z" fill="url(#gOuter)" stroke="rgba(224,242,254,0.5)" stroke-width="2" />
+          <circle cx="90" cy="90" r="38" fill="url(#gInner)" />
+          <circle cx="90" cy="90" r="22" fill="#0f172a" />
+        </svg>
+      </div>
+
+      <!-- Center Hero Wordmark -->
+      <div class="s1-center-wordmark">
+        <div id="s1-title">Ammqr OS</div>
+        <div id="s1-sub">Built from silicon. Engineered for light.</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    const tl = gsap.timeline({ paused: true });
+
+    // Volumetric beam breath & ribbon sweep
+    tl.fromTo('#s1-beam-1', { opacity: 0.15, x: -240, y: 120, rotation: -18, scale: 0.88 }, { opacity: 0.92, x: 120, y: -40, rotation: -12, scale: 1.08, duration: 7.4, ease: 'power1.inOut' }, 0);
+    tl.fromTo('#s1-ribbons', { opacity: 0, scale: 1.08, x: -60 }, { opacity: 1, scale: 1.0, x: 35, duration: 7.8, ease: 'power2.out' }, 0);
+
+    // Frosted acrylic glass plates emerge with depth
+    tl.fromTo('#s1-plate-back', { opacity: 0, y: 80, rotationY: -12, rotationX: 8, scale: 0.9 }, { opacity: 0.85, y: 0, rotationY: -4, rotationX: 3, scale: 1, duration: 2.2, ease: 'power3.out' }, 0.3);
+    tl.fromTo('#s1-plate-front', { opacity: 0, y: 110, rotationY: 10, rotationX: -6, scale: 0.88 }, { opacity: 0.9, y: 0, rotationY: 3, rotationX: -2, scale: 1, duration: 2.4, ease: 'power3.out' }, 0.55);
+
+    // Kicker & Wordmark
+    tl.fromTo('#s1-kicker', { opacity: 0, y: -18 }, { opacity: 1, y: 0, duration: 1.1, ease: 'power2.out' }, 0.6);
+    tl.fromTo('#s1-title', { opacity: 0, scale: 0.88, y: 26 }, { opacity: 1, scale: 1, y: 0, duration: 1.6, ease: 'power3.out' }, 1.1);
+    tl.fromTo('#s1-sub', { opacity: 0, y: 18 }, { opacity: 1, y: 0, duration: 1.3, ease: 'power2.out' }, 1.9);
+
+    // 5 Zero-Gravity 3D Fluent Icons float in & drift smoothly throughout the 8s scene
+    const iconMotions = [
+      ['#s1-ic-files', 0.9, -60, 70, -14, -8, -14, -6],
+      ['#s1-ic-atlas', 1.1, 0, -90, 0, 8, -16, 4],
+      ['#s1-ic-code', 1.3, 80, 60, 14, 6, -12, 8],
+      ['#s1-ic-term', 1.5, -70, 90, -10, -4, -18, -5],
+      ['#s1-ic-set', 1.7, 70, 95, 16, 4, -16, 10],
+    ];
+    iconMotions.forEach(([sel, t0, sx, sy, sr, ex, ey, er]) => {
+      tl.fromTo(sel, { opacity: 0, x: sx, y: sy, scale: 0.65, rotation: sr }, { opacity: 1, x: 0, y: 0, scale: 1, rotation: 0, duration: 1.6, ease: 'power3.out' }, t0);
+      tl.to(sel, { x: ex, y: ey, rotation: er, duration: 4.4, ease: 'sine.inOut' }, t0 + 1.6);
+    });
+
+    // Clean fade-out handoff into Scene 2
+    tl.to('#s1-title', { opacity: 0, duration: 0.5, ease: 'power2.in' }, 7.45);
+    tl.to('#s1-sub', { opacity: 0, duration: 0.5, ease: 'power2.in' }, 7.45);
+
+    window.__timelines['scene-01'] = tl;
+    tl.seek(0);
+  </script>
+</template>

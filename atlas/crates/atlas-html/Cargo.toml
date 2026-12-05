@@ -1,0 +1,10 @@
+[package]
+name = "atlas-html"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+html5ever = "0.29"
+markup5ever = "0.14"
+tendril = "0.4"

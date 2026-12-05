@@ -1,0 +1,10 @@
+name=chronotask
+display_name=ChronoTask
+version=1.0.0
+category=Productivity
+description=Tactile Pomodoro focus timer with audio chime, monthly calendar, and encrypted AQFS task vault
+long_description=ChronoTask combines a 25/5-minute Pomodoro timer with Intel HDA / AC'97 completion chimes, a clean monthly calendar view, and an encrypted local task and note vault persisted on AQFS.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

@@ -1,0 +1,10 @@
+name=datagrid
+display_name=DataGrid
+version=1.0.0
+category=Productivity
+description=Lightweight spreadsheet editor with live SUM/AVG/MIN/MAX formulas, bar charts, and CSV/JSON export
+long_description=DataGrid offers fast cell editing, live =SUM, =AVG, =MIN, and =MAX formula evaluation, crisp bar chart visualizations, and one-click CSV and JSON export straight to AQFS.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

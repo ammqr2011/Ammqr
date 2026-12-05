@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>Ammqr OS — Glacier Sapphire Mark</title>
+  <defs>
+    <clipPath id="horizonCut">
+      <path d="M0 0 H512 V512 H0 Z M120 340 Q256 268 392 340 L392 362 Q256 290 120 362 Z" clip-rule="evenodd"/>
+    </clipPath>
+    <linearGradient id="tileBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B162C"/>
+      <stop offset="100%" stop-color="#040814"/>
+    </linearGradient>
+    <linearGradient id="crystalBlade" x1="160" y1="88" x2="352" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="sapphireSpark" x1="256" y1="320" x2="256" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="112" fill="url(#tileBg)"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="4"/>
+
+  <g clip-path="url(#horizonCut)">
+    <path d="M251 94 L138 334 Q152 376 184 406 C216 364 246 286 250 162 Z" fill="url(#crystalBlade)"/>
+    <path d="M261 94 L374 334 Q360 376 328 406 C296 364 266 286 262 162 Z" fill="url(#crystalBlade)"/>
+  </g>
+
+  <path d="M256 320 Q264 346 282 355 Q264 364 256 390 Q248 364 230 355 Q248 346 256 320 Z" fill="url(#sapphireSpark)"/>
+</svg>

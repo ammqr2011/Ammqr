@@ -1,0 +1,66 @@
+[
+  {
+    "scene": 1,
+    "name": "01-desktop-fluent",
+    "resolution": "1920x1080",
+    "std_dev": 50.49,
+    "png_bytes": 669762,
+    "webp_bytes": 130772
+  },
+  {
+    "scene": 2,
+    "name": "02-installer-disk",
+    "resolution": "1920x1080",
+    "std_dev": 50.08,
+    "png_bytes": 478607,
+    "webp_bytes": 120898
+  },
+  {
+    "scene": 3,
+    "name": "03-oobe-personalize",
+    "resolution": "1920x1080",
+    "std_dev": 54.75,
+    "png_bytes": 692268,
+    "webp_bytes": 115728
+  },
+  {
+    "scene": 4,
+    "name": "04-terminal-ssh-split",
+    "resolution": "1920x1080",
+    "std_dev": 39.81,
+    "png_bytes": 515797,
+    "webp_bytes": 149236
+  },
+  {
+    "scene": 5,
+    "name": "05-files-miller-sftp",
+    "resolution": "1920x1080",
+    "std_dev": 42.14,
+    "png_bytes": 427763,
+    "webp_bytes": 93486
+  },
+  {
+    "scene": 6,
+    "name": "06-atlas-live-web",
+    "resolution": "1920x1080",
+    "std_dev": 105.35,
+    "png_bytes": 444141,
+    "webp_bytes": 153532
+  },
+  {
+    "scene": 7,
+    "name": "07-settings-ecosystem",
+    "resolution": "1920x1080",
+    "std_dev": 46.95,
+    "png_bytes": 494089,
+    "webp_bytes": 112392
+  },
+  {
+    "scene": 8,
+    "name": "08-compatibility-apps",
+    "resolution": "1920x1080",
+    "std_dev": 40.14,
+    "png_bytes": 549043,
+    "webp_bytes": 160008
+  }
+]
