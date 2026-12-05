@@ -37,7 +37,7 @@ export const Navbar: React.FC<NavbarProps> = ({ user }) => {
   };
 
   const items = [
-    { label: t('nav.home'), path: '/', anchor: 'tour' },
+    { label: t('nav.home'), path: '/' },
     { label: t('nav.architecture'), path: '/', anchor: 'architecture' },
     { label: t('nav.storeShort'), path: '/store' },
     { label: t('nav.docs'), path: '/docs' },
@@ -48,6 +48,7 @@ export const Navbar: React.FC<NavbarProps> = ({ user }) => {
 
   const isActive = (p: string, anchor?: string) => {
     if (anchor) return false;
+    if (p === '/') return subPath === '/' || subPath === '';
     return subPath === p || subPath.startsWith(`${p}/`);
   };
 
@@ -180,6 +181,17 @@ export const Navbar: React.FC<NavbarProps> = ({ user }) => {
                 {it.label}
               </a>
             ))}
+            <a
+              href={pathFor(user ? '/dashboard' : '/auth')}
+              className={`mobile-nav-link ${isActive(user ? '/dashboard' : '/auth') ? 'active' : ''}`}
+              onClick={(e) => {
+                e.preventDefault();
+                setMobileOpen(false);
+                navigate(user ? '/dashboard' : '/auth');
+              }}
+            >
+              {user ? `@${user.username}` : t('nav.signIn')}
+            </a>
             <a
               href="https://github.com/Ammqr/Ammqr"
               target="_blank"

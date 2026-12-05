@@ -248,7 +248,7 @@ export const GamingPage: React.FC = () => {
 
           {prediction && (
             <div className="grid-3" style={{ gap: 14 }}>
-              <div className="card" style={{ background: 'rgba(12,12,16,0.7)' }}>
+              <div className="card" style={{ background: 'var(--pedestal)' }}>
                 <div className="metric-label">PREDICTED PERFORMANCE</div>
                 <div className="serif" style={{ fontSize: '2.1rem', color: 'var(--verdigris)' }}>
                   {prediction.prediction.predicted_fps} FPS
@@ -260,7 +260,7 @@ export const GamingPage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="card" style={{ background: 'rgba(12,12,16,0.7)' }}>
+              <div className="card" style={{ background: 'var(--pedestal)' }}>
                 <div className="metric-label">ORACLE RECOMMENDED STACK</div>
                 <div className="mono" style={{ fontSize: '0.84rem', color: 'var(--ink)', marginTop: 6 }}>
                   <div>API: <strong style={{ color: 'var(--gold)' }}>{prediction.prediction.api}</strong></div>
@@ -269,7 +269,7 @@ export const GamingPage: React.FC = () => {
                 </div>
               </div>
 
-              <div className="card" style={{ background: 'rgba(12,12,16,0.7)' }}>
+              <div className="card" style={{ background: 'var(--pedestal)' }}>
                 <div className="metric-label">DRIVER, SHADERS &amp; ANTI-CHEAT</div>
                 <div className="mono" style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 6 }}>
                   <div style={{ color: 'var(--ink)' }}>{prediction.hardware.driver}</div>

@@ -9,7 +9,9 @@
   --bg: #040814;
   --bg-deep: #02050d;
   --surface: rgba(11, 20, 38, 0.78);
+  --surface-2: #0f1c33;
   --surface-solid: #0b1426;
+  --font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   --pedestal: #081020;
   --elevated: #11203c;
   --glass: rgba(5, 10, 22, 0.78);
@@ -62,7 +64,9 @@
   --bg: #ffffff;
   --bg-deep: #f1f5f9;
   --surface: rgba(255, 255, 255, 0.94);
+  --surface-2: #f1f5f9;
   --surface-solid: #ffffff;
+  --font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   --pedestal: #f8fafc;
   --elevated: #eff6ff;
   --glass: rgba(255, 255, 255, 0.86);
@@ -102,7 +106,9 @@
   --bg: #000000;
   --bg-deep: #000000;
   --surface: #040914;
+  --surface-2: #0a1428;
   --surface-solid: #040914;
+  --font-display: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   --pedestal: #030712;
   --elevated: #0b162c;
   --glass: rgba(0, 0, 0, 0.98);
@@ -1898,8 +1904,16 @@ tr:last-child td {
   .container {
     padding-inline: 18px;
   }
-  .btn-forge {
+  .btn-forge,
+  .nav-github-btn,
+  .nav-text-link {
     display: none;
+  }
+  .theme-switch-opt span {
+    display: none;
+  }
+  .theme-switch-opt {
+    padding: 5px 7px;
   }
   .grid-4,
   .grid-3,
@@ -1945,10 +1959,11 @@ tr:last-child td {
 
 @media (max-width: 1240px) and (min-width: 1021px) {
   .nav-links {
-    gap: 12px;
+    gap: 2px;
   }
   .nav-link {
     font-size: 0.78rem;
+    padding: 6px 8px;
   }
 }
 

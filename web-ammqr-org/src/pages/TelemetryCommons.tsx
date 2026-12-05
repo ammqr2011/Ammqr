@@ -166,7 +166,7 @@ export const TelemetryCommonsPage: React.FC = () => {
                   </thead>
                   <tbody>
                     {data.hardware_matrix.map((row, idx) => (
-                      <tr key={idx} style={{ borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
+                      <tr key={idx} style={{ borderBottom: '1px solid var(--border)' }}>
                         <td className="mono" style={{ padding: '9px 6px', color: 'var(--gold)' }}>
                           {row.arch}
                         </td>
@@ -202,19 +202,7 @@ export const TelemetryCommonsPage: React.FC = () => {
               can inspect every line before transmission and invoke{' '}
               <span className="mono">DELETE /api/v1/telemetry/commons/:blind_token</span> at any time.
             </p>
-            <pre
-              className="mono"
-              style={{
-                background: 'var(--bg-deep)',
-                border: '1px solid rgba(255,255,255,0.08)',
-                borderRadius: 10,
-                padding: 14,
-                fontSize: '0.76rem',
-                overflowX: 'auto',
-                color: '#d8d8e2',
-                margin: '0 0 12px',
-              }}
-            >
+            <pre className="code-box mono" style={{ margin: '0 0 12px' }}>
               {EXAMPLE_PAYLOAD}
             </pre>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.8rem', color: 'var(--muted)' }}>

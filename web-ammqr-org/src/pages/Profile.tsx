@@ -154,7 +154,7 @@ export const ProfilePage: React.FC<{ username: string }> = ({ username }) => {
               justifyContent: 'center',
               fontWeight: 700,
               fontSize: '1.55rem',
-              color: '#F5F5F7',
+              color: 'var(--ink)',
               boxShadow: '0 0 0 4px rgba(56,189,248,0.16)',
             }}
           >
@@ -177,7 +177,7 @@ export const ProfilePage: React.FC<{ username: string }> = ({ username }) => {
         </div>
       </div>
 
-      <h3 style={{ margin: '0 0 14px', fontFamily: 'var(--font-display)', fontSize: '1.35rem', color: '#F5F5F7' }}>
+      <h3 style={{ margin: '0 0 14px', fontFamily: 'var(--font-display)', fontSize: '1.35rem', color: 'var(--ink)' }}>
         Ammqr Engineering Seals
       </h3>
       <div className="grid-4" style={{ marginBlockEnd: 34, gap: 14 }}>
@@ -188,16 +188,16 @@ export const ProfilePage: React.FC<{ username: string }> = ({ username }) => {
               key={b.slug}
               className="card"
               style={{
-                opacity: b.earned ? 1 : 0.44,
+                opacity: b.earned ? 1 : 0.56,
                 borderColor: b.earned ? `${stroke}66` : 'var(--border)',
                 padding: 16,
-                background: b.earned ? 'rgba(22,22,28,0.92)' : 'rgba(16,16,20,0.65)',
+                background: b.earned ? 'var(--surface)' : 'var(--pedestal)',
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBlockEnd: 10 }}>
                 <SignetSvg shape={b.shape} metal={b.metal} earned={b.earned} />
                 <div>
-                  <strong style={{ display: 'block', fontSize: '0.94rem', color: '#F5F5F7' }}>{b.title}</strong>
+                  <strong style={{ display: 'block', fontSize: '0.94rem', color: 'var(--ink)' }}>{b.title}</strong>
                   {b.latin && (
                     <span
                       style={{

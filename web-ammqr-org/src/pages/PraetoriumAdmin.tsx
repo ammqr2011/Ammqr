@@ -281,18 +281,18 @@ export const PraetoriumAdminPage: React.FC = () => {
           </p>
 
           {errMsg && (
-            <div style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid #ef4444', borderRadius: '8px', padding: '10px 12px', marginBottom: '14px', color: '#fca5a5', fontSize: '12px' }}>
+            <div style={{ background: 'var(--crimson-soft)', border: '1px solid var(--crimson)', borderRadius: '8px', padding: '10px 12px', marginBottom: '14px', color: 'var(--crimson)', fontSize: '12px' }}>
               {errMsg}
             </div>
           )}
 
-          <div style={{ background: 'var(--bg)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '8px', padding: '12px', marginBottom: '16px' }}>
+          <div style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '8px', padding: '12px', marginBottom: '16px' }}>
             <div style={{ fontSize: '11px', color: 'var(--dim)', marginBottom: '4px' }}>EPHEMERAL CHALLENGE NONCE (IP/UA BOUND · 120s TTL)</div>
-            <div style={{ ...MONO, fontSize: '11px', color: '#38BDF8', wordBreak: 'break-all' }}>{challenge || 'Loading...'}</div>
+            <div style={{ ...MONO, fontSize: '11px', color: 'var(--gold)', wordBreak: 'break-all' }}>{challenge || 'Loading...'}</div>
           </div>
 
           <form onSubmit={handleZeroTrustVerify} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <label style={{ fontSize: '12px', color: '#C8C8D2' }}>
+            <label style={{ fontSize: '12px', color: 'var(--muted)' }}>
               Pinned Admin Ed25519 Public Key
               <input
                 value={pubkeyInput}
@@ -300,7 +300,7 @@ export const PraetoriumAdminPage: React.FC = () => {
                 style={{ width: '100%', marginTop: '4px', padding: '9px 10px', background: 'var(--bg)', border: '1px solid var(--border-strong)', borderRadius: '6px', color: 'var(--ink)', ...MONO, fontSize: '11px' }}
               />
             </label>
-            <label style={{ fontSize: '12px', color: '#C8C8D2' }}>
+            <label style={{ fontSize: '12px', color: 'var(--muted)' }}>
               Ed25519 Challenge Signature (128 hex chars from <code>ammqr-sign sign-challenge</code>)
               <input
                 value={sigInput}
@@ -309,7 +309,7 @@ export const PraetoriumAdminPage: React.FC = () => {
                 style={{ width: '100%', marginTop: '4px', padding: '9px 10px', background: 'var(--bg)', border: '1px solid var(--border-strong)', borderRadius: '6px', color: 'var(--ink)', ...MONO, fontSize: '11px' }}
               />
             </label>
-            <label style={{ fontSize: '12px', color: '#C8C8D2' }}>
+            <label style={{ fontSize: '12px', color: 'var(--muted)' }}>
               RFC 6238 TOTP (6-Digit Authenticator Code)
               <input
                 value={totpInput}
@@ -367,7 +367,7 @@ export const PraetoriumAdminPage: React.FC = () => {
             </span>
             <button
               onClick={() => loadAllData()}
-              style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px', background: '#18181D', border: '1px solid var(--border-strong)', color: 'var(--ink)', borderRadius: '6px', cursor: 'pointer', fontSize: '12px' }}
+              style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '7px 12px', background: 'var(--surface)', border: '1px solid var(--border-strong)', color: 'var(--ink)', borderRadius: '6px', cursor: 'pointer', fontSize: '12px' }}
             >
               <RefreshCw size={13} /> Refresh
             </button>
@@ -375,18 +375,18 @@ export const PraetoriumAdminPage: React.FC = () => {
         </div>
 
         {banner && (
-          <div style={{ background: 'rgba(56,189,248,0.12)', border: '1px solid rgba(56,189,248,0.45)', borderRadius: '8px', padding: '10px 14px', marginBottom: '16px', fontSize: '13px', color: '#F5E4BE' }}>
+          <div style={{ background: 'var(--gold-soft)', border: '1px solid var(--gold-border-strong)', borderRadius: '8px', padding: '10px 14px', marginBottom: '16px', fontSize: '13px', color: 'var(--ink)' }}>
             {banner}
           </div>
         )}
         {errMsg && (
-          <div style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid #ef4444', borderRadius: '8px', padding: '10px 14px', marginBottom: '16px', fontSize: '13px', color: '#fca5a5' }}>
+          <div style={{ background: 'var(--crimson-soft)', border: '1px solid var(--crimson)', borderRadius: '8px', padding: '10px 14px', marginBottom: '16px', fontSize: '13px', color: 'var(--crimson)' }}>
             {errMsg}
           </div>
         )}
 
         {/* 6-Tab Navigation */}
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '22px', borderBottom: '1px solid rgba(255,255,255,0.08)', paddingBottom: '12px' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '22px', borderBottom: '1px solid var(--border)', paddingBottom: '12px' }}>
           {tabs.map((t) => (
             <button
               key={t.id}
@@ -397,9 +397,9 @@ export const PraetoriumAdminPage: React.FC = () => {
                 gap: '7px',
                 padding: '8px 14px',
                 borderRadius: '7px',
-                border: tab === t.id ? '1px solid #38BDF8' : '1px solid #25252E',
-                background: tab === t.id ? 'rgba(56,189,248,0.16)' : '#0B1426',
-                color: tab === t.id ? '#F7E7C4' : '#A1A1AA',
+                border: tab === t.id ? '1px solid var(--gold)' : '1px solid var(--border)',
+                background: tab === t.id ? 'var(--gold-soft)' : 'var(--surface)',
+                color: tab === t.id ? 'var(--ink)' : 'var(--muted)',
                 fontSize: '12px',
                 fontWeight: 600,
                 cursor: 'pointer',
@@ -414,12 +414,12 @@ export const PraetoriumAdminPage: React.FC = () => {
         {tab === 'overview' && (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '14px' }}>
             {[
-              { label: 'CRASH-FREE BOOT RATE', value: `${m.crash_free_boot_pct ?? 99.86}%`, sub: 'Verified across x86_64 & ARM64', col: '#34C759' },
-              { label: 'OPT-IN TELEMETRY NODES', value: String(m.active_telemetry_nodes ?? 1), sub: '100% blind token · 0 B default', col: '#38BDF8' },
-              { label: 'WAF / RATE-LIMIT BLOCKS', value: String(m.waf_blocked_attacks ?? 0), sub: `Brute: ${m.waf_breakdown?.blocked_bruteforce ?? 0} · SSRF: ${m.waf_breakdown?.blocked_ssrf ?? 0}`, col: '#EF4444' },
-              { label: 'ACTIVE LIVE HW QUIRKS', value: String(m.active_hw_quirks ?? 0), sub: 'Served via /api/v1/hw-quirks.bin', col: '#38BDF8' },
-              { label: 'QUARANTINE / KILL-SWITCH', value: `${m.quarantined_packages ?? 0} / ${m.active_revocations ?? 0}`, sub: 'Pending review / revoked.sig', col: '#F59E0B' },
-              { label: 'ISO DOWNLOADS', value: String(m.iso_downloads ?? 0), sub: m.service_health || 'Healthy', col: '#F4F4F6' },
+              { label: 'CRASH-FREE BOOT RATE', value: `${m.crash_free_boot_pct ?? 99.86}%`, sub: 'Verified across x86_64 & ARM64', col: 'var(--verdigris)' },
+              { label: 'OPT-IN TELEMETRY NODES', value: String(m.active_telemetry_nodes ?? 1), sub: '100% blind token · 0 B default', col: 'var(--gold)' },
+              { label: 'WAF / RATE-LIMIT BLOCKS', value: String(m.waf_blocked_attacks ?? 0), sub: `Brute: ${m.waf_breakdown?.blocked_bruteforce ?? 0} · SSRF: ${m.waf_breakdown?.blocked_ssrf ?? 0}`, col: 'var(--crimson)' },
+              { label: 'ACTIVE LIVE HW QUIRKS', value: String(m.active_hw_quirks ?? 0), sub: 'Served via /api/v1/hw-quirks.bin', col: 'var(--gold)' },
+              { label: 'QUARANTINE / KILL-SWITCH', value: `${m.quarantined_packages ?? 0} / ${m.active_revocations ?? 0}`, sub: 'Pending review / revoked.sig', col: 'var(--gold-dim)' },
+              { label: 'ISO DOWNLOADS', value: String(m.iso_downloads ?? 0), sub: m.service_health || 'Healthy', col: 'var(--ink)' },
             ].map((k) => (
               <div key={k.label} style={CARD_STYLE}>
                 <div style={{ ...MONO, fontSize: '10px', color: 'var(--dim)', letterSpacing: '0.1em' }}>{k.label}</div>
@@ -438,7 +438,7 @@ export const PraetoriumAdminPage: React.FC = () => {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                     <span style={{ ...MONO, fontSize: '12px', color: '#38BDF8', fontWeight: 700 }}>{r.tracking_id}</span>
-                    <span style={{ ...MONO, fontSize: '11px', padding: '2px 8px', borderRadius: '4px', background: '#1B1B23', color: 'var(--ink)' }}>{r.source}</span>
+                    <span style={{ ...MONO, fontSize: '11px', padding: '2px 8px', borderRadius: '4px', background: 'var(--pedestal)', border: '1px solid var(--border)', color: 'var(--ink)' }}>{r.source}</span>
                     <span style={{ fontSize: '13px', fontWeight: 600 }}>{r.category}</span>
                     <span style={{ ...MONO, fontSize: '11px', color: 'var(--dim)' }}>SIG:{r.crash_signature} · ×{r.occurrences}</span>
                   </div>
@@ -587,13 +587,13 @@ export const PraetoriumAdminPage: React.FC = () => {
                     Installs: {o.total_installs} · Panic Reports: {o.panic_reports} ({((o.panic_reports / Math.max(1, o.total_installs)) * 100).toFixed(2)}%)
                   </div>
                   {o.halted_reason && (
-                    <div style={{ color: '#FCA5A5', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
+                    <div style={{ color: 'var(--crimson)', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px' }}>
                       <AlertTriangle size={14} /> {o.halted_reason}
                     </div>
                   )}
                   <div style={{ display: 'flex', gap: '6px' }}>
                     {[5, 25, 100, 0].map((p) => (
-                      <button key={p} onClick={() => stageOta(o.id, p)} style={{ padding: '4px 10px', background: '#181820', color: p === 0 ? '#EF4444' : '#38BDF8', border: '1px solid #30303C', borderRadius: '5px', cursor: 'pointer', fontSize: '11px', ...MONO }}>
+                      <button key={p} onClick={() => stageOta(o.id, p)} style={{ padding: '4px 10px', background: 'var(--surface)', color: p === 0 ? 'var(--crimson)' : 'var(--gold)', border: '1px solid var(--border-strong)', borderRadius: '5px', cursor: 'pointer', fontSize: '11px', ...MONO }}>
                         {p === 0 ? 'HALT' : `${p}%`}
                       </button>
                     ))}
