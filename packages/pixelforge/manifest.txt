@@ -1,0 +1,10 @@
+name=pixelforge
+display_name=PixelForge
+version=1.0.0
+category=Design
+description=Multi-layer pixel art, sprite, and vector icon studio with mirror symmetry and PPM export
+long_description=PixelForge provides a tactile multi-layer 16x16 pixel art canvas with live X-axis mirror symmetry, a curated studio palette, per-layer visibility controls, and direct PPM image export to AQFS.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=1920, height=1080" />
+    <title>Ammqr OS 1.0 — Official Launch Film</title>
+    <script src="node_modules/gsap/dist/gsap.min.js"></script>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #030711;
+        font-family: 'Inter', sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      #root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #030711;
+      }
+      .scene-host {
+        position: absolute;
+        inset: 0;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+      }
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="ammqr-intro"
+      data-start="0"
+      data-duration="56"
+      data-width="1920"
+      data-height="1080"
+      data-fps="60"
+    >
+      <div
+        id="scene-01"
+        class="scene-host"
+        data-composition-id="scene-01"
+        data-composition-src="compositions/scene-01.html"
+        data-start="0"
+        data-duration="8"
+        data-track-index="0"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+      <div
+        id="scene-02"
+        class="scene-host"
+        data-composition-id="scene-02"
+        data-composition-src="compositions/scene-02.html"
+        data-start="8"
+        data-duration="9"
+        data-track-index="0"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+      <div
+        id="scene-03"
+        class="scene-host"
+        data-composition-id="scene-03"
+        data-composition-src="compositions/scene-03.html"
+        data-start="17"
+        data-duration="11"
+        data-track-index="0"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+      <div
+        id="scene-04"
+        class="scene-host"
+        data-composition-id="scene-04"
+        data-composition-src="compositions/scene-04.html"
+        data-start="28"
+        data-duration="11"
+        data-track-index="0"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+      <div
+        id="scene-05"
+        class="scene-host"
+        data-composition-id="scene-05"
+        data-composition-src="compositions/scene-05.html"
+        data-start="39"
+        data-duration="9"
+        data-track-index="0"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+      <div
+        id="scene-06"
+        class="scene-host"
+        data-composition-id="scene-06"
+        data-composition-src="compositions/scene-06.html"
+        data-start="48"
+        data-duration="8"
+        data-track-index="0"
+        data-track-kind="graphics"
+        data-width="1920"
+        data-height="1080"
+      ></div>
+
+      <audio
+        id="soundtrack"
+        class="clip"
+        data-start="0"
+        data-duration="56"
+        data-track-index="1"
+        data-volume="0.92"
+        src="assets/soundtrack.wav"
+      ></audio>
+    </div>
+
+    <script>
+      window.__timelines = window.__timelines || {};
+      const rootTl = gsap.timeline({ paused: true });
+      rootTl.to({}, { duration: 56 }, 0);
+      window.__timelines['ammqr-intro'] = rootTl;
+      rootTl.seek(0);
+    </script>
+  </body>
+</html>

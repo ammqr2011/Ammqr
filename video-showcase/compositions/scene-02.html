@@ -1,0 +1,148 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse 95% 85% at 58% 45%, #0a2448 0%, #040c1b 60%, #02050d 100%);
+      font-family: 'Outfit', 'Inter', sans-serif;
+      color: #f8fafc;
+    }
+    .s2-stage {
+      position: absolute;
+      inset: 0;
+      perspective: 1900px;
+    }
+    .s2-glow {
+      position: absolute;
+      right: -120px;
+      top: -80px;
+      width: 1120px;
+      height: 820px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(56, 189, 248, 0.44) 0%, rgba(10, 132, 255, 0.18) 48%, rgba(0, 0, 0, 0) 75%);
+      filter: blur(55px);
+    }
+    .s2-header {
+      position: absolute;
+      left: 88px;
+      top: 56px;
+      z-index: 30;
+    }
+    .s2-kicker {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.3em;
+      color: #38bdf8;
+    }
+    .s2-h1 {
+      margin-top: 8px;
+      font-size: 56px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: #f8fafc;
+    }
+    .s2-frame-wrap {
+      position: absolute;
+      left: 190px;
+      top: 196px;
+      width: 1460px;
+      height: 822px;
+      border-radius: 24px;
+      overflow: hidden;
+      border: 2px solid rgba(125, 211, 252, 0.45);
+      box-shadow: 0 42px 110px rgba(0, 0, 0, 0.72), 0 0 65px rgba(14, 165, 233, 0.28);
+      background: #070e1a;
+      z-index: 15;
+    }
+    .s2-screen {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .s2-pill-bar {
+      position: absolute;
+      right: 88px;
+      top: 66px;
+      display: flex;
+      gap: 14px;
+      z-index: 30;
+    }
+    .s2-pill {
+      padding: 12px 22px;
+      border-radius: 999px;
+      background: rgba(15, 28, 48, 0.78);
+      border: 1.5px solid rgba(56, 189, 248, 0.48);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 15px;
+      color: #e0f2fe;
+      backdrop-filter: blur(16px);
+    }
+    .s2-footer-cap {
+      position: absolute;
+      left: 190px;
+      bottom: 20px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 14px;
+      letter-spacing: 0.14em;
+      color: rgba(186, 230, 253, 0.72);
+      z-index: 30;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene-02" data-width="1920" data-height="1080">
+    <div class="s2-stage">
+      <div id="s2-glow" class="s2-glow" data-layout-ignore></div>
+
+      <div id="s2-header" class="s2-header">
+        <div class="s2-kicker">CHAPTER II · CRAFTED AROUND YOU</div>
+        <div class="s2-h1">Visual Dual-Boot &amp; 7-Step Setup Studio</div>
+      </div>
+
+      <div id="s2-pills" class="s2-pill-bar">
+        <div class="s2-pill">VaultCrypt Recovery</div>
+        <div class="s2-pill">Continue Without Internet</div>
+      </div>
+
+      <!-- 3D Tilted Glass Display showing REAL 1080p QEMU OOBE & Dual-Boot Installer Captures -->
+      <div id="s2-card" class="s2-frame-wrap">
+        <img id="s2-img-oobe" class="s2-screen" data-start="0" data-duration="9" src="assets/screens/03-oobe-personalize.png" alt="Ammqr OS 7-step OOBE Setup Studio" />
+        <img id="s2-img-inst" class="s2-screen" data-start="0" data-duration="9" src="assets/screens/02-installer-disk.png" alt="Ammqr OS Visual Dual-Boot Installer" />
+      </div>
+
+      <div id="s2-cap" class="s2-footer-cap">CAPTURED LIVE FROM BARE-METAL QEMU 1920×1080 UEFI GOP</div>
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo('#s2-glow', { opacity: 0.3, scale: 0.85 }, { opacity: 0.95, scale: 1.12, duration: 8.8, ease: 'sine.inOut' }, 0);
+    tl.fromTo('#s2-header', { opacity: 0, x: -48 }, { opacity: 1, x: 0, duration: 1.0, ease: 'power3.out' }, 0.15);
+    tl.fromTo('#s2-pills', { opacity: 0, y: -24 }, { opacity: 1, y: 0, duration: 0.9, ease: 'power3.out' }, 0.4);
+    tl.fromTo('#s2-cap', { opacity: 0 }, { opacity: 1, duration: 0.8 }, 0.6);
+
+    // 3D hero sweep matching Storyboard 2 isometric tilt -> gentle level orbit
+    tl.fromTo(
+      '#s2-card',
+      { opacity: 0, y: 90, scale: 0.86, rotationY: 16, rotationX: 10, rotationZ: -4 },
+      { opacity: 1, y: 0, scale: 0.95, rotationY: 8, rotationX: 4, rotationZ: -2, duration: 1.5, ease: 'power3.out' },
+      0.2,
+    );
+    tl.to(
+      '#s2-card',
+      { scale: 0.99, rotationY: -6, rotationX: 2, rotationZ: 1.2, duration: 6.9, ease: 'sine.inOut' },
+      1.7,
+    );
+
+    // First half (0..4.2s): OOBE Make It Yours -> Crossfade cleanly to Visual Dual-Boot Disk Studio (4.2..9s)
+    tl.fromTo('#s2-img-inst', { opacity: 0 }, { opacity: 1, duration: 0.9, ease: 'power2.inOut' }, 4.2);
+
+    window.__timelines['scene-02'] = tl;
+    tl.seek(0);
+  </script>
+</template>

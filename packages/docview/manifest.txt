@@ -1,0 +1,10 @@
+name=docview
+display_name=DocView
+version=1.0.0
+category=Productivity
+description=Editorial Markdown, technical documentation, and local handbook reader with daylight typography
+long_description=DocView renders AQFS Markdown documents and the built-in Ammqr OS handbook with crisp heading hierarchy, syntax blocks, blockquotes, daylight/sepia reading modes, and fluid keyboard navigation.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

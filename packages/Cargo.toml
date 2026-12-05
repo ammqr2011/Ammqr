@@ -1,0 +1,29 @@
+# Ammqr user-space .aqp packages workspace (multi-arch: x86_64 + aarch64).
+[workspace]
+resolver = "3"
+members = [
+    "hello",
+    "orbit",
+    "crashme",
+    "hypercube3d",
+    "pixelforge",
+    "wavedeck",
+    "netpulse",
+    "arcpack",
+    "docview",
+    "gitlite",
+    "systune",
+    "datagrid",
+    "chronotask",
+]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+debug = false
+
+[profile.dev]
+panic = "abort"

@@ -1,0 +1,236 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse 90% 85% at 50% 48%, #091d3a 0%, #030916 60%, #02040a 100%);
+      font-family: 'Outfit', 'Inter', sans-serif;
+      color: #f8fafc;
+    }
+    .s5-stage {
+      position: absolute;
+      inset: 0;
+      perspective: 1900px;
+    }
+    .s5-halo {
+      position: absolute;
+      left: 60px;
+      top: 180px;
+      width: 780px;
+      height: 780px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(10, 132, 255, 0.36) 0%, rgba(56, 189, 248, 0.14) 48%, rgba(0, 0, 0, 0) 72%);
+      filter: blur(50px);
+    }
+    .s5-header {
+      position: absolute;
+      left: 88px;
+      top: 52px;
+      z-index: 30;
+    }
+    .s5-kicker {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.3em;
+      color: #38bdf8;
+    }
+    .s5-h1 {
+      margin-top: 8px;
+      font-size: 56px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+    /* Left Column: 3D Fanned Immutable AQFS Snapshot Glass Plates */
+    .s5-snap-stack {
+      position: absolute;
+      left: 96px;
+      top: 236px;
+      width: 600px;
+      height: 620px;
+      z-index: 20;
+    }
+    .s5-snap-layer {
+      position: absolute;
+      left: 0;
+      width: 540px;
+      height: 158px;
+      border-radius: 22px;
+      background: linear-gradient(135deg, rgba(18, 38, 66, 0.88) 0%, rgba(10, 22, 40, 0.92) 100%);
+      border: 1.5px solid rgba(125, 211, 252, 0.56);
+      box-shadow: 0 28px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+      padding: 26px 32px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    #s5-snap-1 { top: 0px; }
+    #s5-snap-2 { top: 184px; border-color: rgba(56, 189, 248, 0.72); }
+    #s5-snap-3 { top: 368px; border-color: rgba(45, 212, 191, 0.82); }
+    .s5-snap-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .s5-snap-badge {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 14px;
+      letter-spacing: 0.14em;
+      color: #38bdf8;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(10, 132, 255, 0.2);
+      border: 1px solid rgba(56, 189, 248, 0.5);
+    }
+    .s5-snap-ok {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 14px;
+      color: #34d399;
+    }
+    .s5-snap-title {
+      font-size: 28px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .s5-snap-sub {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 14px;
+      color: #94a3b8;
+    }
+    .s5-zero-pill {
+      position: absolute;
+      left: 96px;
+      bottom: 72px;
+      padding: 18px 30px;
+      border-radius: 999px;
+      background: linear-gradient(135deg, rgba(16, 48, 62, 0.92), rgba(8, 26, 40, 0.94));
+      border: 2px solid rgba(52, 211, 153, 0.72);
+      box-shadow: 0 20px 48px rgba(0, 0, 0, 0.65), 0 0 38px rgba(52, 211, 153, 0.25);
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      z-index: 30;
+    }
+    .s5-zero-dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #34d399;
+      box-shadow: 0 0 16px #34d399;
+    }
+    .s5-zero-txt {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 20px;
+      font-weight: 600;
+      color: #ecfdf5;
+    }
+    /* Right Column: REAL 1080p QEMU Settings & Privacy & Ammqr ID Seals */
+    .s5-settings-wrap {
+      position: absolute;
+      right: 76px;
+      top: 206px;
+      width: 1090px;
+      height: 614px;
+      border-radius: 24px;
+      overflow: hidden;
+      border: 2px solid rgba(186, 230, 253, 0.54);
+      box-shadow: 0 42px 110px rgba(0, 0, 0, 0.8), 0 0 60px rgba(10, 132, 255, 0.28);
+      background: #070e1b;
+      z-index: 20;
+    }
+    .s5-settings-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .s5-seals-cap {
+      position: absolute;
+      right: 84px;
+      bottom: 84px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.14em;
+      color: #bae6fd;
+      z-index: 30;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene-05" data-width="1920" data-height="1080">
+    <div class="s5-stage">
+      <div id="s5-halo" class="s5-halo" data-layout-ignore></div>
+
+      <div id="s5-header" class="s5-header">
+        <div class="s5-kicker">CHAPTER V · RADICAL SOVEREIGNTY</div>
+        <div class="s5-h1">Immutable AQFS Snapshots &amp; Zero-Byte Privacy</div>
+      </div>
+
+      <!-- 3D Fanned AQFS Snapshot Layers -->
+      <div class="s5-snap-stack">
+        <div id="s5-snap-1" class="s5-snap-layer">
+          <div class="s5-snap-top">
+            <span class="s5-snap-badge">AQFS SNAPSHOT #01</span>
+            <span class="s5-snap-ok">ED25519 VERIFIED</span>
+          </div>
+          <div class="s5-snap-title">Atomic Slot A · Active Root</div>
+          <div class="s5-snap-sub">CRC32C Merkle verified · Zero unsafe ring-0</div>
+        </div>
+        <div id="s5-snap-2" class="s5-snap-layer">
+          <div class="s5-snap-top">
+            <span class="s5-snap-badge">AQFS SNAPSHOT #02</span>
+            <span class="s5-snap-ok">INSTANT ROLLBACK &lt;1S</span>
+          </div>
+          <div class="s5-snap-title">Pre-Update System State</div>
+          <div class="s5-snap-sub">Copy-on-Write immutable delta · 0 B duplicate cost</div>
+        </div>
+        <div id="s5-snap-3" class="s5-snap-layer">
+          <div class="s5-snap-top">
+            <span class="s5-snap-badge">VAULTCRYPT SEAL</span>
+            <span class="s5-snap-ok">PBKDF2-HMAC-SHA256</span>
+          </div>
+          <div class="s5-snap-title">Hardware-Bound Local Keys</div>
+          <div class="s5-snap-sub">Encrypted /etc/shadow.aq · Instant RAM zeroization</div>
+        </div>
+      </div>
+
+      <div id="s5-zero" class="s5-zero-pill">
+        <span class="s5-zero-dot"></span>
+        <span class="s5-zero-txt">0 Bytes Default Telemetry · Opt-In Only</span>
+      </div>
+
+      <!-- REAL QEMU SettingsKit + Privacy + Ammqr ID Seals -->
+      <div id="s5-settings" class="s5-settings-wrap">
+        <img id="s5-img-settings" class="s5-settings-img" data-start="0" data-duration="9" src="assets/screens/07-settings-ecosystem.png" alt="Ammqr OS Settings Privacy and Ammqr ID Seals" />
+      </div>
+
+      <div id="s5-cap" class="s5-seals-cap">OPTIONAL AMMQR ID · END-TO-END ENCRYPTED SYNC · ENGRAVED SEALS</div>
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo('#s5-halo', { opacity: 0.25, scale: 0.85 }, { opacity: 0.9, scale: 1.12, duration: 8.6, ease: 'sine.inOut' }, 0);
+    tl.fromTo('#s5-header', { opacity: 0, y: -24 }, { opacity: 1, y: 0, duration: 0.9, ease: 'power3.out' }, 0.15);
+
+    // 3D Fanned AQFS layers cascade smoothly into depth
+    tl.fromTo('#s5-snap-1', { opacity: 0, x: -90, rotationY: 22, rotationX: 6 }, { opacity: 1, x: 0, rotationY: 10, rotationX: 2, duration: 1.1, ease: 'power3.out' }, 0.35);
+    tl.fromTo('#s5-snap-2', { opacity: 0, x: -90, rotationY: 22, rotationX: 6 }, { opacity: 1, x: 24, rotationY: 10, rotationX: 2, duration: 1.1, ease: 'power3.out' }, 0.65);
+    tl.fromTo('#s5-snap-3', { opacity: 0, x: -90, rotationY: 22, rotationX: 6 }, { opacity: 1, x: 48, rotationY: 10, rotationX: 2, duration: 1.1, ease: 'power3.out' }, 0.95);
+
+    tl.to('#s5-snap-1', { y: -8, duration: 6.5, ease: 'sine.inOut' }, 1.6);
+    tl.to('#s5-snap-2', { y: -12, duration: 6.5, ease: 'sine.inOut' }, 1.8);
+    tl.to('#s5-snap-3', { y: -16, duration: 6.5, ease: 'sine.inOut' }, 2.0);
+
+    tl.fromTo('#s5-zero', { opacity: 0, y: 40, scale: 0.88 }, { opacity: 1, y: 0, scale: 1, duration: 1.0, ease: 'back.out(1.3)' }, 1.4);
+
+    // Settings & Seals right showcase
+    tl.fromTo('#s5-settings', { opacity: 0, x: 100, scale: 0.9, rotationY: -14 }, { opacity: 1, x: 0, scale: 0.97, rotationY: -6, duration: 1.4, ease: 'power3.out' }, 0.4);
+    tl.to('#s5-settings', { rotationY: -1.5, scale: 1.0, duration: 6.8, ease: 'sine.inOut' }, 1.8);
+    tl.fromTo('#s5-cap', { opacity: 0 }, { opacity: 1, duration: 0.9 }, 1.5);
+
+    window.__timelines['scene-05'] = tl;
+    tl.seek(0);
+  </script>
+</template>

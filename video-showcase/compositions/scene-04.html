@@ -1,0 +1,199 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse 90% 85% at 55% 45%, #092142 0%, #030a18 60%, #02050b 100%);
+      font-family: 'Outfit', 'Inter', sans-serif;
+      color: #f8fafc;
+    }
+    .s4-stage {
+      position: absolute;
+      inset: 0;
+      perspective: 2000px;
+    }
+    .s4-beam {
+      position: absolute;
+      left: -140px;
+      top: 260px;
+      width: 2200px;
+      height: 540px;
+      border-radius: 50%;
+      background: linear-gradient(125deg, rgba(14,165,233,0) 0%, rgba(14,165,233,0.42) 38%, rgba(56,189,248,0.52) 60%, rgba(45,212,191,0) 100%);
+      filter: blur(56px);
+    }
+    .s4-header {
+      position: absolute;
+      left: 88px;
+      top: 48px;
+      z-index: 40;
+    }
+    .s4-kicker {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.3em;
+      color: #38bdf8;
+    }
+    .s4-h1 {
+      margin-top: 8px;
+      font-size: 54px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+    .s4-win-back {
+      position: absolute;
+      right: 76px;
+      top: 176px;
+      width: 1120px;
+      height: 630px;
+      border-radius: 22px;
+      overflow: hidden;
+      border: 2px solid rgba(186, 230, 253, 0.45);
+      box-shadow: 0 36px 96px rgba(0, 0, 0, 0.72), 0 0 54px rgba(56, 189, 248, 0.22);
+      background: #0b1322;
+      z-index: 12;
+    }
+    .s4-win-front {
+      position: absolute;
+      left: 168px;
+      top: 326px;
+      width: 1140px;
+      height: 642px;
+      border-radius: 22px;
+      overflow: hidden;
+      border: 2px solid rgba(125, 211, 252, 0.62);
+      box-shadow: 0 46px 120px rgba(0, 0, 0, 0.84), 0 0 68px rgba(10, 132, 255, 0.32);
+      background: #070e1b;
+      z-index: 22;
+    }
+    .s4-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    /* Signature Glowing SFTP Connected Glass Badge (Storyboard 4!) */
+    .s4-sftp-badge {
+      position: absolute;
+      left: 68px;
+      top: 590px;
+      width: 312px;
+      height: 114px;
+      border-radius: 20px;
+      background: linear-gradient(135deg, rgba(10, 132, 255, 0.92) 0%, rgba(14, 165, 233, 0.86) 55%, rgba(56, 189, 248, 0.78) 100%);
+      border: 2px solid rgba(224, 242, 254, 0.85);
+      box-shadow: 0 24px 64px rgba(10, 132, 255, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      padding: 0 26px;
+      z-index: 35;
+    }
+    .s4-sftp-dot {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.22);
+      border: 1.5px solid rgba(255, 255, 255, 0.65);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .s4-sftp-title {
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      line-height: 1.05;
+      color: #ffffff;
+    }
+    .s4-sftp-sub {
+      margin-top: 4px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      color: #e0f2fe;
+    }
+    .s4-compat-pill {
+      position: absolute;
+      right: 88px;
+      bottom: 48px;
+      padding: 14px 26px;
+      border-radius: 999px;
+      background: rgba(11, 22, 40, 0.86);
+      border: 1.5px solid rgba(45, 212, 191, 0.58);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      color: #99f6e4;
+      z-index: 35;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene-04" data-width="1920" data-height="1080">
+    <div class="s4-stage">
+      <div id="s4-beam" class="s4-beam" data-layout-ignore></div>
+
+      <div id="s4-header" class="s4-header">
+        <div class="s4-kicker">CHAPTER IV · UNIVERSAL WITHOUT BLOAT</div>
+        <div class="s4-h1">Miller Files, SFTP, Atlas Web &amp; Full DevStack</div>
+      </div>
+
+      <!-- Back Z-Layer: Atlas Live Web -> Crossfades to Universal Compatibility (Code + Chrome + Arduino + Orb) -->
+      <div id="s4-back" class="s4-win-back">
+        <img id="s4-img-atlas" class="s4-img" data-start="0" data-duration="11" src="assets/screens/06-atlas-live-web.png" alt="Atlas Browser Google Search" />
+        <img id="s4-img-compat" class="s4-img" data-start="0" data-duration="11" src="assets/screens/08-compatibility-apps.png" alt="Orb Alchemy WineBridge Chrome Arduino" />
+      </div>
+
+      <!-- Front Z-Layer: 3-Column Miller Files + SFTP -->
+      <div id="s4-front" class="s4-win-front">
+        <img id="s4-img-files" class="s4-img" data-start="0" data-duration="11" src="assets/screens/05-files-miller-sftp.png" alt="Ammqr OS Miller Columns Files SFTP" />
+      </div>
+
+      <!-- Floating Luminous SFTP Connected Glass Card -->
+      <div id="s4-sftp" class="s4-sftp-badge">
+        <div class="s4-sftp-dot">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="4" width="18" height="7" rx="2" stroke="#ffffff" stroke-width="2" />
+            <rect x="3" y="13" width="18" height="7" rx="2" stroke="#ffffff" stroke-width="2" />
+            <circle cx="7" cy="7.5" r="1.2" fill="#34d399" />
+            <circle cx="7" cy="16.5" r="1.2" fill="#34d399" />
+          </svg>
+        </div>
+        <div>
+          <div class="s4-sftp-title">SFTP</div>
+          <div class="s4-sftp-sub">Connected · Ed25519</div>
+        </div>
+      </div>
+
+      <div id="s4-pill" class="s4-compat-pill">Linux ELF64 (Orb) · Win32 (WineBridge) · C++20 · Java 21 · Python 3</div>
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo('#s4-beam', { opacity: 0.25, x: -120, rotation: -10 }, { opacity: 0.9, x: 140, rotation: -4, duration: 10.6, ease: 'sine.inOut' }, 0);
+    tl.fromTo('#s4-header', { opacity: 0, y: -24 }, { opacity: 1, y: 0, duration: 0.9, ease: 'power3.out' }, 0.1);
+
+    // Z-depth entrance & gentle opposing 3D parallax
+    tl.fromTo('#s4-back', { opacity: 0, x: 110, y: -30, scale: 0.88, rotationY: -12, rotationX: 4 }, { opacity: 1, x: 0, y: 0, scale: 0.96, rotationY: -6, rotationX: 2, duration: 1.4, ease: 'power3.out' }, 0.2);
+    tl.to('#s4-back', { x: -34, rotationY: -2, duration: 9.0, ease: 'sine.inOut' }, 1.6);
+
+    tl.fromTo('#s4-front', { opacity: 0, x: -120, y: 70, scale: 0.86, rotationY: 14, rotationX: 5 }, { opacity: 1, x: 0, y: 0, scale: 0.96, rotationY: 7, rotationX: 2, duration: 1.5, ease: 'power3.out' }, 0.45);
+    tl.to('#s4-front', { x: 42, rotationY: 2, duration: 8.6, ease: 'sine.inOut' }, 1.95);
+
+    tl.fromTo('#s4-sftp', { opacity: 0, scale: 0.72, x: -60 }, { opacity: 1, scale: 1, x: 0, duration: 1.1, ease: 'back.out(1.4)' }, 1.2);
+    tl.to('#s4-sftp', { y: -16, duration: 8.2, ease: 'sine.inOut' }, 2.3);
+
+    tl.fromTo('#s4-pill', { opacity: 0, y: 30 }, { opacity: 1, y: 0, duration: 0.9, ease: 'power3.out' }, 1.8);
+
+    // At t=5.0s crossfade Back layer from Atlas Web Browser to Universal DevStack + Chrome + Arduino!
+    tl.fromTo('#s4-img-compat', { opacity: 0 }, { opacity: 1, duration: 1.0, ease: 'power2.inOut' }, 5.0);
+
+    window.__timelines['scene-04'] = tl;
+    tl.seek(0);
+  </script>
+</template>

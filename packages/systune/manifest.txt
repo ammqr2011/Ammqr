@@ -1,0 +1,10 @@
+name=systune
+display_name=SysTune
+version=1.0.0
+category=System
+description=Cortex predictive AI cache, Prism frosted glass tuning, Capability Gate, and service manager
+long_description=SysTune interfaces directly with SYS_CORTEX_CTRL to inspect and tune the 256 KiB Cortex predictive cache, Dual-Kawase frosted glass rendering, SMP cores, Capability Gate permissions, and startup services in real time.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

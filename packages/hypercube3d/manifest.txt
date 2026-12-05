@@ -1,0 +1,10 @@
+name=hypercube3d
+display_name=HyperCube3D
+version=1.0.0
+category=Games
+description=60 FPS fixed-point Prism3D wireframe hyper-tunnel action game with AC97/HDA audio
+long_description=HyperCube3D is a native Ring 3 60 FPS 3D action game powered by Ammqr OS's zero-FPU fixed-point Prism3D perspective engine. Features dynamic rotating 3D hyper-cubes, accelerating depth gates, and synthesized Intel HDA / AC'97 audio effects.
+kind=gui
+color=e85d04
+author=@ammqr
+verified=true

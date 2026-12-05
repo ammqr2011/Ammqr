@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" fill="none">
+  <title>Ammqr OS — Promotional Brand Lockup (Obsidian &amp; Titanium)</title>
+  <defs>
+    <clipPath id="lockupCut">
+      <path d="M0 0 H512 V512 H0 Z M120 340 Q256 268 392 340 L392 362 Q256 290 120 362 Z" clip-rule="evenodd"/>
+    </clipPath>
+    <radialGradient id="amberGlow" cx="18%" cy="30%" r="55%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanGlow" cx="88%" cy="75%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="blade" x1="160" y1="88" x2="352" y2="412" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CFD7E6"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="256" y1="322" x2="256" y2="386" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="28" fill="#0A0B0E"/>
+  <rect width="1200" height="320" rx="28" fill="url(#amberGlow)"/>
+  <rect width="1200" height="320" rx="28" fill="url(#cyanGlow)"/>
+  <rect x="1.5" y="1.5" width="1197" height="317" rx="26.5" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="3"/>
+
+  <!-- Symmetrical Minimal Emblem -->
+  <g transform="translate(86, 46) scale(0.44)">
+    <g clip-path="url(#lockupCut)">
+      <path d="M251 94 L138 334 Q152 376 184 406 C216 364 246 286 250 162 Z" fill="url(#blade)"/>
+      <path d="M261 94 L374 334 Q360 376 328 406 C296 364 266 286 262 162 Z" fill="url(#blade)"/>
+    </g>
+    <path d="M256 322 Q263 346 280 354 Q263 362 256 386 Q249 362 232 354 Q249 346 256 322 Z" fill="url(#spark)"/>
+  </g>
+
+  <line x1="336" y1="88" x2="336" y2="232" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="2"/>
+
+  <text x="382" y="168" fill="#F2F4F8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="84" font-weight="800" letter-spacing="8">AMMQR</text>
+  <text x="802" y="168" fill="#F59E0B" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="84" font-weight="300" letter-spacing="6">OS</text>
+  <text x="386" y="218" fill="#949BA8" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="22" font-weight="500" letter-spacing="5">FREEDOM · SPEED · SECURITY</text>
+</svg>

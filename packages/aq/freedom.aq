@@ -1,0 +1,33 @@
+// @name freedom
+// @version 1.0.0
+// @color #2f6bff
+// @desc Digital Freedom benchmark compiled natively by aqc
+// @author Ammqr Foundation
+
+fn fib(n) {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    println("=== AMMQR DIGITAL FREEDOM ===");
+    println("Zero telemetry. Zero bloat. Pure native code.");
+    print("Process PID: ");
+    println_int(getpid());
+    print("Uptime (ms): ");
+    println_int(uptime());
+
+    let i = 1;
+    let sum = 0;
+    while i <= 10 {
+        sum = sum + fib(i);
+        i = i + 1;
+    }
+    print("fib(12) = ");
+    println_int(fib(12));
+    print("sum(fib 1..10) = ");
+    println_int(sum);
+    return 0;
+}

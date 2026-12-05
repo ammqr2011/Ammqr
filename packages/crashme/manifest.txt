@@ -1,0 +1,6 @@
+name=crashme
+version=1.0
+description=Crashes on purpose to show process isolation and crash reports
+kind=console
+color=ef4444
+author=Ammqr

@@ -1,0 +1,6 @@
+name=orbit
+version=1.0
+description=Graphical demo: animated particles drawn by a user program
+kind=gui
+color=8b5cf6
+author=Ammqr

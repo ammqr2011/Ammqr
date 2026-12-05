@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "atlas-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+atlas-html = { path = "../atlas-html" }
+atlas-css = { path = "../atlas-css" }
+atlas-layout = { path = "../atlas-layout" }
+tiny-skia = "0.11"
+resvg = "0.45"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+fontdue = "0.9"

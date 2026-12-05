@@ -1,0 +1,176 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(ellipse 95% 90% at 40% 52%, #09203f 0%, #030a17 62%, #02050c 100%);
+      font-family: 'Outfit', 'Inter', sans-serif;
+      color: #f8fafc;
+    }
+    .s3-stage {
+      position: absolute;
+      inset: 0;
+      perspective: 1850px;
+    }
+    .s3-ribbon {
+      position: absolute;
+      left: -160px;
+      top: 460px;
+      width: 2240px;
+      height: 440px;
+      border-radius: 50%;
+      background: linear-gradient(90deg, rgba(14,165,233,0.0) 0%, rgba(56,189,248,0.42) 32%, rgba(45,212,191,0.34) 68%, rgba(10,132,255,0.0) 100%);
+      filter: blur(52px);
+    }
+    .s3-header {
+      position: absolute;
+      left: 88px;
+      top: 52px;
+      z-index: 30;
+    }
+    .s3-kicker {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.3em;
+      color: #2dd4bf;
+    }
+    .s3-h1 {
+      margin-top: 8px;
+      font-size: 56px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+    }
+    .s3-term-frame {
+      position: absolute;
+      left: 112px;
+      top: 190px;
+      width: 1520px;
+      height: 855px;
+      border-radius: 22px;
+      overflow: hidden;
+      border: 2px solid rgba(56, 189, 248, 0.5);
+      box-shadow: 0 46px 120px rgba(0, 0, 0, 0.78), 0 0 70px rgba(14, 165, 233, 0.25);
+      background: #070e1a;
+      z-index: 15;
+    }
+    .s3-term-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .s3-capsule {
+      position: absolute;
+      width: 344px;
+      height: 136px;
+      border-radius: 68px;
+      background: linear-gradient(135deg, rgba(16, 42, 74, 0.9) 0%, rgba(8, 22, 42, 0.92) 100%);
+      border: 2px solid rgba(125, 211, 252, 0.78);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7), 0 0 48px rgba(56, 189, 248, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+      backdrop-filter: blur(22px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 35;
+    }
+    #s3-cap-ram { right: 416px; bottom: 56px; }
+    #s3-cap-boot { right: 52px; bottom: 102px; border-color: rgba(45, 212, 191, 0.85); }
+    .s3-cap-num {
+      font-size: 52px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #f8fafc;
+      line-height: 1.02;
+    }
+    .s3-cap-lbl {
+      margin-top: 6px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 16px;
+      letter-spacing: 0.14em;
+      color: #7dd3fc;
+      text-transform: uppercase;
+    }
+    .s3-sub-badges {
+      position: absolute;
+      right: 88px;
+      top: 64px;
+      display: flex;
+      gap: 12px;
+      z-index: 30;
+    }
+    .s3-tag {
+      padding: 10px 18px;
+      border-radius: 12px;
+      background: rgba(12, 26, 46, 0.82);
+      border: 1px solid rgba(45, 212, 191, 0.45);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 14px;
+      color: #99f6e4;
+    }
+  </style>
+
+  <div id="root" data-composition-id="scene-03" data-width="1920" data-height="1080">
+    <div class="s3-stage">
+      <div id="s3-ribbon" class="s3-ribbon" data-layout-ignore></div>
+
+      <div id="s3-header" class="s3-header">
+        <div class="s3-kicker">CHAPTER III · UNCOMPROMISING POWER</div>
+        <div class="s3-h1">Split Terminal, aqsh &amp; Native OpenSSH</div>
+      </div>
+
+      <div id="s3-tags" class="s3-sub-badges">
+        <div class="s3-tag">Cmd+D Split</div>
+        <div class="s3-tag">Ctrl+R Fuzzy</div>
+        <div class="s3-tag">Ed25519 SSH</div>
+      </div>
+
+      <!-- REAL 1080p QEMU Split Terminal + btop Screenshot in Isometric 3D Camera -->
+      <div id="s3-frame" class="s3-term-frame">
+        <img id="s3-img-term" class="s3-term-img" data-start="0" data-duration="11" src="assets/screens/04-terminal-ssh-split.png" alt="Ammqr OS Split Terminal aqsh SSH CMake btop" />
+      </div>
+
+      <!-- Floating Glass Metric Capsules (Storyboard 3 Hero Detail!) -->
+      <div id="s3-cap-ram" class="s3-capsule">
+        <div class="s3-cap-num">68 MiB</div>
+        <div class="s3-cap-lbl">Idle RAM</div>
+      </div>
+      <div id="s3-cap-boot" class="s3-capsule">
+        <div class="s3-cap-num">0.7s</div>
+        <div class="s3-cap-lbl">Cold Boot</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    const tl = gsap.timeline({ paused: true });
+
+    tl.fromTo('#s3-ribbon', { opacity: 0.25, x: -180, rotation: -8 }, { opacity: 0.88, x: 160, rotation: -3, duration: 10.6, ease: 'sine.inOut' }, 0);
+    tl.fromTo('#s3-header', { opacity: 0, y: -28 }, { opacity: 1, y: 0, duration: 0.9, ease: 'power3.out' }, 0.15);
+    tl.fromTo('#s3-tags', { opacity: 0, x: 36 }, { opacity: 1, x: 0, duration: 0.9, ease: 'power3.out' }, 0.35);
+
+    // Dynamic isometric terminal fly-in & smooth camera parallax across 11s
+    tl.fromTo(
+      '#s3-frame',
+      { opacity: 0, x: -80, y: 70, scale: 0.86, rotationY: 14, rotationX: 9, rotationZ: -3.5 },
+      { opacity: 1, x: 0, y: 0, scale: 0.93, rotationY: 7, rotationX: 4, rotationZ: -1.6, duration: 1.5, ease: 'power3.out' },
+      0.2,
+    );
+    tl.to(
+      '#s3-frame',
+      { scale: 0.98, rotationY: -3, rotationX: 1.5, rotationZ: 0.6, duration: 8.8, ease: 'sine.inOut' },
+      1.7,
+    );
+
+    // Metric capsules pop in with crisp spring overshoot & hover gently
+    tl.fromTo('#s3-cap-ram', { opacity: 0, y: 90, scale: 0.72 }, { opacity: 1, y: 0, scale: 1, duration: 1.1, ease: 'back.out(1.4)' }, 1.6);
+    tl.fromTo('#s3-cap-boot', { opacity: 0, y: 110, scale: 0.72 }, { opacity: 1, y: 0, scale: 1, duration: 1.1, ease: 'back.out(1.4)' }, 2.1);
+    tl.to('#s3-cap-ram', { y: -14, duration: 7.4, ease: 'sine.inOut' }, 2.8);
+    tl.to('#s3-cap-boot', { y: -18, duration: 7.0, ease: 'sine.inOut' }, 3.2);
+
+    window.__timelines['scene-03'] = tl;
+    tl.seek(0);
+  </script>
+</template>

@@ -1,0 +1,10 @@
+name=arcpack
+display_name=ArcPack
+version=1.0.0
+category=System
+description=Visual TAR, AQP, and lossless RLE archive inspector, compressor, and one-click extractor
+long_description=ArcPack visually inspects USTAR .tar and Ammqr .aqp packages, verifies FNV-1a and SHA-256 integrity digests, performs fast lossless RLE compression, and extracts manifests and payloads directly onto AQFS.
+kind=gui
+color=141413
+author=@ammqr
+verified=true

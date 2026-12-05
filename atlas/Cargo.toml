@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Ammqr OS — Atlas Real Modular Web Browser Engine (8 Crates)
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/atlas-sandbox",
+    "crates/atlas-net",
+    "crates/atlas-html",
+    "crates/atlas-css",
+    "crates/atlas-layout",
+    "crates/atlas-js",
+    "crates/atlas-paint",
+    "crates/atlas-ui",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
