@@ -336,20 +336,22 @@ impl Renderer3D {
         let vz1 = ((v1.v as i64) * iz1) >> 16;
         let vz2 = ((v2.v as i64) * iz2) >> 16;
 
-        let sign = if area > 0 { 1 } else { -1 };
-        let abs_area = area.abs() as i64;
+        let sign: i64 = if area > 0 { 1 } else { -1 };
+        let abs_area = area.abs();
         let base_col = v0.color;
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                let w0 = edge(x1, y1, x2, y2, x, y) * sign;
-                let w1 = edge(x2, y2, x0, y0, x, y) * sign;
-                let w2 = edge(x0, y0, x1, y1, x, y) * sign;
+                let w0 = edge(x1, y1, x2, y2, x, y).saturating_mul(sign);
+                let w1 = edge(x2, y2, x0, y0, x, y).saturating_mul(sign);
+                let w2 = edge(x0, y0, x1, y1, x, y).saturating_mul(sign);
                 if w0 < 0 || w1 < 0 || w2 < 0 {
                     continue;
                 }
-                let (w0, w1, w2) = (w0 as i64, w1 as i64, w2 as i64);
-                let z = ((w0 * z0 as i64 + w1 * z1 as i64 + w2 * z2 as i64) / abs_area) as i32;
+                let z = ((w0.saturating_mul(z0 as i64)
+                    .saturating_add(w1.saturating_mul(z1 as i64))
+                    .saturating_add(w2.saturating_mul(z2 as i64)))
+                    / abs_area) as i32;
                 let zi = (y * self.width + x) as usize;
                 if z >= self.zbuf[zi] {
                     continue;
@@ -425,8 +427,9 @@ impl Renderer3D {
 }
 
 #[inline]
-fn edge(ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32) -> i32 {
-    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+fn edge(ax: i32, ay: i32, bx: i32, by: i32, cx: i32, cy: i32) -> i64 {
+    (cx as i64 - ax as i64) * (by as i64 - ay as i64)
+        - (cy as i64 - ay as i64) * (bx as i64 - ax as i64)
 }
 
 #[inline]
@@ -467,5 +470,22 @@ fn sample_texture(tex: Texture, u: i32, v: i32, base: u32) -> u32 {
             }
         }
         _ => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prism3d_regression_near_plane_huge_screen_coords_never_overflow() {
+        let mut r = Renderer3D::new(64, 64);
+        let mut canvas = Canvas::new(64, 64);
+        let vp = Rect::new(0, 0, 64, 64);
+        let v0 = Vertex { pos: Vec3::new(0, 0, ONE / 2), u: 0, v: 0, color: 0x38BDF8 };
+        let v1 = Vertex { pos: Vec3::new(50 * ONE, 0, ONE / 4 + 1), u: ONE, v: 0, color: 0x22D3EE };
+        let v2 = Vertex { pos: Vec3::new(0, 50 * ONE, ONE / 4 + 1), u: 0, v: ONE, color: 0x8B5CF6 };
+        r.draw_triangle(&mut canvas, vp, Mat4::identity(), v0, v1, v2, Texture::Solid, false);
+        assert_eq!(r.triangles_drawn, 1);
     }
 }
