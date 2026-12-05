@@ -1306,37 +1306,123 @@ app.get('/api/v1/try/http-proxy', (req, res) => {
   return res.json({ ok: true, proxied_path: target, status: 200 });
 });
 
-// Atlas Browser Live HTTPS Fetch Bridge (SSRF-hardened: DNS pre-check blocks ALL private/loopback/link-local IPv4 & IPv6!)
-function isPrivateOrLoopbackIp(ip) {
-  const s = String(ip || '').trim().toLowerCase().replace(/^::ffff:/, '');
-  if (!s) return true;
-  if (s.includes(':')) {
-    // IPv6 private/loopback/link-local/unspecified/multicast check (allow global unicast 2000::/3!)
-    if (
-      s === '::1' ||
-      s === '::' ||
-      s.startsWith('fc') ||
-      s.startsWith('fd') ||
-      s.startsWith('fe8') ||
-      s.startsWith('fe9') ||
-      s.startsWith('fea') ||
-      s.startsWith('feb') ||
-      s.startsWith('ff')
-    ) {
-      return true;
-    }
-    return false;
-  }
+// Atlas Browser Live HTTPS Fetch Bridge (SSRF-hardened: numeric IPv4/IPv6 allowlist + bounded streaming!)
+function isPrivateOrLoopbackIpv4(s) {
   const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
   if (!m) return true;
-  const [a, b] = [Number(m[1]), Number(m[2])];
+  const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (parts.some((n) => n < 0 || n > 255)) return true;
+  const [a, b] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
   if (a >= 224) return true;
   return false;
+}
+
+function expandIpv6Hextets(raw) {
+  let s = raw.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1) to 2 hextets
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes('.')) {
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s.slice(lastColon + 1));
+    if (!m) return null;
+    const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (nums.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((nums[0] << 8) | nums[1]).toString(16);
+    const lo = ((nums[2] << 8) | nums[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const full = [...left, ...Array(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const out = [];
+  for (const seg of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+    out.push(parseInt(seg, 16));
+  }
+  return out;
+}
+
+function isPrivateOrLoopbackIp(ip) {
+  const s = String(ip || '').trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  if (!s) return true;
+  if (!s.includes(':')) {
+    return isPrivateOrLoopbackIpv4(s);
+  }
+  const h = expandIpv6Hextets(s);
+  if (!h) return true;
+  // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d), NAT64 (64:ff9b::/96)
+  const isV4Mapped = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff;
+  const isV4Compat = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0 && (h[6] !== 0 || h[7] > 1);
+  const isV4Trans = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0;
+  const isNat64 = h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+  if (isV4Mapped || isV4Compat || isV4Trans || isNat64) {
+    const v4 = `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+    return isPrivateOrLoopbackIpv4(v4);
+  }
+  // Strict allowlist: ONLY global unicast 2000::/3, excluding 2001:db8::/32 (docs) and 2002::/16 (6to4)
+  if ((h[0] & 0xe000) !== 0x2000) return true;
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+  if (h[0] === 0x2002) return true;
+  return false;
+}
+
+async function assertPublicAtlasUrl(rawUrl, dnsMod) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, blocked: 'scheme', error: 'Only http/https allowed' };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return { ok: false, blocked: 'ssrf', error: 'Localhost/private hostname blocked by SSRF shield' };
+  }
+  if (/^[0-9.]+$/.test(host) || host.includes(':')) {
+    if (isPrivateOrLoopbackIp(host)) {
+      return { ok: false, blocked: 'ssrf', error: 'IP literal blocked by SSRF shield' };
+    }
+    return { ok: true, parsed };
+  }
+  const addrs = await dnsMod.promises.lookup(host, { all: true });
+  if (!addrs.length || addrs.some((a) => isPrivateOrLoopbackIp(a.address))) {
+    return { ok: false, blocked: 'ssrf', error: 'Resolved IP blocked by SSRF shield' };
+  }
+  return { ok: true, parsed };
+}
+
+async function readBoundedBody(upstream, maxBytes = 2 * 1024 * 1024) {
+  if (!upstream.body || typeof upstream.body.getReader !== 'function') {
+    const ab = await upstream.arrayBuffer();
+    return Buffer.from(ab.slice(0, maxBytes));
+  }
+  const reader = upstream.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value);
+      const take = Math.min(chunk.length, maxBytes - total);
+      chunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
+      total += take;
+      if (total >= maxBytes) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
 }
 
 app.get('/api/v1/atlas/fetch', async (req, res) => {
@@ -1350,23 +1436,14 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
     let curUrl = rawUrl;
     let redirects = 0;
     while (redirects < 6) {
-      const parsed = new URL(curUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return res.status(403).json({ ok: false, blocked: 'scheme', error: 'Only http/https allowed' });
-      }
-      const host = parsed.hostname.toLowerCase();
-      if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-        return res.status(403).json({ ok: false, blocked: 'ssrf', error: 'Localhost/private hostname blocked by SSRF shield' });
-      }
-      const addrs = await dnsMod.promises.lookup(host, { all: true });
-      if (!addrs.length || addrs.some((a) => isPrivateOrLoopbackIp(a.address))) {
-        return res.status(403).json({ ok: false, blocked: 'ssrf', error: 'Resolved IP blocked by SSRF shield' });
+      const check = await assertPublicAtlasUrl(curUrl, dnsMod);
+      if (!check.ok) {
+        return res.status(403).json(check);
       }
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 10000);
-      let upstream;
       try {
-        upstream = await fetch(curUrl, {
+        const upstream = await fetch(curUrl, {
           method: 'GET',
           redirect: 'manual',
           signal: ctrl.signal,
@@ -1376,33 +1453,33 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
             'Accept-Language': 'en-US,en;q=0.9',
           },
         });
+        if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+          await upstream.body?.cancel?.().catch(() => {});
+          const loc = upstream.headers.get('location');
+          if (!loc) break;
+          curUrl = new URL(loc, curUrl).toString();
+          redirects += 1;
+          continue;
+        }
+        const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
+        const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
+        const isText = ctype.includes('text') || ctype.includes('json') || ctype.includes('xml') || ctype.includes('javascript');
+        const textBody = isText ? buf.toString('utf8') : undefined;
+        return res.json({
+          ok: true,
+          final_url: curUrl,
+          finalUrl: curUrl,
+          status: upstream.status,
+          contentType: ctype,
+          elapsedMs: Date.now() - t0,
+          bytes: buf.length,
+          html: textBody,
+          body: textBody,
+          bodyBase64: !isText ? buf.toString('base64') : undefined,
+        });
       } finally {
         clearTimeout(timer);
       }
-      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
-        const loc = upstream.headers.get('location');
-        if (!loc) break;
-        curUrl = new URL(loc, curUrl).toString();
-        redirects += 1;
-        continue;
-      }
-      const ab = await upstream.arrayBuffer();
-      const buf = Buffer.from(ab.slice(0, 2 * 1024 * 1024));
-      const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
-      const isText = ctype.includes('text') || ctype.includes('json') || ctype.includes('xml') || ctype.includes('javascript');
-      const textBody = isText ? buf.toString('utf8') : undefined;
-      return res.json({
-        ok: true,
-        final_url: curUrl,
-        finalUrl: curUrl,
-        status: upstream.status,
-        contentType: ctype,
-        elapsedMs: Date.now() - t0,
-        bytes: buf.length,
-        html: textBody,
-        body: textBody,
-        bodyBase64: !isText ? buf.toString('base64') : undefined,
-      });
     }
     return res.status(502).json({ ok: false, error: 'Too many redirects' });
   } catch (err) {
@@ -1410,7 +1487,7 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
   }
 });
 
-// Atlas v2 SSRF-hardened POST Form Bridge (`application/x-www-form-urlencoded` / JSON)
+// Atlas v3 SSRF-hardened POST Form Bridge (`application/x-www-form-urlencoded` / JSON)
 app.post('/api/v1/atlas/fetch', async (req, res) => {
   const rawUrl = String(req.body?.url || '').trim();
   const payload = String(req.body?.body || '');
@@ -1421,55 +1498,45 @@ app.post('/api/v1/atlas/fetch', async (req, res) => {
   const t0 = Date.now();
   try {
     const dnsMod = await import('node:dns');
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return res.status(403).json({ ok: false, blocked: 'scheme' });
-    }
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-      return res.status(403).json({ ok: false, blocked: 'ssrf' });
-    }
-    const addrs = await dnsMod.promises.lookup(host, { all: true });
-    if (!addrs.length || addrs.some((a) => isPrivateOrLoopbackIp(a.address))) {
-      return res.status(403).json({ ok: false, blocked: 'ssrf' });
+    const check = await assertPublicAtlasUrl(rawUrl, dnsMod);
+    if (!check.ok) {
+      return res.status(403).json(check);
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
-    let upstream;
     try {
-      upstream = await fetch(rawUrl, {
+      const upstream = await fetch(rawUrl, {
         method: 'POST',
         redirect: 'manual',
         signal: ctrl.signal,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/2.0 Chrome/134.0.0.0 Safari/537.36',
+          'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Chrome/134.0.0.0 Safari/537.36',
           'Content-Type': reqCtype,
           'Accept': 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
           'Sec-GPC': '1',
         },
         body: payload,
       });
+      const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
+      const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
+      return res.json({
+        ok: true,
+        finalUrl: rawUrl,
+        status: upstream.status,
+        contentType: ctype,
+        elapsedMs: Date.now() - t0,
+        bytes: buf.length,
+        html: buf.toString('utf8'),
+      });
     } finally {
       clearTimeout(timer);
     }
-    const ab = await upstream.arrayBuffer();
-    const buf = Buffer.from(ab.slice(0, 2 * 1024 * 1024));
-    const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
-    return res.json({
-      ok: true,
-      finalUrl: rawUrl,
-      status: upstream.status,
-      contentType: ctype,
-      elapsedMs: Date.now() - t0,
-      bytes: buf.length,
-      html: buf.toString('utf8'),
-    });
   } catch (err) {
     return res.status(502).json({ ok: false, error: String(err?.message || err) });
   }
 });
 
-// Atlas v3 SSRF-hardened Subresource Asset Proxy (CSS / Images / SVG / Icons / JS / JSON — max 2 MiB, strict MIME)
+// Atlas v3 SSRF-hardened Subresource Asset Proxy (CSS / Images / SVG / Icons / JS / JSON — max 2 MiB, strict MIME, redirect-validated)
 const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/javascript', 'text/javascript', 'application/json', 'font/'];
 app.get('/api/v1/atlas/asset', async (req, res) => {
   const rawUrl = String(req.query.url || '').trim();
@@ -1478,44 +1545,48 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
   }
   try {
     const dnsMod = await import('node:dns');
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return res.status(403).json({ ok: false, blocked: 'scheme' });
+    let curUrl = rawUrl;
+    let redirects = 0;
+    while (redirects < 6) {
+      const check = await assertPublicAtlasUrl(curUrl, dnsMod);
+      if (!check.ok) {
+        return res.status(403).json(check);
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      try {
+        const upstream = await fetch(curUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: ctrl.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Safari/537.36',
+            'Sec-GPC': '1',
+          },
+        });
+        if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+          await upstream.body?.cancel?.().catch(() => {});
+          const loc = upstream.headers.get('location');
+          if (!loc) break;
+          curUrl = new URL(loc, curUrl).toString();
+          redirects += 1;
+          continue;
+        }
+        const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
+        if (!ATLAS_ASSET_ALLOWED_MIME.some((p) => ctype.startsWith(p))) {
+          await upstream.body?.cancel?.().catch(() => {});
+          return res.status(415).json({ ok: false, blocked: 'mime', contentType: ctype });
+        }
+        const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
+        res.setHeader('Content-Type', ctype);
+        res.setHeader('Cache-Control', 'public, max-age=600');
+        res.setHeader('X-Atlas-Asset-Bytes', String(buf.length));
+        return res.status(upstream.status).send(buf);
+      } finally {
+        clearTimeout(timer);
+      }
     }
-    const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
-      return res.status(403).json({ ok: false, blocked: 'ssrf' });
-    }
-    const addrs = await dnsMod.promises.lookup(host, { all: true });
-    if (!addrs.length || addrs.some((a) => isPrivateOrLoopbackIp(a.address))) {
-      return res.status(403).json({ ok: false, blocked: 'ssrf' });
-    }
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    let upstream;
-    try {
-      upstream = await fetch(rawUrl, {
-        method: 'GET',
-        redirect: 'follow',
-        signal: ctrl.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Safari/537.36',
-          'Sec-GPC': '1',
-        },
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-    const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
-    if (!ATLAS_ASSET_ALLOWED_MIME.some((p) => ctype.startsWith(p))) {
-      return res.status(415).json({ ok: false, blocked: 'mime', contentType: ctype });
-    }
-    const ab = await upstream.arrayBuffer();
-    const buf = Buffer.from(ab.slice(0, 2 * 1024 * 1024));
-    res.setHeader('Content-Type', ctype);
-    res.setHeader('Cache-Control', 'public, max-age=600');
-    res.setHeader('X-Atlas-Asset-Bytes', String(buf.length));
-    return res.status(upstream.status).send(buf);
+    return res.status(502).json({ ok: false, error: 'Too many redirects' });
   } catch (err) {
     return res.status(502).json({ ok: false, error: String(err?.message || err) });
   }
