@@ -210,7 +210,8 @@ impl EvdevDevice {
     }
 
     pub fn push_event(&mut self, sec: u64, usec: u64, ev_type: u16, code: u16, value: i32) {
-        if self.queue.len() >= 256 {
+        let need = if ev_type != EV_SYN { 2 } else { 1 };
+        while self.queue.len() + need > 256 {
             self.queue.pop_front();
         }
         self.queue.push_back(InputEvent { sec, usec, ev_type, code, value });

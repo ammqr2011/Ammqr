@@ -178,7 +178,12 @@ impl AmmqrMeshNode {
         let frame = MeshFrame::decode(raw)?;
         match frame.kind {
             MeshTransferKind::File => {
-                let clean = frame.name.rsplit('/').next().unwrap_or("unnamed.bin");
+                let raw_leaf = frame.name.rsplit(['/', '\\']).next().unwrap_or("");
+                let clean = if raw_leaf.is_empty() || raw_leaf == "." || raw_leaf == ".." {
+                    "unnamed.bin"
+                } else {
+                    raw_leaf
+                };
                 self.inbox_files
                     .push((alloc::format!("/home/user/inbox/{clean}"), frame.payload));
             }
@@ -225,5 +230,18 @@ mod tests {
 
         assert_eq!(node.expire_stale_peers(20_000), 1);
         assert!(node.peers.is_empty());
+
+        // Regression: ".." or empty file name must sanitize to unnamed.bin, never escape inbox
+        for bad in ["..", "foo/..", "bar\\..", "", "."] {
+            let f = MeshFrame {
+                kind: MeshTransferKind::File,
+                sender: String::from("peer"),
+                name: String::from(bad),
+                payload: b"x".to_vec(),
+            }
+            .encode();
+            node.receive_frame(&f).unwrap();
+            assert_eq!(node.inbox_files.last().unwrap().0, "/home/user/inbox/unnamed.bin");
+        }
     }
 }

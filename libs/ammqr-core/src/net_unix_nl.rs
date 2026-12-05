@@ -283,6 +283,9 @@ impl NetlinkMsgHdr {
             return None;
         }
         let nlmsg_len = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+        if (nlmsg_len as usize) < 16 {
+            return None;
+        }
         let nlmsg_type = u16::from_le_bytes([raw[4], raw[5]]);
         let nlmsg_flags = u16::from_le_bytes([raw[6], raw[7]]);
         let nlmsg_seq = u32::from_le_bytes(raw[8..12].try_into().ok()?);

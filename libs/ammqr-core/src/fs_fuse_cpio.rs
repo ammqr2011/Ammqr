@@ -67,6 +67,9 @@ impl FuseInHeader {
             return None;
         }
         let len = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+        if (len as usize) < Self::SIZE {
+            return None;
+        }
         let opcode = u32::from_le_bytes(raw[4..8].try_into().ok()?);
         let unique = u64::from_le_bytes(raw[8..16].try_into().ok()?);
         let nodeid = u64::from_le_bytes(raw[16..24].try_into().ok()?);
@@ -106,6 +109,9 @@ impl FuseOutHeader {
             return None;
         }
         let len = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+        if (len as usize) < Self::SIZE {
+            return None;
+        }
         let error = i32::from_le_bytes(raw[4..8].try_into().ok()?);
         let unique = u64::from_le_bytes(raw[8..16].try_into().ok()?);
         let end = (len as usize).min(raw.len());

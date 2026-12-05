@@ -102,7 +102,9 @@ impl OverlayFs {
     pub fn append_file(&mut self, path: &str, suffix: &[u8]) -> Result<(), Errno> {
         let p = MemFs::normalize(path);
         let mut merged = self.read_file(&p).unwrap_or_default();
-        if self.upper.stat(&p).is_none() && !merged.is_empty() {
+        if Self::is_whiteout(&self.upper, &p) {
+            let _ = self.upper.unlink(&p);
+        } else if self.upper.stat(&p).is_none() && !merged.is_empty() {
             self.copy_ups += 1;
         }
         merged.extend_from_slice(suffix);

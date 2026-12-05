@@ -240,6 +240,14 @@ impl MemFs {
 
     pub fn write_file(&mut self, path: &str, data: &[u8], mode: u32) -> Result<u64, Errno> {
         let p = Self::normalize(path);
+        if let Some(existing) = self.nodes.get(&p) {
+            if existing.ftype == VfsFileType::Dir {
+                return Err(Errno::IsDir);
+            }
+            if existing.ftype != VfsFileType::Reg {
+                return Err(Errno::Inval);
+            }
+        }
         let old_len = self.nodes.get(&p).map_or(0, |n| n.data.len());
         let new_used = self.used_bytes.saturating_sub(old_len).saturating_add(data.len());
         if let Some(cap) = self.max_bytes
