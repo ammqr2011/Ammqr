@@ -356,7 +356,9 @@ impl StyleContext {
                 i += 1;
             }
             if i >= bytes.len() || bytes[i] != b':' {
-                i += 1;
+                if i < bytes.len() {
+                    i += body[i..].chars().next().map_or(1, char::len_utf8);
+                }
                 continue;
             }
             i += 1;
@@ -1906,7 +1908,7 @@ pub fn parse_color(raw: &str) -> Option<Rgba> {
         return Some(Rgba::BLACK);
     }
     if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 3 {
+        if hex.len() == 3 && hex.is_ascii() {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
             let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
             let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;

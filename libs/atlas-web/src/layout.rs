@@ -274,7 +274,7 @@ impl<'a> LayoutCtx<'a> {
         let mut w = if let Some(wpx) = st.width_px {
             wpx.min(avail_w)
         } else if let Some(pct) = st.width_pct {
-            (((avail_w as f32) * pct / 100.0) as i32).clamp(24, avail_w)
+            (((avail_w as f32) * pct / 100.0) as i32).clamp(24, avail_w.max(24))
         } else if let Some(hpx) = st.height_px {
             // E.g. `<img class="h-10 w-auto">` navbar logo -> keep natural aspect ratio!
             let r = aspect.unwrap_or(2.8);

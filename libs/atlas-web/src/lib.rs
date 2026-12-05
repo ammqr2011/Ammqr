@@ -170,7 +170,14 @@ pub fn resolve_url(base_url: &str, raw: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix("//") {
         return Some(alloc::format!("https://{rest}"));
     }
-    let (scheme, after) = base_url.split_once("://")?;
+    let base_clean = base_url
+        .split('#')
+        .next()
+        .unwrap_or(base_url)
+        .split('?')
+        .next()
+        .unwrap_or(base_url);
+    let (scheme, after) = base_clean.split_once("://")?;
     let origin_end = after.find('/').unwrap_or(after.len());
     let origin = &after[..origin_end];
     if s.starts_with('/') {
@@ -181,8 +188,22 @@ pub fn resolve_url(base_url: &str, raw: &str) -> Option<String> {
         Some(pos) => &path_part[..=pos],
         None => "/",
     };
-    let clean = s.strip_prefix("./").unwrap_or(s);
-    Some(alloc::format!("{scheme}://{origin}{dir}{clean}"))
+    let (rel_path, rel_tail) = match s.find(['?', '#']) {
+        Some(idx) => (&s[..idx], &s[idx..]),
+        None => (s, ""),
+    };
+    let mut segs: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for part in rel_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let joined = segs.join("/");
+    Some(alloc::format!("{scheme}://{origin}/{joined}{rel_tail}"))
 }
 
 fn is_known_tracker(url: &str) -> bool {
@@ -320,5 +341,29 @@ mod tests {
         assert!(dom.execute_inline_js(&btn_js));
         let out2 = render_dom_tree(&dom, &[], &BTreeMap::new(), "https://ammqr.org/", 960);
         assert!(out2.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Clicked v10"))));
+    }
+
+    #[test]
+    fn atlas_web_regression_utf8_css_small_img_clamp_and_resolve_url() {
+        // 1. Non-ASCII 3-byte hex color & Unicode Tailwind comments must NEVER panic
+        assert!(css::parse_color("#✓").is_none());
+        assert!(css::parse_color("#éa").is_none());
+        let mut sc = css::StyleContext::new(1024);
+        sc.parse_tailwind_config("tailwind.config = { colors: { /* yeşil ✓ */ brand: '#fff' } }");
+
+        // 2. Narrow max-width < 24px on w-full img must NOT panic in Ord::clamp
+        let html = r#"<html><body><img class="block w-full max-w-[16px]" src="icon.png"></body></html>"#;
+        let (_dom, out) = render_html_document(html, &[], &BTreeMap::new(), "https://example.com/", 800);
+        assert!(out.content_height > 0);
+
+        // 3. resolve_url must strip ?query/#hash from base and normalize ../
+        assert_eq!(
+            resolve_url("https://a.com/search?u=https://b/c", "style.css").as_deref(),
+            Some("https://a.com/style.css")
+        );
+        assert_eq!(
+            resolve_url("https://a.com/docs/v1/intro.html", "../assets/logo.png?v=1").as_deref(),
+            Some("https://a.com/docs/assets/logo.png?v=1")
+        );
     }
 }
