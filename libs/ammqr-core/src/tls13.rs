@@ -638,12 +638,13 @@ fn read_der_tlv(data: &[u8]) -> Option<DerTlv<'_>> {
         }
         (len, 2 + nbytes)
     };
-    if hdr_len + len > data.len() {
+    let end = hdr_len.checked_add(len)?;
+    if end > data.len() {
         return None;
     }
-    let raw_tlv = &data[..hdr_len + len];
-    let val = &data[hdr_len..hdr_len + len];
-    let rest = &data[hdr_len + len..];
+    let raw_tlv = &data[..end];
+    let val = &data[hdr_len..end];
+    let rest = &data[end..];
     Some((tag, val, rest, raw_tlv))
 }
 

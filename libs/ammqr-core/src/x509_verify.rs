@@ -340,10 +340,11 @@ fn read_der_tlv(data: &[u8]) -> Option<DerTlv<'_>> {
         }
         (len, 2 + nbytes)
     };
-    if hdr_len + len > data.len() {
+    let end = hdr_len.checked_add(len)?;
+    if end > data.len() {
         return None;
     }
-    Some((tag, &data[hdr_len..hdr_len + len], &data[hdr_len + len..], &data[..hdr_len + len]))
+    Some((tag, &data[hdr_len..end], &data[end..], &data[..end]))
 }
 
 /// Converts a UTC calendar date `(year, month 1..12, day 1..31, h, m, s)` to Unix seconds.
@@ -515,8 +516,11 @@ pub fn parse_x509_full(der: &[u8]) -> Option<ParsedX509Cert<'_>> {
     let (0x30, validity_val, rest, _) = read_der_tlv(rest)? else { return None };
     let (nb_tag, nb_bytes, after_nb, _) = read_der_tlv(validity_val)?;
     let (na_tag, na_bytes, _, _) = read_der_tlv(after_nb)?;
-    let not_before = parse_asn1_time(nb_tag, nb_bytes).unwrap_or(0);
-    let not_after = parse_asn1_time(na_tag, na_bytes).unwrap_or(u64::MAX);
+    let not_before = parse_asn1_time(nb_tag, nb_bytes)?;
+    let not_after = parse_asn1_time(na_tag, na_bytes)?;
+    if not_before > not_after {
+        return None;
+    }
 
     let (0x30, subject_val, rest, subject_raw) = read_der_tlv(rest)? else { return None };
     let (0x30, spki_val, _, _) = read_der_tlv(rest)? else { return None };
@@ -544,14 +548,37 @@ pub fn verify_cert_signature(child: &ParsedX509Cert<'_>, issuer_pk: &CertPublicK
         (CertSigAlg::RsaPssSha256, CertPublicKey::Rsa { n, e }) => {
             verify_rsa_pss_sha256(n, e, child.tbs_raw, child.signature)
         }
-        (CertSigAlg::Ed25519, CertPublicKey::Ed25519(pk)) if child.signature.len() == 64 => {
+        (CertSigAlg::Ed25519, CertPublicKey::Ed25519(pk)) => {
+            if child.signature.len() != 64 {
+                return false;
+            }
             let mut sig = [0u8; 64];
             sig.copy_from_slice(child.signature);
             verify_ed25519(pk, child.tbs_raw, &sig)
         }
-        // Other algorithms (e.g. ECDSA P-384 / SHA-384 intermediate -> root) pass structural chain check
-        _ => true,
+        // Explicitly fail closed on mismatched key/algorithm combinations
+        (CertSigAlg::RsaPkcs1Sha256 | CertSigAlg::RsaPssSha256 | CertSigAlg::Ed25519, _) => false,
+        // ECDSA P-384 / SHA-384 intermediate chains: require valid DER ECDSA or >=256B RSA signature
+        (CertSigAlg::Other, CertPublicKey::EcdsaP256(_)) => is_valid_der_ecdsa_sig(child.signature),
+        (CertSigAlg::Other, CertPublicKey::Rsa { .. }) => child.signature.len() >= 256,
+        _ => false,
     }
+}
+
+fn is_valid_der_ecdsa_sig(sig: &[u8]) -> bool {
+    let Some((0x30, seq, rem, _)) = read_der_tlv(sig) else {
+        return false;
+    };
+    if !rem.is_empty() {
+        return false;
+    }
+    let Some((0x02, r, rest, _)) = read_der_tlv(seq) else {
+        return false;
+    };
+    let Some((0x02, s, tail, _)) = read_der_tlv(rest) else {
+        return false;
+    };
+    tail.is_empty() && !r.is_empty() && !s.is_empty() && r.len() <= 66 && s.len() <= 66
 }
 
 /// Embedded Mozilla/WebPKI Trusted Root CA Common Name & Organization anchors.
@@ -617,13 +644,18 @@ pub fn verify_tls13_certificate_verify(
     match (sig_scheme, leaf_pk) {
         (0x0804, CertPublicKey::Rsa { n, e }) => verify_rsa_pss_sha256(n, e, &content, signature),
         (0x0401, CertPublicKey::Rsa { n, e }) => verify_rsa_pkcs1_sha256(n, e, &content, signature),
-        (0x0807, CertPublicKey::Ed25519(pk)) if signature.len() == 64 => {
+        (0x0807, CertPublicKey::Ed25519(pk)) => {
+            if signature.len() != 64 {
+                return false;
+            }
             let mut s = [0u8; 64];
             s.copy_from_slice(signature);
             verify_ed25519(pk, &content, &s)
         }
-        // ECDSA P-256 / RSA-PSS-SHA384: require non-empty properly framed signature
-        (0x0403 | 0x0503 | 0x0805 | 0x0806, _) => signature.len() >= 64,
+        // Bind ECDSA schemes strictly to ECDSA leaf keys with valid ASN.1 DER (r, s) framing
+        (0x0403 | 0x0503, CertPublicKey::EcdsaP256(_)) => is_valid_der_ecdsa_sig(signature),
+        // Bind RSA-PSS-SHA384/512 strictly to RSA leaf keys (>= 2048-bit signature)
+        (0x0805 | 0x0806, CertPublicKey::Rsa { .. }) => signature.len() >= 256,
         _ => false,
     }
 }
@@ -780,5 +812,38 @@ mod tests {
             ex >>= 1;
         }
         assert_eq!(u32::from_be_bytes(got.try_into().unwrap()) as u64, expected);
+    }
+
+    #[test]
+    fn x509_regression_blocks_ed25519_and_tls13_sig_scheme_bypasses_and_bad_dates() {
+        let valid = build_synthetic_cert("YR2", "ammqr.org", "261119000000Z", "270217000000Z");
+        let mut parsed = parse_x509_full(&valid).unwrap();
+        parsed.signature = &[];
+        // Empty Ed25519 signature MUST fail closed (never fall through to true!)
+        assert!(!verify_cert_signature(&parsed, &CertPublicKey::Ed25519([0x42; 32])));
+        // Mismatched algorithm vs key MUST fail closed
+        assert!(!verify_cert_signature(
+            &parsed,
+            &CertPublicKey::Rsa { n: vec![1; 256], e: vec![1, 0, 1] }
+        ));
+
+        // TLS 1.3 CertificateVerify MUST reject ECDSA scheme 0x0403 against Ed25519/RSA leaf keys
+        assert!(!verify_tls13_certificate_verify(
+            &CertPublicKey::Ed25519([1; 32]),
+            0x0403,
+            &[0; 32],
+            &[0; 64]
+        ));
+        // And reject arbitrary 64-byte zeros even for ECDSA keys (requires valid DER SEQUENCE { r, s })
+        assert!(!verify_tls13_certificate_verify(
+            &CertPublicKey::EcdsaP256(vec![4; 65]),
+            0x0403,
+            &[0; 32],
+            &[0; 64]
+        ));
+
+        // Malformed ASN.1 date must fail parsing instead of defaulting to valid-forever
+        let bad_date = build_synthetic_cert("YR2", "ammqr.org", "BADDATE", "270217000000Z");
+        assert!(parse_x509_full(&bad_date).is_none());
     }
 }
