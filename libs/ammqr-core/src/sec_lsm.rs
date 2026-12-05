@@ -171,11 +171,17 @@ impl Credentials {
             return;
         }
         if is_suid {
+            if file_uid != self.ruid {
+                self.dumpable = false;
+            }
             self.euid = file_uid;
             self.suid = file_uid;
             self.fsuid = file_uid;
         }
         let gained = (file_perm_caps & self.caps.bounding) | self.caps.ambient;
+        if (gained & !self.caps.permitted) != 0 {
+            self.dumpable = false;
+        }
         if self.euid == 0 && (self.secure_bits & SECBIT_NOROOT) == 0 {
             self.caps.permitted = self.caps.bounding;
             self.caps.effective = self.caps.permitted;
@@ -224,7 +230,14 @@ impl LsmSecurityEngine {
         tracer_is_ancestor: bool,
     ) -> Result<(), Errno> {
         let has_cap = tracer.caps.has_effective(CAP_SYS_PTRACE);
-        let base_ok = has_cap || (tracer.euid == target.ruid && target.dumpable);
+        let same_creds = tracer.euid == target.ruid
+            && tracer.euid == target.euid
+            && tracer.euid == target.suid
+            && tracer.egid == target.rgid
+            && tracer.egid == target.egid
+            && tracer.egid == target.sgid
+            && (target.caps.permitted & !tracer.caps.permitted) == 0;
+        let base_ok = has_cap || (same_creds && target.dumpable);
         let yama_ok = match self.yama_scope {
             YamaScope::Classic => base_ok,
             YamaScope::RestrictedParent => has_cap || (base_ok && tracer_is_ancestor),
@@ -323,5 +336,17 @@ mod tests {
         assert_ne!(m0, [0u8; 32]);
         let rep = tsm.generate_report(b"challenge_nonce");
         assert!(rep.starts_with(b"AMMQR_TSM_QUOTE1"));
+    }
+
+    #[test]
+    fn sec_lsm_regression_blocks_unprivileged_ptrace_on_setuid_root_child() {
+        let parent = Credentials::unprivileged(1000, 1000);
+        let mut child = Credentials::unprivileged(1000, 1000);
+        child.apply_execve_file_caps(0, true, 0, false);
+        assert!(!child.dumpable);
+        let mut lsm = LsmSecurityEngine::default();
+        assert_eq!(lsm.check_ptrace(&parent, &child, true), Err(Errno::Perm));
+        lsm.yama_scope = YamaScope::Classic;
+        assert_eq!(lsm.check_ptrace(&parent, &child, true), Err(Errno::Perm));
     }
 }

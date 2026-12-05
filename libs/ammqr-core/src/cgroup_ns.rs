@@ -331,8 +331,18 @@ impl UserNamespace {
             if t.is_empty() {
                 continue;
             }
-            let nums: Vec<u32> = t.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            let nums: Vec<u32> = t
+                .split_whitespace()
+                .map(|s| s.parse::<u32>())
+                .collect::<Result<Vec<u32>, _>>()
+                .map_err(|_| Errno::Inval)?;
             if nums.len() != 3 || nums[2] == 0 {
+                return Err(Errno::Inval);
+            }
+            let max_u64 = u64::from(u32::MAX) + 1;
+            if u64::from(nums[0]) + u64::from(nums[2]) > max_u64
+                || u64::from(nums[1]) + u64::from(nums[2]) > max_u64
+            {
                 return Err(Errno::Inval);
             }
             extents.push(IdMapExtent {
@@ -350,8 +360,11 @@ impl UserNamespace {
 
     pub fn map_uid_to_host(&self, inside_uid: u32) -> Option<u32> {
         for e in &self.uid_map {
-            if inside_uid >= e.inside_id && inside_uid < e.inside_id.saturating_add(e.length) {
-                return Some(e.outside_id + (inside_uid - e.inside_id));
+            let inside_u64 = u64::from(inside_uid);
+            let start_u64 = u64::from(e.inside_id);
+            let end_u64 = start_u64 + u64::from(e.length);
+            if inside_u64 >= start_u64 && inside_u64 < end_u64 {
+                return e.outside_id.checked_add(inside_uid - e.inside_id);
             }
         }
         None
@@ -526,7 +539,9 @@ impl NsProxy {
     pub fn pivot_root(&mut self, new_root: &str, put_old: &str) -> Result<(), Errno> {
         let nr = MemFs::normalize(new_root);
         let po = MemFs::normalize(put_old);
-        if nr == "/" || !po.starts_with(&nr) {
+        let inside_nr = po == nr
+            || (po.starts_with(&nr) && po.as_bytes().get(nr.len()) == Some(&b'/'));
+        if nr == "/" || !inside_nr {
             return Err(Errno::Inval);
         }
         self.old_root_path = Some(po);
@@ -587,5 +602,16 @@ mod tests {
         fctx.fsconfig("cmd_create", None).unwrap();
         let mid = fctx.fsmount_and_move(&mut ns.mount_tree, "/mnt/pod").unwrap();
         assert!(mid >= 2);
+    }
+
+    #[test]
+    fn cgroup_ns_regression_blocks_uid_wraparound_and_pivot_root_sibling_escape() {
+        let mut ns = NsProxy::initial();
+        assert_eq!(ns.user.parse_and_set_uid_map("0 4294967290 100"), Err(Errno::Inval));
+        assert_eq!(ns.user.parse_and_set_uid_map("0 junk 1000 10"), Err(Errno::Inval));
+        assert_eq!(
+            ns.pivot_root("/mnt/root", "/mnt/rootfs_evil"),
+            Err(Errno::Inval)
+        );
     }
 }
