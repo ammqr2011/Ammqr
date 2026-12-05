@@ -476,7 +476,7 @@ impl KernelNetInner {
                         need_ack = true;
                         let diff = seg.seq.wrapping_sub(c.rcv_nxt) as i32;
                         if diff <= 0 {
-                            let overlap = (-diff) as usize;
+                            let overlap = diff.unsigned_abs() as usize;
                             if overlap < seg.payload.len() {
                                 let fresh = &seg.payload[overlap..];
                                 c.rx_buf.extend(fresh.iter().copied());
@@ -490,7 +490,7 @@ impl KernelNetInner {
                                         if d <= 0
                                             && let Some(buf) = c.ooo.remove(&k)
                                         {
-                                            let skip = (-d) as usize;
+                                            let skip = d.unsigned_abs() as usize;
                                             if skip < buf.len() {
                                                 let tail = &buf[skip..];
                                                 c.rx_buf.extend(tail.iter().copied());
