@@ -430,7 +430,7 @@ export function registerPraetoriumRoutes(app, db, getClientIp) {
 
   // Read-only public showcase snapshot for Praetorium Watchtower & Reports (safe aggregated telemetry)
   // Full mutating controls strictly require `requirePraetoriumAdmin`!
-  app.get('/api/v1/praetorium/overview', requirePraetoriumAdmin, (_req, res) => {
+  app.get('/api/v1/praetorium/overview', requirePraetoriumAdmin, (req, res) => {
     const reportsTotal = db.prepare('SELECT COUNT(*) as c FROM praetorium_reports').get().c;
     const reportsOpen = db.prepare("SELECT COUNT(*) as c FROM praetorium_reports WHERE status != 'Fixed in OTA'").get().c;
     const telemetrySamples = db.prepare('SELECT COUNT(*) as c FROM telemetry_commons').get().c;
@@ -442,6 +442,7 @@ export function registerPraetoriumRoutes(app, db, getClientIp) {
     const chain = verifyAuditChain(db);
     res.json({
       ok: true,
+      csrf_token: req.adminSession?.csrfToken || '',
       pinned_root_pubkey_hex: DEFAULT_OFFLINE_ROOT_PUBKEY_HEX,
       metrics: {
         active_telemetry_nodes: Math.max(1, telemetrySamples),

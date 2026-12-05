@@ -1953,7 +1953,7 @@ const ROUTE_SEO = {
   },
   '/try': {
     title: 'The Arena — Try Ammqr OS Live in Browser',
-    desc: 'Boot the 64 MiB Rust WebAssembly Ammqr OS desktop directly in your browser with ShellX, Vault, SpaceLens, and 26 sovereign apps.',
+    desc: 'Boot the 68 MiB Rust WebAssembly Ammqr OS desktop directly in your browser with ShellX, Vault, SpaceLens, and 15 sovereign apps.',
   },
   '/download': {
     title: 'Download Ammqr OS — Dual-Arch x86_64 & ARM64 UEFI ISOs',
@@ -1962,6 +1962,18 @@ const ROUTE_SEO = {
   '/docs': {
     title: 'Scriptorium — Ammqr OS Kernel, SYSCALL ABI & AQFS Documentation',
     desc: 'Complete SYSCALL ABI v1 table, x86_64/ARM64 virtual memory map, AQFS v2 on-disk spec, and .aqp build guide.',
+  },
+  '/docs/localization': {
+    title: 'Localization Engine — 100+ Languages on Ammqr OS',
+    desc: 'Contribute translations and explore zero-tracker internationalization across 100+ languages in Ammqr OS.',
+  },
+  '/benchmarks': {
+    title: 'Benchmarks & Bare-Metal Proof — Ammqr OS v1.0',
+    desc: 'Reproducible 0.39s UEFI boot, 68 MiB RAM footprint, 72/72 Dual-Arch QEMU verification gates, and kernel microbenchmarks.',
+  },
+  '/gaming': {
+    title: 'Gaming & WineBridge v2 — Ammqr OS',
+    desc: 'Vulkan DXVK/VKD3D translation, Oracle collective zero-PII game profiles, and low-latency sovereign gaming on Ammqr OS.',
   },
   '/store': {
     title: 'Agora — Sovereign .aqp Package Registry & Orb Alchemy',
@@ -1977,6 +1989,10 @@ const ROUTE_SEO = {
   },
   '/activate': {
     title: 'Activate Ammqr Device — Pair with AQR-XXXX Code',
+    desc: 'Securely pair your Ammqr OS desktop with your optional Ammqr Account using an AQR-XXXX device code.',
+  },
+  '/link': {
+    title: 'Link Ammqr Device — Pair with AQR-XXXX Code',
     desc: 'Securely pair your Ammqr OS desktop with your optional Ammqr Account using an AQR-XXXX device code.',
   },
   '/telemetry': {
@@ -1996,6 +2012,40 @@ const ROUTE_SEO = {
     desc: 'Zero-PII offline kernel panic QR decoder feeding directly into Ammqr OS DWARF triage.',
   },
 };
+
+const SITEMAP_PATHS = [
+  '/',
+  '/releases',
+  '/changelog',
+  '/download',
+  '/try',
+  '/store',
+  '/docs',
+  '/docs/localization',
+  '/benchmarks',
+  '/gaming',
+  '/hcl',
+  '/telemetry',
+  '/legal',
+  '/report',
+];
+
+app.get('/robots.txt', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(`User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin\nSitemap: ${CONFIG.baseUrl}/sitemap.xml\n`);
+});
+
+app.get('/sitemap.xml', (_req, res) => {
+  const urls = SITEMAP_PATHS.map((p) => {
+    const loc = `${CONFIG.baseUrl}${p === '/' ? '' : p}`;
+    const priority = p === '/' ? '1.0' : p === '/releases' || p === '/download' ? '0.9' : '0.7';
+    return `  <url><loc>${loc}</loc><priority>${priority}</priority></url>`;
+  }).join('\n');
+  res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`);
+});
 
 app.use((req, res, next) => {
   if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path.startsWith('/api/') || req.path.startsWith('/downloads/')) {
@@ -2018,16 +2068,19 @@ app.use((req, res, next) => {
   const hreflangs = buildHreflangTags(CONFIG.baseUrl, subPath);
   const cleanSub = subPath.replace(/\/+$/, '') || '/';
   const seo = ROUTE_SEO[cleanSub];
+  const canonicalUrl = `${CONFIG.baseUrl}/${lang}${cleanSub === '/' ? '' : cleanSub}`;
   let html = getIndexHtml()
-    .replace(/<html\s+lang="[^"]*"\s+dir="[^"]*"/, `<html lang="${lang}" dir="${dir}"`)
-    .replace('<!--AMMQR_HREFLANG_LINKS-->', hreflangs)
-    .replace('https://ammqr.org/', `${CONFIG.baseUrl}/${lang}${cleanSub === '/' ? '' : cleanSub}`);
+    .replace(/<html\s+lang="[^"]*"\s+dir="[^"]*"/, () => `<html lang="${lang}" dir="${dir}"`)
+    .replace('<!--AMMQR_HREFLANG_LINKS-->', () => hreflangs)
+    .replace(/<meta\s+property="og:url"\s+content="[^"]*"\s*\/>/, () => `<meta property="og:url" content="${canonicalUrl}" />`);
   if (seo) {
     html = html
-      .replace(/<title>[^<]*<\/title>/, `<title>${seo.title}</title>`)
-      .replace(/<meta property="og:title" content="[^"]*" \/>/, `<meta property="og:title" content="${seo.title}" />`)
-      .replace(/<meta name="twitter:title" content="[^"]*" \/>/, `<meta name="twitter:title" content="${seo.title}" />`)
-      .replace(/<meta\s+property="og:description"\s+content="[^"]*"\s*\/>/, `<meta property="og:description" content="${seo.desc}" />`);
+      .replace(/<title>[^<]*<\/title>/, () => `<title>${seo.title}</title>`)
+      .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/>/, () => `<meta name="description" content="${seo.desc}" />`)
+      .replace(/<meta\s+property="og:title"\s+content="[^"]*"\s*\/>/, () => `<meta property="og:title" content="${seo.title}" />`)
+      .replace(/<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/>/, () => `<meta name="twitter:title" content="${seo.title}" />`)
+      .replace(/<meta\s+property="og:description"\s+content="[^"]*"\s*\/>/, () => `<meta property="og:description" content="${seo.desc}" />`)
+      .replace(/<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/>/, () => `<meta name="twitter:description" content="${seo.desc}" />`);
   }
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -2038,6 +2091,30 @@ app.use((req, res, next) => {
     return res.status(200).end();
   }
   res.send(html);
+});
+
+// Clean JSON 404 for unknown /api/* endpoints
+app.use('/api', (_req, res) => {
+  res.status(404).json({ ok: false, error: 'API endpoint not found' });
+});
+
+// Central JSON error middleware (malformed JSON, multer size limits, unexpected API errors)
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  if (res.headersSent) return next(err);
+  if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+    return res.status(400).json({ ok: false, error: 'Malformed JSON request body.' });
+  }
+  if (err.code === 'LIMIT_FILE_SIZE' || err.name === 'MulterError') {
+    return res.status(413).json({ ok: false, error: 'Uploaded file exceeds maximum allowed size.' });
+  }
+  if (req.path.startsWith('/api/')) {
+    return res.status(err.status && err.status >= 400 && err.status < 600 ? err.status : 500).json({
+      ok: false,
+      error: 'Internal server error',
+    });
+  }
+  return res.status(500).send('Internal Server Error');
 });
 
 app.listen(CONFIG.port, CONFIG.host, () => {
