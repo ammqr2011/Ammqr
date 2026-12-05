@@ -1,0 +1,1168 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Box, LayoutGrid, Lock, Maximize2, Monitor, MousePointer2, RotateCcw, Search, Shield, Smartphone, Upload, Wifi } from 'lucide-react';
+import { ArchFrame } from '../components/CodexOrnaments';
+import { useI18n } from '../i18n/I18nContext';
+
+interface WasmExports {
+  memory: WebAssembly.Memory;
+  wasm_init: () => void;
+  wasm_framebuffer_ptr: () => number;
+  wasm_wallpaper_ptr?: () => number;
+  wasm_notify_wallpaper_ready?: () => void;
+  wasm_icons_ptr?: () => number;
+  wasm_notify_icons_ready?: () => void;
+  wasm_open_app?: (appId: number) => void;
+  wasm_toggle_atrium?: () => void;
+  wasm_audio_state?: () => number;
+  wasm_cursor_kind?: () => number;
+  wasm_width: () => number;
+  wasm_height: () => number;
+  wasm_tick: (dt: number) => void;
+  wasm_mouse_down: (x: number, y: number, btn: number) => void;
+  wasm_mouse_move: (x: number, y: number) => void;
+  wasm_mouse_up: (x: number, y: number, btn: number) => void;
+  wasm_mouse_wheel?: (x: number, y: number, deltaY: number) => void;
+  wasm_key_char: (ch: number) => void;
+  wasm_set_locale: (idx: number) => void;
+  wasm_set_theme: (idx: number) => void;
+  wasm_run_cmd_preset: (idx: number) => void;
+  wasm_telemetry_ptr?: () => number;
+  wasm_telemetry_len?: () => number;
+  wasm_clear_telemetry?: () => void;
+  wasm_set_clock?: (weekday: number, hour: number, min: number, sec: number) => void;
+  wasm_atlas_pending_url_ptr?: () => number;
+  wasm_atlas_pending_url_len?: () => number;
+  wasm_atlas_clear_pending_url?: () => void;
+  wasm_atlas_alloc_rx?: (len: number) => number;
+  wasm_atlas_deliver_html?: (urlLen: number, htmlLen: number) => void;
+  wasm_atlas_deliver_search?: (urlLen: number, jsonLen: number) => void;
+  wasm_atlas_next_asset_kind?: () => number;
+  wasm_atlas_next_asset_url_ptr?: () => number;
+  wasm_atlas_next_asset_url_len?: () => number;
+  wasm_atlas_pop_asset?: () => void;
+  wasm_atlas_deliver_css?: (urlLen: number, cssLen: number) => void;
+  wasm_atlas_deliver_image?: (urlLen: number, imgW: number, imgH: number, rgbaLen: number) => void;
+  wasm_atlas_deliver_script?: (urlLen: number, jsLen: number) => void;
+  wasm_wine_alloc_exe?: (len: number) => number;
+  wasm_wine_load_exe?: (nameLen: number, binLen: number) => number;
+  wasm_wine_open_bottles?: () => void;
+  wasm_clipboard_alloc?: (len: number) => number;
+  wasm_clipboard_paste?: (len: number) => void;
+  wasm_clipboard_out_ptr?: () => number;
+  wasm_clipboard_out_len?: () => number;
+  wasm_clipboard_clear_out?: () => void;
+  wasm_export_state_ptr?: () => number;
+  wasm_export_state_len?: () => number;
+  wasm_import_state_alloc?: (len: number) => number;
+  wasm_import_state_apply?: (len: number) => number;
+  wasm_import_host_file_alloc?: (len: number) => number;
+  wasm_import_host_file_apply?: (nameLen: number, dataLen: number) => number;
+}
+
+const LOCALE_TO_IDX: Record<string, number> = {
+  en: 0,
+  tr: 1,
+  'zh-CN': 2,
+  es: 3,
+  ar: 4,
+  de: 5,
+  fr: 6,
+  ja: 7,
+  ru: 8,
+  'pt-BR': 9,
+};
+
+const STATE_STORAGE_KEY = 'ammqr_os_v7_state';
+
+const TRACK_CHORDS: number[][] = [
+  [220.0, 277.18, 329.63], // A major ambient
+  [196.0, 246.94, 293.66], // G major glacier
+  [174.61, 220.0, 261.63], // F major calm
+  [146.83, 220.0, 293.66], // D5 crystalline
+];
+
+export const TryLivePage: React.FC = () => {
+  const { lang, theme, t } = useI18n();
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const exeInputRef = useRef<HTMLInputElement>(null);
+  const wasmRef = useRef<WasmExports | null>(null);
+  const cursorPosRef = useRef({ x: 640, y: 360 });
+  const audioRef = useRef<{
+    ctx: AudioContext;
+    gain: GainNode;
+    oscs: OscillatorNode[];
+    track: number;
+  } | null>(null);
+  const [dragOverExe, setDragOverExe] = useState(false);
+  const [isMobileGuard, setIsMobileGuard] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth < 768 && window.matchMedia?.('(pointer: coarse)').matches;
+  });
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [fps, setFps] = useState(60);
+  const [bootMs, setBootMs] = useState<number | null>(null);
+  const [suiteTab, setSuiteTab] = useState<string>('All');
+  const [pointerLocked, setPointerLocked] = useState(false);
+  const [kbdLocked, setKbdLocked] = useState(false);
+  const [rangeOk, setRangeOk] = useState<boolean | null>(null);
+  const [netProxyOk, setNetProxyOk] = useState<boolean | null>(null);
+  const coiActive = typeof window !== 'undefined' && Boolean(window.crossOriginIsolated);
+
+  const ensureWebAudio = () => {
+    if (audioRef.current || typeof window === 'undefined') return;
+    const AudioCtor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtor) return;
+    try {
+      const ctx = new AudioCtor();
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 920;
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      const oscs = TRACK_CHORDS[0].map((freq, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = idx === 1 ? 'triangle' : 'sine';
+        osc.frequency.value = freq;
+        osc.detune.value = (idx - 1) * 4;
+        osc.connect(filter);
+        osc.start();
+        return osc;
+      });
+      audioRef.current = { ctx, gain, oscs, track: 0 };
+    } catch {
+      // Browser blocked autoplay until next gesture
+    }
+  };
+
+  const loadIconAtlasIntoWasm = (ex: WasmExports) => {
+    if (!ex.wasm_icons_ptr || !ex.wasm_notify_icons_ready) return;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const aw = 576;
+        const ah = 192;
+        const off = document.createElement('canvas');
+        off.width = aw;
+        off.height = ah;
+        const octx = off.getContext('2d');
+        if (!octx) return;
+        octx.drawImage(img, 0, 0, aw, ah);
+        const px = octx.getImageData(0, 0, aw, ah).data;
+        const dstPtr = ex.wasm_icons_ptr!();
+        const dst = new Uint8Array(ex.memory.buffer, dstPtr, aw * ah * 4);
+        dst.set(px);
+        ex.wasm_notify_icons_ready!();
+      } catch {
+        // Procedural vector icons remain active as instant fallback
+      }
+    };
+    img.src = '/live/ammqr-icons-atlas-v4.png?v=4.8.0';
+  };
+
+  const persistWasmState = (ex: WasmExports | null) => {
+    if (!ex?.wasm_export_state_ptr || !ex?.wasm_export_state_len) return;
+    try {
+      const ptr = ex.wasm_export_state_ptr();
+      const len = ex.wasm_export_state_len();
+      if (len > 0 && len < 262144) {
+        const bytes = new Uint8Array(ex.memory.buffer, ptr, len).slice();
+        const snap = new TextDecoder().decode(bytes);
+        if (snap.startsWith('V7STATE')) {
+          localStorage.setItem(STATE_STORAGE_KEY, snap);
+        }
+      }
+    } catch {
+      // Storage quota or private browsing ignored cleanly
+    }
+  };
+
+  useEffect(() => {
+    if (isMobileGuard) return;
+    let rafId = 0;
+    let alive = true;
+    let lastTs = performance.now();
+    let frameCount = 0;
+    let fpsWindowStart = performance.now();
+
+    fetch('/live/ammqr-web-live.wasm?v=11.0.0', { headers: { Range: 'bytes=0-63' } })
+      .then((r) => {
+        if (alive) setRangeOk(r.status === 206);
+      })
+      .catch(() => {
+        if (alive) setRangeOk(false);
+      });
+    fetch('/api/v1/try/net-status')
+      .then((r) => r.json())
+      .then((d) => {
+        if (alive) setNetProxyOk(Boolean(d?.ok));
+      })
+      .catch(() => {
+        if (alive) setNetProxyOk(false);
+      });
+
+    const onBeforeUnload = () => persistWasmState(wasmRef.current);
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    async function boot() {
+      const t0 = performance.now();
+      try {
+        const resp = await fetch('/live/ammqr-web-live.wasm?v=11.0.0');
+        if (!resp.ok) throw new Error('WASM fetch failed');
+        const bytes = await resp.arrayBuffer();
+        const { instance } = await WebAssembly.instantiate(bytes, {});
+        if (!alive) return;
+        const ex = instance.exports as unknown as WasmExports;
+        wasmRef.current = ex;
+        ex.wasm_init();
+
+        // Restore persisted user state from localStorage if available
+        try {
+          const savedSnap = localStorage.getItem(STATE_STORAGE_KEY);
+          if (savedSnap && savedSnap.startsWith('V7STATE') && ex.wasm_import_state_alloc && ex.wasm_import_state_apply) {
+            const sb = new TextEncoder().encode(savedSnap);
+            const ptr = ex.wasm_import_state_alloc(sb.length);
+            if (ptr) {
+              new Uint8Array(ex.memory.buffer, ptr, sb.length).set(sb);
+              ex.wasm_import_state_apply(sb.length);
+            }
+          }
+        } catch {
+          // Ignore malformed storage
+        }
+
+        const syncLiveClock = () => {
+          const d = new Date();
+          ex.wasm_set_clock?.(d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds());
+        };
+        syncLiveClock();
+        let lastClockSyncMs = performance.now();
+        let lastPersistMs = performance.now();
+        let atlasInFlight = false;
+        let assetInFlightCount = 0;
+        ex.wasm_set_locale(LOCALE_TO_IDX[lang] ?? 0);
+        ex.wasm_set_theme(theme === 'daylight' ? 1 : theme === 'high-contrast' ? 2 : 0);
+
+        const w = ex.wasm_width();
+        const h = ex.wasm_height();
+        loadIconAtlasIntoWasm(ex);
+
+        setBootMs(Math.max(1, Math.round(performance.now() - t0)));
+        setStatus('ready');
+
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        canvas.width = w;
+        canvas.height = h;
+        canvas.focus({ preventScroll: true });
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        const loop = (now: number) => {
+          if (!alive) return;
+          const dt = Math.min(50, Math.max(1, Math.round(now - lastTs)));
+          lastTs = now;
+          frameCount += 1;
+          if (now - fpsWindowStart >= 1000) {
+            setFps(Math.min(60, Math.round((frameCount * 1000) / (now - fpsWindowStart))));
+            frameCount = 0;
+            fpsWindowStart = now;
+          }
+          if (now - lastClockSyncMs >= 1000) {
+            syncLiveClock();
+            lastClockSyncMs = now;
+          }
+          if (now - lastPersistMs >= 3000) {
+            persistWasmState(ex);
+            lastPersistMs = now;
+          }
+          ex.wasm_tick(dt);
+
+          // 1. Live WebAudio Sonata Ambient Synth Sync
+          if (ex.wasm_audio_state && audioRef.current) {
+            const word = ex.wasm_audio_state();
+            const playing = (word & 1) !== 0;
+            const track = ((word >> 1) & 0xf) % TRACK_CHORDS.length;
+            const vol = ((word >> 8) & 0xff) / 100;
+            const au = audioRef.current;
+            if (au.ctx.state === 'suspended' && playing && vol > 0) {
+              void au.ctx.resume().catch(() => {});
+            }
+            if (au.track !== track) {
+              au.track = track;
+              const chord = TRACK_CHORDS[track];
+              au.oscs.forEach((osc, oi) => {
+                osc.frequency.setTargetAtTime(chord[oi] ?? 220, au.ctx.currentTime, 0.08);
+              });
+            }
+            const targetGain = playing ? Math.min(0.08, vol * 0.06) : 0;
+            au.gain.gain.setTargetAtTime(targetGain, au.ctx.currentTime, 0.08);
+          }
+
+          // 2. Host Clipboard Outbox Sync (Ctrl+C inside OS -> Host Clipboard)
+          if (ex.wasm_clipboard_out_len && ex.wasm_clipboard_out_ptr && ex.wasm_clipboard_clear_out) {
+            const clen = ex.wasm_clipboard_out_len();
+            if (clen > 0 && clen < 65536) {
+              const cptr = ex.wasm_clipboard_out_ptr();
+              const cbytes = new Uint8Array(ex.memory.buffer, cptr, clen).slice();
+              ex.wasm_clipboard_clear_out();
+              const txt = new TextDecoder().decode(cbytes);
+              navigator.clipboard?.writeText(txt).catch(() => {});
+            }
+          }
+
+          // 3. Atlas v3 Main HTML & Live DuckDuckGo Search Proxy Fetch
+          if (
+            !atlasInFlight &&
+            ex.wasm_atlas_pending_url_len &&
+            ex.wasm_atlas_pending_url_ptr &&
+            ex.wasm_atlas_clear_pending_url &&
+            ex.wasm_atlas_alloc_rx &&
+            ex.wasm_atlas_deliver_html
+          ) {
+            const ulen = ex.wasm_atlas_pending_url_len();
+            if (ulen > 0 && ulen < 4096) {
+              const uptr = ex.wasm_atlas_pending_url_ptr();
+              const ubytes = new Uint8Array(ex.memory.buffer, uptr, ulen).slice();
+              ex.wasm_atlas_clear_pending_url();
+              const targetUrl = new TextDecoder().decode(ubytes);
+              atlasInFlight = true;
+              if (targetUrl.startsWith('atlas://search?') && ex.wasm_atlas_deliver_search) {
+                const qs = targetUrl.slice('atlas://search?'.length);
+                const params = new URLSearchParams(qs);
+                const q = params.get('q') || '';
+                fetch(`/api/v1/atlas/search?q=${encodeURIComponent(q)}`)
+                  .then((r) => r.text())
+                  .then((jsonText) => {
+                    if (!alive) return;
+                    const enc = new TextEncoder();
+                    const ub = enc.encode(targetUrl);
+                    const jb = enc.encode(jsonText);
+                    const total = ub.length + jb.length;
+                    const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                    const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+                    dst.set(ub, 0);
+                    dst.set(jb, ub.length);
+                    ex.wasm_atlas_deliver_search!(ub.length, jb.length);
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    atlasInFlight = false;
+                  });
+              } else {
+                fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}`)
+                  .then((r) => r.json())
+                  .then((data) => {
+                    if (!alive) return;
+                    const enc = new TextEncoder();
+                    const finalUrl = String(data?.final_url || targetUrl);
+                    const html = data?.ok
+                      ? String(data.html || '')
+                      : `<html><head><title>Atlas Network Notice</title></head><body style="background:#FFFFFF;color:#0F172A;padding:36px;"><h1>Unable to load ${finalUrl}</h1><p>${String(data?.error || 'Network request failed')}</p></body></html>`;
+                    const fb = enc.encode(finalUrl);
+                    const hb = enc.encode(html);
+                    const total = fb.length + hb.length;
+                    const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                    const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+                    dst.set(fb, 0);
+                    dst.set(hb, fb.length);
+                    ex.wasm_atlas_deliver_html!(fb.length, hb.length);
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    atlasInFlight = false;
+                  });
+              }
+            }
+          }
+
+          // 4. Atlas v3 Parallel Subresource Proxy Pipeline (CSS + HD RGBA Images + Data Scripts, up to 6 concurrent!)
+          if (
+            ex.wasm_atlas_next_asset_kind &&
+            ex.wasm_atlas_next_asset_url_ptr &&
+            ex.wasm_atlas_next_asset_url_len &&
+            ex.wasm_atlas_pop_asset &&
+            ex.wasm_atlas_alloc_rx
+          ) {
+            while (assetInFlightCount < 6) {
+              const kind = ex.wasm_atlas_next_asset_kind();
+              if (kind !== 1 && kind !== 2 && kind !== 3) break;
+              const alen = ex.wasm_atlas_next_asset_url_len();
+              if (alen > 0 && alen < 2048) {
+                const aptr = ex.wasm_atlas_next_asset_url_ptr();
+                const abytes = new Uint8Array(ex.memory.buffer, aptr, alen).slice();
+                ex.wasm_atlas_pop_asset();
+                const assetUrl = new TextDecoder().decode(abytes);
+                assetInFlightCount += 1;
+                fetch(`/api/v1/atlas/asset?url=${encodeURIComponent(assetUrl)}`)
+                  .then(async (r) => {
+                    if (!alive || !r.ok) return;
+                    const enc = new TextEncoder();
+                    const ub = enc.encode(assetUrl);
+                    if (kind === 1 && ex.wasm_atlas_deliver_css) {
+                      const cssText = (await r.text()).slice(0, 256 * 1024);
+                      const cb = enc.encode(cssText);
+                      const total = ub.length + cb.length;
+                      const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                      const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+                      dst.set(ub, 0);
+                      dst.set(cb, ub.length);
+                      ex.wasm_atlas_deliver_css(ub.length, cb.length);
+                    } else if (kind === 2 && ex.wasm_atlas_deliver_image) {
+                      const blob = await r.blob();
+                      const bmp = await createImageBitmap(blob);
+                      const maxW = 960;
+                      const maxH = 640;
+                      const scale = Math.min(1, maxW / Math.max(1, bmp.width), maxH / Math.max(1, bmp.height));
+                      const iw = Math.max(8, Math.round(bmp.width * scale));
+                      const ih = Math.max(8, Math.round(bmp.height * scale));
+                      const off = document.createElement('canvas');
+                      off.width = iw;
+                      off.height = ih;
+                      const octx = off.getContext('2d');
+                      if (octx) {
+                        octx.drawImage(bmp, 0, 0, iw, ih);
+                        const rgba = octx.getImageData(0, 0, iw, ih).data;
+                        const total = ub.length + rgba.length;
+                        const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                        const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+                        dst.set(ub, 0);
+                        dst.set(rgba, ub.length);
+                        ex.wasm_atlas_deliver_image(ub.length, iw, ih, rgba.length);
+                      }
+                      bmp.close();
+                    } else if (kind === 3 && ex.wasm_atlas_deliver_script) {
+                      const jsText = (await r.text()).slice(0, 256 * 1024);
+                      const jb = enc.encode(jsText);
+                      const total = ub.length + jb.length;
+                      const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                      const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+                      dst.set(ub, 0);
+                      dst.set(jb, ub.length);
+                      ex.wasm_atlas_deliver_script(ub.length, jb.length);
+                    }
+                  })
+                  .catch(() => {})
+                  .finally(() => {
+                    assetInFlightCount = Math.max(0, assetInFlightCount - 1);
+                  });
+              } else {
+                ex.wasm_atlas_pop_asset();
+              }
+            }
+          }
+
+          // 5. Optional Gaming Oracle Telemetry Outbox
+          if (ex.wasm_telemetry_len && ex.wasm_telemetry_ptr && ex.wasm_clear_telemetry) {
+            const tlen = ex.wasm_telemetry_len();
+            if (tlen > 0 && tlen < 2048) {
+              const tptr = ex.wasm_telemetry_ptr();
+              const tbytes = new Uint8Array(ex.memory.buffer, tptr, tlen).slice();
+              ex.wasm_clear_telemetry();
+              const payload = new TextDecoder().decode(tbytes);
+              fetch('/api/v1/telemetry/game', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: payload,
+              }).catch(() => {});
+            }
+          }
+
+          const ptr = ex.wasm_framebuffer_ptr();
+          const slice = new Uint8ClampedArray(ex.memory.buffer, ptr, w * h * 4);
+          const img = new ImageData(slice, w, h);
+          ctx.putImageData(img, 0, 0);
+          rafId = requestAnimationFrame(loop);
+        };
+        rafId = requestAnimationFrame(loop);
+      } catch {
+        if (alive) setStatus('error');
+      }
+    }
+
+    boot();
+    return () => {
+      alive = false;
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      persistWasmState(wasmRef.current);
+      cancelAnimationFrame(rafId);
+      if (audioRef.current) {
+        void audioRef.current.ctx.close().catch(() => {});
+        audioRef.current = null;
+      }
+    };
+  }, [isMobileGuard]);
+
+  // Synchronize Pointer Lock & Keyboard Lock states cleanly
+  useEffect(() => {
+    const onPlChange = () => {
+      setPointerLocked(document.pointerLockElement === canvasRef.current);
+    };
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        const nav = navigator as Navigator & { keyboard?: { unlock?: () => void } };
+        nav.keyboard?.unlock?.();
+        setKbdLocked(false);
+      }
+    };
+    document.addEventListener('pointerlockchange', onPlChange);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('pointerlockchange', onPlChange);
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, []);
+
+  const enterFullscreenWithKeyboardLock = async () => {
+    try {
+      const target = stageRef.current || canvasRef.current;
+      await target?.requestFullscreen?.();
+      const nav = navigator as Navigator & {
+        keyboard?: { lock?: (keys?: string[]) => Promise<void> };
+      };
+      if (nav.keyboard?.lock) {
+        await nav.keyboard.lock(['AltLeft', 'Space', 'Escape', 'KeyW', 'KeyT']);
+        setKbdLocked(true);
+      }
+      canvasRef.current?.focus({ preventScroll: true });
+    } catch {
+      // Fallback: standard fullscreen without Keyboard Lock API
+    }
+  };
+
+  const togglePointerLock = () => {
+    if (document.pointerLockElement === canvasRef.current) {
+      document.exitPointerLock?.();
+    } else {
+      canvasRef.current?.requestPointerLock?.();
+    }
+  };
+
+  useEffect(() => {
+    if (!wasmRef.current) return;
+    if (lang in LOCALE_TO_IDX) {
+      wasmRef.current.wasm_set_locale(LOCALE_TO_IDX[lang]);
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    if (!wasmRef.current) return;
+    wasmRef.current.wasm_set_theme(theme === 'daylight' ? 1 : theme === 'high-contrast' ? 2 : 0);
+  }, [theme]);
+
+  const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const c = canvasRef.current;
+    if (!c) return { x: 0, y: 0 };
+    const rect = c.getBoundingClientRect();
+    return {
+      x: Math.round(((e.clientX - rect.left) * c.width) / rect.width),
+      y: Math.round(((e.clientY - rect.top) * c.height) / rect.height),
+    };
+  };
+
+  const pasteFromHostClipboard = async () => {
+    const ex = wasmRef.current;
+    if (!ex?.wasm_clipboard_alloc || !ex?.wasm_clipboard_paste) return;
+    try {
+      const txt = await navigator.clipboard?.readText?.();
+      if (!txt) return;
+      const bytes = new TextEncoder().encode(txt.slice(0, 8192));
+      const ptr = ex.wasm_clipboard_alloc(bytes.length);
+      if (ptr) {
+        new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+        ex.wasm_clipboard_paste(bytes.length);
+      }
+    } catch {
+      // Clipboard permission denied gracefully ignored
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (!wasmRef.current) return;
+    ensureWebAudio();
+    const mod = e.metaKey || e.ctrlKey;
+    const low = e.key.toLowerCase();
+
+    // Global Search (Alt+Space) & Mission Control (Alt+Tab / F3)
+    if (e.altKey && e.code === 'Space') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_run_cmd_preset(11);
+      return;
+    }
+    if (e.altKey && e.key === 'Tab') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE025);
+      return;
+    }
+    if (e.key === 'F3') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE026);
+      return;
+    }
+
+    // Finder / Atlas / OS shortcuts (Unicode PUA 0xE000..=0xE0FF so international/Turkish letters NEVER collide!)
+    if (mod) {
+      if (low === 'c') {
+        e.preventDefault();
+        if (!e.repeat) wasmRef.current.wasm_key_char(0xE028);
+        return;
+      }
+      if (low === 'v') {
+        e.preventDefault();
+        if (!e.repeat) void pasteFromHostClipboard();
+        return;
+      }
+      if (low === 'l') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE021); return; }
+      if (low === 'w') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE022); return; }
+      if (low === 'f') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE023); return; }
+      if (low === 'r') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE024); return; }
+      if (low === '1') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE001); return; }
+      if (low === '2') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE002); return; }
+      if (low === '3') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE003); return; }
+      if (low === '4') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE004); return; }
+      if (low === 't') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE014); return; }
+      if (low === 'd') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE015); return; }
+      if (low === 'k') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE016); return; }
+      if (low === 's') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE01B); return; }
+      if (low === 'z') {
+        e.preventDefault();
+        wasmRef.current.wasm_key_char(e.shiftKey ? 0xE018 : 0xE017);
+        return;
+      }
+      if (e.shiftKey && (e.key === '.' || e.code === 'Period')) {
+        e.preventDefault();
+        if (!e.repeat) wasmRef.current.wasm_key_char(0xE019);
+        return;
+      }
+    }
+
+    // Fresh Space (32) toggles Preview; held auto-repeat Space (0xE020) types space in text fields ONLY!
+    if (e.code === 'Space') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(e.repeat ? 0xE020 : 32);
+      return;
+    }
+    if (e.key === 'F2') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE01A);
+    } else if (e.key === 'Delete') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE01C);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(13);
+    } else if (e.key === 'Backspace') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(8);
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(9);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(27);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(16);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(17);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(18);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(19);
+    } else if (e.key.length === 1 && !mod) {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(e.key.codePointAt(0) ?? e.key.charCodeAt(0));
+    }
+  };
+
+  const trigger = (idx: number) => {
+    ensureWebAudio();
+    if (idx === 13) {
+      try {
+        localStorage.removeItem(STATE_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    wasmRef.current?.wasm_run_cmd_preset(idx);
+    if (idx === 13) {
+      wasmRef.current?.wasm_set_theme(theme === 'daylight' ? 1 : theme === 'high-contrast' ? 2 : 0);
+    }
+    canvasRef.current?.focus({ preventScroll: true });
+  };
+
+  const openWineBottles = () => {
+    ensureWebAudio();
+    wasmRef.current?.wasm_wine_open_bottles?.();
+    canvasRef.current?.focus({ preventScroll: true });
+  };
+
+  const importHostFileIntoWasm = async (file: File) => {
+    const ex = wasmRef.current;
+    if (!ex) return;
+    ensureWebAudio();
+    try {
+      const MAX_BYTES = 31 * 1024 * 1024;
+      const slice = file.size > MAX_BYTES ? file.slice(0, MAX_BYTES) : file;
+      const binBytes = new Uint8Array(await slice.arrayBuffer());
+      const nameBytes = new TextEncoder().encode(file.name);
+      const total = nameBytes.length + binBytes.length;
+      if (ex.wasm_import_host_file_alloc && ex.wasm_import_host_file_apply) {
+        const ptr = ex.wasm_import_host_file_alloc(total);
+        if (!ptr) return;
+        const dst = new Uint8Array(ex.memory.buffer, ptr, total);
+        dst.set(nameBytes, 0);
+        dst.set(binBytes, nameBytes.length);
+        ex.wasm_import_host_file_apply(nameBytes.length, binBytes.length);
+      } else if (ex.wasm_wine_alloc_exe && ex.wasm_wine_load_exe) {
+        const ptr = ex.wasm_wine_alloc_exe(total);
+        if (!ptr) return;
+        const dst = new Uint8Array(ex.memory.buffer, ptr, total);
+        dst.set(nameBytes, 0);
+        dst.set(binBytes, nameBytes.length);
+        ex.wasm_wine_load_exe(nameBytes.length, binBytes.length);
+      }
+      canvasRef.current?.focus({ preventScroll: true });
+    } catch {
+      // Malformed or unreadable file safely ignored
+    }
+  };
+
+  const openApp = (appId: number) => {
+    ensureWebAudio();
+    wasmRef.current?.wasm_open_app?.(appId);
+    canvasRef.current?.focus({ preventScroll: true });
+    canvasRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const toggleAtrium = () => {
+    ensureWebAudio();
+    wasmRef.current?.wasm_toggle_atrium?.();
+    canvasRef.current?.focus({ preventScroll: true });
+  };
+
+  const allApps = [
+    { id: 1, name: 'Files', icon: '/icons/vault.png?v=4.8.0', sub: 'Folders & documents', suite: 'Core' },
+    { id: 19, name: 'Atlas', icon: '/icons/browser.png?v=4.8.0', sub: 'Web browser (CSS+Img)', suite: 'Core' },
+    { id: 6, name: 'Notes', icon: '/icons/notes.png?v=4.8.0', sub: 'Notes & checklists', suite: 'Core' },
+    { id: 11, name: 'Code', icon: '/icons/forge.png?v=4.8.0', sub: 'Editor, JS & Git', suite: 'Developer' },
+    { id: 0, name: 'Terminal', icon: '/icons/shellx.png?v=4.8.0', sub: '30+ POSIX & JS cmds', suite: 'Developer' },
+    { id: 3, name: 'Store', icon: '/icons/orb.png?v=4.8.0', sub: 'Apps & updates', suite: 'Core' },
+    { id: 2, name: 'Settings', icon: '/icons/settings.png?v=4.8.0', sub: 'Light/Dark & prefs', suite: 'Core' },
+    { id: 5, name: 'Activity', icon: '/icons/monitor.png?v=4.8.0', sub: 'CPU, memory & network', suite: 'Core' },
+    { id: 9, name: 'Preview', icon: '/icons/reader.png?v=4.8.0', sub: 'Documents & media', suite: 'Productivity' },
+    { id: 7, name: 'Calculator', icon: '/icons/calc.png?v=4.8.0', sub: 'Basic, Sci & Graph', suite: 'Productivity' },
+    { id: 8, name: 'Clock', icon: '/icons/clock.png?v=4.8.0', sub: 'World clock & timer', suite: 'Productivity' },
+    { id: 10, name: 'Reminders', icon: '/icons/tasks.png?v=4.8.0', sub: 'Tasks & checklists', suite: 'Productivity' },
+    { id: 15, name: 'Tables', icon: '/icons/sqlvault.png', sub: 'Tables & SQL queries', suite: 'Developer' },
+    { id: 21, name: 'Canvas', icon: '/icons/canvas.png', sub: 'Drawing & sketches', suite: 'Media' },
+    { id: 22, name: 'Music', icon: '/icons/audio.png?v=4.8.0', sub: 'Live WebAudio synth', suite: 'Media' },
+  ];
+
+  const suiteTabs = ['All', 'Core', 'Productivity', 'Developer', 'Media'];
+  const visibleApps = suiteTab === 'All' ? allApps : allApps.filter((a) => a.suite === suiteTab);
+
+  const presets = [
+    { label: 'Connect to Server (Cmd+K)', idx: 50, icon: '/icons/settings.png' },
+    { label: 'Verify Identity (TOFU)', idx: 51, icon: '/icons/aegis.png' },
+    { label: 'Server Auth (Keychain)', idx: 52, icon: '/icons/keyring.png' },
+    { label: 'Remote SFTP + Quick Actions', idx: 53, icon: '/icons/vault.png' },
+    { label: 'SSH Terminal + Atomic Code', idx: 54, icon: '/icons/shellx.png' },
+    { label: 'Settings: SSH Keys', idx: 55, icon: '/icons/settings.png' },
+    { label: 'Miller Columns (Cmd+3)', idx: 40, icon: '/icons/vault.png' },
+    { label: 'Dual Pane + Tabs (Cmd+D)', idx: 41, icon: '/icons/vault.png' },
+    { label: 'Gallery View (Cmd+4)', idx: 42, icon: '/icons/reader.png' },
+    { label: 'Batch Rename', idx: 43, icon: '/icons/vault.png' },
+    { label: 'Previous Versions', idx: 44, icon: '/icons/disks.png' },
+    { label: 'Archive Preview (Space)', idx: 47, icon: '/icons/archives.png' },
+    { label: 'Software Update', idx: 23, icon: '/icons/settings.png' },
+    { label: 'Search (Alt+Space)', idx: 11, icon: '/icons/atrium.png' },
+    { label: 'Control Center', idx: 34, icon: '/icons/settings.png' },
+    { label: 'Reset State', idx: 13, icon: '/icons/disks.png' },
+  ];
+
+  return (
+    <div className="container page-pad">
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          justifyContent: 'space-between',
+          alignItems: 'flex-end',
+          gap: 16,
+          marginBlockEnd: 24,
+        }}
+      >
+        <div>
+          <div className="kicker-dot" style={{ marginBlockEnd: 10 }}>
+            {t('try.kicker')}
+          </div>
+          <h1 className="editorial-h2" style={{ margin: 0 }}>
+            {t('try.heading1')} <em>{t('try.heading2')}</em>
+          </h1>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          <button type="button" className="btn btn-ghost" onClick={() => trigger(28)}>
+            <Monitor size={13} /> {t('try.btnDesktop')}
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={() => trigger(29)}>
+            <LayoutGrid size={13} /> {t('try.btnApps')}
+          </button>
+          <button type="button" className="btn btn-ghost" onClick={toggleAtrium}>
+            <Search size={13} /> {t('try.btnSearch')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={openWineBottles}
+            title="Open WineBridge v2 Bottles Studio (PE32 WoW64 / PE32+ / MSI / DXVK)"
+          >
+            <Box size={13} /> {t('try.btnBottles')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => exeInputRef.current?.click()}
+            title="Import .exe, .msi, code, text or image directly into live OS RAM"
+          >
+            <Upload size={13} /> {t('try.btnImport')}
+          </button>
+          <input
+            ref={exeInputRef}
+            type="file"
+            accept=".exe,.msi,.dll,.txt,.md,.rs,.py,.js,.ts,.json,.html,.css,.png,.jpg,.jpeg,.webp,.svg"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void importHostFileIntoWasm(f);
+              e.target.value = '';
+            }}
+          />
+          <button type="button" className="btn btn-ghost" onClick={() => trigger(13)}>
+            <RotateCcw size={13} /> {t('try.btnReset')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={togglePointerLock}
+            title="Lock pointer for 1:1 VirtIO-Tablet zero-drift cursor"
+          >
+            <MousePointer2 size={13} /> {pointerLocked ? t('try.btnCursorLocked') : t('try.btnPointerLock')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={enterFullscreenWithKeyboardLock}
+            title="Fullscreen with Keyboard Lock API (captures Alt+Space, Space, Ctrl+W/T)"
+          >
+            <Maximize2 size={14} /> {kbdLocked ? t('try.btnFsLocked') : t('try.fullscreen')}
+          </button>
+        </div>
+      </div>
+
+      <ArchFrame>
+        <div className="arena-telemetry">
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
+            <span>
+              CPU <strong style={{ color: 'var(--gold)' }}>1%</strong>
+            </span>
+            <span>
+              RAM <strong style={{ color: 'var(--ink)' }}>64 MiB</strong>
+            </span>
+            <span>
+              FPS <strong style={{ color: 'var(--verdigris)' }}>{fps}</strong>
+            </span>
+            <span>
+              WARM BOOT <strong style={{ color: 'var(--ink)' }}>{bootMs !== null ? `${bootMs} ms` : '…'}</strong>
+            </span>
+            <span>
+              COI/SAB{' '}
+              <strong style={{ color: coiActive ? 'var(--verdigris)' : 'var(--gold)' }}>
+                {coiActive ? 'ISOLATED' : 'STD'}
+              </strong>
+            </span>
+            <span>
+              RANGE 206{' '}
+              <strong style={{ color: rangeOk ? 'var(--verdigris)' : 'var(--muted)' }}>
+                {rangeOk === null ? '…' : rangeOk ? 'ACTIVE' : 'FULL'}
+              </strong>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <Wifi size={11} />
+              <strong style={{ color: netProxyOk ? 'var(--verdigris)' : 'var(--muted)' }}>
+                {netProxyOk ? 'NET PROXY' : 'LOCAL'}
+              </strong>
+            </span>
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Lock size={11} />
+            <span>AMMQR OS 1.0 (ASTERIA) WASM32 · 0 B TELEMETRY</span>
+          </div>
+        </div>
+
+        <div
+          ref={stageRef}
+          className="wasm-stage"
+          style={dragOverExe ? { outline: '2px solid #38BDF8', boxShadow: '0 0 28px rgba(56,189,248,0.35)' } : undefined}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragOverExe) setDragOverExe(true);
+          }}
+          onDragLeave={() => setDragOverExe(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOverExe(false);
+            const f = e.dataTransfer?.files?.[0];
+            if (f) void importHostFileIntoWasm(f);
+          }}
+        >
+          {isMobileGuard ? (
+            <div
+              style={{
+                padding: '38px 24px',
+                textAlign: 'center',
+                background: 'var(--bg-deep)',
+                minHeight: 340,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 14,
+              }}
+            >
+              <span className="pill-badge amber">
+                <Smartphone size={13} /> MOBILE MEMORY GUARD ACTIVE
+              </span>
+              <h2 className="serif" style={{ margin: 0, fontSize: '1.6rem', fontWeight: 400 }}>
+                Lightweight Tour Mode for Touch Devices
+              </h2>
+              <p style={{ margin: 0, maxWidth: 460, color: 'var(--muted)', fontSize: '0.92rem' }}>
+                To protect mobile browser tabs from high framebuffer memory pressure, the full
+                1280×720 Rust WebAssembly desktop pauses auto-boot on screens under 768px. Explore
+                the 26-app suite below or launch the live runtime on demand.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setIsMobileGuard(false)}
+              >
+                Boot Full WASM Desktop Anyway (1.7 MiB)
+              </button>
+            </div>
+          ) : (
+            <>
+              <canvas
+                ref={canvasRef}
+                tabIndex={0}
+                aria-label="Ammqr OS Live WebAssembly Desktop"
+                className="wasm-canvas"
+                style={{ cursor: pointerLocked ? 'none' : 'default' }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  canvasRef.current?.focus({ preventScroll: true });
+                }}
+                onWheel={(e) => {
+                  if (!wasmRef.current?.wasm_mouse_wheel) return;
+                  e.preventDefault();
+                  const c = canvasRef.current;
+                  if (!c) return;
+                  const rect = c.getBoundingClientRect();
+                  const x = Math.round(((e.clientX - rect.left) * c.width) / rect.width);
+                  const y = Math.round(((e.clientY - rect.top) * c.height) / rect.height);
+                  wasmRef.current.wasm_mouse_wheel(x, y, Math.round(e.deltaY));
+                }}
+                onPointerDown={(e) => {
+                  ensureWebAudio();
+                  canvasRef.current?.focus({ preventScroll: true });
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore if unsupported
+                  }
+                  const pos = pointerLocked ? cursorPosRef.current : toCanvasCoords(e);
+                  cursorPosRef.current = pos;
+                  wasmRef.current?.wasm_mouse_down(pos.x, pos.y, e.button);
+                }}
+                onPointerMove={(e) => {
+                  let pos: { x: number; y: number };
+                  if (pointerLocked) {
+                    pos = {
+                      x: Math.max(0, Math.min(1279, cursorPosRef.current.x + Math.round(e.movementX))),
+                      y: Math.max(0, Math.min(719, cursorPosRef.current.y + Math.round(e.movementY))),
+                    };
+                  } else {
+                    pos = toCanvasCoords(e);
+                  }
+                  cursorPosRef.current = pos;
+                  wasmRef.current?.wasm_mouse_move(pos.x, pos.y);
+                  if (!pointerLocked && canvasRef.current && wasmRef.current?.wasm_cursor_kind) {
+                    const ck = wasmRef.current.wasm_cursor_kind();
+                    canvasRef.current.style.cursor =
+                      ck === 1 ? 'ew-resize' : ck === 2 ? 'ns-resize' : ck === 3 ? 'nwse-resize' : 'default';
+                  }
+                }}
+                onPointerUp={(e) => {
+                  const pos = pointerLocked ? cursorPosRef.current : toCanvasCoords(e);
+                  wasmRef.current?.wasm_mouse_up(pos.x, pos.y, e.button);
+                }}
+                onPointerCancel={(e) => {
+                  const pos = pointerLocked ? cursorPosRef.current : toCanvasCoords(e);
+                  wasmRef.current?.wasm_mouse_up(pos.x, pos.y, e.button);
+                }}
+                onKeyDown={handleKeyDown}
+              />
+              {status !== 'ready' && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    background: 'var(--bg-deep)',
+                  }}
+                >
+                  <span className="pill-badge amber">
+                    {status === 'loading' ? t('try.loading') : t('try.failed')}
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </ArchFrame>
+
+      <div className="card" style={{ marginBlockStart: 20 }}>
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            marginBlockEnd: 14,
+          }}
+        >
+          <div className="field-label" style={{ margin: 0 }}>
+            {t('try.appsHeading')}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {suiteTabs.map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                className={suiteTab === tab ? 'btn btn-primary' : 'btn btn-ghost'}
+                style={{ padding: '5px 11px', fontSize: '0.68rem' }}
+                onClick={() => setSuiteTab(tab)}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+            gap: 10,
+            marginBlockEnd: 20,
+          }}
+        >
+          {visibleApps.map((app) => (
+            <button
+              key={app.id}
+              type="button"
+              onClick={() => openApp(app.id)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 11,
+                padding: '9px 11px',
+                background: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderRadius: 12,
+                cursor: 'pointer',
+                textAlign: 'left',
+                color: 'var(--ink)',
+              }}
+            >
+              <img
+                src={app.icon}
+                alt={`${app.name} app icon`}
+                width={36}
+                height={36}
+                style={{
+                  borderRadius: 9,
+                  display: 'block',
+                  flexShrink: 0,
+                  border: '1px solid var(--border)',
+                }}
+              />
+              <div style={{ minWidth: 0 }}>
+                <div
+                  style={{
+                    fontSize: '0.84rem',
+                    fontWeight: 600,
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {app.name}
+                </div>
+                <div className="mono" style={{ fontSize: '0.64rem', color: 'var(--gold)' }}>
+                  {app.sub}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <div className="field-label">{t('try.controlsHeading')}</div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBlockEnd: 14 }}>
+          {presets.map((p) => (
+            <button
+              key={p.label}
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => trigger(p.idx)}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+            >
+              <img
+                src={p.icon}
+                alt=""
+                width={16}
+                height={16}
+                style={{ borderRadius: 4, display: 'block', flexShrink: 0 }}
+              />
+              {p.label}
+            </button>
+          ))}
+        </div>
+        <div
+          className="mono"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            justifyContent: 'space-between',
+            gap: 10,
+            fontSize: '0.72rem',
+            color: 'var(--dim)',
+          }}
+        >
+          <span>{t('try.shortcutsHint')}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--gold-dim)' }}>
+            <Shield size={12} /> Lock PIN: 2026 · Pass: Obsidian#2026!
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

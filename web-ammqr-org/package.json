@@ -1,0 +1,29 @@
+{
+  "name": "ammqr-org-platform",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Official ammqr.org Obsidian & Titanium cloud platform, Orb .aqp v2 registry, Gaming Compatibility Hub, 100+ i18n/RTL engine, and Atomic A/B OTA center",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server/index.mjs"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^5.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "lucide-react": "^0.511.0",
+    "multer": "^2.0.0",
+    "nodemailer": "^7.0.3",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
