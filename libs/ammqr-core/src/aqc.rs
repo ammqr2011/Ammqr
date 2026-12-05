@@ -281,14 +281,35 @@ fn lex(src: &str) -> CompileResult<Vec<Token>> {
                             return Err(err(line, "unterminated string escape"));
                         }
                         match bytes[i] {
-                            b'n' => s.push('\n'),
-                            b'r' => s.push('\r'),
-                            b't' => s.push('\t'),
-                            b'\\' => s.push('\\'),
-                            b'"' => s.push('"'),
-                            other => s.push(other as char),
+                            b'n' => {
+                                s.push('\n');
+                                i += 1;
+                            }
+                            b'r' => {
+                                s.push('\r');
+                                i += 1;
+                            }
+                            b't' => {
+                                s.push('\t');
+                                i += 1;
+                            }
+                            b'\\' => {
+                                s.push('\\');
+                                i += 1;
+                            }
+                            b'"' => {
+                                s.push('"');
+                                i += 1;
+                            }
+                            _ => {
+                                let ch = src[i..].chars().next().unwrap();
+                                if ch == '\n' {
+                                    line += 1;
+                                }
+                                s.push(ch);
+                                i += ch.len_utf8();
+                            }
                         }
-                        i += 1;
                     } else {
                         let ch_start = i;
                         if bytes[i] == b'\n' {
@@ -1476,7 +1497,7 @@ mod codegen_aarch64 {
             // cbz x1, +3 (skip newline store)
             self.emit(0xB400_0061);
             self.emit(0xD280_014C); // mov x12, #10 ('\n')
-            self.emit(0x381F_F54C); // strb w12, [x10, #-1]!
+            self.emit(0x381F_FD4C); // strb w12, [x10, #-1]! (pre-index: bits[11:10]=11)
             // cmp x0, #0 ; b.ge +3
             self.emit(0xF100_001F);
             self.emit(0x5400_006A);
@@ -1491,8 +1512,8 @@ mod codegen_aarch64 {
             self.emit(0x9B0D_81CC);
             // add x12, x12, #'0'
             self.emit(0x9100_C18C);
-            // strb w12, [x10, #-1]!
-            self.emit(0x381F_F54C);
+            // strb w12, [x10, #-1]! (pre-index: bits[11:10]=11)
+            self.emit(0x381F_FD4C);
             // mov x0, x14
             self.emit(0xAA0E_03E0);
             // cbnz x0, loop_top
@@ -1501,7 +1522,7 @@ mod codegen_aarch64 {
             // cbz x11, +3
             self.emit(0xB400_006B);
             self.emit(0xD280_05AC); // mov x12, #'-' (45)
-            self.emit(0x381F_F54C); // strb w12, [x10, #-1]!
+            self.emit(0x381F_FD4C); // strb w12, [x10, #-1]! (pre-index: bits[11:10]=11)
             // SYS_WRITE(1, x10, x9 - x10)
             self.emit(0xD280_0020); // mov x0, #1
             self.emit(0xAA0A_03E1); // mov x1, x10
@@ -1797,5 +1818,29 @@ mod codegen_aarch64 {
         }
         let elf = build_elf64(0xB7, &code, &e.rodata, 0);
         Ok((elf, code_len, rodata_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aqc_regression_aarch64_preindex_strb_and_utf8_escape() {
+        // 1. Backslash-escaped non-ASCII UTF-8 character in string must compile without panicking
+        let art_x86 = compile("utf8_esc", "fn main() { println(\"\\é\\ş\"); }", TargetArch::X86_64)
+            .expect("UTF-8 escape must not panic lexer");
+        assert!(art_x86.elf.starts_with(b"\x7FELF"));
+
+        // 2. AArch64 print_i64 must emit pre-index strb (0x381F_FD4C), NEVER post-index (0x381F_F54C)
+        let art_arm = compile("int_arm", "fn main() { println(42); }", TargetArch::Aarch64)
+            .expect("AArch64 compile");
+        let code_slice = &art_arm.elf[120..120 + art_arm.code_bytes];
+        let words: Vec<u32> = code_slice
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(!words.contains(&0x381F_F54C), "post-index strb must not appear");
+        assert_eq!(words.iter().filter(|&&w| w == 0x381F_FD4C).count(), 3);
     }
 }
