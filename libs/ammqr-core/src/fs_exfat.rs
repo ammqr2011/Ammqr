@@ -109,7 +109,7 @@ impl ExFatFs {
             return Err(Errno::Inval);
         }
         let cluster_count = u32::from_le_bytes(scratch[92..96].try_into().unwrap_or([0; 4]));
-        if cluster_count < 16 || cluster_count > 1024 || (cluster_count as u64) > dev.block_count() {
+        if !(16..=1024).contains(&cluster_count) || (cluster_count as u64) > dev.block_count() {
             return Err(Errno::Inval);
         }
         dev.read_block(BLK_FAT, &mut scratch)?;

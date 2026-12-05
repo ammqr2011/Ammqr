@@ -206,10 +206,8 @@ impl Ext2Fs {
             return Err(Errno::Inval);
         }
         let block_size = 1024u32.checked_shl(log_blk).ok_or(Errno::Inval)?;
-        if inodes_count < EXT2_ROOT_INO
-            || inodes_count > MAX_INODES
-            || blocks_count < 16
-            || blocks_count > 32_768
+        if !(EXT2_ROOT_INO..=MAX_INODES).contains(&inodes_count)
+            || !(16..=32_768).contains(&blocks_count)
             || (blocks_count as u64) > dev.block_count()
         {
             return Err(Errno::Inval);
@@ -529,8 +527,8 @@ impl Ext2Fs {
             dev.read_block(inode.indirect as u64, &mut ind_buf)?;
         }
         for bi in 0..blocks {
-            let blk = if bi < 12 {
-                inode.direct[bi]
+            let blk = if let Some(&direct_blk) = inode.direct.get(bi) {
+                direct_blk
             } else {
                 let o = (bi - 12) * 4;
                 u32::from_le_bytes([ind_buf[o], ind_buf[o + 1], ind_buf[o + 2], ind_buf[o + 3]])
