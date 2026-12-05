@@ -110,11 +110,11 @@ export const ArchitectureEngraving: React.FC = () => {
       </text>
 
       {[
-        { x: 68, w: 132, title: 'Prism + Terminal', sub: '60 FPS · aqsh' },
-        { x: 210, w: 132, title: 'Atlas v2 Browser', sub: 'Split View · REPL' },
-        { x: 352, w: 132, title: 'Files + SFTP', sub: 'Miller · AQFS' },
+        { x: 68, w: 132, title: 'Prism + Terminal', sub: '60 FPS · aqsh · aqc' },
+        { x: 210, w: 132, title: 'Atlas v3 Browser', sub: 'CSS3 · Live DOM' },
+        { x: 352, w: 132, title: 'Files + SFTP', sub: 'Miller · 13 FS' },
         { x: 494, w: 136, title: 'WineBridge v2', sub: 'PE32/PE32+ · MSI' },
-        { x: 640, w: 136, title: 'Orb Alchemy', sub: 'Linux ELF64' },
+        { x: 640, w: 136, title: 'Orb Alchemy', sub: '279 Linux Syscalls' },
         { x: 786, w: 126, title: 'Phoenix Drivers', sub: '0.24 ms Heal' },
       ].map((b) => (
         <g key={b.title}>
@@ -138,17 +138,17 @@ export const ArchitectureEngraving: React.FC = () => {
       {/* LAYER 2: 0-UNSAFE HYBRID FRAMEKERNEL */}
       <rect x="48" y="164" width="884" height="106" rx="14" fill={kernelBg} stroke={accent} strokeOpacity="0.45" strokeWidth="1.2" />
       <text x="68" y="190" fill={ink} fontSize="14.5" fontWeight="700" fontFamily="'Plus Jakarta Sans', 'Inter', sans-serif">
-        LeanCore Rust Framekernel
+        Ammqr OS 1.0 OSTD Framekernel
       </text>
       <text x="912" y="190" textAnchor="end" fill={teal} fontSize="10.5" fontFamily="'JetBrains Mono', monospace" letterSpacing="1.2">
-        26 FILES · 0 UNSAFE · 48/48 GATES
+        29 FILES · 0 UNSAFE · 72/72 GATES
       </text>
 
       {[
-        { x: 68, w: 202, title: 'EEVDF Scheduler', sub: 'PCID/ASID · Zero Starvation' },
+        { x: 68, w: 202, title: '4-Class Sched & vDSO', sub: 'HW COW fork() · 0-Syscall Clock' },
         { x: 282, w: 202, title: 'AMA + zRAM LZ4', sub: '4 MiB Boot · 68 MiB Ceiling' },
-        { x: 496, w: 202, title: 'AQFS CoW v2', sub: 'CRC32C · Atomic A/B Undo' },
-        { x: 710, w: 202, title: 'Aegis & VaultCrypt', sub: 'PBKDF2 · Ed25519 · 0B Leak' },
+        { x: 496, w: 202, title: 'AQFS v3 & 13 FS', sub: 'NVMe 2-Reboot · Ext2 · exFAT' },
+        { x: 710, w: 202, title: 'Aegis, Yama & Vault', sub: 'PBKDF2 · Ed25519 · 0B Leak' },
       ].map((b) => (
         <g key={b.title}>
           <rect x={b.x} y="204" width={b.w} height="52" rx="10" fill={deepCardBg} stroke={accent} strokeOpacity="0.28" strokeWidth="1" />
