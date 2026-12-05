@@ -3,10 +3,11 @@ import { CheckCircle2, QrCode, Shield, Terminal } from 'lucide-react';
 
 export const ReportIssuePage: React.FC = () => {
   const [category, setCategory] = useState('Hardware / NVMe');
-  const [smbios, setSmbios] = useState('ThinkPad X1 Carbon Gen 12');
-  const [pci, setPci] = useState('144d:a808, 8086:7d55');
+  const [smbios, setSmbios] = useState('');
+  const [pci, setPci] = useState('');
   const [note, setNote] = useState('');
   const [result, setResult] = useState<any>(null);
+  const [submitErr, setSubmitErr] = useState('');
   const [qrDecoded, setQrDecoded] = useState<any>(null);
 
   useEffect(() => {
@@ -27,23 +28,34 @@ export const ReportIssuePage: React.FC = () => {
 
   const submitManual = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/v1/reports/submit', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source: 'web-feedback',
-        category,
-        os_version: '1.0.0',
-        arch: 'x86_64',
-        smbios_model: smbios,
-        pci_devices: pci.split(',').map((s) => s.trim()).filter(Boolean),
-        backtrace: ['0xffffffff8014a2c0'],
-        note,
-        deduplicate: false,
-      }),
-    });
-    const d = await res.json();
-    if (d.ok) setResult(d);
+    setSubmitErr('');
+    setResult(null);
+    try {
+      const res = await fetch('/api/v1/reports/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'web-feedback',
+          category,
+          os_version: '1.0.0',
+          arch: 'x86_64',
+          smbios_model: smbios.trim() || 'Unspecified Hardware',
+          pci_devices: pci.split(',').map((s) => s.trim()).filter(Boolean),
+          backtrace: [],
+          note,
+          deduplicate: false,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.ok) {
+        setResult(d);
+        setNote('');
+      } else {
+        setSubmitErr(d.error || `Failed to submit report (HTTP ${res.status}).`);
+      }
+    } catch {
+      setSubmitErr('Network error submitting diagnostic report.');
+    }
   };
 
   return (
@@ -67,6 +79,12 @@ export const ReportIssuePage: React.FC = () => {
                 <div key={i}>#{i} {f.addr} {'->'} {f.resolved}</div>
               ))}
             </div>
+          </div>
+        )}
+
+        {submitErr && (
+          <div style={{ background: 'rgba(239,68,68,0.12)', border: '1px solid #EF4444', borderRadius: '8px', padding: '12px 14px', marginBottom: '18px', color: 'var(--crimson)', fontSize: '13px' }}>
+            {submitErr}
           </div>
         )}
 

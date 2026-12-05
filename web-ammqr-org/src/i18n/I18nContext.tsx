@@ -29,6 +29,22 @@ const BASE_MAP = BASE_EN as Record<string, string>;
 
 const I18nCtx = createContext<I18nValue | null>(null);
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, val: string): void {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch {
+    // Private mode or restricted storage
+  }
+}
+
 function parseLocation(): { lang: string; subPath: string } {
   const segs = window.location.pathname.split('/').filter(Boolean);
   if (segs.length > 0 && isKnownLangSegment(segs[0])) {
@@ -36,7 +52,7 @@ function parseLocation(): { lang: string; subPath: string } {
     const rest = '/' + segs.slice(1).join('/');
     return { lang, subPath: rest };
   }
-  const saved = localStorage.getItem('ammqr_lang');
+  const saved = safeStorageGet('ammqr_lang');
   const browserLang = typeof navigator !== 'undefined' ? (navigator.language || '') : '';
   const detected = browserLang.toLowerCase().startsWith('tr') ? 'tr' : (document.documentElement.lang || 'en');
   const lang = normalizeLangCode(saved || detected || 'en');
@@ -56,7 +72,7 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (qp === 'light' || qp === 'white' || qp === 'daylight') return 'daylight';
     if (qp === 'dark' || qp === 'obsidian') return 'obsidian';
     if (qp === 'high-contrast') return 'high-contrast';
-    const saved = localStorage.getItem('ammqr_theme') as SiteTheme | null;
+    const saved = safeStorageGet('ammqr_theme') as SiteTheme | null;
     return saved && ['obsidian', 'daylight', 'high-contrast'].includes(saved) ? saved : 'obsidian';
   });
 
@@ -67,12 +83,12 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
     document.documentElement.lang = lang;
     document.documentElement.dir = dir;
     document.cookie = `ammqr_lang=${encodeURIComponent(lang)}; path=/; max-age=31536000; SameSite=Lax`;
-    localStorage.setItem('ammqr_lang', lang);
+    safeStorageSet('ammqr_lang', lang);
   }, [lang, dir]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem('ammqr_theme', theme);
+    safeStorageSet('ammqr_theme', theme);
   }, [theme]);
 
   useEffect(() => {
@@ -136,7 +152,8 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const norm = normalizeLangCode(code);
       setLangState(norm);
       const clean = subPath === '/' ? '' : subPath;
-      window.history.pushState({}, '', `/${norm}${clean}`);
+      const suffix = `${window.location.search}${window.location.hash}`;
+      window.history.pushState({}, '', `/${norm}${clean}${suffix}`);
     },
     [subPath]
   );

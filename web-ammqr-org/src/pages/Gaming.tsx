@@ -58,7 +58,7 @@ interface PredictionResult {
 }
 
 export const GamingPage: React.FC = () => {
-  const { lang } = useI18n();
+  const { pathFor, navigate } = useI18n();
   const [stats, setStats] = useState<OracleStats | null>(null);
   const [profiles, setProfiles] = useState<OracleProfile[]>([]);
   const [selectedGame, setSelectedGame] = useState('fortnite');
@@ -82,18 +82,20 @@ export const GamingPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
     const q = new URLSearchParams({
       exe: selectedGame,
       gpu: selectedGpu,
       vram: selectedGpu.includes('5090') || selectedGpu.includes('4090') ? '24' : '12',
       res: selectedRes,
     });
-    fetch(`/api/v1/oracle/predict?${q.toString()}`)
-      .then((r) => r.json())
+    fetch(`/api/v1/oracle/predict?${q.toString()}`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d?.ok) setPrediction(d);
+        if (!controller.signal.aborted && d?.ok) setPrediction(d);
       })
       .catch(() => {});
+    return () => controller.abort();
   }, [selectedGame, selectedGpu, selectedRes]);
 
   return (
@@ -112,7 +114,14 @@ export const GamingPage: React.FC = () => {
           pre-warming — steered by our lightweight 12 KB Collective AI Oracle.
         </p>
         <div style={{ marginBlockStart: 18, display: 'flex', flexWrap: 'wrap', gap: 12 }}>
-          <a href={`/${lang}/try`} className="btn btn-primary">
+          <a
+            href={pathFor('/try')}
+            className="btn btn-primary"
+            onClick={(e) => {
+              e.preventDefault();
+              navigate('/try');
+            }}
+          >
             <Gamepad2 size={14} /> Try Fortnite Gaming Mode Live
           </a>
         </div>

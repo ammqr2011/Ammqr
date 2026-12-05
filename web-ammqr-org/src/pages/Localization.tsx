@@ -37,19 +37,23 @@ export const LocalizationPage: React.FC = () => {
     e.preventDefault();
     setError('');
     setDone(false);
-    const resp = await fetch('/api/v1/i18n/contribute', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lang: targetLang, key_name: keyName, value, author }),
-    });
-    const data = await resp.json();
-    if (!resp.ok) {
-      setError(data.error || 'Failed to submit');
-      return;
+    try {
+      const resp = await fetch('/api/v1/i18n/contribute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lang: targetLang, key_name: keyName, value, author }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setError(data.error || 'Failed to submit');
+        return;
+      }
+      setDone(true);
+      setValue('');
+      loadRecent();
+    } catch {
+      setError('Network error submitting translation proposal.');
     }
-    setDone(true);
-    setValue('');
-    loadRecent();
   };
 
   return (

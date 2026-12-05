@@ -4,6 +4,7 @@ import { useI18n } from '../i18n/I18nContext';
 
 interface DashboardProps {
   user: { username: string; email: string } | null;
+  authReady?: boolean;
   onLogout: () => void;
 }
 
@@ -31,7 +32,7 @@ interface LinkedDevice {
   created_at: string;
 }
 
-export const DashboardPage: React.FC<DashboardProps> = ({ user, onLogout }) => {
+export const DashboardPage: React.FC<DashboardProps> = ({ user, authReady = true, onLogout }) => {
   const { t, navigate, pathFor } = useI18n();
   const [tokens, setTokens] = useState<TokenRow[]>([]);
   const [badges, setBadges] = useState<BadgeItem[]>([]);
@@ -63,78 +64,119 @@ export const DashboardPage: React.FC<DashboardProps> = ({ user, onLogout }) => {
   };
 
   useEffect(() => {
+    if (!authReady) return;
     if (!user) {
       navigate('/auth');
       return;
     }
     refreshAll();
-  }, [user, navigate]);
+  }, [user, authReady, navigate]);
 
   const approveDevice = async (e: React.FormEvent) => {
     e.preventDefault();
     setPairMsg('');
-    const resp = await fetch('/api/v1/device-auth/approve', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_code: pairCode.trim().toUpperCase() }),
-    });
-    const d = await resp.json();
-    if (resp.ok) {
-      setPairMsg(`Linked ${d.device_name} (${d.arch})!`);
-      setPairCode('');
-      refreshAll();
-    } else {
-      setPairMsg(d.error || 'Failed to link device');
+    try {
+      const resp = await fetch('/api/v1/device-auth/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_code: pairCode.trim().toUpperCase() }),
+      });
+      const d = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        setPairMsg(`Linked ${d.device_name} (${d.arch})!`);
+        setPairCode('');
+        refreshAll();
+      } else {
+        setPairMsg(d.error || 'Failed to link device');
+      }
+    } catch {
+      setPairMsg('Network error linking device.');
     }
   };
 
   const unlinkDevice = async (id: number) => {
-    await fetch(`/api/v1/account/devices/${id}`, { method: 'DELETE' });
-    refreshAll();
+    try {
+      const resp = await fetch(`/api/v1/account/devices/${id}`, { method: 'DELETE' });
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({}));
+        setPairMsg(d.error || 'Failed to unlink device.');
+        return;
+      }
+      refreshAll();
+    } catch {
+      setPairMsg('Network error unlinking device.');
+    }
   };
 
   const createToken = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resp = await fetch('/api/v1/tokens', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: tokenName }),
-    });
-    const d = await resp.json();
-    if (resp.ok && d.token) {
-      setFreshToken(d.token);
-      refreshAll();
+    try {
+      const resp = await fetch('/api/v1/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: tokenName }),
+      });
+      const d = await resp.json().catch(() => ({}));
+      if (resp.ok && d.token) {
+        setFreshToken(d.token);
+        refreshAll();
+      } else {
+        setMsg(d.error || 'Failed to create token.');
+      }
+    } catch {
+      setMsg('Network error creating token.');
     }
   };
 
   const revokeToken = async (id: number) => {
-    await fetch(`/api/v1/tokens/${id}`, { method: 'DELETE' });
-    refreshAll();
+    try {
+      const resp = await fetch(`/api/v1/tokens/${id}`, { method: 'DELETE' });
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({}));
+        setMsg(d.error || 'Failed to revoke token.');
+        return;
+      }
+      refreshAll();
+    } catch {
+      setMsg('Network error revoking token.');
+    }
   };
 
   const publishPkg = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) return;
     setMsg('');
-    const fd = new FormData();
-    fd.append('package', file);
-    fd.append('name', pkgName);
-    fd.append('version', pkgVer);
-    fd.append('arch', pkgArch);
-    fd.append('description', pkgDesc);
-    const resp = await fetch('/api/v1/packages/publish', { method: 'POST', body: fd });
-    const d = await resp.json();
-    if (resp.ok) {
-      setMsg(`Published ${d.name}@${d.version} (SHA-256: ${d.sha256.slice(0, 16)}...)`);
-      refreshAll();
-    } else {
-      setMsg(d.error || 'Upload failed');
+    try {
+      const fd = new FormData();
+      fd.append('package', file);
+      fd.append('name', pkgName);
+      fd.append('version', pkgVer);
+      fd.append('arch', pkgArch);
+      fd.append('description', pkgDesc);
+      const resp = await fetch('/api/v1/packages/publish', { method: 'POST', body: fd });
+      const d = await resp.json().catch(() => ({}));
+      if (resp.ok) {
+        setMsg(`Published ${d.name}@${d.version} (SHA-256: ${String(d.sha256 || '').slice(0, 16)}...)`);
+        refreshAll();
+      } else {
+        setMsg(d.error || 'Upload failed');
+      }
+    } catch {
+      setMsg('Network error uploading package.');
     }
   };
 
+  if (!authReady) {
+    return (
+      <div className="container page-pad">
+        <div className="card">Checking Ammqr Account session…</div>
+      </div>
+    );
+  }
   if (!user) return null;
 
   const earnedCount = badges.filter((b) => b.earned).length;
+  const totalBadges = badges.length || 12;
 
   return (
     <div className="container page-pad">
@@ -142,7 +184,7 @@ export const DashboardPage: React.FC<DashboardProps> = ({ user, onLogout }) => {
         <div>
           <h2 className="serif" style={{ margin: '0 0 4px', fontSize: '2rem', fontWeight: 400 }}>{t('dash.title')}</h2>
           <span style={{ color: 'var(--muted)', fontSize: '0.9rem' }}>
-            {user.username} ({user.email}) • {earnedCount}/10 Metallic Badges
+            {user.username} ({user.email}) • {earnedCount}/{totalBadges} Metallic Badges
           </span>
         </div>
         <div style={{ display: 'flex', gap: 10 }}>
@@ -165,7 +207,7 @@ export const DashboardPage: React.FC<DashboardProps> = ({ user, onLogout }) => {
       {/* Metallic Badges Showcase */}
       <div className="card" style={{ marginBlockEnd: 20 }}>
         <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Award size={18} color="var(--amber)" /> Ammqr Account &amp; Metallic Badges ({earnedCount}/10)
+          <Award size={18} color="var(--amber)" /> Ammqr Account &amp; Metallic Badges ({earnedCount}/{totalBadges})
         </h3>
         <div className="grid-4">
           {badges.map((b) => (
@@ -197,7 +239,7 @@ export const DashboardPage: React.FC<DashboardProps> = ({ user, onLogout }) => {
           <input
             className="input mono"
             style={{ maxWidth: 220 }}
-            placeholder="AMQ-XXXX"
+            placeholder="AQR-XXXX"
             value={pairCode}
             onChange={(e) => setPairCode(e.target.value.toUpperCase())}
             required

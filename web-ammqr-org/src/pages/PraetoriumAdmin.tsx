@@ -58,7 +58,7 @@ export const PraetoriumAdminPage: React.FC = () => {
   const [qNote, setQNote] = useState('Bypass APST deep-sleep controller timeout');
   const [revTarget, setRevTarget] = useState('');
   const [revReason, setRevReason] = useState('Malicious credential stealer payload');
-  const [otaVersion, setOtaVersion] = useState('4.5.1');
+  const [otaVersion, setOtaVersion] = useState('1.0.1');
   const [otaChannel, setOtaChannel] = useState('beta');
   const [otaSig, setOtaSig] = useState('');
   const [blockIp, setBlockIp] = useState('');
@@ -111,9 +111,10 @@ export const PraetoriumAdminPage: React.FC = () => {
       .then((r) => r.json())
       .then((d) => {
         if (d.ok) {
+          if (d.csrf_token) setCsrfToken(d.csrf_token);
           setAuthed(true);
           setOverview(d);
-          loadAllData();
+          loadAllData('', d.csrf_token || '');
         } else {
           fetchChallenge();
         }
@@ -149,81 +150,117 @@ export const PraetoriumAdminPage: React.FC = () => {
   };
 
   const updateReportStatus = async (id: number, status: string) => {
-    await fetch(`/api/v1/praetorium/reports/${id}`, {
-      method: 'PATCH',
-      headers: authHeaders(true),
-      body: JSON.stringify({ status }),
-    });
-    setBanner(`Report #${id} transitioned -> ${status}`);
-    loadAllData();
+    setErrMsg('');
+    try {
+      const res = await fetch(`/api/v1/praetorium/reports/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(true),
+        body: JSON.stringify({ status }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return setErrMsg(d.error || 'Failed to update report status.');
+      setBanner(`Report #${id} transitioned -> ${status}`);
+      loadAllData();
+    } catch {
+      setErrMsg('Network error updating report status.');
+    }
   };
 
   const publishQuirk = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrMsg('');
-    const res = await fetch('/api/v1/praetorium/quirks', {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify({ vendor_id: qVendor, device_id: qDevice, device_name: qName, flags: [qFlag], note: qNote }),
-    });
-    const d = await res.json();
-    if (!res.ok) return setErrMsg(d.error || 'Failed to publish quirk');
-    setBanner(`Live hw-quirks.bin updated for PCI ${d.pci} (${qFlag})`);
-    loadAllData();
+    try {
+      const res = await fetch('/api/v1/praetorium/quirks', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ vendor_id: qVendor, device_id: qDevice, device_name: qName, flags: [qFlag], note: qNote }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return setErrMsg(d.error || 'Failed to publish quirk');
+      setBanner(`Live hw-quirks.bin updated for PCI ${d.pci} (${qFlag})`);
+      loadAllData();
+    } catch {
+      setErrMsg('Network error publishing hardware quirk.');
+    }
   };
 
   const decideQuarantine = async (id: number, decision: string) => {
-    await fetch(`/api/v1/praetorium/quarantine/${id}/decide`, {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify({ decision, note: `Praetorium triage: ${decision}` }),
-    });
-    setBanner(`Quarantine item #${id} marked ${decision}${decision === 'Revoked' ? ' & published to revoked.sig' : ''}`);
-    loadAllData();
+    setErrMsg('');
+    try {
+      const res = await fetch(`/api/v1/praetorium/quarantine/${id}/decide`, {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ decision, note: `Praetorium triage: ${decision}` }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return setErrMsg(d.error || 'Failed to apply quarantine decision.');
+      setBanner(`Quarantine item #${id} marked ${decision}${decision === 'Revoked' ? ' & published to revoked.sig' : ''}`);
+      loadAllData();
+    } catch {
+      setErrMsg('Network error applying quarantine decision.');
+    }
   };
 
   const publishRevocation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!revTarget.trim()) return;
-    await fetch('/api/v1/praetorium/revocations', {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify({ kind: 'slug', target: revTarget.trim(), reason: revReason }),
-    });
-    setRevTarget('');
-    setBanner('Kill-Switch revocation published to /api/v1/security/revoked.sig');
-    loadAllData();
+    setErrMsg('');
+    try {
+      const res = await fetch('/api/v1/praetorium/revocations', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ kind: 'slug', target: revTarget.trim(), reason: revReason }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return setErrMsg(d.error || 'Failed to publish revocation.');
+      setRevTarget('');
+      setBanner('Kill-Switch revocation published to /api/v1/security/revoked.sig');
+      loadAllData();
+    } catch {
+      setErrMsg('Network error publishing revocation.');
+    }
   };
 
   const publishOta = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrMsg('');
-    const manifest = {
-      version: otaVersion,
-      channel: otaChannel,
-      arch: 'x86_64',
-      filename: `ammqr-kernel-${otaVersion}-x86_64`,
-      sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-    };
-    const res = await fetch('/api/v1/praetorium/ota/publish', {
-      method: 'POST',
-      headers: authHeaders(true),
-      body: JSON.stringify({ manifest, offline_signature_hex: otaSig.trim(), rollout_pct: 5 }),
-    });
-    const d = await res.json();
-    if (!res.ok) return setErrMsg(d.error || 'OTA rejected');
-    setBanner(`Air-Gapped Ed25519 signature verified! Staged rollout started at 5% (${otaVersion}).`);
-    loadAllData();
+    try {
+      const manifest = {
+        version: otaVersion,
+        channel: otaChannel,
+        arch: 'x86_64',
+        filename: `ammqr-kernel-${otaVersion}-x86_64`,
+        sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      };
+      const res = await fetch('/api/v1/praetorium/ota/publish', {
+        method: 'POST',
+        headers: authHeaders(true),
+        body: JSON.stringify({ manifest, offline_signature_hex: otaSig.trim(), rollout_pct: 5 }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return setErrMsg(d.error || 'OTA rejected');
+      setBanner(`Air-Gapped Ed25519 signature verified! Staged rollout started at 5% (${otaVersion}).`);
+      loadAllData();
+    } catch {
+      setErrMsg('Network error publishing OTA manifest.');
+    }
   };
 
   const stageOta = async (id: number, pct: number) => {
-    await fetch(`/api/v1/praetorium/ota/${id}`, {
-      method: 'PATCH',
-      headers: authHeaders(true),
-      body: JSON.stringify({ rollout_pct: pct }),
-    });
-    setBanner(pct === 0 ? `Rollout #${id} halted manually.` : `Rollout #${id} staged to ${pct}%.`);
-    loadAllData();
+    setErrMsg('');
+    try {
+      const res = await fetch(`/api/v1/praetorium/ota/${id}`, {
+        method: 'PATCH',
+        headers: authHeaders(true),
+        body: JSON.stringify({ rollout_pct: pct }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return setErrMsg(d.error || 'Failed to update OTA rollout stage.');
+      setBanner(pct === 0 ? `Rollout #${id} halted manually.` : `Rollout #${id} staged to ${pct}%.`);
+      loadAllData();
+    } catch {
+      setErrMsg('Network error updating OTA rollout.');
+    }
   };
 
   if (!authed) {
@@ -572,7 +609,7 @@ export const PraetoriumAdminPage: React.FC = () => {
                 This VDS holds ZERO OTA signing private keys. Sign the release manifest offline using{' '}
                 <code style={MONO}>tools/ammqr-sign sign-manifest</code> and paste the detached Ed25519 signature below.
               </p>
-              <input value={otaVersion} onChange={(e) => setOtaVersion(e.target.value)} placeholder="Version (e.g. 4.5.1)" style={{ padding: '8px', background: 'var(--bg)', border: '1px solid var(--border-strong)', color: 'var(--ink)', borderRadius: '6px', ...MONO }} />
+              <input value={otaVersion} onChange={(e) => setOtaVersion(e.target.value)} placeholder="Version (e.g. 1.0.1)" style={{ padding: '8px', background: 'var(--bg)', border: '1px solid var(--border-strong)', color: 'var(--ink)', borderRadius: '6px', ...MONO }} />
               <select value={otaChannel} onChange={(e) => setOtaChannel(e.target.value)} style={{ padding: '8px', background: 'var(--bg)', border: '1px solid var(--border-strong)', color: 'var(--ink)', borderRadius: '6px' }}>
                 <option value="stable">Stable</option>
                 <option value="beta">Public Beta</option>
@@ -617,15 +654,22 @@ export const PraetoriumAdminPage: React.FC = () => {
                     <span><strong>@{u.username}</strong> <span style={{ color: 'var(--dim)' }}>({u.email})</span></span>
                     <button
                       onClick={async () => {
-                        await fetch('/api/v1/praetorium/citizens/grant-seal', {
-                          method: 'POST',
-                          headers: authHeaders(true),
-                          body: JSON.stringify({ user_id: u.id, badge_slug: 'founding-citizen' }),
-                        });
-                        setBanner(`Granted Founding Citizen seal to @${u.username}`);
-                        loadAllData();
+                        setErrMsg('');
+                        try {
+                          const res = await fetch('/api/v1/praetorium/citizens/grant-seal', {
+                            method: 'POST',
+                            headers: authHeaders(true),
+                            body: JSON.stringify({ user_id: u.id, badge_slug: 'founding-citizen' }),
+                          });
+                          const d = await res.json().catch(() => ({}));
+                          if (!res.ok) return setErrMsg(d.error || 'Failed to grant seal.');
+                          setBanner(`Granted Founding Citizen seal to @${u.username}`);
+                          loadAllData();
+                        } catch {
+                          setErrMsg('Network error granting seal.');
+                        }
                       }}
-                      style={{ padding: '3px 9px', background: '#1B1914', border: '1px solid #38BDF8', color: '#38BDF8', borderRadius: '5px', cursor: 'pointer', fontSize: '11px' }}
+                      style={{ padding: '3px 9px', background: 'var(--surface)', border: '1px solid #38BDF8', color: '#38BDF8', borderRadius: '5px', cursor: 'pointer', fontSize: '11px' }}
                     >
                       Grant Founding Citizen
                     </button>
@@ -638,15 +682,23 @@ export const PraetoriumAdminPage: React.FC = () => {
                   <input value={blockIp} onChange={(e) => setBlockIp(e.target.value)} placeholder="198.51.100.24" style={{ flex: 1, padding: '7px', background: 'var(--bg)', border: '1px solid var(--border-strong)', color: 'var(--ink)', borderRadius: '6px', ...MONO }} />
                   <button
                     onClick={async () => {
-                      if (!blockIp.trim()) return;
-                      await fetch('/api/v1/praetorium/security/block-ip', {
-                        method: 'POST',
-                        headers: authHeaders(true),
-                        body: JSON.stringify({ ip: blockIp.trim(), reason: 'Praetorium manual block' }),
-                      });
-                      setBlockIp('');
-                      setBanner(`Blocked IP ${blockIp.trim()}`);
-                      loadAllData();
+                      const ipToBlock = blockIp.trim();
+                      if (!ipToBlock) return;
+                      setErrMsg('');
+                      try {
+                        const res = await fetch('/api/v1/praetorium/security/block-ip', {
+                          method: 'POST',
+                          headers: authHeaders(true),
+                          body: JSON.stringify({ ip: ipToBlock, reason: 'Praetorium manual block' }),
+                        });
+                        const d = await res.json().catch(() => ({}));
+                        if (!res.ok) return setErrMsg(d.error || 'Failed to block IP.');
+                        setBlockIp('');
+                        setBanner(`Blocked IP ${ipToBlock}`);
+                        loadAllData();
+                      } catch {
+                        setErrMsg('Network error blocking IP.');
+                      }
                     }}
                     style={{ padding: '7px 12px', background: '#EF4444', color: '#FFF', border: 'none', borderRadius: '6px', cursor: 'pointer', fontSize: '12px' }}
                   >

@@ -24,12 +24,14 @@ import { TryLivePage } from './pages/TryLive';
 const RouterShell: React.FC = () => {
   const { subPath, navigate } = useI18n();
   const [user, setUser] = useState<{ username: string; email: string } | null>(null);
+  const [authReady, setAuthReady] = useState(false);
 
   useEffect(() => {
     fetch('/api/v1/auth/me')
-      .then((r) => r.json())
+      .then((r) => (r.ok ? r.json() : { user: null }))
       .then((d) => setUser(d.user || null))
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setAuthReady(true));
   }, []);
 
   useEffect(() => {
@@ -37,7 +39,11 @@ const RouterShell: React.FC = () => {
   }, [subPath]);
 
   const logout = async () => {
-    await fetch('/api/v1/auth/logout', { method: 'POST' });
+    try {
+      await fetch('/api/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session state even if network fails
+    }
     setUser(null);
     navigate('/');
   };
@@ -62,7 +68,7 @@ const RouterShell: React.FC = () => {
     if (clean === '/report' || clean === '/r') return <ReportIssuePage />;
     if (clean.startsWith('/u/')) return <ProfilePage username={clean.slice('/u/'.length)} />;
     if (clean === '/auth') return <AuthPage onAuthed={setUser} />;
-    if (clean === '/dashboard') return <DashboardPage user={user} onLogout={logout} />;
+    if (clean === '/dashboard') return <DashboardPage user={user} authReady={authReady} onLogout={logout} />;
     return <Home />;
   };
 

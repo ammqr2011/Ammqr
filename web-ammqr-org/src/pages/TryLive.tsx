@@ -83,6 +83,10 @@ const TRACK_CHORDS: number[][] = [
 
 export const TryLivePage: React.FC = () => {
   const { lang, theme, t } = useI18n();
+  const langRef = useRef(lang);
+  const themeRef = useRef(theme);
+  langRef.current = lang;
+  themeRef.current = theme;
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const exeInputRef = useRef<HTMLInputElement>(null);
@@ -137,11 +141,12 @@ export const TryLivePage: React.FC = () => {
     }
   };
 
-  const loadIconAtlasIntoWasm = (ex: WasmExports) => {
+  const loadIconAtlasIntoWasm = (ex: WasmExports, isAlive: () => boolean) => {
     if (!ex.wasm_icons_ptr || !ex.wasm_notify_icons_ready) return;
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      if (!isAlive()) return;
       try {
         const aw = 576;
         const ah = 192;
@@ -153,6 +158,7 @@ export const TryLivePage: React.FC = () => {
         octx.drawImage(img, 0, 0, aw, ah);
         const px = octx.getImageData(0, 0, aw, ah).data;
         const dstPtr = ex.wasm_icons_ptr!();
+        if (!dstPtr || !isAlive()) return;
         const dst = new Uint8Array(ex.memory.buffer, dstPtr, aw * ah * 4);
         dst.set(px);
         ex.wasm_notify_icons_ready!();
@@ -160,7 +166,7 @@ export const TryLivePage: React.FC = () => {
         // Procedural vector icons remain active as instant fallback
       }
     };
-    img.src = '/live/ammqr-icons-atlas-v4.png?v=4.8.0';
+    img.src = '/live/ammqr-icons-atlas-v4.png?v=1.0.0';
   };
 
   const persistWasmState = (ex: WasmExports | null) => {
@@ -243,12 +249,12 @@ export const TryLivePage: React.FC = () => {
         let lastPersistMs = performance.now();
         let atlasInFlight = false;
         let assetInFlightCount = 0;
-        ex.wasm_set_locale(LOCALE_TO_IDX[lang] ?? 0);
-        ex.wasm_set_theme(theme === 'daylight' ? 1 : theme === 'high-contrast' ? 2 : 0);
+        ex.wasm_set_locale(LOCALE_TO_IDX[langRef.current] ?? 0);
+        ex.wasm_set_theme(themeRef.current === 'daylight' ? 1 : themeRef.current === 'high-contrast' ? 2 : 0);
 
         const w = ex.wasm_width();
         const h = ex.wasm_height();
-        loadIconAtlasIntoWasm(ex);
+        loadIconAtlasIntoWasm(ex, () => alive);
 
         setBootMs(Math.max(1, Math.round(performance.now() - t0)));
         setStatus('ready');
@@ -343,6 +349,7 @@ export const TryLivePage: React.FC = () => {
                     const jb = enc.encode(jsonText);
                     const total = ub.length + jb.length;
                     const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                    if (!alive || !rxPtr) return;
                     const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
                     dst.set(ub, 0);
                     dst.set(jb, ub.length);
@@ -366,6 +373,7 @@ export const TryLivePage: React.FC = () => {
                     const hb = enc.encode(html);
                     const total = fb.length + hb.length;
                     const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                    if (!alive || !rxPtr) return;
                     const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
                     dst.set(fb, 0);
                     dst.set(hb, fb.length);
@@ -404,41 +412,51 @@ export const TryLivePage: React.FC = () => {
                     const ub = enc.encode(assetUrl);
                     if (kind === 1 && ex.wasm_atlas_deliver_css) {
                       const cssText = (await r.text()).slice(0, 256 * 1024);
+                      if (!alive) return;
                       const cb = enc.encode(cssText);
                       const total = ub.length + cb.length;
                       const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                      if (!alive || !rxPtr) return;
                       const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
                       dst.set(ub, 0);
                       dst.set(cb, ub.length);
                       ex.wasm_atlas_deliver_css(ub.length, cb.length);
                     } else if (kind === 2 && ex.wasm_atlas_deliver_image) {
                       const blob = await r.blob();
+                      if (!alive) return;
                       const bmp = await createImageBitmap(blob);
-                      const maxW = 960;
-                      const maxH = 640;
-                      const scale = Math.min(1, maxW / Math.max(1, bmp.width), maxH / Math.max(1, bmp.height));
-                      const iw = Math.max(8, Math.round(bmp.width * scale));
-                      const ih = Math.max(8, Math.round(bmp.height * scale));
-                      const off = document.createElement('canvas');
-                      off.width = iw;
-                      off.height = ih;
-                      const octx = off.getContext('2d');
-                      if (octx) {
-                        octx.drawImage(bmp, 0, 0, iw, ih);
-                        const rgba = octx.getImageData(0, 0, iw, ih).data;
-                        const total = ub.length + rgba.length;
-                        const rxPtr = ex.wasm_atlas_alloc_rx!(total);
-                        const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
-                        dst.set(ub, 0);
-                        dst.set(rgba, ub.length);
-                        ex.wasm_atlas_deliver_image(ub.length, iw, ih, rgba.length);
+                      try {
+                        if (!alive) return;
+                        const maxW = 960;
+                        const maxH = 640;
+                        const scale = Math.min(1, maxW / Math.max(1, bmp.width), maxH / Math.max(1, bmp.height));
+                        const iw = Math.max(8, Math.round(bmp.width * scale));
+                        const ih = Math.max(8, Math.round(bmp.height * scale));
+                        const off = document.createElement('canvas');
+                        off.width = iw;
+                        off.height = ih;
+                        const octx = off.getContext('2d');
+                        if (octx) {
+                          octx.drawImage(bmp, 0, 0, iw, ih);
+                          const rgba = octx.getImageData(0, 0, iw, ih).data;
+                          const total = ub.length + rgba.length;
+                          const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                          if (!alive || !rxPtr) return;
+                          const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+                          dst.set(ub, 0);
+                          dst.set(rgba, ub.length);
+                          ex.wasm_atlas_deliver_image(ub.length, iw, ih, rgba.length);
+                        }
+                      } finally {
+                        bmp.close();
                       }
-                      bmp.close();
                     } else if (kind === 3 && ex.wasm_atlas_deliver_script) {
                       const jsText = (await r.text()).slice(0, 256 * 1024);
+                      if (!alive) return;
                       const jb = enc.encode(jsText);
                       const total = ub.length + jb.length;
                       const rxPtr = ex.wasm_atlas_alloc_rx!(total);
+                      if (!alive || !rxPtr) return;
                       const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
                       dst.set(ub, 0);
                       dst.set(jb, ub.length);
@@ -748,21 +766,21 @@ export const TryLivePage: React.FC = () => {
   };
 
   const allApps = [
-    { id: 1, name: 'Files', icon: '/icons/vault.png?v=4.8.0', sub: 'Folders & documents', suite: 'Core' },
-    { id: 19, name: 'Atlas', icon: '/icons/browser.png?v=4.8.0', sub: 'Web browser (CSS+Img)', suite: 'Core' },
-    { id: 6, name: 'Notes', icon: '/icons/notes.png?v=4.8.0', sub: 'Notes & checklists', suite: 'Core' },
-    { id: 11, name: 'Code', icon: '/icons/forge.png?v=4.8.0', sub: 'Editor, JS & Git', suite: 'Developer' },
-    { id: 0, name: 'Terminal', icon: '/icons/shellx.png?v=4.8.0', sub: '30+ POSIX & JS cmds', suite: 'Developer' },
-    { id: 3, name: 'Store', icon: '/icons/orb.png?v=4.8.0', sub: 'Apps & updates', suite: 'Core' },
-    { id: 2, name: 'Settings', icon: '/icons/settings.png?v=4.8.0', sub: 'Light/Dark & prefs', suite: 'Core' },
-    { id: 5, name: 'Activity', icon: '/icons/monitor.png?v=4.8.0', sub: 'CPU, memory & network', suite: 'Core' },
-    { id: 9, name: 'Preview', icon: '/icons/reader.png?v=4.8.0', sub: 'Documents & media', suite: 'Productivity' },
-    { id: 7, name: 'Calculator', icon: '/icons/calc.png?v=4.8.0', sub: 'Basic, Sci & Graph', suite: 'Productivity' },
-    { id: 8, name: 'Clock', icon: '/icons/clock.png?v=4.8.0', sub: 'World clock & timer', suite: 'Productivity' },
-    { id: 10, name: 'Reminders', icon: '/icons/tasks.png?v=4.8.0', sub: 'Tasks & checklists', suite: 'Productivity' },
+    { id: 1, name: 'Files', icon: '/icons/vault.png?v=1.0.0', sub: 'Folders & documents', suite: 'Core' },
+    { id: 19, name: 'Atlas', icon: '/icons/browser.png?v=1.0.0', sub: 'Web browser (CSS+Img)', suite: 'Core' },
+    { id: 6, name: 'Notes', icon: '/icons/notes.png?v=1.0.0', sub: 'Notes & checklists', suite: 'Core' },
+    { id: 11, name: 'Code', icon: '/icons/forge.png?v=1.0.0', sub: 'Editor, JS & Git', suite: 'Developer' },
+    { id: 0, name: 'Terminal', icon: '/icons/shellx.png?v=1.0.0', sub: '30+ POSIX & JS cmds', suite: 'Developer' },
+    { id: 3, name: 'Store', icon: '/icons/orb.png?v=1.0.0', sub: 'Apps & updates', suite: 'Core' },
+    { id: 2, name: 'Settings', icon: '/icons/settings.png?v=1.0.0', sub: 'Light/Dark & prefs', suite: 'Core' },
+    { id: 5, name: 'Activity', icon: '/icons/monitor.png?v=1.0.0', sub: 'CPU, memory & network', suite: 'Core' },
+    { id: 9, name: 'Preview', icon: '/icons/reader.png?v=1.0.0', sub: 'Documents & media', suite: 'Productivity' },
+    { id: 7, name: 'Calculator', icon: '/icons/calc.png?v=1.0.0', sub: 'Basic, Sci & Graph', suite: 'Productivity' },
+    { id: 8, name: 'Clock', icon: '/icons/clock.png?v=1.0.0', sub: 'World clock & timer', suite: 'Productivity' },
+    { id: 10, name: 'Reminders', icon: '/icons/tasks.png?v=1.0.0', sub: 'Tasks & checklists', suite: 'Productivity' },
     { id: 15, name: 'Tables', icon: '/icons/sqlvault.png', sub: 'Tables & SQL queries', suite: 'Developer' },
     { id: 21, name: 'Canvas', icon: '/icons/canvas.png', sub: 'Drawing & sketches', suite: 'Media' },
-    { id: 22, name: 'Music', icon: '/icons/audio.png?v=4.8.0', sub: 'Live WebAudio synth', suite: 'Media' },
+    { id: 22, name: 'Music', icon: '/icons/audio.png?v=1.0.0', sub: 'Live WebAudio synth', suite: 'Media' },
   ];
 
   const suiteTabs = ['All', 'Core', 'Productivity', 'Developer', 'Media'];
@@ -946,7 +964,7 @@ export const TryLivePage: React.FC = () => {
               <p style={{ margin: 0, maxWidth: 460, color: 'var(--muted)', fontSize: '0.92rem' }}>
                 To protect mobile browser tabs from high framebuffer memory pressure, the full
                 1280×720 Rust WebAssembly desktop pauses auto-boot on screens under 768px. Explore
-                the 26-app suite below or launch the live runtime on demand.
+                the 15-app suite below or launch the live runtime on demand.
               </p>
               <button
                 type="button"

@@ -93,13 +93,21 @@ export const ProfilePage: React.FC<{ username: string }> = ({ username }) => {
   const [notFound, setNotFound] = useState(false);
 
   useEffect(() => {
-    fetch(`/api/v1/u/${encodeURIComponent(username)}`)
+    const controller = new AbortController();
+    setNotFound(false);
+    setProfile(null);
+    fetch(`/api/v1/u/${encodeURIComponent(username)}`, { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
+        if (controller.signal.aborted) return;
         if (d?.profile) setProfile(d.profile);
         else setNotFound(true);
       })
-      .catch(() => setNotFound(true));
+      .catch((err) => {
+        if (err?.name === 'AbortError') return;
+        setNotFound(true);
+      });
+    return () => controller.abort();
   }, [username]);
 
   if (notFound) {
@@ -225,7 +233,7 @@ export const ProfilePage: React.FC<{ username: string }> = ({ username }) => {
           <div className="grid-3">
             {profile.packages.map((p) => (
               <a
-                key={p.name}
+                key={`${p.name}-${p.version}-${p.arch}`}
                 href={pathFor(`/store/${p.name}`)}
                 className="card card-interactive"
                 onClick={(e) => {

@@ -148,26 +148,35 @@ export const StorePage: React.FC<{ detailSlug?: string }> = ({ detailSlug }) => 
       .catch(() => {});
   }, []);
 
-  const loadPackages = useCallback(() => {
+  const loadPackages = useCallback((signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (q) params.set('q', q);
     if (cat !== 'All') params.set('category', cat);
     if (arch !== 'All') params.set('arch', arch);
-    fetch(`/api/v1/packages?${params.toString()}`)
-      .then((r) => r.json())
-      .then((d) => setPackages(d.packages || []))
+    fetch(`/api/v1/packages?${params.toString()}`, { signal })
+      .then((r) => (r.ok ? r.json() : { packages: [] }))
+      .then((d) => {
+        if (!signal?.aborted) setPackages(d.packages || []);
+      })
       .catch(() => {});
   }, [q, cat, arch]);
 
   useEffect(() => {
+    const controller = new AbortController();
     if (detailSlug) {
-      fetch(`/api/v1/packages/${encodeURIComponent(detailSlug)}`)
-        .then((r) => r.json())
-        .then((d) => setDetail(d.package || null))
-        .catch(() => setDetail(null));
-      return;
+      setDetail(null);
+      fetch(`/api/v1/packages/${encodeURIComponent(detailSlug)}`, { signal: controller.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!controller.signal.aborted) setDetail(d?.package || null);
+        })
+        .catch((err) => {
+          if (err?.name !== 'AbortError') setDetail(null);
+        });
+      return () => controller.abort();
     }
-    loadPackages();
+    loadPackages(controller.signal);
+    return () => controller.abort();
   }, [detailSlug, loadPackages]);
 
   useEffect(() => {
@@ -815,7 +824,7 @@ export const StorePage: React.FC<{ detailSlug?: string }> = ({ detailSlug }) => 
         >
           <div>
             <div className="field-label" style={{ marginBlockEnd: 4 }}>
-              BUILT-IN APPLICATIONS · AMMQR OS 3.9
+              BUILT-IN APPLICATIONS · AMMQR OS 1.0
             </div>
             <h2 className="serif" style={{ margin: 0, fontSize: '1.6rem', fontWeight: 400 }}>
               15 Focused, Purpose-Built Applications
