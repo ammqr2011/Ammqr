@@ -109,6 +109,9 @@ impl ExFatFs {
             return Err(Errno::Inval);
         }
         let cluster_count = u32::from_le_bytes(scratch[92..96].try_into().unwrap_or([0; 4]));
+        if cluster_count < 16 || cluster_count > 1024 || (cluster_count as u64) > dev.block_count() {
+            return Err(Errno::Inval);
+        }
         dev.read_block(BLK_FAT, &mut scratch)?;
         let mut fat = Box::new([0u32; 1024]);
         for (i, slot) in fat.iter_mut().enumerate() {
@@ -139,7 +142,8 @@ impl ExFatFs {
     }
 
     fn alloc_cluster(&mut self) -> Result<u32, Errno> {
-        for c in CLUSTER_FIRST_DATA..self.cluster_count {
+        let limit = self.cluster_count.min(1024);
+        for c in CLUSTER_FIRST_DATA..limit {
             let bit_idx = (c - 2) as usize;
             if (self.bitmap[bit_idx / 8] & (1 << (bit_idx % 8))) == 0 {
                 self.bitmap[bit_idx / 8] |= 1 << (bit_idx % 8);
@@ -150,36 +154,122 @@ impl ExFatFs {
         Err(Errno::NoSpace)
     }
 
+    fn free_cluster(&mut self, c: u32) {
+        if c >= CLUSTER_FIRST_DATA && c < self.cluster_count.min(1024) {
+            let bit_idx = (c - 2) as usize;
+            self.bitmap[bit_idx / 8] &= !(1 << (bit_idx % 8));
+            self.fat[c as usize] = 0;
+        }
+    }
+
+    fn free_chain(&mut self, first: u32) {
+        let mut cur = first;
+        let mut steps = 0u32;
+        while cur >= CLUSTER_FIRST_DATA && cur < self.cluster_count.min(1024) && steps < 1024 {
+            let next = self.fat[cur as usize];
+            self.free_cluster(cur);
+            if next == EXFAT_EOC || next == 0 || next == cur {
+                break;
+            }
+            cur = next;
+            steps += 1;
+        }
+    }
+
+    fn find_root_entry_slot(root: &[u8; AQFS3_BLOCK_SIZE], want: &str) -> Option<(usize, u32)> {
+        let mut slot = 0usize;
+        while slot < 128 {
+            let etype = root[slot * 32];
+            if etype == 0x00 {
+                break;
+            }
+            if etype == 0x85 && slot + 2 < 128 {
+                let sec_cnt = root[slot * 32 + 1] as usize;
+                let o1 = (slot + 1) * 32;
+                let name_len = root[o1 + 3] as usize;
+                let first_cluster = u32::from_le_bytes(root[o1 + 20..o1 + 24].try_into().unwrap_or([0; 4]));
+                let mut u16s = Vec::with_capacity(name_len);
+                for k in 1..sec_cnt {
+                    let on = (slot + 1 + k) * 32;
+                    if on + 32 > AQFS3_BLOCK_SIZE || root[on] != 0xC1 {
+                        break;
+                    }
+                    for ci in 0..15 {
+                        if u16s.len() >= name_len {
+                            break;
+                        }
+                        u16s.push(u16::from_le_bytes([root[on + 2 + ci * 2], root[on + 3 + ci * 2]]));
+                    }
+                }
+                if String::from_utf16_lossy(&u16s).eq_ignore_ascii_case(want) {
+                    return Some((slot, first_cluster));
+                }
+                slot += 1 + sec_cnt.max(1);
+            } else {
+                slot += 1;
+            }
+        }
+        None
+    }
+
     /// Writes a UTF-16LE named file into the root directory with full FAT chain allocation.
     pub fn write_file<D: BlockDevice>(&mut self, dev: &mut D, name: &str, data: &[u8]) -> Result<(), Errno> {
         let fname = name.trim_start_matches('/');
         let utf16: Vec<u16> = fname.encode_utf16().collect();
-        if utf16.is_empty() || utf16.len() > 45 {
+        if utf16.is_empty() || utf16.len() > 45 || fname.contains('/') {
             return Err(Errno::Inval);
         }
         let name_entries = utf16.len().div_ceil(15);
         let total_slots = 2 + name_entries;
 
+        let mut root = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        dev.read_block(BLK_ROOT_DIR, &mut root)?;
+        let existing = Self::find_root_entry_slot(&root, fname);
+
         let n_clusters = data.len().div_ceil(AQFS3_BLOCK_SIZE).max(1);
         let mut chain = Vec::with_capacity(n_clusters);
         for _ in 0..n_clusters {
-            chain.push(self.alloc_cluster()?);
+            match self.alloc_cluster() {
+                Ok(c) => chain.push(c),
+                Err(e) => {
+                    for c in chain {
+                        self.free_cluster(c);
+                    }
+                    return Err(e);
+                }
+            }
         }
+        let mut page = Box::new([0u8; AQFS3_BLOCK_SIZE]);
         for i in 0..chain.len() {
             let next = if i + 1 < chain.len() { chain[i + 1] } else { EXFAT_EOC };
             self.fat[chain[i] as usize] = next;
-            let mut page = [0u8; AQFS3_BLOCK_SIZE];
+            page.fill(0);
             let s = i * AQFS3_BLOCK_SIZE;
             if s < data.len() {
                 let e = (s + AQFS3_BLOCK_SIZE).min(data.len());
                 page[..e - s].copy_from_slice(&data[s..e]);
             }
-            dev.write_block(chain[i] as u64, &page)?;
+            if let Err(e) = dev.write_block(chain[i] as u64, &page) {
+                for c in chain {
+                    self.free_cluster(c);
+                }
+                return Err(e);
+            }
         }
 
-        // Append directory entry set (0x85 File + 0xC0 Stream + N * 0xC1 FileName)
-        let mut root = [0u8; AQFS3_BLOCK_SIZE];
-        dev.read_block(BLK_ROOT_DIR, &mut root)?;
+        // If file already exists (case-insensitive), update its Stream Extension in place & reclaim old chain!
+        if let Some((ex_slot, old_cluster)) = existing {
+            let o1 = (ex_slot + 1) * 32;
+            root[o1 + 8..o1 + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            root[o1 + 20..o1 + 24].copy_from_slice(&chain[0].to_le_bytes());
+            root[o1 + 24..o1 + 32].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            dev.write_block(BLK_ROOT_DIR, &root)?;
+            self.free_chain(old_cluster);
+            self.sync_tables(dev)?;
+            return Ok(());
+        }
+
+        // Otherwise append directory entry set (0x85 File + 0xC0 Stream + N * 0xC1 FileName)
         let mut slot = 0usize;
         while slot + total_slots <= 128 {
             if (0..total_slots).all(|k| root[(slot + k) * 32] == 0x00) {
@@ -208,11 +298,15 @@ impl ExFatFs {
             }
             slot += 1;
         }
+        // Directory full -> roll back allocated clusters cleanly
+        for c in chain {
+            self.free_cluster(c);
+        }
         Err(Errno::NoSpace)
     }
 
     pub fn list_root<D: BlockDevice>(&self, dev: &mut D) -> Result<Vec<ExFatEntryInfo>, Errno> {
-        let mut root = [0u8; AQFS3_BLOCK_SIZE];
+        let mut root = Box::new([0u8; AQFS3_BLOCK_SIZE]);
         dev.read_block(BLK_ROOT_DIR, &mut root)?;
         let mut out = Vec::new();
         let mut slot = 0usize;
@@ -248,7 +342,7 @@ impl ExFatFs {
                     size,
                     is_dir: (attrs & 0x10) != 0,
                 });
-                slot += 1 + sec_cnt;
+                slot += 1 + sec_cnt.max(1);
             } else {
                 slot += 1;
             }
@@ -263,11 +357,21 @@ impl ExFatFs {
             .into_iter()
             .find(|e| e.name.eq_ignore_ascii_case(want))
             .ok_or(Errno::NoEnt)?;
+        let limit = self.cluster_count.min(1024);
+        let max_bytes = (limit as usize) * AQFS3_BLOCK_SIZE;
+        if (entry.size as usize) > max_bytes {
+            return Err(Errno::Inval);
+        }
         let total = entry.size as usize;
         let mut out = Vec::with_capacity(total);
         let mut cur = entry.first_cluster;
-        let mut page = [0u8; AQFS3_BLOCK_SIZE];
-        while cur >= CLUSTER_FIRST_DATA && cur < self.cluster_count && out.len() < total {
+        let mut page = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        let mut visited = [false; 1024];
+        while cur >= CLUSTER_FIRST_DATA && cur < limit && out.len() < total {
+            if visited[cur as usize] {
+                return Err(Errno::Io); // Corrupted FAT cycle detected -> never hang!
+            }
+            visited[cur as usize] = true;
             dev.read_block(cur as u64, &mut page)?;
             let take = (total - out.len()).min(AQFS3_BLOCK_SIZE);
             out.extend_from_slice(&page[..take]);
@@ -297,5 +401,28 @@ mod tests {
         let fs2 = ExFatFs::mount(&mut dev).unwrap();
         let got = fs2.read_file(&mut dev, "/ammqr_usb_drive.txt").unwrap();
         assert_eq!(got, data);
+    }
+
+    #[test]
+    fn exfat_regression_overwrite_updates_in_place_and_blocks_fat_cycle_and_oob_vbr() {
+        let mut dev = MemBlockDevice::new(64);
+        let mut fs = ExFatFs::format(&mut dev).unwrap();
+        fs.write_file(&mut dev, "/cfg.txt", b"v1").unwrap();
+        fs.write_file(&mut dev, "/CFG.TXT", b"v2-updated").unwrap();
+        assert_eq!(fs.list_root(&mut dev).unwrap().len(), 1);
+        assert_eq!(fs.read_file(&mut dev, "/cfg.txt").unwrap(), b"v2-updated");
+
+        // Inject a self-loop in FAT for a multi-cluster file -> must return Err(Io), never hang!
+        fs.write_file(&mut dev, "/big.bin", &vec![0x11u8; 8192]).unwrap();
+        let big = fs.list_root(&mut dev).unwrap().into_iter().find(|e| e.name == "big.bin").unwrap();
+        fs.fat[big.first_cluster as usize] = big.first_cluster;
+        assert_eq!(fs.read_file(&mut dev, "/big.bin"), Err(Errno::Io));
+
+        // Corrupt VBR cluster_count = 2048 -> mount must reject with Err(Inval)
+        let mut vbr = [0u8; AQFS3_BLOCK_SIZE];
+        dev.read_block(BLK_VBR, &mut vbr).unwrap();
+        vbr[92..96].copy_from_slice(&2048u32.to_le_bytes());
+        dev.write_block(BLK_VBR, &vbr).unwrap();
+        assert_eq!(ExFatFs::mount(&mut dev).err(), Some(Errno::Inval));
     }
 }
