@@ -1543,6 +1543,283 @@ fn sock_write_bytes(
     }
 }
 
+fn fd_read_to_user(proc: &mut LiveLinuxProcess<'_>, fd: i32, uaddr: u64, raw_len: u64) -> i64 {
+    if !validate_user_range(uaddr, raw_len) {
+        return -14; // -EFAULT
+    }
+    let count = (raw_len as usize).min(65536);
+    if count == 0 {
+        return 0;
+    }
+    match proc.fds.get_mut(&fd) {
+        Some(FdBacking::PtyStdin) => {
+            let mut tmp = Vec::with_capacity(count.min(64));
+            while tmp.len() < count {
+                if let Some(b) = proc.pty_in.pop_front() {
+                    tmp.push(b);
+                } else {
+                    break;
+                }
+            }
+            if tmp.is_empty() {
+                -11 // EAGAIN
+            } else if copy_to_user_in(proc.aspace, uaddr, &tmp) {
+                tmp.len() as i64
+            } else {
+                -14
+            }
+        }
+        Some(FdBacking::DevNull) => 0,
+        Some(FdBacking::DevZero) => {
+            let zeros = vec![0u8; count];
+            if copy_to_user_in(proc.aspace, uaddr, &zeros) { count as i64 } else { -14 }
+        }
+        Some(FdBacking::DevUrandom) => {
+            let mut buf = vec![0u8; count];
+            for chunk in buf.chunks_mut(8) {
+                let r = crate::diag::entropy::next_u64().to_le_bytes();
+                chunk.copy_from_slice(&r[..chunk.len()]);
+            }
+            if copy_to_user_in(proc.aspace, uaddr, &buf) { count as i64 } else { -14 }
+        }
+        Some(FdBacking::AqfsFile { entry, pos }) => {
+            let e = entry.clone();
+            let start = *pos;
+            let mut total = 0usize;
+            let mut chunk = [0u8; 4096];
+            while total < count {
+                let want = (count - total).min(4096);
+                let got = proc.disk.read_slice(&e, (start + total) as u64, &mut chunk[..want]);
+                if got == 0 {
+                    break;
+                }
+                if !copy_to_user_in(proc.aspace, uaddr + total as u64, &chunk[..got]) {
+                    total = usize::MAX;
+                    break;
+                }
+                total += got;
+            }
+            if total == usize::MAX {
+                -14
+            } else {
+                if let Some(FdBacking::AqfsFile { pos, .. }) = proc.fds.get_mut(&fd) {
+                    *pos = start + total;
+                }
+                total as i64
+            }
+        }
+        Some(FdBacking::RegularFile { data, pos, .. }) => {
+            if *pos >= data.len() {
+                0
+            } else {
+                let take = (data.len() - *pos).min(count);
+                let slice = data[*pos..*pos + take].to_vec();
+                *pos += take;
+                if copy_to_user_in(proc.aspace, uaddr, &slice) { take as i64 } else { -14 }
+            }
+        }
+        Some(FdBacking::PipeRead(pid)) => {
+            let pid = *pid;
+            let mut tmp = Vec::new();
+            if let Some(q) = proc.pipes.get_mut(pid) {
+                while tmp.len() < count {
+                    if let Some(b) = q.pop_front() {
+                        tmp.push(b);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if copy_to_user_in(proc.aspace, uaddr, &tmp) { tmp.len() as i64 } else { -14 }
+        }
+        Some(FdBacking::EventFd(v)) => {
+            let cur = *v;
+            *v = 0;
+            if copy_to_user_in(proc.aspace, uaddr, &cur.to_le_bytes()) { 8 } else { -14 }
+        }
+        Some(FdBacking::MemFd { id, pos }) => {
+            let mid = *id;
+            let start = *pos;
+            if let Some(mf) = proc.memfds.get(&mid) {
+                let rem = (mf.size as usize).saturating_sub(start);
+                let take = rem.min(count);
+                let mut tmp = vec![0u8; take];
+                let mut done = 0usize;
+                while done < take {
+                    let abs = start + done;
+                    let pg_off = (abs & !0xFFF) as u64;
+                    let in_pg = abs & 0xFFF;
+                    let step = (4096 - in_pg).min(take - done);
+                    if let Some(&phys) = mf.pages.get(&pg_off) {
+                        let _ = ammqr_hal::mm::read_frame(phys, in_pg, &mut tmp[done..done + step]);
+                    }
+                    done += step;
+                }
+                if copy_to_user_in(proc.aspace, uaddr, &tmp) {
+                    if let Some(FdBacking::MemFd { pos, .. }) = proc.fds.get_mut(&fd) {
+                        *pos = start + take;
+                    }
+                    take as i64
+                } else {
+                    -14
+                }
+            } else {
+                -9
+            }
+        }
+        Some(FdBacking::TimerFd { expire_ns, interval_ns }) => {
+            let now = time::monotonic_ns();
+            let exp = if *expire_ns > 0 && now >= *expire_ns {
+                if *interval_ns > 0 {
+                    *expire_ns = now.saturating_add(*interval_ns);
+                } else {
+                    *expire_ns = 0;
+                }
+                1u64
+            } else {
+                0u64
+            };
+            if exp == 0 {
+                -11
+            } else if copy_to_user_in(proc.aspace, uaddr, &exp.to_le_bytes()) {
+                8
+            } else {
+                -14
+            }
+        }
+        Some(FdBacking::SignalFd { pending, .. }) => {
+            if *pending == 0 {
+                -11
+            } else {
+                let sig = pending.trailing_zeros() + 1;
+                *pending &= !(1u64 << (sig - 1));
+                let mut info = [0u8; 128];
+                info[0..4].copy_from_slice(&sig.to_le_bytes());
+                let take = count.min(128);
+                if copy_to_user_in(proc.aspace, uaddr, &info[..take]) { take as i64 } else { -14 }
+            }
+        }
+        Some(FdBacking::InetUdp { .. } | FdBacking::InetTcp { .. } | FdBacking::SockPair { .. }) => {
+            sock_read_bytes(proc, fd, uaddr, count, false, 0, 0)
+        }
+        Some(FdBacking::VirtualSerial { .. }) => 0,
+        _ => -9,
+    }
+}
+
+fn fd_write_from_user(proc: &mut LiveLinuxProcess<'_>, fd: i32, uaddr: u64, raw_len: u64) -> i64 {
+    if !validate_user_range(uaddr, raw_len) {
+        return -14; // -EFAULT
+    }
+    let count = (raw_len as usize).min(65536);
+    if count == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; count];
+    if !copy_from_user_in(proc.aspace, uaddr, &mut buf) {
+        return -14;
+    }
+    match proc.fds.get_mut(&fd) {
+        Some(FdBacking::PtyStdout | FdBacking::PtyStderr) => {
+            proc.vt.write_bytes(&buf);
+            if proc.stdout_capture.len() < 16384 {
+                let take = (16384 - proc.stdout_capture.len()).min(buf.len());
+                proc.stdout_capture.extend_from_slice(&buf[..take]);
+            }
+            count as i64
+        }
+        Some(FdBacking::DevNull) => count as i64,
+        Some(FdBacking::RegularFile { path, data, pos, writable }) => {
+            const MAX_REG_FILE_BYTES: usize = 512 * 1024;
+            if !*writable {
+                -9
+            } else if let Some(end) = (*pos).checked_add(count)
+                && end <= MAX_REG_FILE_BYTES
+            {
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[*pos..end].copy_from_slice(&buf);
+                *pos = end;
+                let p = path.clone();
+                let d = data.clone();
+                if is_persistent_vfs_path(&p) {
+                    let _ = crate::storage::persistent_write(&p, &d);
+                }
+                proc.tmp_files.insert(p, d);
+                count as i64
+            } else {
+                -27
+            }
+        }
+        Some(FdBacking::PipeWrite(pid)) => {
+            const PIPE_BUF_CAP: usize = 65536;
+            let pid = *pid;
+            if let Some(q) = proc.pipes.get_mut(pid) {
+                let space = PIPE_BUF_CAP.saturating_sub(q.len());
+                let take = count.min(space);
+                if take == 0 {
+                    return -11; // EAGAIN
+                }
+                for b in buf.into_iter().take(take) {
+                    q.push_back(b);
+                }
+                take as i64
+            } else {
+                -32
+            }
+        }
+        Some(FdBacking::EventFd(v)) => {
+            if buf.len() >= 8 {
+                *v = v.saturating_add(u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8])));
+            }
+            8
+        }
+        Some(FdBacking::MemFd { id, pos }) => {
+            let mid = *id;
+            let start = *pos;
+            if let Some(mf) = proc.memfds.get_mut(&mid) {
+                let mut done = 0usize;
+                while done < buf.len() {
+                    let abs = start + done;
+                    let pg_off = (abs & !0xFFF) as u64;
+                    let in_pg = abs & 0xFFF;
+                    let step = (4096 - in_pg).min(buf.len() - done);
+                    let phys = if let Some(&p) = mf.pages.get(&pg_off) {
+                        p
+                    } else if let Some((p, _)) = alloc_dma_page() {
+                        mf.pages.insert(pg_off, p);
+                        p
+                    } else {
+                        break;
+                    };
+                    let _ = ammqr_hal::mm::write_frame(phys, in_pg, &buf[done..done + step]);
+                    done += step;
+                }
+                let end = (start + done) as u64;
+                if end > mf.size {
+                    mf.size = end;
+                }
+                if let Some(FdBacking::MemFd { pos, .. }) = proc.fds.get_mut(&fd) {
+                    *pos = start + done;
+                }
+                done as i64
+            } else {
+                -9
+            }
+        }
+        Some(FdBacking::WaylandSock) => {
+            let _ = proc.wayland.process_client_bytes(&buf);
+            count as i64
+        }
+        Some(FdBacking::InetUdp { .. } | FdBacking::InetTcp { .. } | FdBacking::SockPair { .. }) => {
+            sock_write_bytes(proc, fd, &buf, 0, 0)
+        }
+        Some(FdBacking::VirtualSerial { .. }) => count as i64,
+        _ => -9,
+    }
+}
+
 fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
     proc.syscalls_handled = proc.syscalls_handled.saturating_add(1);
     let num = proc.threads[tid_idx].regs.syscall_num();
@@ -1550,168 +1827,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
     let sys = decode_sys(proc.arch, num);
 
     let ret: i64 = match sys {
-        Sys::Read => {
-            let fd = a0 as i32;
-            if !validate_user_range(a1, a2) {
-                -14 // -EFAULT: kernel pointer or usize::MAX integer wraparound blocked!
-            } else {
-            let count = (a2 as usize).min(65536);
-            match proc.fds.get_mut(&fd) {
-                Some(FdBacking::PtyStdin) => {
-                    let mut tmp = Vec::with_capacity(count.min(64));
-                    while tmp.len() < count {
-                        if let Some(b) = proc.pty_in.pop_front() {
-                            tmp.push(b);
-                        } else {
-                            break;
-                        }
-                    }
-                    if tmp.is_empty() {
-                        -11 // EAGAIN
-                    } else if copy_to_user_in(proc.aspace, a1, &tmp) {
-                        tmp.len() as i64
-                    } else {
-                        -14
-                    }
-                }
-                Some(FdBacking::DevNull) => 0,
-                Some(FdBacking::DevZero) => {
-                    let zeros = vec![0u8; count];
-                    if copy_to_user_in(proc.aspace, a1, &zeros) { count as i64 } else { -14 }
-                }
-                Some(FdBacking::DevUrandom) => {
-                    let mut buf = vec![0u8; count];
-                    for chunk in buf.chunks_mut(8) {
-                        let r = crate::diag::entropy::next_u64().to_le_bytes();
-                        chunk.copy_from_slice(&r[..chunk.len()]);
-                    }
-                    if copy_to_user_in(proc.aspace, a1, &buf) { count as i64 } else { -14 }
-                }
-                Some(FdBacking::AqfsFile { entry, pos }) => {
-                    let e = entry.clone();
-                    let start = *pos;
-                    let mut total = 0usize;
-                    let mut chunk = [0u8; 4096];
-                    while total < count {
-                        let want = (count - total).min(4096);
-                        let got = proc.disk.read_slice(&e, (start + total) as u64, &mut chunk[..want]);
-                        if got == 0 {
-                            break;
-                        }
-                        if !copy_to_user_in(proc.aspace, a1 + total as u64, &chunk[..got]) {
-                            total = usize::MAX;
-                            break;
-                        }
-                        total += got;
-                    }
-                    if total == usize::MAX {
-                        -14
-                    } else {
-                        if let Some(FdBacking::AqfsFile { pos, .. }) = proc.fds.get_mut(&fd) {
-                            *pos = start + total;
-                        }
-                        total as i64
-                    }
-                }
-                Some(FdBacking::RegularFile { data, pos, .. }) => {
-                    if *pos >= data.len() {
-                        0
-                    } else {
-                        let take = (data.len() - *pos).min(count);
-                        let slice = data[*pos..*pos + take].to_vec();
-                        *pos += take;
-                        if copy_to_user_in(proc.aspace, a1, &slice) { take as i64 } else { -14 }
-                    }
-                }
-                Some(FdBacking::PipeRead(pid)) => {
-                    let pid = *pid;
-                    let mut tmp = Vec::new();
-                    if let Some(q) = proc.pipes.get_mut(pid) {
-                        while tmp.len() < count {
-                            if let Some(b) = q.pop_front() {
-                                tmp.push(b);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if copy_to_user_in(proc.aspace, a1, &tmp) { tmp.len() as i64 } else { -14 }
-                }
-                Some(FdBacking::EventFd(v)) => {
-                    let cur = *v;
-                    *v = 0;
-                    if copy_to_user_in(proc.aspace, a1, &cur.to_le_bytes()) { 8 } else { -14 }
-                }
-                Some(FdBacking::MemFd { id, pos }) => {
-                    let mid = *id;
-                    let start = *pos;
-                    if let Some(mf) = proc.memfds.get(&mid) {
-                        let rem = (mf.size as usize).saturating_sub(start);
-                        let take = rem.min(count);
-                        let mut tmp = vec![0u8; take];
-                        let mut done = 0usize;
-                        while done < take {
-                            let abs = start + done;
-                            let pg_off = (abs & !0xFFF) as u64;
-                            let in_pg = abs & 0xFFF;
-                            let step = (4096 - in_pg).min(take - done);
-                            if let Some(&phys) = mf.pages.get(&pg_off) {
-                                let _ = ammqr_hal::mm::read_frame(phys, in_pg, &mut tmp[done..done + step]);
-                            }
-                            done += step;
-                        }
-                        if copy_to_user_in(proc.aspace, a1, &tmp) {
-                            if let Some(FdBacking::MemFd { pos, .. }) = proc.fds.get_mut(&fd) {
-                                *pos = start + take;
-                            }
-                            take as i64
-                        } else {
-                            -14
-                        }
-                    } else {
-                        -9
-                    }
-                }
-                Some(FdBacking::TimerFd { expire_ns, interval_ns }) => {
-                    let now = time::monotonic_ns();
-                    let exp = if *expire_ns > 0 && now >= *expire_ns {
-                        if *interval_ns > 0 {
-                            *expire_ns = now.saturating_add(*interval_ns);
-                        } else {
-                            *expire_ns = 0;
-                        }
-                        1u64
-                    } else {
-                        0u64
-                    };
-                    if exp == 0 {
-                        -11
-                    } else if copy_to_user_in(proc.aspace, a1, &exp.to_le_bytes()) {
-                        8
-                    } else {
-                        -14
-                    }
-                }
-                Some(FdBacking::SignalFd { pending, .. }) => {
-                    if *pending == 0 {
-                        -11
-                    } else {
-                        let sig = pending.trailing_zeros() + 1;
-                        *pending &= !(1u64 << (sig - 1));
-                        let mut info = [0u8; 128];
-                        info[0..4].copy_from_slice(&sig.to_le_bytes());
-                        let take = count.min(128);
-                        if copy_to_user_in(proc.aspace, a1, &info[..take]) { take as i64 } else { -14 }
-                    }
-                }
-                Some(FdBacking::InetUdp { .. } | FdBacking::InetTcp { .. } | FdBacking::SockPair { .. }) => {
-                    sock_read_bytes(proc, fd, a1, count, false, 0, 0)
-                }
-                Some(FdBacking::VirtualSerial { .. }) => 0,
-                _ => -9,
-            }
-            }
-        }
+        Sys::Read => fd_read_to_user(proc, a0 as i32, a1, a2),
         Sys::Pread64 => {
             let fd = a0 as i32;
             if !validate_user_range(a1, a2) {
@@ -1747,140 +1863,72 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             }
             }
         }
-        Sys::Write => {
-            let fd = a0 as i32;
-            if !validate_user_range(a1, a2) {
-                -14 // -EFAULT: kernel pointer or usize::MAX integer wraparound blocked!
-            } else {
-            let count = (a2 as usize).min(65536);
-            let mut buf = vec![0u8; count];
-            if !copy_from_user_in(proc.aspace, a1, &mut buf) {
-                -14
-            } else {
-                match proc.fds.get_mut(&fd) {
-                    Some(FdBacking::PtyStdout | FdBacking::PtyStderr) => {
-                        proc.vt.write_bytes(&buf);
-                        if proc.stdout_capture.len() < 16384 {
-                            let take = (16384 - proc.stdout_capture.len()).min(buf.len());
-                            proc.stdout_capture.extend_from_slice(&buf[..take]);
-                        }
-                        count as i64
-                    }
-                    Some(FdBacking::DevNull) => count as i64,
-                    Some(FdBacking::RegularFile { path, data, pos, writable }) => {
-                        const MAX_REG_FILE_BYTES: usize = 512 * 1024;
-                        if !*writable {
-                            -9 // -EBADF (read-only FD)
-                        } else if let Some(end) = (*pos).checked_add(count)
-                            && end <= MAX_REG_FILE_BYTES
-                        {
-                            if end > data.len() {
-                                data.resize(end, 0);
-                            }
-                            data[*pos..end].copy_from_slice(&buf);
-                            *pos = end;
-                            let p = path.clone();
-                            let d = data.clone();
-                            if is_persistent_vfs_path(&p) {
-                                let _ = crate::storage::persistent_write(&p, &d);
-                            }
-                            proc.tmp_files.insert(p, d);
-                            count as i64
-                        } else {
-                            -27 // -EFBIG (overflow or >512 KiB kernel slab cap)
-                        }
-                    }
-                    Some(FdBacking::PipeWrite(pid)) => {
-                        let pid = *pid;
-                        if let Some(q) = proc.pipes.get_mut(pid) {
-                            for b in buf {
-                                q.push_back(b);
-                            }
-                        }
-                        count as i64
-                    }
-                    Some(FdBacking::EventFd(v)) => {
-                        if buf.len() >= 8 {
-                            *v = v.saturating_add(u64::from_le_bytes(buf[..8].try_into().unwrap_or([0; 8])));
-                        }
-                        8
-                    }
-                    Some(FdBacking::MemFd { id, pos }) => {
-                        let mid = *id;
-                        let start = *pos;
-                        if let Some(mf) = proc.memfds.get_mut(&mid) {
-                            let mut done = 0usize;
-                            while done < buf.len() {
-                                let abs = start + done;
-                                let pg_off = (abs & !0xFFF) as u64;
-                                let in_pg = abs & 0xFFF;
-                                let step = (4096 - in_pg).min(buf.len() - done);
-                                let phys = if let Some(&p) = mf.pages.get(&pg_off) {
-                                    p
-                                } else if let Some((p, _)) = alloc_dma_page() {
-                                    mf.pages.insert(pg_off, p);
-                                    p
-                                } else {
-                                    break;
-                                };
-                                let _ = ammqr_hal::mm::write_frame(phys, in_pg, &buf[done..done + step]);
-                                done += step;
-                            }
-                            let end = (start + done) as u64;
-                            if end > mf.size {
-                                mf.size = end;
-                            }
-                            if let Some(FdBacking::MemFd { pos, .. }) = proc.fds.get_mut(&fd) {
-                                *pos = start + done;
-                            }
-                            done as i64
-                        } else {
-                            -9
-                        }
-                    }
-                    Some(FdBacking::WaylandSock) => {
-                        let _ = proc.wayland.process_client_bytes(&buf);
-                        count as i64
-                    }
-                    Some(FdBacking::InetUdp { .. } | FdBacking::InetTcp { .. } | FdBacking::SockPair { .. }) => {
-                        sock_write_bytes(proc, fd, &buf, 0, 0)
-                    }
-                    Some(FdBacking::VirtualSerial { .. }) => count as i64,
-                    _ => -9,
-                }
-            }
-            }
-        }
-        Sys::Writev => {
+        Sys::Write => fd_write_from_user(proc, a0 as i32, a1, a2),
+        Sys::Writev | Sys::Pwritev | Sys::Pwritev2 => {
             let fd = a0 as i32;
             let iovcnt = (a2 as usize).min(64);
-            let mut total = 0usize;
+            let mut total = 0i64;
             for i in 0..iovcnt {
                 let mut iov = [0u8; 16];
-                if !copy_from_user_in(proc.aspace, a1 + (i as u64) * 16, &mut iov) {
+                let Some(iov_addr) = a1.checked_add((i as u64) * 16) else {
+                    break;
+                };
+                if !copy_from_user_in(proc.aspace, iov_addr, &mut iov) {
+                    if total == 0 {
+                        total = -14;
+                    }
                     break;
                 }
                 let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-                let len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize).min(32768);
+                let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
                 if len == 0 {
                     continue;
                 }
-                let mut chunk = vec![0u8; len];
-                if !copy_from_user_in(proc.aspace, base, &mut chunk) {
+                let wrote = fd_write_from_user(proc, fd, base, len);
+                if wrote < 0 {
+                    if total == 0 {
+                        total = wrote;
+                    }
                     break;
                 }
-                if matches!(proc.fds.get(&fd), Some(FdBacking::PtyStdout | FdBacking::PtyStderr)) {
-                    proc.vt.write_bytes(&chunk);
-                    if proc.stdout_capture.len() < 16384 {
-                        let take = (16384 - proc.stdout_capture.len()).min(chunk.len());
-                        proc.stdout_capture.extend_from_slice(&chunk[..take]);
-                    }
-                }
-                total += len;
+                total += wrote;
             }
-            total as i64
+            total
         }
-        Sys::Readv => 0,
+        Sys::Readv | Sys::Preadv | Sys::Preadv2 => {
+            let fd = a0 as i32;
+            let iovcnt = (a2 as usize).min(64);
+            let mut total = 0i64;
+            for i in 0..iovcnt {
+                let mut iov = [0u8; 16];
+                let Some(iov_addr) = a1.checked_add((i as u64) * 16) else {
+                    break;
+                };
+                if !copy_from_user_in(proc.aspace, iov_addr, &mut iov) {
+                    if total == 0 {
+                        total = -14;
+                    }
+                    break;
+                }
+                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+                let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+                if len == 0 {
+                    continue;
+                }
+                let got = fd_read_to_user(proc, fd, base, len);
+                if got < 0 {
+                    if total == 0 {
+                        total = got;
+                    }
+                    break;
+                }
+                total += got;
+                if (got as u64) < len {
+                    break;
+                }
+            }
+            total
+        }
         Sys::Open => {
             if let Some(p) = proc.read_cstr(a0) {
                 let full = proc.resolve_at(-100, &p);
@@ -1893,6 +1941,22 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             if let Some(p) = proc.read_cstr(a1) {
                 let full = proc.resolve_at(a0 as i32, &p);
                 proc.open_path(&full, a2)
+            } else {
+                -14
+            }
+        }
+        Sys::OpenAt2 => {
+            if a3 < 24 {
+                -22 // EINVAL: struct open_how is at least 24 bytes
+            } else if let Some(p) = proc.read_cstr(a1) {
+                let mut how = [0u8; 24];
+                if !copy_from_user_in(proc.aspace, a2, &mut how) {
+                    -14
+                } else {
+                    let flags = u64::from_le_bytes(how[0..8].try_into().unwrap());
+                    let full = proc.resolve_at(a0 as i32, &p);
+                    proc.open_path(&full, flags)
+                }
             } else {
                 -14
             }
@@ -2063,7 +2127,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 -14
             }
         }
-        Sys::FaccessAt => {
+        Sys::FaccessAt | Sys::FaccessAt2 => {
             if let Some(p) = proc.read_cstr(a1) {
                 let full = proc.resolve_at(a0 as i32, &p);
                 if proc.stat_path_info(&full).is_some() { 0 } else { -2 }
@@ -2451,7 +2515,106 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             }
             0
         }
-        Sys::Mremap => -12,
+        Sys::Mremap => {
+            let old_addr = a0;
+            let old_len = a1.saturating_add(4095) & !4095;
+            let Some(new_round) = a2.max(4096).checked_add(4095) else {
+                proc.threads[tid_idx].regs.set_syscall_ret(-12);
+                return;
+            };
+            let new_len = new_round & !4095;
+            let may_move = (a3 & 1) != 0; // MREMAP_MAYMOVE
+            if (old_addr & 4095) != 0 || old_len == 0 || !validate_user_range(old_addr, old_len) {
+                -22 // EINVAL
+            } else if let Some(vi) = proc.vmas.iter().position(|v| v.start == old_addr) {
+                if new_len <= old_len {
+                    // Shrink in place cleanly
+                    let new_end = old_addr.saturating_add(new_len);
+                    let old_end = old_addr.saturating_add(old_len);
+                    let mut to_free = Vec::new();
+                    let is_shared = matches!(proc.vmas[vi].backing, VmaBacking::MemFd { .. });
+                    let drop_pgs: Vec<u64> = proc.vmas[vi]
+                        .mapped_pages
+                        .iter()
+                        .copied()
+                        .filter(|&p| p >= new_end && p < old_end)
+                        .collect();
+                    for pg in drop_pgs {
+                        proc.vmas[vi].mapped_pages.remove(&pg);
+                        if let Some(phys) = unmap_user_4k_in(proc.aspace, pg)
+                            && !is_shared
+                        {
+                            to_free.push(phys);
+                        }
+                    }
+                    proc.vmas[vi].len = new_len;
+                    if !to_free.is_empty() {
+                        tlb_shootdown_range(new_end, old_len - new_len);
+                        for phys in to_free {
+                            mm::free_frame(phys);
+                        }
+                    }
+                    old_addr as i64
+                } else if !may_move {
+                    -12 // ENOMEM (cannot expand without MREMAP_MAYMOVE)
+                } else {
+                    let old_vma = proc.vmas.remove(vi);
+                    let new_base = proc.mmap_next;
+                    proc.mmap_next = new_base.saturating_add(new_len).saturating_add(4096);
+                    if !validate_user_range(new_base, new_len) {
+                        proc.vmas.push(old_vma);
+                        -12
+                    } else {
+                        let want_w = (old_vma.prot & 2) != 0;
+                        let want_x = (old_vma.prot & 4) != 0 && !want_w;
+                        let mut new_mapped = BTreeSet::new();
+                        let mut to_free = Vec::new();
+                        let mut page_buf = [0u8; 4096];
+                        let is_shared = matches!(old_vma.backing, VmaBacking::MemFd { .. });
+                        for &old_pg in &old_vma.mapped_pages {
+                            let off = old_pg.saturating_sub(old_vma.start);
+                            if off < new_len {
+                                let dst_pg = new_base.saturating_add(off);
+                                if let Some(old_phys) = translate_user_in(proc.aspace, old_pg)
+                                    && let Some((new_phys, _)) = alloc_dma_page()
+                                {
+                                    let _ = ammqr_hal::mm::read_frame(old_phys & !0xFFF, 0, &mut page_buf);
+                                    let _ = ammqr_hal::mm::write_frame(new_phys, 0, &page_buf);
+                                    if map_user_4k_in(proc.aspace, dst_pg, new_phys, want_w, want_x) {
+                                        new_mapped.insert(dst_pg);
+                                    } else {
+                                        mm::free_frame(new_phys);
+                                    }
+                                }
+                            }
+                            if let Some(phys) = unmap_user_4k_in(proc.aspace, old_pg)
+                                && !is_shared
+                            {
+                                to_free.push(phys);
+                            }
+                        }
+                        if !to_free.is_empty() {
+                            tlb_shootdown_range(old_vma.start, old_vma.len);
+                            for phys in to_free {
+                                mm::free_frame(phys);
+                            }
+                        }
+                        proc.record_vma(UserVma {
+                            start: new_base,
+                            len: new_len,
+                            prot: old_vma.prot,
+                            flags: old_vma.flags,
+                            backing: old_vma.backing,
+                            label: old_vma.label,
+                            mapped_pages: new_mapped,
+                        });
+                        new_base as i64
+                    }
+                }
+            } else {
+                -14 // EFAULT: no VMA at old_addr
+            }
+        }
         Sys::ArchPrctl => {
             match a0 {
                 0x1001 => {
@@ -3344,7 +3507,57 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             }
             0
         }
-        Sys::Unlink | Sys::UnlinkAt | Sys::RenameAt2 | Sys::Umask => 0,
+        Sys::Unlink | Sys::UnlinkAt => {
+            let (dirfd, ptr) = if matches!(sys, Sys::Unlink) {
+                (-100i32, a0)
+            } else {
+                (a0 as i32, a1)
+            };
+            if let Some(p) = proc.read_cstr(ptr) {
+                let full = proc.resolve_at(dirfd, &p);
+                let mut removed = proc.tmp_files.remove(&full).is_some()
+                    || proc.tmp_dirs.remove(&full);
+                if is_persistent_vfs_path(&full) && crate::storage::persistent_delete(&full).is_ok() {
+                    removed = true;
+                }
+                if removed { 0 } else { -2 }
+            } else {
+                -14
+            }
+        }
+        Sys::Rename | Sys::RenameAt | Sys::RenameAt2 => {
+            let (old_dir, old_ptr, new_dir, new_ptr) = if matches!(sys, Sys::Rename) {
+                (-100i32, a0, -100i32, a1)
+            } else {
+                (a0 as i32, a1, a2 as i32, a3)
+            };
+            if let (Some(op), Some(np)) = (proc.read_cstr(old_ptr), proc.read_cstr(new_ptr)) {
+                let old_full = proc.resolve_at(old_dir, &op);
+                let new_full = proc.resolve_at(new_dir, &np);
+                let data = proc.tmp_files.remove(&old_full).or_else(|| {
+                    if is_persistent_vfs_path(&old_full) {
+                        crate::storage::persistent_read(&old_full).ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bytes) = data {
+                    if is_persistent_vfs_path(&old_full) {
+                        let _ = crate::storage::persistent_delete(&old_full);
+                    }
+                    if is_persistent_vfs_path(&new_full) {
+                        let _ = crate::storage::persistent_write(&new_full, &bytes);
+                    }
+                    proc.tmp_files.insert(new_full, bytes);
+                    0
+                } else {
+                    -2 // ENOENT
+                }
+            } else {
+                -14
+            }
+        }
+        Sys::Umask => 0,
         Sys::Ftruncate => {
             let fd = a0 as i32;
             let new_len = a1;
@@ -3523,7 +3736,37 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         Sys::GetTid => proc.threads[tid_idx].tid as i64,
         Sys::GetUid | Sys::GetEuid | Sys::GetGid | Sys::GetEgid => 1000,
         Sys::GetGroups => 0,
-        Sys::Kill | Sys::Tgkill => 0,
+        Sys::Kill | Sys::Tgkill | Sys::Tkill => {
+            let sig = if matches!(sys, Sys::Tgkill) { a2 as u32 } else { a1 as u32 };
+            if sig == 0 {
+                0
+            } else if sig > 64 {
+                -22 // EINVAL
+            } else {
+                let bit = 1u64 << (sig - 1);
+                for backing in proc.fds.values_mut() {
+                    if let FdBacking::SignalFd { mask, pending } = backing
+                        && (*mask == 0 || (*mask & bit) != 0)
+                    {
+                        *pending |= bit;
+                    }
+                }
+                let target_tid = if matches!(sys, Sys::Tgkill) {
+                    a1 as u32
+                } else if matches!(sys, Sys::Tkill) {
+                    a0 as u32
+                } else {
+                    proc.threads[tid_idx].tid
+                };
+                let target_idx = proc
+                    .threads
+                    .iter()
+                    .position(|t| t.tid == target_tid)
+                    .unwrap_or(tid_idx);
+                let _ = proc.deliver_signal_with_code(target_idx, sig, 0, 0);
+                0
+            }
+        }
         Sys::Socket => {
             let domain = a0 as u32;
             let raw_type = a1 as u32;
@@ -3921,7 +4164,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 -9
             }
         }
-        Sys::EpollPwait => {
+        Sys::EpollWait | Sys::EpollPwait | Sys::EpollPwait2 => {
             let epfd = a0 as i32;
             let out_ptr = a1;
             let maxevents = (a2 as usize).min(64);
@@ -3935,6 +4178,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 let ev_sz = if proc.arch == ArchId::X86_64 { 12 } else { 16 };
                 let data_off = if proc.arch == ArchId::X86_64 { 4 } else { 8 };
                 let mut ready = 0usize;
+                let mut oneshot_fired = Vec::new();
                 for (wfd, mask, udata) in watches {
                     if ready >= maxevents {
                         break;
@@ -3963,17 +4207,27 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         Some(FdBacking::SignalFd { pending, .. }) if *pending != 0 => rev |= 1,
                         Some(FdBacking::InetUdp { handle, .. }) if net::udp_has_data(*handle) => rev |= 1,
                         Some(FdBacking::InetTcp { handle, .. }) => {
-                            let (st, rx_len, peer_eof, _) = net::tcp_status(*handle);
-                            if st == LiveTcpState::Established {
+                            let (st, rx_len, peer_eof, err_code) = net::tcp_status(*handle);
+                            if st == LiveTcpState::Listen {
+                                if rx_len > 0 {
+                                    rev |= 1; // Pending incoming connection ready for accept()
+                                }
+                            } else if st == LiveTcpState::Established {
                                 rev |= 4;
                                 if rx_len > 0 || peer_eof {
                                     rev |= 1;
                                 }
+                            } else if st == LiveTcpState::Closed || peer_eof {
+                                rev |= 16; // EPOLLHUP
+                            }
+                            if err_code != 0 {
+                                rev |= 8; // EPOLLERR
                             }
                         }
                         _ => {}
                     }
-                    let matched = rev & mask;
+                    // EPOLLERR (8) and EPOLLHUP (16) are always reported regardless of watch mask.
+                    let matched = (rev & (mask & 0x0FFF_FFFF)) | (rev & (8 | 16));
                     if matched != 0 {
                         let mut raw = [0u8; 16];
                         raw[0..4].copy_from_slice(&matched.to_le_bytes());
@@ -3984,7 +4238,19 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         if !copy_to_user_in(proc.aspace, dst, &raw[..ev_sz]) {
                             break;
                         }
+                        if (mask & (1 << 30)) != 0 {
+                            oneshot_fired.push(wfd);
+                        }
                         ready += 1;
+                    }
+                }
+                if !oneshot_fired.is_empty()
+                    && let Some(ep) = proc.epolls.get_mut(eid)
+                {
+                    for f in oneshot_fired {
+                        if let Some(entry) = ep.watches.get_mut(&f) {
+                            entry.0 = 0;
+                        }
                     }
                 }
                 ready as i64
@@ -4024,7 +4290,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             0
         }
         // =====================================================================
-        // Project Asteria (v11.0.0) Extended Linux ABI Syscall Handlers
+        // Ammqr OS v1.0 Extended Linux ABI Syscall Handlers
         // =====================================================================
         Sys::CloseRange => {
             let first = a0 as i32;
@@ -4117,8 +4383,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         Sys::Signalfd => proc.alloc_fd(FdBacking::SignalFd { mask: 0, pending: 0 }) as i64,
         Sys::InotifyInit | Sys::InotifyInit1 => proc.alloc_fd(FdBacking::DevNull) as i64,
         Sys::PidfdOpen => proc.alloc_fd(FdBacking::DevNull) as i64,
-        Sys::FaccessAt2 | Sys::OpenAt2 | Sys::EpollWait | Sys::EpollPwait2
-        | Sys::Preadv | Sys::Pwritev | Sys::Preadv2 | Sys::Pwritev2 | Sys::Sendfile
+        Sys::Sendfile
         | Sys::Splice | Sys::Tee | Sys::SyncFileRange | Sys::CopyFileRange
         | Sys::Msync | Sys::Mincore | Sys::Mlock | Sys::Munlock | Sys::Mlockall | Sys::Munlockall | Sys::Mlock2
         | Sys::Pause | Sys::Alarm | Sys::GetItimer | Sys::SetItimer
@@ -4128,7 +4393,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         | Sys::Execveat | Sys::Waitid | Sys::SetHostname | Sys::SetDomainName
         | Sys::Flock | Sys::Fsync | Sys::Fdatasync | Sys::Sync | Sys::Syncfs | Sys::Truncate
         | Sys::Fallocate | Sys::Fadvise64 | Sys::Fchdir | Sys::Rmdir | Sys::Creat
-        | Sys::Link | Sys::LinkAt | Sys::Symlink | Sys::SymlinkAt | Sys::Rename | Sys::RenameAt
+        | Sys::Link | Sys::LinkAt | Sys::Symlink | Sys::SymlinkAt
         | Sys::Chmod | Sys::Fchmod | Sys::FchmodAt | Sys::FchmodAt2
         | Sys::Chown | Sys::Fchown | Sys::Lchown | Sys::FchownAt
         | Sys::Utime | Sys::Utimes | Sys::FutimesAt | Sys::UtimensAt | Sys::Mknod | Sys::MknodAt
@@ -4143,7 +4408,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         | Sys::SchedSetscheduler | Sys::SchedRrGetInterval | Sys::SchedSetattr | Sys::SchedGetattr
         | Sys::SetPriority | Sys::IoprioSet | Sys::ClockSettime
         | Sys::TimerCreate | Sys::TimerSettime | Sys::TimerGettime | Sys::TimerGetoverrun | Sys::TimerDelete
-        | Sys::GetRobustList | Sys::Tkill | Sys::Shmget | Sys::Shmat | Sys::Shmctl | Sys::Shmdt
+        | Sys::GetRobustList | Sys::Shmget | Sys::Shmat | Sys::Shmctl | Sys::Shmdt
         | Sys::Semget | Sys::Semop | Sys::Semtimedop | Sys::Semctl | Sys::Msgget | Sys::Msgsnd | Sys::Msgrcv | Sys::Msgctl
         | Sys::Sendmmsg | Sys::Recvmmsg | Sys::TimerfdGettime
         | Sys::PidfdSendSignal | Sys::PidfdGetfd | Sys::Settimeofday => 0,

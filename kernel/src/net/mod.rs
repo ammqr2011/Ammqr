@@ -931,7 +931,14 @@ impl KernelNetInner {
 
     fn tcp_status(&self, handle: u32) -> (LiveTcpState, usize, bool, i32) {
         match self.tcp_sockets.get(&handle) {
-            Some(c) => (c.state, c.rx_buf.len(), c.peer_eof, c.err_code),
+            Some(c) => {
+                let pending = if c.state == LiveTcpState::Listen {
+                    c.accept_queue.len()
+                } else {
+                    c.rx_buf.len()
+                };
+                (c.state, pending, c.peer_eof, c.err_code)
+            }
             None => (LiveTcpState::Closed, 0, true, 9),
         }
     }
