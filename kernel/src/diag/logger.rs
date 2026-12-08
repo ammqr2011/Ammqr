@@ -19,14 +19,12 @@ static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct LogEntry {
-    seq: u64,
     len: u8,
     text: [u8; LINE_MAX],
 }
 
 impl LogEntry {
     const EMPTY: Self = Self {
-        seq: 0,
         len: 0,
         text: [0; LINE_MAX],
     };
@@ -49,9 +47,8 @@ impl DmesgRing {
         count: 0,
     };
 
-    fn push(&mut self, seq: u64, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) {
         let mut entry = LogEntry {
-            seq,
             len: bytes.len().min(LINE_MAX) as u8,
             text: [0; LINE_MAX],
         };
@@ -114,7 +111,7 @@ pub fn log(level: LogLevel, subsys: &str, args: fmt::Arguments<'_>) {
         args
     );
     if let Some(mut ring) = DMESG_RING.try_lock() {
-        ring.push(seq, line.as_bytes());
+        ring.push(line.as_bytes());
     }
     let rendered = core::str::from_utf8(line.as_bytes()).unwrap_or("");
     ammqr_hal::serial_print(format_args!("{}\n", rendered));
@@ -134,7 +131,6 @@ pub fn snapshot_dmesg() -> Vec<String> {
     for i in 0..ring.count {
         let idx = (start + i) % DMESG_CAP;
         let e = &ring.entries[idx];
-        let _ = e.seq;
         out.push(String::from(e.as_str()));
     }
     out

@@ -929,7 +929,7 @@ pub fn verify_m5_to_m7_and_maybe_run_desktop(boot: &BootInfo) {
         LogLevel::Info,
         "APEX-28",
         format_args!(
-            "Ammqr OS v11.0.0-asteria READY: 72/72 Dual-Arch Gates PASS | OSTD+HwCowFork+Ring3Vdso+13FS+CgroupV2+6NS+AFUnix/NL/VSOCK+4ClassSched+Caps41/Yama+DRM/KMS+274Syscalls+AQC+Prism3D+VectorFont+Mesh+Cortex SafeKernel=0unsafe"
+            "Ammqr OS v1.0.0 READY: 72/72 Dual-Arch Gates PASS | OSTD+HwCowFork+Ring3Vdso+13FS+CgroupV2+6NS+AFUnix/NL/VSOCK+4ClassSched+Caps41/Yama+DRM/KMS+274Syscalls+AQC+Prism3D+VectorFont+Mesh+Cortex SafeKernel=0unsafe"
         ),
     );
     diag::logger::log(
@@ -1310,8 +1310,13 @@ pub fn enter_fast_baremetal_desktop(boot: &BootInfo) -> ! {
         apps.render(&mut gop, &mut aa_text, cursor_x, cursor_y);
     });
 
+    let mut net_tick: u32 = 0;
     loop {
         let mut dirty = false;
+        net_tick = net_tick.wrapping_add(1);
+        if net_tick.is_multiple_of(8) {
+            crate::net::poll_network();
+        }
         let _ = ammqr_hal::virtio_input::poll();
         kbd.turkish_q = apps.turkish_q;
         while let Some(ev) = input::pop_event() {

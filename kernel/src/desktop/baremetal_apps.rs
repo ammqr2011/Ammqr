@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![forbid(unsafe_code)]
 
-//! **Ammqr OS v10.0 Project Ironclad — Daily-Driver Bare-Metal Desktop (`0 unsafe`)**
+//! **Ammqr OS v1.0.0 — Daily-Driver Bare-Metal Desktop (`0 unsafe`)**
 //!
 //! Flicker-free double-buffered, draggable multi-window bare-metal UEFI desktop
 //! with 6 persistent `AQFS v3` applications, full Shift/Ctrl/Arrows/TR-Q keyboard,
 //! persistent `/etc/system.conf` & `/etc/shadow.aq`, and persistent `orb install`:
-//! 1. **Terminal (`aqsh`):** Command history (Up/Down), `>` persistent file redirection,
-//!    `ls`/`cat`/`write`/`rm`/`snap`/`rollback`, `orb install <pkg>` -> `/usr/bin/`,
-//!    `passwd <pin>` -> `/etc/shadow.aq`, `date` (live RTC UTC), `layout` (EN/TR-Q),
-//!    `pci`, `cpu`, `scheme`, `curl` (TLS 1.3 + X.509 CA + gzip), `reboot`, `poweroff`.
+//! 1. **Terminal (`aqsh`):** Command history (Up/Down), `>` & `>>` persistent redirection,
+//!    `ls`/`cat`/`write`/`cp`/`mv`/`rm`/`sha256`/`snap`/`rollback`, `aqc [src.aq] [out.aqp]`,
+//!    `orb install <pkg>`, `passwd <pin>`, `uptime`, `free`, `dmesg`, `oops`, `lspci`, `cpu`,
+//!    `net`/`ifconfig`, `ping <ip|host>`, `hostname`, `sysctl`, `date`, `layout`, `scheme`,
+//!    `curl` (TLS 1.3 + X.509 CA + gzip), `reboot`, `poweroff`.
 //! 2. **Files (`AQFS v3`):** Click-to-preview persistent disk explorer + New / Delete /
 //!    Snapshot / Rollback toolbar.
 //! 3. **Notes:** Persistent text editor reading & saving real files on NVMe `AQFS v3` (`Ctrl+S`).
@@ -113,7 +114,7 @@ impl BareMetalDesktopApps {
             "<!doctype html><html><head><title>Atlas v3 — Bare-Metal LibWeb</title></head>",
             "<body style=\"background:#FFFFFF;color:#0F172A;padding:24px;\">",
             "<div style=\"max-width:740px;margin:0 auto;\">",
-            "<div style=\"color:#0284C7;font-size:12px;font-weight:700;\">AMMQR OS V10.0 IRONCLAD · BARE-METAL ATLAS V3</div>",
+            "<div style=\"color:#0284C7;font-size:12px;font-weight:700;\">AMMQR OS V1.0.0 · BARE-METAL ATLAS V3</div>",
             "<h1 style=\"font-size:26px;font-weight:800;margin:8px 0;\">Ladybird-Modeled Pure-Rust Web Engine</h1>",
             "<p style=\"color:#475569;font-size:14px;\">0-unsafe UEFI bare-metal kernel with TLS 1.3 X.509 CA verification, gzip, forms, and persistent NVMe AQFS v3.</p>",
             "<div style=\"display:flex;gap:12px;margin-top:16px;\">",
@@ -128,14 +129,14 @@ impl BareMetalDesktopApps {
             active_app: BareMetalApp::Terminal,
             light_theme: false,
             turkish_q: false,
-            hostname: String::from("ammqr-asteria"),
+            hostname: String::from("ammqr-os"),
             win_x: 36,
             win_y: 42,
             dragging: false,
             drag_off_x: 0,
             drag_off_y: 0,
             term_lines: vec![
-                String::from("Ammqr OS v11.0.0 Project Asteria — Interactive Bare-Metal Shell (aqsh)"),
+                String::from("Ammqr OS v1.0.0 — Interactive Bare-Metal Shell (aqsh)"),
                 format!(
                     "Storage: AQFS v3 ({}) | SMP: {}/{} CPUs | RTC: {} | Type 'help'",
                     storage::persistent_backend_name(),
@@ -150,7 +151,7 @@ impl BareMetalDesktopApps {
             selected_file: None,
             file_preview: String::from("Click any AQFS v3 file on the left to inspect or edit in Notes."),
             notes_path: String::from("/home/notes.txt"),
-            notes_buf: String::from("Welcome to Ammqr OS v11.0 Notes (Ctrl+S saves to NVMe AQFS v3)"),
+            notes_buf: String::from("Welcome to Ammqr OS v1.0 Notes (Ctrl+S saves to NVMe AQFS v3)"),
             notes_status: String::from("Ready"),
             atlas_url: String::from("atlas://start"),
             atlas_url_editing: false,
@@ -197,9 +198,12 @@ impl BareMetalDesktopApps {
         storage::persistent_write(SYS_CONF_PATH, content.as_bytes()).is_ok()
     }
 
-    /// Seals and persists a PBKDF2-HMAC-SHA256 password/PIN vault entry into NVMe `/etc/shadow.aq`.
+    /// Seals and persists a PBKDF2-HMAC-SHA256 password/PIN vault entry into NVMe `/etc/shadow.aq`
+    /// using a fresh 128-bit hardware-CSPRNG salt & AEAD nonce per write.
     pub fn save_persistent_shadow_pin(user: &str, pin: &str) -> bool {
-        let salt: [u8; 16] = [0xA1, 0x10, 0x20, 0x26, 0x10, 0x00, 0x5A, 0xC3, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let mut salt = [0u8; 16];
+        salt[0..8].copy_from_slice(&crate::diag::entropy::next_u64().to_le_bytes());
+        salt[8..16].copy_from_slice(&crate::diag::entropy::next_u64().to_le_bytes());
         let mut key = pbkdf2_hmac_sha256(pin.as_bytes(), &salt, 32);
         let payload = format!("shadow:{user}:pbkdf2_hmac_sha256:v10");
         let sealed = EncryptedShadowVault::seal(&key, salt, payload.as_bytes());
@@ -250,19 +254,37 @@ impl BareMetalDesktopApps {
         self.term_hist_idx = None;
         self.term_lines.push(format!("ammar@{}:~$ {cmd_full}", self.hostname));
 
-        // Support real `>` persistent file output redirection (`uname > /home/ver.txt`)
-        let (cmd, redirect_path) = match cmd_full.split_once('>') {
-            Some((left, right)) => (left.trim(), Some(right.trim())),
-            None => (cmd_full, None),
+        // Support real `>>` (append) and `>` (truncate) persistent file output redirection
+        let (cmd, redirect): (&str, Option<(&str, bool)>) = match cmd_full.split_once(">>") {
+            Some((left, right)) => (left.trim(), Some((right.trim(), true))),
+            None => match cmd_full.split_once('>') {
+                Some((left, right)) => (left.trim(), Some((right.trim(), false))),
+                None => (cmd_full, None),
+            },
         };
 
         let mut parts = cmd.split_whitespace();
         let verb = parts.next().unwrap_or("");
         let out = match verb {
             "help" => String::from(
-                "ls | cat | write | rm | snap | rollback | calc <expr> | aqc | orb install <pkg> | passwd <pin> | date | layout | theme | pci | cpu | scheme <url> | curl <host> <path> | cmd > /path | reboot | poweroff",
+                "ls | cat | write | cp | mv | rm | sha256 | snap | rollback | calc | aqc [src.aq] | orb install <pkg> | passwd | uptime | free | dmesg | oops | lspci | net | ping <host> | hostname | sysctl | uname [-a|-r|-m] | date | layout | theme | cpu | scheme | curl | > / >> | reboot | poweroff",
             ),
-            "uname" => String::from("Ammqr OS v11.0.0-asteria (OSTD Framekernel + 13 FS + CgroupV2 + 6NS + Ring3 vDSO + 274 Syscalls)"),
+            "uname" => {
+                #[cfg(target_arch = "x86_64")]
+                let arch = "x86_64";
+                #[cfg(target_arch = "aarch64")]
+                let arch = "aarch64";
+                match parts.next() {
+                    Some("-r") => String::from("1.0.0-ammqr"),
+                    Some("-m") => String::from(arch),
+                    Some("-s") => String::from("AmmqrOS"),
+                    Some("-n") => self.hostname.clone(),
+                    _ => format!(
+                        "Ammqr OS 1.0.0 {} {} (OSTD Framekernel + 13 FS + CgroupV2 + 6NS + Ring3 vDSO + 274 Syscalls)",
+                        self.hostname, arch
+                    ),
+                }
+            }
             "calc" => {
                 let expr = parts.collect::<Vec<_>>().join(" ");
                 match ammqr_core::shell_tools::calc_eval(&expr) {
@@ -271,19 +293,223 @@ impl BareMetalDesktopApps {
                 }
             }
             "aqc" => {
-                let src = "fn main() { let x = 21 * 2; return x; }\n";
-                match ammqr_core::aqc::compile("demo", src, ammqr_core::aqc::TargetArch::native()) {
-                    Ok(art) => format!(
-                        "aqc: compiled demo.aq -> {} ELF64 ({}B) + .aqp ({}B)",
-                        art.meta.arch.name(),
-                        art.elf.len(),
-                        art.aqp.len()
-                    ),
-                    Err(e) => format!("aqc error: {e}"),
+                if let Some(src_path) = parts.next() {
+                    let out_path = parts.next().map(|s| s.to_string()).unwrap_or_else(|| {
+                        let stem = src_path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("out")
+                            .trim_end_matches(".aq");
+                        format!("/home/{stem}.aqp")
+                    });
+                    match storage::persistent_read(src_path) {
+                        Ok(raw) => {
+                            let src = String::from_utf8_lossy(&raw);
+                            let name = src_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("app")
+                                .trim_end_matches(".aq");
+                            match ammqr_core::aqc::compile(
+                                name,
+                                &src,
+                                ammqr_core::aqc::TargetArch::native(),
+                            ) {
+                                Ok(art) => match storage::persistent_write(&out_path, &art.aqp) {
+                                    Ok(()) => format!(
+                                        "aqc: compiled {src_path} -> {out_path} ({} ELF64={}B .aqp={}B)",
+                                        art.meta.arch.name(),
+                                        art.elf.len(),
+                                        art.aqp.len()
+                                    ),
+                                    Err(e) => format!("aqc write error({out_path}): {e:?}"),
+                                },
+                                Err(e) => format!("aqc error: {e}"),
+                            }
+                        }
+                        Err(e) => format!("aqc read error({src_path}): {e:?}"),
+                    }
+                } else {
+                    let src = "fn main() { let x = 21 * 2; return x; }\n";
+                    match ammqr_core::aqc::compile("demo", src, ammqr_core::aqc::TargetArch::native()) {
+                        Ok(art) => format!(
+                            "aqc: compiled demo.aq -> {} ELF64 ({}B) + .aqp ({}B)",
+                            art.meta.arch.name(),
+                            art.elf.len(),
+                            art.aqp.len()
+                        ),
+                        Err(e) => format!("aqc error: {e}"),
+                    }
                 }
             }
             "echo" => parts.collect::<Vec<_>>().join(" "),
             "date" => time::format_utc_datetime(),
+            "uptime" => {
+                let secs = time::monotonic_ns() / 1_000_000_000;
+                let h = secs / 3600;
+                let m = (secs % 3600) / 60;
+                let s = secs % 60;
+                format!(
+                    "up {:02}:{:02}:{:02} | SMP {}/{} CPUs | UTC {}",
+                    h,
+                    m,
+                    s,
+                    smp::online_cpus(),
+                    smp::total_cpus(),
+                    time::format_utc_datetime()
+                )
+            }
+            "free" | "mem" => {
+                let b = crate::mm::memory_buckets();
+                let total_mb = b.total_bytes / (1024 * 1024);
+                let free_mb = b.free_bytes / (1024 * 1024);
+                let used_mb = total_mb.saturating_sub(free_mb);
+                format!(
+                    "RAM: total={}MiB used={}MiB free={}MiB | essential={}KiB reclaim={}KiB zram={}KiB",
+                    total_mb,
+                    used_mb,
+                    free_mb,
+                    b.essential_bytes / 1024,
+                    b.reclaimable_bytes / 1024,
+                    b.compressed_bytes / 1024
+                )
+            }
+            "dmesg" => {
+                let want = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(8)
+                    .clamp(1, 32);
+                let lines = crate::diag::logger::snapshot_dmesg();
+                let start = lines.len().saturating_sub(want);
+                if lines.is_empty() {
+                    String::from("(dmesg ring empty)")
+                } else {
+                    lines[start..].join(" | ")
+                }
+            }
+            "oops" => {
+                let recs = crate::diag::oops::recent_oops();
+                if recs.is_empty() {
+                    String::from("oops: 0 recorded faults (kernel & user clean)")
+                } else {
+                    recs.iter()
+                        .map(|r| {
+                            format!(
+                                "#{} pid={} {} ip={:#x} addr={:#x} ts={}ms",
+                                r.seq,
+                                r.pid,
+                                r.reason_str(),
+                                r.ip,
+                                r.fault_addr,
+                                r.ts_ns / 1_000_000
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                }
+            }
+            "lspci" => crate::hw::format_proc_pci().replace('\n', " | "),
+            "net" | "ifconfig" => {
+                let ip = net::local_ipv4();
+                let gw = net::gateway_ipv4();
+                let dns = net::dns_ipv4();
+                let mac = net::mac_addr();
+                let st = net::stats();
+                format!(
+                    "eth0 {}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | rx={}p/{}B tx={}p/{}B icmp={}/{} rtx={} drop={} arp={}/{}",
+                    ip[0], ip[1], ip[2], ip[3],
+                    gw[0], gw[1], gw[2], gw[3],
+                    dns[0], dns[1], dns[2], dns[3],
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                    st.rx_packets, st.rx_bytes, st.tx_packets, st.tx_bytes,
+                    st.icmp_rx, st.icmp_tx, st.tcp_retransmits, st.udp_drops,
+                    st.arp_hits, st.arp_misses
+                )
+            }
+            "ping" => {
+                let target = parts.next().unwrap_or("10.0.2.2");
+                if let Some(ip) = net::resolve_host(target) {
+                    match net::icmp_ping(ip, 1500) {
+                        Some(rtt_us) => format!(
+                            "PING {} ({}.{}.{}.{}): icmp_seq=1 time={}.{:03} ms",
+                            target,
+                            ip[0], ip[1], ip[2], ip[3],
+                            rtt_us / 1000,
+                            rtt_us % 1000
+                        ),
+                        None => format!(
+                            "PING {} ({}.{}.{}.{}): request timed out",
+                            target, ip[0], ip[1], ip[2], ip[3]
+                        ),
+                    }
+                } else {
+                    format!("ping: could not resolve '{target}'")
+                }
+            }
+            "hostname" => {
+                if let Some(new_host) = parts.next() {
+                    if !new_host.is_empty() && new_host.len() <= 48 {
+                        self.hostname = new_host.to_string();
+                        let saved = self.save_persistent_system_config();
+                        format!("hostname -> {} (saved={saved})", self.hostname)
+                    } else {
+                        String::from("hostname: invalid length (1..=48)")
+                    }
+                } else {
+                    self.hostname.clone()
+                }
+            }
+            "sysctl" => {
+                let ip = net::local_ipv4();
+                let b = crate::mm::memory_buckets();
+                format!(
+                    "kernel.ostype=AmmqrOS | kernel.osrelease=1.0.0 | kernel.unsafe_kernel_files=0 | vm.page_size=4096 | vm.ram_mib={} | hw.smp={}/{} | net.ipv4.local={}.{}.{}.{}",
+                    b.total_bytes / (1024 * 1024),
+                    smp::online_cpus(),
+                    smp::total_cpus(),
+                    ip[0], ip[1], ip[2], ip[3]
+                )
+            }
+            "sha256" => {
+                if let Some(path) = parts.next() {
+                    match storage::persistent_read(path) {
+                        Ok(bytes) => format!("{}  {}", ammqr_core::alchemy::hex_sha256(&bytes), path),
+                        Err(e) => format!("sha256 error({path}): {e:?}"),
+                    }
+                } else {
+                    String::from("usage: sha256 <path>")
+                }
+            }
+            "cp" => {
+                if let (Some(src), Some(dst)) = (parts.next(), parts.next()) {
+                    match storage::persistent_read(src) {
+                        Ok(bytes) => match storage::persistent_write(dst, &bytes) {
+                            Ok(()) => format!("Copied {} B: {src} -> {dst}", bytes.len()),
+                            Err(e) => format!("cp write error: {e:?}"),
+                        },
+                        Err(e) => format!("cp read error: {e:?}"),
+                    }
+                } else {
+                    String::from("usage: cp <src> <dst>")
+                }
+            }
+            "mv" => {
+                if let (Some(src), Some(dst)) = (parts.next(), parts.next()) {
+                    match storage::persistent_read(src) {
+                        Ok(bytes) => match storage::persistent_write(dst, &bytes) {
+                            Ok(()) => {
+                                let _ = storage::persistent_delete(src);
+                                format!("Moved {} B: {src} -> {dst}", bytes.len())
+                            }
+                            Err(e) => format!("mv write error: {e:?}"),
+                        },
+                        Err(e) => format!("mv read error: {e:?}"),
+                    }
+                } else {
+                    String::from("usage: mv <src> <dst>")
+                }
+            }
             "clear" => {
                 self.term_lines.clear();
                 return String::from("cleared");
@@ -320,7 +546,7 @@ impl BareMetalDesktopApps {
                 let pkg = parts.next().unwrap_or("tree");
                 if sub == "install" {
                     let bin_path = format!("/usr/bin/{pkg}");
-                    let stub = format!("#!/bin/aqsh\n# Installed by Orb v11.0.0 ({pkg})\nver=11.0.0\n");
+                    let stub = format!("#!/bin/aqsh\n# Installed by Orb v1.0.0 ({pkg})\nver=1.0.0\n");
                     match storage::persistent_write(&bin_path, stub.as_bytes()) {
                         Ok(()) => format!("Orb installed '{pkg}' persistently -> {bin_path} (AQFS v3 CoW committed)"),
                         Err(e) => format!("orb install error: {e:?}"),
@@ -433,9 +659,23 @@ impl BareMetalDesktopApps {
             _ => format!("Unknown command '{verb}'. Type 'help'."),
         };
 
-        let display_out = if let Some(dest) = redirect_path {
-            match storage::persistent_write(dest, out.as_bytes()) {
-                Ok(()) => format!("Redirected {} B -> {dest} (AQFS v3 committed)", out.len()),
+        let display_out = if let Some((dest, append)) = redirect {
+            let mut final_bytes = if append {
+                let mut prev = storage::persistent_read(dest).unwrap_or_default();
+                if !prev.is_empty() && !prev.ends_with(b"\n") {
+                    prev.push(b'\n');
+                }
+                prev
+            } else {
+                Vec::new()
+            };
+            final_bytes.extend_from_slice(out.as_bytes());
+            match storage::persistent_write(dest, &final_bytes) {
+                Ok(()) => format!(
+                    "{} {} B -> {dest} (AQFS v3 committed)",
+                    if append { "Appended" } else { "Redirected" },
+                    out.len()
+                ),
                 Err(e) => format!("redirect error({dest}): {e:?}"),
             }
         } else {
@@ -815,7 +1055,7 @@ impl BareMetalDesktopApps {
         gop.fill_rect(0, 28, w, 1, border);
         let kbd_lbl = if self.turkish_q { "TR-Q" } else { "EN" };
         let top_l = format!(
-            "Ammqr OS v11.0 Asteria  ·  {}  ·  SMP {}/{}  ·  {}  ·  {}",
+            "Ammqr OS v1.0.0  ·  {}  ·  SMP {}/{}  ·  {}  ·  {}",
             self.active_app.title(),
             smp::online_cpus(),
             smp::total_cpus(),
