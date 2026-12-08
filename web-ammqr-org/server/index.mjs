@@ -2096,6 +2096,15 @@ app.use((req, res, next) => {
   const dir = isRtlLang(lang) ? 'rtl' : 'ltr';
   const hreflangs = buildHreflangTags(CONFIG.baseUrl, subPath);
   const cleanSub = subPath.replace(/\/+$/, '') || '/';
+  const isKnownSpaRoute =
+    cleanSub === '/' ||
+    cleanSub === '/auth' ||
+    cleanSub === '/dashboard' ||
+    Boolean(ROUTE_SEO[cleanSub]) ||
+    cleanSub.startsWith('/store/') ||
+    cleanSub.startsWith('/admin/') ||
+    cleanSub.startsWith('/u/');
+  const httpStatus = isKnownSpaRoute ? 200 : 404;
   const seo = ROUTE_SEO[cleanSub];
   const canonicalUrl = `${CONFIG.baseUrl}/${lang}${cleanSub === '/' ? '' : cleanSub}`;
   let html = getIndexHtml()
@@ -2117,9 +2126,9 @@ app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', cleanSub === '/try' ? 'require-corp' : 'credentialless');
   if (req.method === 'HEAD') {
-    return res.status(200).end();
+    return res.status(httpStatus).end();
   }
-  res.send(html);
+  res.status(httpStatus).send(html);
 });
 
 // Clean JSON 404 for unknown /api/* endpoints

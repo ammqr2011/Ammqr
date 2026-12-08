@@ -138,6 +138,12 @@ describe('ammqr.org API & security contracts', () => {
     const j404 = await r404.json();
     assert.equal(j404.ok, false);
 
+    // Unknown SPA page route must return genuine HTTP 404 (no soft-404 HTTP 200)
+    const rPage404 = await fetch(`${baseUrl}/non-existent-route-xyz`);
+    assert.equal(rPage404.status, 404);
+    const rHome = await fetch(`${baseUrl}/releases`);
+    assert.equal(rHome.status, 200);
+
     const r400 = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
