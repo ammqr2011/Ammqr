@@ -4492,11 +4492,21 @@ pub fn run_real_linux_binary(
                 }
             }
             UserTrapReason::Exception { vector, err, addr } => {
-                let sig = match vector {
-                    0 | 16 | 19 => 8u32, // #DE/#MF/#XM -> SIGFPE
-                    6 => 4u32,           // #UD -> SIGILL
-                    17 => 7u32,          // #AC -> SIGBUS
-                    _ => 11u32,          // #GP -> SIGSEGV
+                let sig = match proc.arch {
+                    ArchId::X86_64 => match vector {
+                        0 | 16 | 19 => 8u32, // #DE/#MF/#XM -> SIGFPE
+                        3 => 5u32,           // #BP -> SIGTRAP
+                        6 => 4u32,           // #UD -> SIGILL
+                        17 => 7u32,          // #AC -> SIGBUS
+                        _ => 11u32,          // #GP -> SIGSEGV
+                    },
+                    ArchId::AArch64 => match vector {
+                        0x00 | 0x0E => 4u32,        // Unknown / Illegal exec state -> SIGILL
+                        0x22 | 0x26 => 7u32,        // PC/SP alignment -> SIGBUS
+                        0x2C => 8u32,               // Trapped FP exception -> SIGFPE
+                        0x32 | 0x34 | 0x3C => 5u32, // Step / Watchpoint / BRK -> SIGTRAP
+                        _ => 11u32,                 // Default -> SIGSEGV
+                    },
                 };
                 if proc.deliver_signal_with_code(idx, sig, addr, 1) {
                     proc.page_faults_handled += 1;

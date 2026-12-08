@@ -47,6 +47,18 @@ impl IdtEntry {
             zero: 0,
         }
     }
+
+    fn new_user(handler: u64, ist: u8) -> Self {
+        Self {
+            offset_lo: handler as u16,
+            selector: KERNEL_CS,
+            ist: ist & 0x7,
+            type_attr: 0xEE, // Present, DPL=3, 64-bit Interrupt Gate (Ring-3 int3)
+            offset_mid: (handler >> 16) as u16,
+            offset_hi: (handler >> 32) as u32,
+            zero: 0,
+        }
+    }
 }
 
 #[repr(C, packed)]
@@ -115,9 +127,13 @@ macro_rules! isr_with_err {
 isr_no_err!(isr_de, 0);
 isr_no_err!(isr_bp, 3);
 isr_no_err!(isr_ud, 6);
+isr_no_err!(isr_nm, 7);
 isr_with_err!(isr_df, 8);
 isr_with_err!(isr_gp, 13);
 isr_with_err!(isr_pf, 14);
+isr_no_err!(isr_mf, 16);
+isr_with_err!(isr_ac, 17);
+isr_no_err!(isr_xm, 19);
 isr_no_err!(isr_timer, VEC_TIMER);
 isr_no_err!(isr_kbd, VEC_KBD);
 isr_no_err!(isr_mouse, VEC_MOUSE);
@@ -219,9 +235,13 @@ extern "C" fn exception_dispatch(frame: &InterruptFrame) {
         0 => "#DE Divide Error",
         3 => "#BP Breakpoint",
         6 => "#UD Invalid Opcode",
+        7 => "#NM Device Not Available",
         8 => "#DF Double Fault (IST1)",
         13 => "#GP General Protection Fault",
         14 => "#PF Page Fault",
+        16 => "#MF x87 Floating-Point Error",
+        17 => "#AC Alignment Check",
+        19 => "#XM SIMD Floating-Point Exception",
         _ => "CPU Exception",
     };
     crate::fb_fill_rect(0, 0, 2048, 8, 0xDC2626);
@@ -261,11 +281,15 @@ pub fn init() {
             *slot = def;
         }
         IDT[0] = IdtEntry::new(isr_de as *const () as usize as u64, 0);
-        IDT[3] = IdtEntry::new(isr_bp as *const () as usize as u64, 0);
+        IDT[3] = IdtEntry::new_user(isr_bp as *const () as usize as u64, 0);
         IDT[6] = IdtEntry::new(isr_ud as *const () as usize as u64, 0);
+        IDT[7] = IdtEntry::new(isr_nm as *const () as usize as u64, 0);
         IDT[8] = IdtEntry::new(isr_df as *const () as usize as u64, 1);
         IDT[13] = IdtEntry::new(isr_gp as *const () as usize as u64, 0);
         IDT[14] = IdtEntry::new(isr_pf as *const () as usize as u64, 0);
+        IDT[16] = IdtEntry::new(isr_mf as *const () as usize as u64, 0);
+        IDT[17] = IdtEntry::new(isr_ac as *const () as usize as u64, 0);
+        IDT[19] = IdtEntry::new(isr_xm as *const () as usize as u64, 0);
         IDT[VEC_TIMER as usize] = IdtEntry::new(isr_timer as *const () as usize as u64, 0);
         IDT[VEC_KBD as usize] = IdtEntry::new(isr_kbd as *const () as usize as u64, 0);
         IDT[VEC_MOUSE as usize] = IdtEntry::new(isr_mouse as *const () as usize as u64, 0);

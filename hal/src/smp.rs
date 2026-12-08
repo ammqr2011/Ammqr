@@ -59,6 +59,9 @@ extern "C" fn ap_entry(info: *const MpInfo) -> ! {
     let proc_id = unsafe { (*info).processor_id } as usize;
     crate::arch::x86_64::cpu::load_gdt_ap();
     crate::arch::x86_64::idt::load_on_current_cpu();
+    let _ = crate::arch::x86_64::cpu::enable_hw_security_protections();
+    crate::arch::x86_64::cpu::enable_user_sse_fpu();
+    let _ = crate::arch::x86_64::cpu::enable_pcid_support();
     crate::arch::x86_64::apic::init_ap();
     crate::set_cpu_local_ptr(0xFFFF_8000_0000_0000usize | proc_id);
     ONLINE_CPUS.fetch_add(1, Ordering::SeqCst);
@@ -71,6 +74,8 @@ extern "C" fn ap_entry(info: *const MpInfo) -> ! {
     // SAFETY: Limine passes a valid `MpInfo` pointer and dedicated AP stack.
     let proc_id = unsafe { (*info).processor_id } as usize;
     crate::arch::aarch64::cpu::init_vectors();
+    crate::usermode::init_user_mode();
+    let _ = crate::arch::aarch64::cpu::enable_asid_support();
     crate::arch::aarch64::gic::init_ap();
     crate::set_cpu_local_ptr(0xFFFF_8000_0000_0000usize | proc_id);
     ONLINE_CPUS.fetch_add(1, Ordering::SeqCst);

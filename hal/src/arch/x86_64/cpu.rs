@@ -270,23 +270,26 @@ pub struct PcidCapabilities {
     pub invpcid_supported: bool,
 }
 
-/// Enables hardware `CR4.PCIDE` (bit 17) when reported by `CPUID.(EAX=1).ECX[17]`.
-/// Satisfies SDM prerequisite (`CR3[11:0] == 0`) before setting `CR4.PCIDE`.
+/// Enables hardware `CR4.PCIDE` (bit 17) on the CURRENT CPU when reported by
+/// `CPUID.(EAX=1).ECX[17]`. Always updates local `CR4` so secondary SMP AP cores
+/// match BSP before any `CR3` `NOFLUSH` load.
 pub fn enable_pcid_support() -> PcidCapabilities {
     let supported = HAS_PCID.load(Ordering::Relaxed);
     let invpcid = HAS_INVPCID.load(Ordering::Relaxed);
     let mut enabled = PCIDE_ENABLED.load(Ordering::Relaxed);
-    if supported && !enabled {
+    if supported {
         // SAFETY: Ring-0 CR3/CR4 update gated by CPUID PCID support with CR3[11:0] == 0.
         unsafe {
-            let cr3 = read_cr3();
-            if (cr3 & 0xFFF) != 0 {
-                write_cr3(cr3 & !0xFFF);
-            }
             let mut cr4: u64;
             asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-            cr4 |= 1 << 17; // CR4.PCIDE
-            asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+            if (cr4 & (1 << 17)) == 0 {
+                let cr3 = read_cr3();
+                if (cr3 & 0xFFF) != 0 {
+                    write_cr3(cr3 & !0xFFF);
+                }
+                cr4 |= 1 << 17; // CR4.PCIDE
+                asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+            }
         }
         PCIDE_ENABLED.store(true, Ordering::Release);
         enabled = true;

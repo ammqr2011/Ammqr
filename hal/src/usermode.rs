@@ -789,7 +789,23 @@ __ammqr_el0_trap_common:
         let ec = (esr >> 26) & 0x3F;
         match ec {
             0x15 => store_trap_reason(UserTrapReason::Syscall),
-            0x20 | 0x24 => store_trap_reason(UserTrapReason::PageFault { addr: far, err: esr }),
+            0x20 | 0x24 => {
+                // Normalize ARMv8 ESR_EL1 Data/Instruction Abort into arch-neutral page-fault flags:
+                // bit 0 = permission fault (DFSC/IFSC 0b0011xx), bit 1 = write (WnR = ESR[6]),
+                // bit 2 = user mode, bit 4 = instruction fetch (EC = 0x20).
+                let is_insn = ec == 0x20;
+                let is_write = !is_insn && ((esr >> 6) & 1) != 0;
+                let fsc = esr & 0x3F;
+                let is_perm = (fsc & 0x3C) == 0x0C;
+                let norm_err = (is_perm as u64)
+                    | ((is_write as u64) << 1)
+                    | (1u64 << 2)
+                    | ((is_insn as u64) << 4);
+                store_trap_reason(UserTrapReason::PageFault {
+                    addr: far,
+                    err: norm_err,
+                })
+            }
             _ => store_trap_reason(UserTrapReason::Exception {
                 vector: ec,
                 err: esr,
