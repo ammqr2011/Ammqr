@@ -296,7 +296,7 @@ enum FdBacking {
     DevZero,
     DevUrandom,
     AqfsFile { entry: AqfsImgEntry, pos: usize },
-    RegularFile { path: String, data: Vec<u8>, pos: usize, writable: bool },
+    RegularFile { path: String, data: Vec<u8>, pos: usize, writable: bool, append: bool },
     Directory { path: String, entries: Vec<(String, bool)>, cursor: usize },
     PipeRead(usize),
     PipeWrite(usize),
@@ -315,7 +315,7 @@ enum FdBacking {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThreadWait {
     Runnable,
-    Futex { uaddr: u64, bitset: u32, deadline_ns: u64 },
+    Futex { uaddr: u64, bitset: u32, deadline_ns: u64, has_timeout: bool },
     Sleep { deadline_ns: u64 },
     Poll { deadline_ns: u64 },
     VforkParent { child_tid: u32 },
@@ -329,7 +329,7 @@ struct LinuxThread {
     sigalt_sp: u64,
     sigalt_size: u64,
     sig_mask: u64,
-    sig_uctx_sp: u64,
+    sig_stack: Vec<(u64, u64)>,
     sud_selector_ptr: u64,
     wait: ThreadWait,
 }
@@ -390,6 +390,37 @@ impl<'a> LiveLinuxProcess<'a> {
         self.next_fd += 1;
         self.fds.insert(fd, backing);
         fd
+    }
+
+    /// Reference-counted FD close: only tears down underlying TCP/UDP socket handles
+    /// once no other duplicated FD in this process still references the same handle.
+    fn close_fd(&mut self, fd: i32) -> i64 {
+        self.cloexec_fds.remove(&fd);
+        let Some(old) = self.fds.remove(&fd) else {
+            return -9; // -EBADF
+        };
+        match old {
+            FdBacking::InetTcp { handle, .. } => {
+                let still_open = self
+                    .fds
+                    .values()
+                    .any(|b| matches!(b, FdBacking::InetTcp { handle: h, .. } if *h == handle));
+                if !still_open {
+                    net::tcp_close(handle);
+                }
+            }
+            FdBacking::InetUdp { handle, .. } => {
+                let still_open = self
+                    .fds
+                    .values()
+                    .any(|b| matches!(b, FdBacking::InetUdp { handle: h, .. } if *h == handle));
+                if !still_open {
+                    net::udp_close(handle);
+                }
+            }
+            _ => {}
+        }
+        0
     }
 
     /// Zeroes (`zero_frame`), unmaps, and reclaims every committed user page & memfd frame
@@ -621,11 +652,22 @@ impl<'a> LiveLinuxProcess<'a> {
         fault_addr: u64,
         si_code: i32,
     ) -> bool {
+        if sig == 0 || sig > 64 || self.threads[tid_idx].sig_stack.len() >= 16 {
+            return false;
+        }
+        let sig_bit = 1u64 << (sig - 1);
+        if sig != 9 && sig != 19 && (self.threads[tid_idx].sig_mask & sig_bit) != 0 {
+            return false; // Blocked by thread sigprocmask
+        }
         let Some(act) = self.sig_actions.get(&sig).copied() else {
             return false;
         };
         if act.handler <= 1 {
             return false; // SIG_DFL or SIG_IGN
+        }
+        if (act.flags & 0x8000_0000) != 0 {
+            // SA_RESETHAND: one-shot handler resets to SIG_DFL upon delivery
+            self.sig_actions.remove(&sig);
         }
         let uctx = self.threads[tid_idx].regs.encode_ucontext(fault_addr);
         let use_alt = (act.flags & 0x0800_0000) != 0
@@ -635,11 +677,18 @@ impl<'a> LiveLinuxProcess<'a> {
             self.threads[tid_idx]
                 .sigalt_sp
                 .saturating_add(self.threads[tid_idx].sigalt_size)
-        } else {
+        } else if self.arch == ArchId::X86_64 {
             self.threads[tid_idx].regs.sp().saturating_sub(128) // x86_64 red zone
+        } else {
+            self.threads[tid_idx].regs.sp()
         };
-        // CRITICAL x86_64 SysV ABI: at signal handler entry `RSP % 16 == 8` -> `(RSP - 8) % 16 == 0`!
-        let frame_sp = ((base_sp.saturating_sub(1024)) & !0xFu64).saturating_sub(8);
+        // x86_64 SysV ABI: RSP % 16 == 8 at handler entry ([RSP] = sa_restorer);
+        // AArch64 AAPCS64: SP MUST remain 16-byte aligned at all times (LR = sa_restorer).
+        let frame_sp = if self.arch == ArchId::X86_64 {
+            ((base_sp.saturating_sub(1024)) & !0xFu64).saturating_sub(8)
+        } else {
+            (base_sp.saturating_sub(1024)) & !0xFu64
+        };
         let _ = self.ensure_user_page(frame_sp, true, false);
         let _ = self.ensure_user_page(frame_sp + 512, true, false);
         let _ = self.ensure_user_page(frame_sp + 1024, true, false);
@@ -659,7 +708,15 @@ impl<'a> LiveLinuxProcess<'a> {
         {
             return false;
         }
-        self.threads[tid_idx].sig_uctx_sp = uctx_ptr;
+        let saved_mask = self.threads[tid_idx].sig_mask;
+        let unmaskable = (1u64 << 8) | (1u64 << 18); // SIGKILL (9) | SIGSTOP (19)
+        let mut new_mask = saved_mask | (act.mask & !unmaskable);
+        if (act.flags & 0x4000_0000) == 0 {
+            // Unless SA_NODEFER is set, mask the signal itself while its handler runs
+            new_mask |= sig_bit & !unmaskable;
+        }
+        self.threads[tid_idx].sig_mask = new_mask;
+        self.threads[tid_idx].sig_stack.push((uctx_ptr, saved_mask));
         self.threads[tid_idx].regs.set_sp(frame_sp);
         self.threads[tid_idx].regs.set_ip(act.handler);
         #[cfg(target_arch = "aarch64")]
@@ -926,12 +983,23 @@ impl<'a> LiveLinuxProcess<'a> {
     }
 
     fn open_path(&mut self, full_path: &str, flags: u64) -> i64 {
-        let o_creat = (flags & 0o100) != 0;
-        let o_trunc = (flags & 0o1000) != 0;
-        let o_dir = (flags & 0o200000) != 0;
         let o_cloexec = (flags & 0o2000000) != 0;
+        let fd = self.open_path_inner(full_path, flags);
+        if fd >= 0 && o_cloexec {
+            self.cloexec_fds.insert(fd as i32);
+        }
+        fd
+    }
 
-        let fd = match full_path {
+    fn open_path_inner(&mut self, full_path: &str, flags: u64) -> i64 {
+        let o_creat = (flags & 0o100) != 0;
+        let o_excl = (flags & 0o200) != 0;
+        let o_trunc = (flags & 0o1000) != 0;
+        let o_append = (flags & 0o2000) != 0;
+        let o_dir = (flags & 0o200000) != 0;
+        let writable = (flags & 3) != 0;
+
+        let dev_fd = match full_path {
             "/dev/null" => self.alloc_fd(FdBacking::DevNull) as i64,
             "/dev/zero" => self.alloc_fd(FdBacking::DevZero) as i64,
             "/dev/urandom" | "/dev/random" => self.alloc_fd(FdBacking::DevUrandom) as i64,
@@ -948,25 +1016,27 @@ impl<'a> LiveLinuxProcess<'a> {
                     data,
                     pos: 0,
                     writable: false,
+                    append: false,
                 }) as i64
             }
             _ => -9999,
         };
-        if fd != -9999 {
-            if fd >= 0 && o_cloexec {
-                self.cloexec_fds.insert(fd as i32);
-            }
-            return fd;
+        if dev_fd != -9999 {
+            return dev_fd;
         }
 
         if !o_dir
             && let Some(data) = Self::read_synthetic_net_etc(full_path)
         {
+            if o_creat && o_excl {
+                return -17; // -EEXIST
+            }
             return self.alloc_fd(FdBacking::RegularFile {
                 path: full_path.to_string(),
                 data,
                 pos: 0,
                 writable: false,
+                append: false,
             }) as i64;
         }
 
@@ -987,16 +1057,30 @@ impl<'a> LiveLinuxProcess<'a> {
                 data,
                 pos: 0,
                 writable: false,
+                append: false,
             }) as i64;
         }
 
         if let Some(data) = self.tmp_files.get(full_path).cloned() {
-            let d = if o_trunc { Vec::new() } else { data };
+            if o_creat && o_excl {
+                return -17; // -EEXIST
+            }
+            let d = if o_trunc && writable {
+                self.tmp_files.insert(full_path.to_string(), Vec::new());
+                if is_persistent_vfs_path(full_path) {
+                    let _ = crate::storage::persistent_write(full_path, &[]);
+                }
+                Vec::new()
+            } else {
+                data
+            };
+            let pos = if o_append { d.len() } else { 0 };
             return self.alloc_fd(FdBacking::RegularFile {
                 path: full_path.to_string(),
                 data: d,
-                pos: 0,
-                writable: true,
+                pos,
+                writable,
+                append: o_append,
             }) as i64;
         }
 
@@ -1005,18 +1089,31 @@ impl<'a> LiveLinuxProcess<'a> {
             && is_persistent_vfs_path(full_path)
             && let Ok(disk_data) = crate::storage::persistent_read(full_path)
         {
-            let d = if o_trunc { Vec::new() } else { disk_data };
+            if o_creat && o_excl {
+                return -17; // -EEXIST
+            }
+            let d = if o_trunc && writable {
+                let _ = crate::storage::persistent_write(full_path, &[]);
+                Vec::new()
+            } else {
+                disk_data
+            };
+            let pos = if o_append { d.len() } else { 0 };
             return self.alloc_fd(FdBacking::RegularFile {
                 path: full_path.to_string(),
                 data: d,
-                pos: 0,
-                writable: true,
+                pos,
+                writable,
+                append: o_append,
             }) as i64;
         }
 
         if !o_dir
             && let Some((_resolved, entry)) = self.disk.resolve_fhs_entry(full_path)
         {
+            if o_creat && o_excl {
+                return -17; // -EEXIST
+            }
             return self.alloc_fd(FdBacking::AqfsFile { entry, pos: 0 }) as i64;
         }
 
@@ -1038,15 +1135,11 @@ impl<'a> LiveLinuxProcess<'a> {
                     }
                 }
             }
-            let fd = self.alloc_fd(FdBacking::Directory {
+            return self.alloc_fd(FdBacking::Directory {
                 path: full_path.to_string(),
                 entries,
                 cursor: 0,
             }) as i64;
-            if fd >= 0 && o_cloexec {
-                self.cloexec_fds.insert(fd as i32);
-            }
-            return fd;
         }
 
         if o_creat {
@@ -1058,7 +1151,8 @@ impl<'a> LiveLinuxProcess<'a> {
                 path: full_path.to_string(),
                 data: Vec::new(),
                 pos: 0,
-                writable: true,
+                writable: writable || o_creat,
+                append: o_append,
             }) as i64;
         }
 
@@ -1630,7 +1724,17 @@ fn fd_read_to_user(proc: &mut LiveLinuxProcess<'_>, fd: i32, uaddr: u64, raw_len
                     }
                 }
             }
-            if copy_to_user_in(proc.aspace, uaddr, &tmp) { tmp.len() as i64 } else { -14 }
+            if tmp.is_empty() {
+                let has_writer = proc
+                    .fds
+                    .values()
+                    .any(|b| matches!(b, FdBacking::PipeWrite(w) if *w == pid));
+                if has_writer { -11 } else { 0 } // -EAGAIN while writers exist, 0 (EOF) once all closed
+            } else if copy_to_user_in(proc.aspace, uaddr, &tmp) {
+                tmp.len() as i64
+            } else {
+                -14
+            }
         }
         Some(FdBacking::EventFd(v)) => {
             let cur = *v;
@@ -1729,27 +1833,32 @@ fn fd_write_from_user(proc: &mut LiveLinuxProcess<'_>, fd: i32, uaddr: u64, raw_
             count as i64
         }
         Some(FdBacking::DevNull) => count as i64,
-        Some(FdBacking::RegularFile { path, data, pos, writable }) => {
+        Some(FdBacking::RegularFile { path, data, pos, writable, append }) => {
             const MAX_REG_FILE_BYTES: usize = 512 * 1024;
             if !*writable {
                 -9
-            } else if let Some(end) = (*pos).checked_add(count)
-                && end <= MAX_REG_FILE_BYTES
-            {
-                if end > data.len() {
-                    data.resize(end, 0);
-                }
-                data[*pos..end].copy_from_slice(&buf);
-                *pos = end;
-                let p = path.clone();
-                let d = data.clone();
-                if is_persistent_vfs_path(&p) {
-                    let _ = crate::storage::persistent_write(&p, &d);
-                }
-                proc.tmp_files.insert(p, d);
-                count as i64
             } else {
-                -27
+                if *append {
+                    *pos = data.len();
+                }
+                if let Some(end) = (*pos).checked_add(count)
+                    && end <= MAX_REG_FILE_BYTES
+                {
+                    if end > data.len() {
+                        data.resize(end, 0);
+                    }
+                    data[*pos..end].copy_from_slice(&buf);
+                    *pos = end;
+                    let p = path.clone();
+                    let d = data.clone();
+                    if is_persistent_vfs_path(&p) {
+                        let _ = crate::storage::persistent_write(&p, &d);
+                    }
+                    proc.tmp_files.insert(p, d);
+                    count as i64
+                } else {
+                    -27
+                }
             }
         }
         Some(FdBacking::PipeWrite(pid)) => {
@@ -1963,17 +2072,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         }
         Sys::Close => {
             let fd = a0 as i32;
-            proc.cloexec_fds.remove(&fd);
-            if fd > 2
-                && let Some(old) = proc.fds.remove(&fd)
-            {
-                match old {
-                    FdBacking::InetTcp { handle, .. } => net::tcp_close(handle),
-                    FdBacking::InetUdp { handle, .. } => net::udp_close(handle),
-                    _ => {}
-                }
-            }
-            0
+            proc.close_fd(fd)
         }
         Sys::Lseek => {
             let fd = a0 as i32;
@@ -2719,12 +2818,11 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             0
         }
         Sys::RtSigreturn => {
-            let uctx_ptr = proc.threads[tid_idx].sig_uctx_sp;
-            if uctx_ptr != 0 {
+            if let Some((uctx_ptr, saved_mask)) = proc.threads[tid_idx].sig_stack.pop() {
+                proc.threads[tid_idx].sig_mask = saved_mask;
                 let mut raw = [0u8; 832];
                 if copy_from_user_in(proc.aspace, uctx_ptr, &mut raw) {
                     let ok = proc.threads[tid_idx].regs.decode_ucontext(&raw);
-                    proc.threads[tid_idx].sig_uctx_sp = 0;
                     if !ok {
                         proc.threads[tid_idx].wait = ThreadWait::Exited;
                         proc.exited = true;
@@ -2779,7 +2877,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     sigalt_sp: 0,
                     sigalt_size: 0,
                     sig_mask: proc.threads[tid_idx].sig_mask,
-                    sig_uctx_sp: 0,
+                    sig_stack: Vec::new(),
                     sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
                     wait: ThreadWait::Runnable,
                 });
@@ -2828,7 +2926,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 sigalt_sp: 0,
                 sigalt_size: 0,
                 sig_mask: proc.threads[tid_idx].sig_mask,
-                sig_uctx_sp: 0,
+                sig_stack: Vec::new(),
                 sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
                 wait: ThreadWait::Runnable,
             });
@@ -2853,7 +2951,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     sigalt_sp: 0,
                     sigalt_size: 0,
                     sig_mask: proc.threads[tid_idx].sig_mask,
-                    sig_uctx_sp: 0,
+                    sig_stack: Vec::new(),
                     sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
                     wait: ThreadWait::Runnable,
                 });
@@ -2952,6 +3050,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                                 uaddr: futex_key,
                                 bitset,
                                 deadline_ns: deadline,
+                                has_timeout: timeout_ptr != 0,
                             };
                             0
                         }
@@ -2989,14 +3088,14 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         let mut woke = 0u32;
                         let mut req = 0u32;
                         for t in &mut proc.threads {
-                            if let ThreadWait::Futex { uaddr: w, bitset: wb, deadline_ns } = t.wait
+                            if let ThreadWait::Futex { uaddr: w, bitset: wb, deadline_ns, has_timeout } = t.wait
                                 && (w == futex_key || w == uaddr)
                             {
                                 if woke < wake_max {
                                     t.wait = ThreadWait::Runnable;
                                     woke += 1;
                                 } else if req < requeue_max {
-                                    t.wait = ThreadWait::Futex { uaddr: futex_key2, bitset: wb, deadline_ns };
+                                    t.wait = ThreadWait::Futex { uaddr: futex_key2, bitset: wb, deadline_ns, has_timeout };
                                     req += 1;
                                 }
                             }
@@ -3156,7 +3255,15 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     match proc.fds.get(&fd) {
                         Some(FdBacking::InetTcp { nonblock: true, .. })
                         | Some(FdBacking::InetUdp { nonblock: true, .. }) => 0o4002, // O_RDWR | O_NONBLOCK
-                        _ => 2, // O_RDWR
+                        Some(FdBacking::RegularFile { writable, append, .. }) => {
+                            let mut fl = if *writable { 2i64 } else { 0i64 };
+                            if *append {
+                                fl |= 0o2000;
+                            }
+                            fl
+                        }
+                        Some(_) => 2, // O_RDWR
+                        None => -9,
                     }
                 }
                 4 => {
@@ -3180,15 +3287,23 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             }
         }
         Sys::Dup2 | Sys::Dup3 => {
+            let oldfd = a0 as i32;
             let newfd = a1 as i32;
-            if let Some(b) = proc.fds.get(&(a0 as i32)).cloned() {
-                proc.fds.insert(newfd, b);
+            if matches!(sys, Sys::Dup3) && oldfd == newfd {
+                -22 // EINVAL per POSIX dup3()
+            } else if let Some(b) = proc.fds.get(&oldfd).cloned() {
+                if oldfd != newfd {
+                    if proc.fds.contains_key(&newfd) {
+                        let _ = proc.close_fd(newfd);
+                    }
+                    proc.fds.insert(newfd, b);
+                }
                 if matches!(sys, Sys::Dup3) && (a2 & 0o2000000) != 0 {
                     proc.cloexec_fds.insert(newfd);
-                } else {
+                } else if oldfd != newfd {
                     proc.cloexec_fds.remove(&newfd);
                 }
-                a1 as i64
+                newfd as i64
             } else {
                 -9
             }
@@ -3329,6 +3444,13 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                             {
                                 revents |= 1;
                             }
+                            let has_writer = proc
+                                .fds
+                                .values()
+                                .any(|b| matches!(b, FdBacking::PipeWrite(w) if *w == *pid));
+                            if !has_writer {
+                                revents |= 16; // POLLHUP: write end closed
+                            }
                         }
                         Some(FdBacking::EventFd(v)) => {
                             if (events & 1) != 0 && *v > 0 {
@@ -3361,7 +3483,12 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         Some(FdBacking::InetTcp { handle, .. }) => {
                             let (st, rx_len, peer_eof, err_code) = net::tcp_status(*handle);
                             match st {
-                                LiveTcpState::SynSent | LiveTcpState::Listen => {}
+                                LiveTcpState::SynSent => {}
+                                LiveTcpState::Listen => {
+                                    if (events & 1) != 0 && rx_len > 0 {
+                                        revents |= 1; // Pending incoming connection ready for accept()
+                                    }
+                                }
                                 LiveTcpState::Established => {
                                     if (events & 4) != 0 {
                                         revents |= 4;
@@ -4305,8 +4432,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     .filter(|&fd| fd >= first && fd <= last)
                     .collect();
                 for fd in to_close {
-                    proc.fds.remove(&fd);
-                    proc.cloexec_fds.remove(&fd);
+                    let _ = proc.close_fd(fd);
                 }
                 0
             }
@@ -4623,7 +4749,7 @@ pub fn run_real_linux_binary(
         sigalt_sp: 0,
         sigalt_size: 0,
         sig_mask: 0,
-        sig_uctx_sp: 0,
+        sig_stack: Vec::new(),
         sud_selector_ptr: 0,
         wait: ThreadWait::Runnable,
     });
@@ -4687,7 +4813,10 @@ pub fn run_real_linux_binary(
         let now = time::monotonic_ns();
         for t in &mut proc.threads {
             match t.wait {
-                ThreadWait::Futex { deadline_ns, .. } if now >= deadline_ns => {
+                ThreadWait::Futex { deadline_ns, has_timeout, .. } if now >= deadline_ns => {
+                    if has_timeout {
+                        t.regs.set_syscall_ret(-110); // -ETIMEDOUT
+                    }
                     t.wait = ThreadWait::Runnable;
                 }
                 ThreadWait::Sleep { deadline_ns } | ThreadWait::Poll { deadline_ns }
@@ -5154,7 +5283,7 @@ pub fn verify_phase29_lazy_vma_ipc_and_signals(boot: &BootInfo) {
             sigalt_sp: 0,
             sigalt_size: 0,
             sig_mask: 0,
-            sig_uctx_sp: 0,
+            sig_stack: Vec::new(),
             sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
@@ -6744,7 +6873,7 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
             sigalt_sp: 0,
             sigalt_size: 0,
             sig_mask: 0,
-            sig_uctx_sp: 0,
+            sig_stack: Vec::new(),
             sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
@@ -7106,7 +7235,7 @@ pub fn verify_phase42_redteam_kernel_memory_sandbox_exploits(boot: &BootInfo) {
             sigalt_sp: 0,
             sigalt_size: 0,
             sig_mask: 0,
-            sig_uctx_sp: 0,
+            sig_stack: Vec::new(),
             sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
@@ -7714,7 +7843,7 @@ pub fn verify_phase46_devstack_jvm_go_24g_wsopt_desktop(boot: &BootInfo) {
             sigalt_sp: 0,
             sigalt_size: 0,
             sig_mask: 0,
-            sig_uctx_sp: 0,
+            sig_stack: Vec::new(),
             sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
