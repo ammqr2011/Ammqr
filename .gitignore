@@ -14,7 +14,7 @@
 node_modules/
 .hyperframes/
 dist/
-storage/
+web-ammqr-org/storage/
 vendor/ladybird-ref/
 video-showcase/assets/soundtrack.wav
 video-showcase/assets/screens/

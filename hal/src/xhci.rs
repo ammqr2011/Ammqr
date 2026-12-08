@@ -41,12 +41,25 @@ struct ErstEntry {
     rsvd: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XhciTrb {
+    param: u64,
+    status: u32,
+    control: u32,
+}
+
 struct XhciDriver {
     op_va: usize,
-    #[allow(dead_code)]
     rt_va: usize,
-    #[allow(dead_code)]
     db_va: usize,
+    cmd_ring_va: usize,
+    ev_ring_va: usize,
+    ev_ring_pa: u64,
+    cmd_idx: usize,
+    ev_idx: usize,
+    cmd_cycle: bool,
+    ev_cycle: bool,
     info: XhciInfo,
 }
 
@@ -162,8 +175,8 @@ fn init_inner() -> XhciInfo {
 
         // 4. Provision DMA DCBAA + Command Ring + Event Ring + ERST
         let Some((dcbaa_pa, _)) = alloc_dma_page() else { return XhciInfo::ABSENT; };
-        let Some((cmd_ring_pa, _)) = alloc_dma_page() else { return XhciInfo::ABSENT; };
-        let Some((ev_ring_pa, _)) = alloc_dma_page() else { return XhciInfo::ABSENT; };
+        let Some((cmd_ring_pa, cmd_ring_va)) = alloc_dma_page() else { return XhciInfo::ABSENT; };
+        let Some((ev_ring_pa, ev_ring_va)) = alloc_dma_page() else { return XhciInfo::ABSENT; };
         let Some((erst_pa, erst_va)) = alloc_dma_page() else { return XhciInfo::ABSENT; };
 
         let slots_en = max_slots.clamp(1, 32) as u32;
@@ -217,9 +230,80 @@ fn init_inner() -> XhciInfo {
             max_ports,
             connected_ports: connected,
         };
-        XHCI_DRV = Some(XhciDriver { op_va, rt_va, db_va, info });
+        XHCI_DRV = Some(XhciDriver {
+            op_va,
+            rt_va,
+            db_va,
+            cmd_ring_va,
+            ev_ring_va,
+            ev_ring_pa,
+            cmd_idx: 0,
+            ev_idx: 0,
+            cmd_cycle: true,
+            ev_cycle: true,
+            info,
+        });
         info
     }
+}
+
+/// Submits a real xHCI No-Op Command TRB (`type = 23`) via Host Controller Doorbell 0
+/// and waits for the Command Completion Event TRB (`type = 33`) on ERST Interrupter 0.
+pub fn noop_self_test() -> bool {
+    lock_xhci();
+    let ok = unsafe {
+        if let Some(drv) = (*core::ptr::addr_of_mut!(XHCI_DRV)).as_mut() {
+            if !drv.info.running {
+                false
+            } else {
+                const RING_TRBS: usize = 64;
+                let c_slot = drv.cmd_idx % (RING_TRBS - 1);
+                let ctrl = (23u32 << 10) | u32::from(drv.cmd_cycle); // TRB Type 23 = No-Op Command
+                ptr::write_volatile(
+                    (drv.cmd_ring_va as *mut XhciTrb).add(c_slot),
+                    XhciTrb {
+                        param: 0,
+                        status: 0,
+                        control: ctrl,
+                    },
+                );
+                drv.cmd_idx += 1;
+                if drv.cmd_idx >= RING_TRBS - 1 {
+                    drv.cmd_idx = 0;
+                    drv.cmd_cycle = !drv.cmd_cycle;
+                }
+                fence(Ordering::SeqCst);
+                w32(drv.db_va, 0, 0); // Ring Host Controller Command Doorbell 0
+
+                let mut completed = false;
+                for _ in 0..500_000u32 {
+                    let ev = ptr::read_volatile((drv.ev_ring_va as *const XhciTrb).add(drv.ev_idx));
+                    let c_bit = (ev.control & 1) != 0;
+                    if c_bit == drv.ev_cycle {
+                        let trb_type = (ev.control >> 10) & 0x3F;
+                        let comp_code = (ev.status >> 24) & 0xFF;
+                        drv.ev_idx += 1;
+                        if drv.ev_idx >= RING_TRBS {
+                            drv.ev_idx = 0;
+                            drv.ev_cycle = !drv.ev_cycle;
+                        }
+                        let erdp = drv.ev_ring_pa + (drv.ev_idx * core::mem::size_of::<XhciTrb>()) as u64;
+                        w64(drv.rt_va + 0x20, 0x18, erdp | (1 << 3)); // Update ERDP & clear EHB
+                        if trb_type == 33 && comp_code == 1 {
+                            completed = true;
+                            break;
+                        }
+                    }
+                    core::hint::spin_loop();
+                }
+                completed
+            }
+        } else {
+            false
+        }
+    };
+    unlock_xhci();
+    ok
 }
 
 pub fn info() -> XhciInfo {

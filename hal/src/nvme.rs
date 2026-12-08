@@ -400,18 +400,22 @@ pub fn read_sector(lba: u64, out: &mut [u8; 512]) -> bool {
     lock_nvme();
     let ok = unsafe {
         if let Some(drv) = (*core::ptr::addr_of_mut!(NVME_DRV)).as_mut() {
-            let mut sqe = NvmeSqe::ZERO;
-            sqe.cdw0 = 0x02; // NVM READ
-            sqe.nsid = 1;
-            sqe.prp1 = drv.dma_phys;
-            sqe.cdw10 = lba as u32;
-            sqe.cdw11 = (lba >> 32) as u32;
-            sqe.cdw12 = 0; // 1 LBA (0-based)
-            if drv.io_q.submit_and_wait(drv.mmio_va, drv.doorbell_stride, sqe).is_ok() {
-                ptr::copy_nonoverlapping(drv.dma_va as *const u8, out.as_mut_ptr(), 512);
-                true
-            } else {
+            if drv.info.sector_size != 512 {
                 false
+            } else {
+                let mut sqe = NvmeSqe::ZERO;
+                sqe.cdw0 = 0x02; // NVM READ
+                sqe.nsid = 1;
+                sqe.prp1 = drv.dma_phys;
+                sqe.cdw10 = lba as u32;
+                sqe.cdw11 = (lba >> 32) as u32;
+                sqe.cdw12 = 0; // 1 LBA (0-based)
+                if drv.io_q.submit_and_wait(drv.mmio_va, drv.doorbell_stride, sqe).is_ok() {
+                    ptr::copy_nonoverlapping(drv.dma_va as *const u8, out.as_mut_ptr(), 512);
+                    true
+                } else {
+                    false
+                }
             }
         } else {
             false
@@ -427,16 +431,34 @@ pub fn write_sector(lba: u64, data: &[u8; 512]) -> bool {
     let ok = unsafe {
         if let Some(drv) = (*core::ptr::addr_of_mut!(NVME_DRV)).as_mut() {
             if drv.info.sector_size != 512 {
-                return false;
+                false
+            } else {
+                ptr::copy_nonoverlapping(data.as_ptr(), drv.dma_va as *mut u8, 512);
+                let mut sqe = NvmeSqe::ZERO;
+                sqe.cdw0 = 0x01; // NVM WRITE
+                sqe.nsid = 1;
+                sqe.prp1 = drv.dma_phys;
+                sqe.cdw10 = lba as u32;
+                sqe.cdw11 = (lba >> 32) as u32;
+                sqe.cdw12 = 0; // 1 LBA (0-based)
+                drv.io_q.submit_and_wait(drv.mmio_va, drv.doorbell_stride, sqe).is_ok()
             }
-            ptr::copy_nonoverlapping(data.as_ptr(), drv.dma_va as *mut u8, 512);
+        } else {
+            false
+        }
+    };
+    unlock_nvme();
+    ok
+}
+
+/// Issues an NVMe NVM Flush (`opcode = 0x00`) on Namespace 1 to persist volatile write cache.
+pub fn flush() -> bool {
+    lock_nvme();
+    let ok = unsafe {
+        if let Some(drv) = (*core::ptr::addr_of_mut!(NVME_DRV)).as_mut() {
             let mut sqe = NvmeSqe::ZERO;
-            sqe.cdw0 = 0x01; // NVM WRITE
+            sqe.cdw0 = 0x00; // NVM FLUSH
             sqe.nsid = 1;
-            sqe.prp1 = drv.dma_phys;
-            sqe.cdw10 = lba as u32;
-            sqe.cdw11 = (lba >> 32) as u32;
-            sqe.cdw12 = 0; // 1 LBA (0-based)
             drv.io_q.submit_and_wait(drv.mmio_va, drv.doorbell_stride, sqe).is_ok()
         } else {
             false

@@ -21,10 +21,16 @@ const Q_USED_OFF: usize = 0x400;
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
 const BTN_LEFT: u16 = 0x110;
+const BTN_RIGHT: u16 = 0x111;
+const BTN_MIDDLE: u16 = 0x112;
+const MAX_INPUT_DEVS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct VirtioInputInfo {
@@ -89,11 +95,13 @@ struct InputDev {
     last_used_idx: u16,
     abs_x: u16,
     abs_y: u16,
+    rel_dx: i16,
+    rel_dy: i16,
     buttons: u8,
 }
 
 static INPUT_LOCK: AtomicBool = AtomicBool::new(false);
-static mut INPUT_DEV: Option<InputDev> = None;
+static mut INPUT_DEVS: [Option<InputDev>; MAX_INPUT_DEVS] = [const { None }; MAX_INPUT_DEVS];
 static mut INPUT_INFO: VirtioInputInfo = VirtioInputInfo::ABSENT;
 
 fn lock_inp() {
@@ -151,113 +159,120 @@ fn find_modern_caps(dev: &PciDeviceInfo) -> Option<(usize, usize, u32)> {
 
 pub fn init() -> VirtioInputInfo {
     lock_inp();
-    let count = pci::devices()
-        .iter()
-        .filter(|d| d.vendor_id == VENDOR_VIRTIO && d.device_id == 0x1052)
-        .count();
-    let Some(dev) = pci::devices()
+    let mut active_count = 0usize;
+    for dev in pci::devices()
         .iter()
         .copied()
-        .find(|d| d.vendor_id == VENDOR_VIRTIO && d.device_id == 0x1052)
-    else {
-        unlock_inp();
-        return VirtioInputInfo::ABSENT;
-    };
-    pci::enable_bus_master(&dev);
-    let Some((common_va, notify_va, notify_mul)) = find_modern_caps(&dev) else {
-        unlock_inp();
-        return VirtioInputInfo::ABSENT;
-    };
-    let Some((ring_pa, ring_va)) = alloc_dma_page() else {
-        unlock_inp();
-        return VirtioInputInfo::ABSENT;
-    };
-    let Some((ev_pa, ev_va)) = alloc_dma_page() else {
-        unlock_inp();
-        return VirtioInputInfo::ABSENT;
-    };
-
-    unsafe {
-        // Reset -> Acknowledge -> Driver -> Features OK
-        ptr::write_volatile((common_va + 0x14) as *mut u8, 0);
-        ptr::write_volatile((common_va + 0x14) as *mut u8, 1 | 2);
-        ptr::write_volatile((common_va + 0x08) as *mut u32, 0);
-        ptr::write_volatile((common_va + 0x0C) as *mut u32, 0);
-        ptr::write_volatile((common_va + 0x08) as *mut u32, 1);
-        ptr::write_volatile((common_va + 0x0C) as *mut u32, 1); // VIRTIO_F_VERSION_1
-        ptr::write_volatile((common_va + 0x14) as *mut u8, 1 | 2 | 8);
-
-        // Configure eventq (Queue 0)
-        ptr::write_volatile((common_va + 0x16) as *mut u16, 0);
-        let max_q = ptr::read_volatile((common_va + 0x18) as *const u16) as usize;
-        if max_q < Q_SIZE {
-            unlock_inp();
-            return VirtioInputInfo::ABSENT;
+        .filter(|d| d.vendor_id == VENDOR_VIRTIO && d.device_id == 0x1052)
+    {
+        if active_count >= MAX_INPUT_DEVS {
+            break;
         }
-        ptr::write_volatile((common_va + 0x18) as *mut u16, Q_SIZE as u16);
-        let notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
-
-        let desc_pa = ring_pa;
-        let avail_pa = ring_pa + Q_AVAIL_OFF as u64;
-        let used_pa = ring_pa + Q_USED_OFF as u64;
-        ptr::write_volatile((common_va + 0x20) as *mut u32, desc_pa as u32);
-        ptr::write_volatile((common_va + 0x24) as *mut u32, (desc_pa >> 32) as u32);
-        ptr::write_volatile((common_va + 0x28) as *mut u32, avail_pa as u32);
-        ptr::write_volatile((common_va + 0x2C) as *mut u32, (avail_pa >> 32) as u32);
-        ptr::write_volatile((common_va + 0x30) as *mut u32, used_pa as u32);
-        ptr::write_volatile((common_va + 0x34) as *mut u32, (used_pa >> 32) as u32);
-        ptr::write_volatile((common_va + 0x1C) as *mut u16, 1); // Queue enable
-        ptr::write_volatile((common_va + 0x14) as *mut u8, 1 | 2 | 8 | 4); // DRIVER_OK
-
-        // Pre-post 16 device-writable `VirtioInputEvent` descriptors
-        let avail = (ring_va + Q_AVAIL_OFF) as *mut VringAvail;
-        for i in 0..Q_SIZE {
-            let d = (ring_va as *mut VringDesc).add(i);
-            ptr::write_volatile(
-                d,
-                VringDesc {
-                    addr: ev_pa + (i * 8) as u64,
-                    len: 8,
-                    flags: 2, // VRING_DESC_F_WRITE
-                    next: 0,
-                },
-            );
-            (*avail).ring[i] = i as u16;
-        }
-        fence(Ordering::SeqCst);
-        ptr::write_volatile(&mut (*avail).idx, Q_SIZE as u16);
-        fence(Ordering::SeqCst);
-        ptr::write_volatile((notify_va + (notify_off as usize) * (notify_mul as usize)) as *mut u16, 0);
-
-        INPUT_DEV = Some(InputDev {
-            notify_va,
-            notify_off,
-            notify_mul,
-            ring_va,
-            events_va: ev_va,
-            avail_idx: Q_SIZE as u16,
-            last_used_idx: 0,
-            abs_x: 16384,
-            abs_y: 16384,
-            buttons: 0,
-        });
-        INPUT_INFO = VirtioInputInfo {
-            present: true,
-            device_count: count,
-            events_polled: 0,
+        pci::enable_bus_master(&dev);
+        let Some((common_va, notify_va, notify_mul)) = find_modern_caps(&dev) else {
+            continue;
         };
-        let out = INPUT_INFO;
-        unlock_inp();
-        out
+        let Some((ring_pa, ring_va)) = alloc_dma_page() else {
+            continue;
+        };
+        let Some((ev_pa, ev_va)) = alloc_dma_page() else {
+            continue;
+        };
+
+        unsafe {
+            // Reset -> Acknowledge -> Driver -> Features OK
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 0);
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 1 | 2);
+            ptr::write_volatile((common_va + 0x08) as *mut u32, 0);
+            ptr::write_volatile((common_va + 0x0C) as *mut u32, 0);
+            ptr::write_volatile((common_va + 0x08) as *mut u32, 1);
+            ptr::write_volatile((common_va + 0x0C) as *mut u32, 1); // VIRTIO_F_VERSION_1
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 1 | 2 | 8);
+
+            // Configure eventq (Queue 0)
+            ptr::write_volatile((common_va + 0x16) as *mut u16, 0);
+            let max_q = ptr::read_volatile((common_va + 0x18) as *const u16) as usize;
+            if max_q < Q_SIZE {
+                continue;
+            }
+            ptr::write_volatile((common_va + 0x18) as *mut u16, Q_SIZE as u16);
+            let notify_off = ptr::read_volatile((common_va + 0x1E) as *const u16);
+
+            let desc_pa = ring_pa;
+            let avail_pa = ring_pa + Q_AVAIL_OFF as u64;
+            let used_pa = ring_pa + Q_USED_OFF as u64;
+            ptr::write_volatile((common_va + 0x20) as *mut u32, desc_pa as u32);
+            ptr::write_volatile((common_va + 0x24) as *mut u32, (desc_pa >> 32) as u32);
+            ptr::write_volatile((common_va + 0x28) as *mut u32, avail_pa as u32);
+            ptr::write_volatile((common_va + 0x2C) as *mut u32, (avail_pa >> 32) as u32);
+            ptr::write_volatile((common_va + 0x30) as *mut u32, used_pa as u32);
+            ptr::write_volatile((common_va + 0x34) as *mut u32, (used_pa >> 32) as u32);
+            ptr::write_volatile((common_va + 0x1C) as *mut u16, 1); // Queue enable
+            ptr::write_volatile((common_va + 0x14) as *mut u8, 1 | 2 | 8 | 4); // DRIVER_OK
+
+            // Pre-post 16 device-writable `VirtioInputEvent` descriptors
+            let avail = (ring_va + Q_AVAIL_OFF) as *mut VringAvail;
+            for i in 0..Q_SIZE {
+                let d = (ring_va as *mut VringDesc).add(i);
+                ptr::write_volatile(
+                    d,
+                    VringDesc {
+                        addr: ev_pa + (i * 8) as u64,
+                        len: 8,
+                        flags: 2, // VRING_DESC_F_WRITE
+                        next: 0,
+                    },
+                );
+                (*avail).ring[i] = i as u16;
+            }
+            fence(Ordering::SeqCst);
+            ptr::write_volatile(&mut (*avail).idx, Q_SIZE as u16);
+            fence(Ordering::SeqCst);
+            ptr::write_volatile((notify_va + (notify_off as usize) * (notify_mul as usize)) as *mut u16, 0);
+
+            INPUT_DEVS[active_count] = Some(InputDev {
+                notify_va,
+                notify_off,
+                notify_mul,
+                ring_va,
+                events_va: ev_va,
+                avail_idx: Q_SIZE as u16,
+                last_used_idx: 0,
+                abs_x: 16384,
+                abs_y: 16384,
+                rel_dx: 0,
+                rel_dy: 0,
+                buttons: 0,
+            });
+            active_count += 1;
+        }
     }
+    let out = unsafe {
+        INPUT_INFO = if active_count > 0 {
+            VirtioInputInfo {
+                present: true,
+                device_count: active_count,
+                events_polled: 0,
+            }
+        } else {
+            VirtioInputInfo::ABSENT
+        };
+        INPUT_INFO
+    };
+    unlock_inp();
+    out
 }
 
-/// Polls pending VirtIO-Input DMA descriptors and pushes decoded events into `ammqr-hal::input`.
+/// Polls pending VirtIO-Input DMA descriptors across all attached HID devices.
 pub fn poll() -> usize {
     lock_inp();
-    let mut processed = 0usize;
+    let mut total_processed = 0usize;
     unsafe {
-        if let Some(dev) = (*core::ptr::addr_of_mut!(INPUT_DEV)).as_mut() {
+        for slot_dev in (*core::ptr::addr_of_mut!(INPUT_DEVS)).iter_mut() {
+            let Some(dev) = slot_dev.as_mut() else {
+                continue;
+            };
+            let mut processed = 0usize;
             let used = (dev.ring_va + Q_USED_OFF) as *const VringUsed;
             let avail = (dev.ring_va + Q_AVAIL_OFF) as *mut VringAvail;
             fence(Ordering::SeqCst);
@@ -269,15 +284,29 @@ pub fn poll() -> usize {
                 let ev = ptr::read_volatile((dev.events_va as *const VirtioInputEvent).add(id));
                 match ev.ev_type {
                     EV_KEY => {
-                        if ev.code == BTN_LEFT {
+                        let btn_bit = match ev.code {
+                            BTN_LEFT => Some(1u8),
+                            BTN_RIGHT => Some(2u8),
+                            BTN_MIDDLE => Some(4u8),
+                            _ => None,
+                        };
+                        if let Some(bit) = btn_bit {
                             if ev.value != 0 {
-                                dev.buttons |= 1;
+                                dev.buttons |= bit;
                             } else {
-                                dev.buttons &= !1;
+                                dev.buttons &= !bit;
                             }
                             input::push_mouse_abs(dev.abs_x, dev.abs_y, dev.buttons);
                         } else if ev.code < 128 {
                             input::push_key(ev.code as u8, ev.value != 0);
+                        }
+                    }
+                    EV_REL => {
+                        let delta = (ev.value as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                        if ev.code == REL_X {
+                            dev.rel_dx = dev.rel_dx.saturating_add(delta);
+                        } else if ev.code == REL_Y {
+                            dev.rel_dy = dev.rel_dy.saturating_add(delta);
                         }
                     }
                     EV_ABS => {
@@ -288,7 +317,13 @@ pub fn poll() -> usize {
                         }
                     }
                     EV_SYN => {
-                        input::push_mouse_abs(dev.abs_x, dev.abs_y, dev.buttons);
+                        if dev.rel_dx != 0 || dev.rel_dy != 0 {
+                            input::push_mouse(dev.rel_dx, dev.rel_dy, dev.buttons);
+                            dev.rel_dx = 0;
+                            dev.rel_dy = 0;
+                        } else {
+                            input::push_mouse_abs(dev.abs_x, dev.abs_y, dev.buttons);
+                        }
                     }
                     _ => {}
                 }
@@ -308,11 +343,12 @@ pub fn poll() -> usize {
                     0,
                 );
                 INPUT_INFO.events_polled = INPUT_INFO.events_polled.saturating_add(processed as u64);
+                total_processed += processed;
             }
         }
     }
     unlock_inp();
-    processed
+    total_processed
 }
 
 pub fn info() -> VirtioInputInfo {

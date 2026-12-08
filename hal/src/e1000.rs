@@ -18,6 +18,7 @@ const REG_EERD: usize = 0x0014;
 const REG_IMC: usize = 0x00D8;
 const REG_RCTL: usize = 0x0100;
 const REG_TCTL: usize = 0x0400;
+const REG_TIPG: usize = 0x0410;
 const REG_RDBAL: usize = 0x2800;
 const REG_RDBAH: usize = 0x2804;
 const REG_RDLEN: usize = 0x2808;
@@ -154,7 +155,16 @@ fn init_inner() -> E1000Info {
     let mut tx_buf_va = [0usize; RING_N];
 
     unsafe {
-        // Mask interrupts & set link up (SLU = bit 6)
+        // Mask interrupts, issue software reset (CTRL.RST = bit 26), then set link up (SLU = bit 6).
+        w32(mmio_va, REG_IMC, 0xFFFF_FFFF);
+        let ctrl0 = r32(mmio_va, REG_CTRL);
+        w32(mmio_va, REG_CTRL, ctrl0 | (1 << 26));
+        for _ in 0..200_000u32 {
+            if (r32(mmio_va, REG_CTRL) & (1 << 26)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
         w32(mmio_va, REG_IMC, 0xFFFF_FFFF);
         let ctrl = r32(mmio_va, REG_CTRL);
         w32(mmio_va, REG_CTRL, (ctrl | (1 << 6)) & !(1 << 31));
@@ -220,9 +230,10 @@ fn init_inner() -> E1000Info {
         w32(mmio_va, REG_TDH, 0);
         w32(mmio_va, REG_TDT, 0);
 
-        // Enable RX (EN | BAM | SECRC | 2048B) & TX (EN | PSP | CT=0x10 | COLD=0x40)
+        // Enable RX (EN | BAM | SECRC | 2048B) & TX (EN | PSP | CT=0x10 | COLD=0x40) + IEEE 802.3 TIPG.
         w32(mmio_va, REG_RCTL, (1 << 1) | (1 << 15) | (1 << 26));
         w32(mmio_va, REG_TCTL, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
+        w32(mmio_va, REG_TIPG, 0x0060_200A);
 
         let link_up = (r32(mmio_va, REG_STATUS) & 2) != 0;
         let info = E1000Info {
@@ -272,13 +283,15 @@ pub fn tx_frame(frame: &[u8]) -> bool {
             drv.tx_cur = (idx + 1) % RING_N;
             fence(Ordering::SeqCst);
             w32(drv.mmio_va, REG_TDT, drv.tx_cur as u32);
+            let mut completed = false;
             for _ in 0..500_000u32 {
                 if (ptr::read_volatile(&(*d).status) & 1) != 0 {
+                    completed = true;
                     break;
                 }
                 core::hint::spin_loop();
             }
-            true
+            completed
         } else {
             false
         }

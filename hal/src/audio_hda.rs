@@ -54,6 +54,8 @@ struct BdlEntry {
 
 struct HdaDriver {
     pcm_va: usize,
+    osd_va: usize,
+    write_pos: usize,
     info: HdaInfo,
 }
 
@@ -128,8 +130,21 @@ fn init_inner() -> HdaInfo {
         ptr::write_volatile((mmio_va + 0x40) as *mut u32, corb_pa as u32);
         ptr::write_volatile((mmio_va + 0x44) as *mut u32, (corb_pa >> 32) as u32);
         ptr::write_volatile((mmio_va + 0x48) as *mut u16, 0); // CORBWP = 0
-        ptr::write_volatile((mmio_va + 0x4A) as *mut u16, 1 << 15); // CORBRP reset
+        // Intel HDA 1.0a §3.3.21 CORBRP reset handshake: set RST=1, wait ack, clear RST=0, wait ack.
+        ptr::write_volatile((mmio_va + 0x4A) as *mut u16, 1 << 15);
+        for _ in 0..50_000u32 {
+            if (ptr::read_volatile((mmio_va + 0x4A) as *const u16) & (1 << 15)) != 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
         ptr::write_volatile((mmio_va + 0x4A) as *mut u16, 0);
+        for _ in 0..50_000u32 {
+            if (ptr::read_volatile((mmio_va + 0x4A) as *const u16) & (1 << 15)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
         ptr::write_volatile((mmio_va + 0x50) as *mut u32, rirb_pa as u32);
         ptr::write_volatile((mmio_va + 0x54) as *mut u32, (rirb_pa >> 32) as u32);
         ptr::write_volatile((mmio_va + 0x58) as *mut u16, 1 << 15); // RIRBWP reset
@@ -142,11 +157,13 @@ fn init_inner() -> HdaInfo {
         let mut verbs_sent = 0u32;
         if corb_rirb_ok {
             let codec_addr: u32 = if statests != 0 { statests.trailing_zeros() } else { 0 };
-            let verbs: [u32; 4] = [
+            let verbs: [u32; 6] = [
                 (codec_addr << 28) | (0x00 << 20) | 0xF0000, // Root GET_PARAMETER(VendorID)
                 (codec_addr << 28) | (0x01 << 20) | 0x70500, // AFG SET_POWER_STATE(D0)
                 (codec_addr << 28) | (0x02 << 20) | 0x70610, // DAC SET_STREAM_CHANNEL(tag=1,ch=0)
                 (codec_addr << 28) | (0x02 << 20) | 0x3B07F, // DAC SET_AMP_GAIN_MUTE(out,unmute,max)
+                (codec_addr << 28) | (0x03 << 20) | 0x70740, // Output Pin Widget OUT_EN
+                (codec_addr << 28) | (0x03 << 20) | 0x70C02, // Output Pin Widget EAPD enable
             ];
             let corb_entries = corb_va as *mut u32;
             for (i, &v) in verbs.iter().enumerate() {
@@ -171,8 +188,10 @@ fn init_inner() -> HdaInfo {
 
         // Configure Output Stream 0 (`0x80 + iss * 0x20`), assign Stream Tag 1 & start `SD0CTL.RUN`!
         let mut stream_running = false;
+        let mut osd_va = 0usize;
         if oss > 0 {
             let osd = mmio_va + 0x80 + (iss as usize) * 0x20;
+            osd_va = osd;
             ptr::write_volatile(osd as *mut u32, 0); // Stop stream
             ptr::write_volatile((osd + 0x08) as *mut u32, 4096); // CBL
             ptr::write_volatile((osd + 0x0C) as *mut u16, 1); // LVI (2 entries - 1)
@@ -202,7 +221,7 @@ fn init_inner() -> HdaInfo {
             stream_running,
             verbs_sent,
         };
-        HDA_DRV = Some(HdaDriver { pcm_va, info });
+        HDA_DRV = Some(HdaDriver { pcm_va, osd_va, write_pos: 0, info });
         info
     }
 }
@@ -210,9 +229,23 @@ fn init_inner() -> HdaInfo {
 pub fn write_pcm_samples(samples: &[i16]) -> usize {
     lock_hda();
     let n = unsafe {
-        if let Some(drv) = (*core::ptr::addr_of!(HDA_DRV)).as_ref() {
-            let count = samples.len().min(2048);
-            ptr::copy_nonoverlapping(samples.as_ptr(), drv.pcm_va as *mut i16, count);
+        if let Some(drv) = (*core::ptr::addr_of_mut!(HDA_DRV)).as_mut() {
+            const RING_SAMPLES: usize = 2048;
+            let count = samples.len().min(RING_SAMPLES);
+            // Sync write cursor ahead of hardware LPIB DMA position when ring was idle.
+            if drv.osd_va != 0 {
+                let lpib_samples = ((ptr::read_volatile((drv.osd_va + 0x04) as *const u32) as usize) / 2) % RING_SAMPLES;
+                if drv.write_pos == lpib_samples {
+                    drv.write_pos = (lpib_samples + 128) % RING_SAMPLES;
+                }
+            }
+            let first = count.min(RING_SAMPLES - drv.write_pos);
+            let dst_base = drv.pcm_va as *mut i16;
+            ptr::copy_nonoverlapping(samples.as_ptr(), dst_base.add(drv.write_pos), first);
+            if count > first {
+                ptr::copy_nonoverlapping(samples.as_ptr().add(first), dst_base, count - first);
+            }
+            drv.write_pos = (drv.write_pos + count) % RING_SAMPLES;
             fence(Ordering::SeqCst);
             count
         } else {

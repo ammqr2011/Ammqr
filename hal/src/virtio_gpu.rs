@@ -166,7 +166,6 @@ struct VirtioGpuDriver {
     notify_mul: u32,
     ring_va: usize,
     cmd_pa: u64,
-    #[allow(dead_code)]
     cmd_va: usize,
     resp_pa: u64,
     resp_va: usize,
@@ -445,4 +444,59 @@ pub fn info() -> VirtioGpuInfo {
     };
     unlock_gpu();
     out
+}
+
+/// Transfers & flushes a 2D dirty rectangle on VirtIO-GPU scanout resource 1.
+pub fn flush_2d(x: u32, y: u32, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    lock_gpu();
+    let ok = unsafe {
+        if let Some(drv) = (*core::ptr::addr_of_mut!(GPU_DRV)).as_mut() {
+            if !drv.info.scanout_ready {
+                false
+            } else {
+                let rect = GpuRect {
+                    x: x.min(31),
+                    y: y.min(31),
+                    width: width.min(32u32.saturating_sub(x.min(31))).max(1),
+                    height: height.min(32u32.saturating_sub(y.min(31))).max(1),
+                };
+                ptr::write_volatile(
+                    drv.cmd_va as *mut GpuTransferToHost2d,
+                    GpuTransferToHost2d {
+                        hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D),
+                        r: rect,
+                        offset: 0,
+                        resource_id: 1,
+                        padding: 0,
+                    },
+                );
+                let ok_t = submit_cmd(drv, core::mem::size_of::<GpuTransferToHost2d>() as u32, 24)
+                    == VIRTIO_GPU_RESP_OK_NODATA;
+                ptr::write_volatile(
+                    drv.cmd_va as *mut GpuResourceFlush,
+                    GpuResourceFlush {
+                        hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_FLUSH),
+                        r: rect,
+                        resource_id: 1,
+                        padding: 0,
+                    },
+                );
+                let ok_f = submit_cmd(drv, core::mem::size_of::<GpuResourceFlush>() as u32, 24)
+                    == VIRTIO_GPU_RESP_OK_NODATA;
+                if ok_t && ok_f {
+                    drv.info.flushes = drv.info.flushes.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    };
+    unlock_gpu();
+    ok
 }

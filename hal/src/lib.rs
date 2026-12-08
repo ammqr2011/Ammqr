@@ -676,10 +676,9 @@ pub fn fb_fill_glass_specular(
     rim_br_rgb: u32,
     rim_alpha: u8,
 ) {
-    let base = FB_VIRT.load(Ordering::Relaxed);
+    let (base, pitch) = fb_draw_target();
     let fw = FB_WIDTH.load(Ordering::Relaxed) as u32;
     let fh = FB_HEIGHT.load(Ordering::Relaxed) as u32;
-    let pitch = FB_PITCH.load(Ordering::Relaxed);
     if base == 0 || fw == 0 || fh == 0 || pitch < (fw as usize * 4) || w < 2 || h < 2 || alpha == 0 {
         return;
     }
@@ -788,10 +787,9 @@ pub fn fb_fill_glass_specular(
 /// (fixed-point `half_w_q4` = radius × 16, e.g. `16` = 1.0px radius = 2px stroke).
 #[allow(clippy::too_many_arguments)]
 pub fn fb_draw_aa_line(x0: i32, y0: i32, x1: i32, y1: i32, half_w_q4: i32, rgb: u32, alpha: u8) {
-    let base = FB_VIRT.load(Ordering::Relaxed);
+    let (base, pitch) = fb_draw_target();
     let fw = FB_WIDTH.load(Ordering::Relaxed) as i32;
     let fh = FB_HEIGHT.load(Ordering::Relaxed) as i32;
-    let pitch = FB_PITCH.load(Ordering::Relaxed);
     if base == 0 || fw == 0 || fh == 0 || pitch < (fw as usize * 4) || alpha == 0 {
         return;
     }
@@ -855,10 +853,9 @@ pub fn fb_fill_radial_orb(
     glow_rgb: u32,
     alpha: u8,
 ) {
-    let base = FB_VIRT.load(Ordering::Relaxed);
+    let (base, pitch) = fb_draw_target();
     let fw = FB_WIDTH.load(Ordering::Relaxed) as i32;
     let fh = FB_HEIGHT.load(Ordering::Relaxed) as i32;
-    let pitch = FB_PITCH.load(Ordering::Relaxed);
     if base == 0 || fw == 0 || fh == 0 || pitch < (fw as usize * 4) || radius < 2 || alpha == 0 {
         return;
     }
@@ -947,10 +944,9 @@ pub fn fb_fill_radial_orb(
 /// directly onto the UEFI GOP framebuffer inside `(x, y, w, h)` with rounded corners
 /// and 2x2 ordered Bayer dithering — pure integer math for `< 35ms` 1080p speed.
 pub fn fb_fill_silk_wallpaper(x: u32, y: u32, w: u32, h: u32, radius: u32, preset: u8) {
-    let base = FB_VIRT.load(Ordering::Relaxed);
+    let (base, pitch) = fb_draw_target();
     let fw = FB_WIDTH.load(Ordering::Relaxed) as u32;
     let fh = FB_HEIGHT.load(Ordering::Relaxed) as u32;
-    let pitch = FB_PITCH.load(Ordering::Relaxed);
     if base == 0 || fw == 0 || fh == 0 || pitch < (fw as usize * 4) || w < 2 || h < 2 {
         return;
     }
