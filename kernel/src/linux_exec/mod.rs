@@ -392,16 +392,37 @@ impl<'a> LiveLinuxProcess<'a> {
         fd
     }
 
-    /// Zeroes (`zero_frame`) and unmaps every committed user page before process exit/teardown
-    /// so no subsequent process can ever scrape residual secrets from physical RAM.
+    /// Zeroes (`zero_frame`), unmaps, and reclaims every committed user page & memfd frame
+    /// on process teardown (deduplicating shared physical frames so no page is double-freed).
     fn scrub_all_user_pages(&mut self) -> usize {
-        let mut all_pages = Vec::new();
+        let mut private_pages = Vec::new();
+        let mut memfd_vas = Vec::new();
         for v in &self.vmas {
-            for &pg in &v.mapped_pages {
-                all_pages.push(pg);
+            if matches!(v.backing, VmaBacking::MemFd { .. }) {
+                for &pg in &v.mapped_pages {
+                    memfd_vas.push(pg);
+                }
+            } else {
+                for &pg in &v.mapped_pages {
+                    private_pages.push(pg);
+                }
             }
         }
-        let scrubbed = scrub_user_pages_in(self.aspace, &all_pages);
+        for va in memfd_vas {
+            let _ = unmap_user_4k_in(self.aspace, va & !0xFFF);
+        }
+        let mut scrubbed = scrub_user_pages_in(self.aspace, &private_pages);
+        let mut freed_memfd = BTreeSet::new();
+        for mf in self.memfds.values() {
+            for &phys in mf.pages.values() {
+                if phys != 0 && freed_memfd.insert(phys) {
+                    ammqr_hal::mm::zero_frame(phys);
+                    mm::free_frame(phys);
+                    scrubbed += 1;
+                }
+            }
+        }
+        self.memfds.clear();
         for v in &mut self.vmas {
             v.mapped_pages.clear();
         }
@@ -2351,6 +2372,8 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             let len = rounded_len & !4095;
             let end = start.saturating_add(len);
             let mut next_vmas = Vec::with_capacity(proc.vmas.len());
+            let mut to_free = Vec::new();
+            let mut unmapped_any = false;
             for v in proc.vmas.drain(..) {
                 let vend = v.start.saturating_add(v.len);
                 if end <= v.start || start >= vend {
@@ -2361,9 +2384,11 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 for &pg in &v.mapped_pages {
                     if pg >= start && pg < end
                         && let Some(phys) = unmap_user_4k_in(proc.aspace, pg)
-                        && !is_shared
                     {
-                        mm::free_frame(phys);
+                        unmapped_any = true;
+                        if !is_shared {
+                            to_free.push(phys);
+                        }
                     }
                 }
                 if v.start < start {
@@ -2382,6 +2407,12 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 }
             }
             proc.vmas = next_vmas;
+            if unmapped_any {
+                tlb_shootdown_range(start, len);
+                for phys in to_free {
+                    mm::free_frame(phys);
+                }
+            }
             0
         }
         Sys::Madvise => {
@@ -4494,6 +4525,7 @@ pub fn run_real_linux_binary(
         }
     }
     switch_user_address_space(kernel_cr3);
+    let _ = proc.scrub_all_user_pages();
 
     let log_tail = proc
         .tmp_files
@@ -5076,6 +5108,7 @@ pub fn verify_phase29_lazy_vma_ipc_and_signals(boot: &BootInfo) {
     job.assign_process(290);
 
     switch_user_address_space(kernel_cr3);
+    let _ = proc.scrub_all_user_pages();
     let essential_mib = mm::memory_buckets().essential_bytes / (1024 * 1024);
     diag::assert::kassert(essential_mib <= 48, "Phase29: LeanCore RAM gate violated!");
 
@@ -6561,6 +6594,7 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
     );
 
     switch_user_address_space(kernel_cr3);
+    let _ = proc.scrub_all_user_pages();
     diag::logger::log(
         LogLevel::Info,
         "TRAPS-40",

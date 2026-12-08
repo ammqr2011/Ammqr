@@ -81,6 +81,7 @@ pub fn init(boot: &BootInfo) {
     let kernel_img = boot.kernel_virt_end.saturating_sub(boot.kernel_virt_start);
     ESSENTIAL_BYTES.store(kernel_img.saturating_add(4 * 1024 * 1024), Ordering::Release);
     ammqr_hal::mm::register_frame_allocator(alloc_frame);
+    ammqr_hal::mm::register_frame_deallocator(free_frame);
 }
 
 pub fn alloc_frame() -> Option<u64> {

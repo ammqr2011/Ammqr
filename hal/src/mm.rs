@@ -13,11 +13,18 @@ pub const PAGE_SIZE: usize = 4096;
 
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static PT_FRAME_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static PT_FRAME_DEALLOC: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers the safe kernel PMM frame allocator callback used by HAL to map
 /// unmapped ACPI tables, LAPIC/IOAPIC, and PCIe/VirtIO MMIO BARs on demand.
 pub fn register_frame_allocator(f: fn() -> Option<u64>) {
     PT_FRAME_ALLOC.store(f as usize, Ordering::Release);
+}
+
+/// Registers the safe kernel PMM frame deallocator callback used by HAL when
+/// `UniqueFrame`, `Frame`, `DmaCoherent`, `DmaStream`, or scrubbed user pages drop.
+pub fn register_frame_deallocator(f: fn(u64)) {
+    PT_FRAME_DEALLOC.store(f as usize, Ordering::Release);
 }
 
 /// Allocates one zeroed, 4 KiB-aligned physical DMA page using the registered
@@ -33,6 +40,20 @@ pub fn alloc_dma_page() -> Option<(u64, usize)> {
     let phys = alloc_fn()?;
     zero_frame(phys);
     Some((phys, hhdm.wrapping_add(phys) as usize))
+}
+
+/// Returns one 4 KiB physical frame back to the registered kernel PMM deallocator.
+pub fn free_dma_page(phys: u64) {
+    if phys == 0 || (phys & 0xFFF) != 0 {
+        return;
+    }
+    let dealloc_raw = PT_FRAME_DEALLOC.load(Ordering::Acquire);
+    if dealloc_raw == 0 {
+        return;
+    }
+    // SAFETY: `PT_FRAME_DEALLOC` holds a valid `fn(u64)` registered by kernel MM.
+    let dealloc_fn: fn(u64) = unsafe { core::mem::transmute(dealloc_raw) };
+    dealloc_fn(phys);
 }
 
 /// Ensures `[phys .. phys + len]` is mapped into `HHDM + phys` (mapping 4 KiB
@@ -241,12 +262,18 @@ pub fn map_4k<F: FnMut() -> Option<u64>>(
     }
 
     let pte_ptr = (hhdm.wrapping_add(table_phys) as *mut u64).wrapping_add(indices[3]);
+    const PWT: u64 = 1 << 3;
+    const PCD: u64 = 1 << 4;
     let mut pte = (phys & ADDR_MASK) | P;
     if flags.writable {
         pte |= W;
     }
     if flags.user {
         pte |= U;
+    }
+    if flags.device {
+        // Strong uncacheable MMIO mapping for PCIe/NVMe/AHCI/xHCI/HDA/APIC BARs.
+        pte |= PWT | PCD;
     }
     if !flags.executable {
         pte |= NX;
@@ -1107,13 +1134,14 @@ pub fn audit_page_table_security(root_phys: u64) -> (bool, usize, usize) {
     (kernel_u_leaks == 0 && rwx_pages == 0, kernel_u_leaks, rwx_pages)
 }
 
-/// Zeroes (`zero_frame`) and unmaps every mapped 4 KiB leaf frame in `root_phys` on
-/// process teardown, guaranteeing zero residual key/password bytes remain in physical RAM.
+/// Zeroes (`zero_frame`), unmaps, and reclaims every mapped 4 KiB leaf frame in `root_phys` on
+/// process teardown, guaranteeing zero residual secrets and zero frame leaks.
 pub fn scrub_user_pages_in(root_phys: u64, pages: &[u64]) -> usize {
     let mut scrubbed = 0usize;
     for &va in pages {
         if let Some(phys) = unmap_user_4k_in(root_phys, va & !0xFFF) {
             zero_frame(phys);
+            free_dma_page(phys);
             scrubbed += 1;
         }
     }
@@ -1197,6 +1225,9 @@ pub fn flush_icache_range(start: u64, len: u64) {
     {
         let _ = (start, len);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if crate::smp::online_cpus() > 1 {
+            let _ = crate::smp::send_tlb_shootdown_ipi();
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -1249,6 +1280,9 @@ pub fn tlb_shootdown_range(start: u64, len: u64) {
             }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if crate::smp::online_cpus() > 1 {
+            let _ = crate::smp::send_tlb_shootdown_ipi();
+        }
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -1722,11 +1756,12 @@ pub fn split_huge_page_2m_in(root_phys: u64, virt: u64) -> Option<usize> {
             // SAFETY: Newly allocated zeroed L3 page table owned exclusively until L2 swap.
             unsafe { core::ptr::write_volatile(l3_entries.add(i), frame_phys | leaf_attrs) };
         }
-        // Break-before-make safe replacement with inner-shareable TLB invalidation.
-        // SAFETY: Valid L2 descriptor replacement after populating all 512 L3 entries.
+        // Strict ARMv8 Break-Before-Make: invalidate L2 block entry, flush inner-shareable TLB,
+        // then install the L3 table descriptor so real silicon never raises a TLB Conflict Abort.
+        // SAFETY: Valid L2 descriptor Break-Before-Make replacement after populating all 512 L3 entries.
         unsafe {
             asm!("dsb ishst", options(nostack, preserves_flags));
-            core::ptr::write_volatile(l2_ptr, (l3_phys & ADDR_MASK) | VALID | TABLE);
+            core::ptr::write_volatile(l2_ptr, 0);
             asm!(
                 "dsb ishst",
                 "tlbi vaae1is, {va}",
@@ -1735,6 +1770,8 @@ pub fn split_huge_page_2m_in(root_phys: u64, virt: u64) -> Option<usize> {
                 va = in(reg) (base_va >> 12),
                 options(nostack, preserves_flags),
             );
+            core::ptr::write_volatile(l2_ptr, (l3_phys & ADDR_MASK) | VALID | TABLE);
+            asm!("dsb ishst", "isb", options(nostack, preserves_flags));
         }
         Some(512)
     }

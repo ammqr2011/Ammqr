@@ -13,7 +13,7 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use crate::mm::{PAGE_SIZE, alloc_dma_page, read_frame, write_frame, zero_frame};
+use crate::mm::{PAGE_SIZE, alloc_dma_page, free_dma_page, read_frame, write_frame, zero_frame};
 
 const MAX_TRACKED_FRAMES: usize = 4096;
 
@@ -101,7 +101,10 @@ impl<M: FrameMeta> UniqueFrame<M> {
     /// Allocates one zeroed 4 KiB physical frame with exclusive ownership (`refcount == 1`).
     pub fn alloc_zeroed() -> Option<Self> {
         let (paddr, _) = alloc_dma_page()?;
-        let slot_idx = register_slot(paddr, M::KIND)?;
+        let Some(slot_idx) = register_slot(paddr, M::KIND) else {
+            free_dma_page(paddr);
+            return None;
+        };
         Some(Self {
             slot_idx,
             paddr,
@@ -150,6 +153,7 @@ impl<M: FrameMeta> Drop for UniqueFrame<M> {
         slot.refcount.store(0, Ordering::Release);
         slot.paddr.store(0, Ordering::Release);
         slot.kind.store(KIND_FREE, Ordering::Release);
+        free_dma_page(self.paddr);
         DROPPED_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -184,13 +188,6 @@ impl<M: FrameMeta> Frame<M> {
             return false;
         }
         read_frame(self.paddr, offset, dst)
-    }
-
-    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> bool {
-        if offset.saturating_add(src.len()) > PAGE_SIZE {
-            return false;
-        }
-        write_frame(self.paddr, offset, src)
     }
 
     /// Attempts to reclaim exclusive `UniqueFrame<M>` if `refcount == 1`.
@@ -230,6 +227,7 @@ impl<M: FrameMeta> Drop for Frame<M> {
             zero_frame(self.paddr);
             slot.paddr.store(0, Ordering::Release);
             slot.kind.store(KIND_FREE, Ordering::Release);
+            free_dma_page(self.paddr);
             DROPPED_COUNT.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -237,6 +235,17 @@ impl<M: FrameMeta> Drop for Frame<M> {
 
 /// Untyped user/DMA-accessible physical frame (`UFrame` — OSTD soundness boundary).
 pub type UFrame = Frame<UserMeta>;
+
+impl Frame<UserMeta> {
+    /// Shared-reference byte writes are strictly confined to untyped `UFrame` (`UserMeta`)
+    /// so typed kernel frames (`Frame<KernelMeta>`) cannot be mutated through `&self`.
+    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> bool {
+        if offset.saturating_add(src.len()) > PAGE_SIZE {
+            return false;
+        }
+        write_frame(self.paddr, offset, src)
+    }
+}
 
 /// Fixed-capacity untyped multi-frame segment (`USegment`) for DMA & user scatter-gather buffers.
 pub struct USegment<const N: usize> {
