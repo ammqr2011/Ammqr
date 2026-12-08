@@ -100,7 +100,12 @@ impl Arch for X86_64 {
     fn shutdown(exit_code: u32) -> ! {
         // 1. QEMU isa-debug-exit device (`-device isa-debug-exit,iobase=0xf4,iosize=0x04`):
         serial::outb(0xF4, (exit_code & 0x7F) as u8);
-        // 2. QEMU Q35 / Bochs ACPI S5 shutdown fallback (`0x604` = SLP_EN | S5).
+        // 2. Real ACPI FADT PM1a_CNT + DSDT `_S5_` power-off (`SLP_EN = 1<<13 | SLP_TYPa<<10`).
+        let (pm1a, typa) = crate::acpi::s5_poweroff_params();
+        if pm1a != 0 {
+            cpu::outw(pm1a, (1u16 << 13) | (((typa & 7) as u16) << 10));
+        }
+        // 3. QEMU Q35 / Bochs ACPI S5 shutdown fallback (`0x604` = SLP_EN | S5).
         cpu::outw(0x604, 0x2000);
         Self::halt_forever()
     }

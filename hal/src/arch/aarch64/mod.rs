@@ -103,15 +103,31 @@ impl Arch for AArch64 {
     }
 
     fn shutdown(_exit_code: u32) -> ! {
-        // PSCI SYSTEM_OFF via HVC (QEMU virt default) then SMC fallback.
-        // SAFETY: Standard ARM PSCI 0.2 SYSTEM_OFF function ID `0x8400_0008`.
-        unsafe {
-            core::arch::asm!(
-                "movz x0, #0x0008",
-                "movk x0, #0x8400, lsl #16",
-                "hvc #0",
-                options(nomem, nostack),
-            );
+        // PSCI 0.2 SYSTEM_OFF (`0x8400_0008`): honor DTB `method = "smc"` when present,
+        // otherwise try HVC (QEMU virt default) with SMC fallback.
+        if crate::dtb::psci_uses_smc() {
+            // SAFETY: Standard ARM PSCI 0.2 SYSTEM_OFF over SMC conduit.
+            unsafe {
+                core::arch::asm!(
+                    "movz x0, #0x0008",
+                    "movk x0, #0x8400, lsl #16",
+                    "smc #0",
+                    options(nomem, nostack),
+                );
+            }
+        } else {
+            // SAFETY: Standard ARM PSCI 0.2 SYSTEM_OFF over HVC conduit (with SMC fallback).
+            unsafe {
+                core::arch::asm!(
+                    "movz x0, #0x0008",
+                    "movk x0, #0x8400, lsl #16",
+                    "hvc #0",
+                    "movz x0, #0x0008",
+                    "movk x0, #0x8400, lsl #16",
+                    "smc #0",
+                    options(nomem, nostack),
+                );
+            }
         }
         Self::halt_forever()
     }

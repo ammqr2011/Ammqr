@@ -5,10 +5,13 @@
 //! FP stack walking.
 
 use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ammqr_abi::ArchId;
 
 use crate::CpuInfo;
+
+static HAS_RNDR: AtomicBool = AtomicBool::new(false);
 
 static mut CPU_INFO: CpuInfo = CpuInfo {
     arch: ArchId::AArch64,
@@ -74,7 +77,7 @@ __ammqr_el0_irq:
     b __ammqr_el0_trap_common
 
 __ammqr_el1_sync:
-    sub sp, sp, #176
+    sub sp, sp, #192
     stp x0,  x1,  [sp, #0]
     stp x2,  x3,  [sp, #16]
     stp x4,  x5,  [sp, #32]
@@ -85,7 +88,10 @@ __ammqr_el1_sync:
     stp x14, x15, [sp, #112]
     stp x16, x17, [sp, #128]
     stp x18, x29, [sp, #144]
-    str x30,      [sp, #160]
+    mrs x10, elr_el1
+    mrs x11, spsr_el1
+    stp x30, x10, [sp, #160]
+    str x11,      [sp, #176]
     mrs x9, esr_el1
     lsr x9, x9, #26
     cmp x9, #0x15
@@ -98,7 +104,10 @@ __ammqr_el1_sync:
     mov x0, x8
     bl __ammqr_aarch64_svc_handler
     str x0, [sp, #0]
-    ldr x30,      [sp, #160]
+    ldr x11,      [sp, #176]
+    ldp x30, x10, [sp, #160]
+    msr spsr_el1, x11
+    msr elr_el1,  x10
     ldp x18, x29, [sp, #144]
     ldp x16, x17, [sp, #128]
     ldp x14, x15, [sp, #112]
@@ -109,7 +118,7 @@ __ammqr_el1_sync:
     ldp x4,  x5,  [sp, #32]
     ldp x2,  x3,  [sp, #16]
     ldp x0,  x1,  [sp, #0]
-    add sp, sp, #176
+    add sp, sp, #192
     eret
 2:
     mrs x0, esr_el1
@@ -121,7 +130,7 @@ __ammqr_el1_sync:
     b 1b
 
 __ammqr_el1_irq:
-    sub sp, sp, #176
+    sub sp, sp, #192
     stp x0,  x1,  [sp, #0]
     stp x2,  x3,  [sp, #16]
     stp x4,  x5,  [sp, #32]
@@ -132,9 +141,15 @@ __ammqr_el1_irq:
     stp x14, x15, [sp, #112]
     stp x16, x17, [sp, #128]
     stp x18, x29, [sp, #144]
-    str x30,      [sp, #160]
+    mrs x10, elr_el1
+    mrs x11, spsr_el1
+    stp x30, x10, [sp, #160]
+    str x11,      [sp, #176]
     bl __ammqr_aarch64_irq_handler
-    ldr x30,      [sp, #160]
+    ldr x11,      [sp, #176]
+    ldp x30, x10, [sp, #160]
+    msr spsr_el1, x11
+    msr elr_el1,  x10
     ldp x18, x29, [sp, #144]
     ldp x16, x17, [sp, #128]
     ldp x14, x15, [sp, #112]
@@ -145,7 +160,7 @@ __ammqr_el1_irq:
     ldp x4,  x5,  [sp, #32]
     ldp x2,  x3,  [sp, #16]
     ldp x0,  x1,  [sp, #0]
-    add sp, sp, #176
+    add sp, sp, #192
     eret
 "#
 );
@@ -220,6 +235,7 @@ pub fn probe_features() {
         asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags));
     }
     let has_rndr = ((isar0 >> 60) & 0xF) >= 1;
+    HAS_RNDR.store(has_rndr, Ordering::Release);
     let implementer = ((midr >> 24) & 0xFF) as u8;
     let vendor: [u8; 16] = match implementer {
         0x41 => *b"ARM-Ltd\0\0\0\0\0\0\0\0\0",
@@ -375,6 +391,27 @@ pub fn tlbi_asid(asid: u16, va: Option<u64>) {
 }
 
 pub fn hw_random_u64() -> Option<u64> {
+    if !HAS_RNDR.load(Ordering::Acquire) {
+        return None;
+    }
+    for _ in 0..16 {
+        let val: u64;
+        let ok: u64;
+        // SAFETY: `ID_AA64ISAR0_EL1.RNDR >= 1` verified; `s3_3_c2_c4_0` is ARMv8.5 `RNDR`.
+        // Sets NZCV.Z=0 on valid entropy (`cset ok, ne`).
+        unsafe {
+            asm!(
+                "mrs {v}, s3_3_c2_c4_0",
+                "cset {ok}, ne",
+                v = out(reg) val,
+                ok = out(reg) ok,
+                options(nomem, nostack),
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+    }
     None
 }
 

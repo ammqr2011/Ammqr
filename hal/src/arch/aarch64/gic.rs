@@ -64,9 +64,12 @@ fn gicc_write(off: usize, val: u32) {
     }
 }
 
-pub fn early_init(hhdm_offset: u64, _dtb_ptr: Option<usize>) {
-    let gicd = hhdm_offset.wrapping_add(QEMU_VIRT_GICD_PHYS);
-    let gicc = hhdm_offset.wrapping_add(QEMU_VIRT_GICC_PHYS);
+pub fn early_init(hhdm_offset: u64, dtb_ptr: Option<usize>) {
+    let dtb = crate::dtb::parse(dtb_ptr);
+    let gicd_phys = dtb.gicd_base.unwrap_or(QEMU_VIRT_GICD_PHYS);
+    let gicc_phys = dtb.gicc_base.unwrap_or(QEMU_VIRT_GICC_PHYS);
+    let gicd = hhdm_offset.wrapping_add(gicd_phys);
+    let gicc = hhdm_offset.wrapping_add(gicc_phys);
     GICD_VIRT.store(gicd, Ordering::Release);
     GICC_VIRT.store(gicc, Ordering::Release);
 
@@ -98,13 +101,40 @@ pub fn early_init(hhdm_offset: u64, _dtb_ptr: Option<usize>) {
         gicc_write(GICC_BPR, 0);
         gicc_write(GICC_PMR, 0xFF);
         gicc_write(GICC_CTLR, 0x3);
+    } else {
+        // GICv3 Distributor + System Register CPU Interface (ICC_*_EL1)
+        gicd_write(GICD_CTLR, 0x37); // ARE_S | ARE_NS | EnableGrp1NS | EnableGrp1S | EnableGrp0
+        init_gicv3_cpu_iface();
     }
 
     // Arm Virtual Timer cleanly
     arm_virtual_timer();
 }
 
-/// Initializes banked GICv2 CPU interface & SGI 0 enable on secondary AP cores.
+/// Enables GICv3 system-register CPU interface on the current core (`ICC_SRE/PMR/BPR1/IGRPEN1_EL1`).
+fn init_gicv3_cpu_iface() {
+    // SAFETY: Standard GICv3 EL1 CPU interface system register initialization.
+    unsafe {
+        let mut sre: u64;
+        asm!("mrs {}, s3_0_c12_c12_5", out(reg) sre, options(nomem, nostack, preserves_flags));
+        sre |= 1; // ICC_SRE_EL1.SRE = 1
+        asm!(
+            "msr s3_0_c12_c12_5, {sre}",
+            "isb",
+            "msr s3_0_c4_c6_0, {pmr}",     // ICC_PMR_EL1 = 0xFF
+            "msr s3_0_c12_c12_3, xzr",     // ICC_BPR1_EL1 = 0
+            "mov x9, #1",
+            "msr s3_0_c12_c12_7, x9",      // ICC_IGRPEN1_EL1 = 1
+            "isb",
+            sre = in(reg) sre,
+            pmr = in(reg) 0xFFu64,
+            out("x9") _,
+            options(nomem, nostack),
+        );
+    }
+}
+
+/// Initializes banked GICv2/v3 CPU interface & SGI 0 enable on secondary AP cores.
 pub fn init_ap() {
     if version() == 2 {
         gicd_write(GICD_ICENABLER0, 0xFFFF_FFFF);
@@ -114,6 +144,8 @@ pub fn init_ap() {
         gicc_write(GICC_BPR, 0);
         gicc_write(GICC_PMR, 0xFF);
         gicc_write(GICC_CTLR, 0x3);
+    } else {
+        init_gicv3_cpu_iface();
     }
 }
 
@@ -136,8 +168,37 @@ pub fn arm_virtual_timer() {
 /// Called from `VBAR_EL1` IRQ vector handler.
 pub fn handle_irq() {
     if version() != 2 {
-        // SAFETY: Prevent any unacknowledged timer storm if GICv3 is encountered.
-        unsafe { asm!("msr cntv_ctl_el0, xzr", options(nomem, nostack)) };
+        let iar_v3: u64;
+        // SAFETY: Reading GICv3 `ICC_IAR1_EL1` (`s3_0_c12_c12_0`) to acknowledge active IRQ.
+        unsafe { asm!("mrs {}, s3_0_c12_c12_0", out(reg) iar_v3, options(nomem, nostack)) };
+        let irq_id = (iar_v3 & 0x00FF_FFFF) as u32;
+        if irq_id >= 1020 {
+            return;
+        }
+        match irq_id {
+            IRQ_VIRT_TIMER => {
+                TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+                crate::signal_timer_resched();
+                arm_virtual_timer();
+            }
+            IRQ_SGI_SHOOTDOWN => {
+                // SAFETY: Safe EL1 TLB invalidation on receiving shootdown SGI.
+                unsafe {
+                    asm!("tlbi vmalle1", "dsb ish", "isb", options(nomem, nostack, preserves_flags));
+                }
+                IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        // SAFETY: Writing GICv3 `ICC_EOIR1_EL1` (`s3_0_c12_c12_1`) to signal end-of-interrupt.
+        unsafe {
+            asm!(
+                "msr s3_0_c12_c12_1, {v}",
+                "isb",
+                v = in(reg) iar_v3,
+                options(nomem, nostack),
+            );
+        }
         return;
     }
     let mut use_aliased = false;
@@ -178,10 +239,23 @@ pub fn handle_irq() {
     }
 }
 
-/// Sends SGI 0 (TLB shootdown IPI) to all other online CPUs via GICv2 `GICD_SGIR`.
+/// Sends SGI 0 (TLB shootdown IPI) to all other online CPUs via GICv2 `GICD_SGIR`
+/// or GICv3 `ICC_SGI1R_EL1` (`IRM = 1`).
 pub fn send_ipi_all_excluding_self() {
     if version() == 2 {
         gicd_write(GICD_SGIR, (0b01 << 24) | IRQ_SGI_SHOOTDOWN);
+    } else {
+        let sgi1r: u64 = (1u64 << 40) | ((IRQ_SGI_SHOOTDOWN as u64) << 24);
+        // SAFETY: Standard GICv3 `ICC_SGI1R_EL1` (`s3_0_c12_c11_5`) broadcast SGI.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "msr s3_0_c12_c11_5, {v}",
+                "isb",
+                v = in(reg) sgi1r,
+                options(nomem, nostack),
+            );
+        }
     }
 }
 

@@ -4,6 +4,18 @@
 //! (primarily `x86_64`, also works on ACPI-capable `ARM64` UEFI platforms).
 
 use core::ptr;
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+
+static ACPI_PM1A_CNT: AtomicU16 = AtomicU16::new(0);
+static ACPI_S5_SLP_TYPA: AtomicU8 = AtomicU8::new(5);
+
+/// Returns `(pm1a_cnt_port, s5_slp_typa)` discovered from ACPI FADT/DSDT `_S5_`.
+pub fn s5_poweroff_params() -> (u16, u8) {
+    (
+        ACPI_PM1A_CNT.load(Ordering::Acquire),
+        ACPI_S5_SLP_TYPA.load(Ordering::Acquire),
+    )
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiInfo {
@@ -20,6 +32,8 @@ pub struct AcpiInfo {
     pub s5_slp_typa: Option<u8>,
     pub mcfg_ecam_base: Option<u64>,
     pub mcfg_bus_end: u8,
+    pub irq_overrides: usize,
+    pub gicd_phys: Option<u64>,
 }
 
 impl AcpiInfo {
@@ -37,6 +51,8 @@ impl AcpiInfo {
         s5_slp_typa: None,
         mcfg_ecam_base: None,
         mcfg_bus_end: 0,
+        irq_overrides: 0,
+        gicd_phys: None,
     };
 }
 
@@ -94,6 +110,7 @@ fn parse_madt(base: *const u8, len: usize, out: &mut AcpiInfo) {
     }
     let mut off = 44usize;
     let mut cpus = 0usize;
+    let mut ioapic_found = false;
     while off + 2 <= len {
         // SAFETY: `off + 2 <= len` checked above.
         let entry_type = unsafe { ptr::read_volatile(base.add(off)) };
@@ -117,10 +134,15 @@ fn parse_madt(base: *const u8, len: usize, out: &mut AcpiInfo) {
                 // SAFETY: Entry length >= 12 verified.
                 let ioapic_addr = unsafe { ptr::read_unaligned(base.add(off + 4) as *const u32) };
                 let gsi_base = unsafe { ptr::read_unaligned(base.add(off + 8) as *const u32) };
-                if ioapic_addr != 0 && out.ioapic_gsi_base == 0 {
+                if ioapic_addr != 0 && !ioapic_found {
                     out.ioapic_phys = ioapic_addr as u64;
                     out.ioapic_gsi_base = gsi_base;
+                    ioapic_found = true;
                 }
+            }
+            // Interrupt Source Override (ISA -> GSI remapping)
+            2 if entry_len >= 10 => {
+                out.irq_overrides = out.irq_overrides.saturating_add(1);
             }
             // Local APIC Address Override
             5 if entry_len >= 12 => {
@@ -128,6 +150,22 @@ fn parse_madt(base: *const u8, len: usize, out: &mut AcpiInfo) {
                 let addr64 = unsafe { ptr::read_unaligned(base.add(off + 4) as *const u64) };
                 if addr64 != 0 {
                     out.lapic_phys = addr64;
+                }
+            }
+            // ARM64 GIC CPU Interface (GICC)
+            11 if entry_len >= 40 => {
+                // SAFETY: Entry length >= 40 verified.
+                let flags = unsafe { ptr::read_unaligned(base.add(off + 12) as *const u32) };
+                if (flags & 1) != 0 && cpus < out.lapic_ids.len() {
+                    cpus += 1;
+                }
+            }
+            // ARM64 GIC Distributor (GICD)
+            12 if entry_len >= 24 => {
+                // SAFETY: Entry length >= 24 verified.
+                let gicd = unsafe { ptr::read_unaligned(base.add(off + 8) as *const u64) };
+                if gicd != 0 {
+                    out.gicd_phys = Some(gicd);
                 }
             }
             _ => {}
@@ -177,6 +215,7 @@ fn parse_fadt(base: *const u8, len: usize, out: &mut AcpiInfo) {
                                     _ => 5,
                                 };
                                 out.s5_slp_typa = Some(typa);
+                                ACPI_S5_SLP_TYPA.store(typa, Ordering::Release);
                                 break;
                             }
                         }
@@ -192,6 +231,7 @@ fn parse_fadt(base: *const u8, len: usize, out: &mut AcpiInfo) {
     }
     if pm1a != 0 && pm1a < 0x10000 {
         out.pm1a_cnt_port = pm1a as u16;
+        ACPI_PM1A_CNT.store(pm1a as u16, Ordering::Release);
     }
 }
 
@@ -249,6 +289,12 @@ pub fn parse(hhdm: u64, rsdp_addr: Option<u64>) -> AcpiInfo {
     let rsdp = unsafe { ptr::read_unaligned(rsdp_ptr as *const RsdpV2) };
     if &rsdp.signature != b"RSD PTR " || !verify_checksum(rsdp_ptr, 20) {
         return info;
+    }
+    if rsdp.revision >= 2 {
+        let ext_len = (rsdp.length as usize).clamp(36, 64);
+        if !verify_checksum(rsdp_ptr, ext_len) {
+            return info;
+        }
     }
     info.valid = true;
     info.revision = rsdp.revision;

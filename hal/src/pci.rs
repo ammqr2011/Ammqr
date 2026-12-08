@@ -75,6 +75,7 @@ impl PciDeviceInfo {
 }
 
 static ECAM_VIRT: AtomicU64 = AtomicU64::new(0);
+static ECAM_PHYS: AtomicU64 = AtomicU64::new(0);
 static HHDM_BASE: AtomicU64 = AtomicU64::new(0);
 static DEV_COUNT: AtomicUsize = AtomicUsize::new(0);
 static mut DEVICES: [PciDeviceInfo; MAX_PCI_DEVICES] = [PciDeviceInfo::EMPTY; MAX_PCI_DEVICES];
@@ -111,30 +112,46 @@ fn legacy_write_u32(bus: u8, dev: u8, func: u8, off: u8, val: u32) {
 }
 
 fn ecam_read_u32(bus: u8, dev: u8, func: u8, off: u16) -> u32 {
-    let base = ECAM_VIRT.load(Ordering::Acquire);
-    if base == 0 {
-        return 0xFFFF_FFFF;
-    }
     let offset = ((bus as u64) << 20)
         | (((dev as u64) & 0x1F) << 15)
         | (((func as u64) & 0x07) << 12)
         | ((off as u64) & 0xFFC);
-    let ptr = base.wrapping_add(offset) as *const u32;
-    // SAFETY: `ECAM_VIRT` points to a mapped PCIe ECAM MMIO region.
+    let base = ECAM_VIRT.load(Ordering::Acquire);
+    let ptr = if base != 0 {
+        base.wrapping_add(offset) as *const u32
+    } else {
+        let phys = ECAM_PHYS.load(Ordering::Acquire);
+        if phys == 0 {
+            return 0xFFFF_FFFF;
+        }
+        let Some(va) = crate::mm::ensure_hhdm_mapped(phys.wrapping_add(offset), 4, true) else {
+            return 0xFFFF_FFFF;
+        };
+        va as *const u32
+    };
+    // SAFETY: `ptr` points to a mapped Device/UC PCIe ECAM MMIO config register.
     unsafe { core::ptr::read_volatile(ptr) }
 }
 
 fn ecam_write_u32(bus: u8, dev: u8, func: u8, off: u16, val: u32) {
-    let base = ECAM_VIRT.load(Ordering::Acquire);
-    if base == 0 {
-        return;
-    }
     let offset = ((bus as u64) << 20)
         | (((dev as u64) & 0x1F) << 15)
         | (((func as u64) & 0x07) << 12)
         | ((off as u64) & 0xFFC);
-    let ptr = base.wrapping_add(offset) as *mut u32;
-    // SAFETY: `ECAM_VIRT` points to a mapped PCIe ECAM MMIO region.
+    let base = ECAM_VIRT.load(Ordering::Acquire);
+    let ptr = if base != 0 {
+        base.wrapping_add(offset) as *mut u32
+    } else {
+        let phys = ECAM_PHYS.load(Ordering::Acquire);
+        if phys == 0 {
+            return;
+        }
+        let Some(va) = crate::mm::ensure_hhdm_mapped(phys.wrapping_add(offset), 4, true) else {
+            return;
+        };
+        va as *mut u32
+    };
+    // SAFETY: `ptr` points to a mapped Device/UC PCIe ECAM MMIO config register.
     unsafe { core::ptr::write_volatile(ptr, val) }
 }
 
@@ -356,11 +373,22 @@ pub fn scan_bus(hhdm: u64, ecam_phys: Option<u64>) -> usize {
 
     #[cfg(target_arch = "x86_64")]
     {
-        let _ = ecam_phys;
+        let transport = if let Some(ecam) = ecam_phys {
+            ECAM_PHYS.store(ecam, Ordering::Release);
+            let probe0 = ecam_read_u32(0, 0, 0, 0);
+            if probe0 != 0xFFFF_FFFF && probe0 != 0 {
+                PciTransport::Ecam
+            } else {
+                ECAM_PHYS.store(0, Ordering::Release);
+                PciTransport::LegacyIo
+            }
+        } else {
+            PciTransport::LegacyIo
+        };
         // Recursive scan starting from root bus 0 + secondary buses discovered via PCI-to-PCI bridges.
-        scan_pci_bus_recursive(PciTransport::LegacyIo, 0, &mut visited, 0);
+        scan_pci_bus_recursive(transport, 0, &mut visited, 0);
         for bus in 1..8u8 {
-            scan_pci_bus_recursive(PciTransport::LegacyIo, bus, &mut visited, 0);
+            scan_pci_bus_recursive(transport, bus, &mut visited, 0);
         }
     }
 

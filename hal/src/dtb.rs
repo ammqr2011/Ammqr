@@ -4,6 +4,13 @@
 //! discovery (CPU topology, model name, GIC, PL011, PSCI & PCIe ECAM).
 
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static PSCI_USE_SMC: AtomicBool = AtomicBool::new(false);
+
+pub fn psci_uses_smc() -> bool {
+    PSCI_USE_SMC.load(Ordering::Acquire)
+}
 
 const FDT_MAGIC: u32 = 0xD00D_FEED;
 const FDT_BEGIN_NODE: u32 = 1;
@@ -18,8 +25,12 @@ pub struct DtbInfo {
     pub total_size: u32,
     pub cpu_count: usize,
     pub has_psci: bool,
+    pub psci_use_smc: bool,
     pub has_pcie: bool,
     pub pcie_ecam_base: Option<u64>,
+    pub gicd_base: Option<u64>,
+    pub gicc_base: Option<u64>,
+    pub pl011_base: Option<u64>,
     pub model: [u8; 48],
     pub model_len: usize,
 }
@@ -30,8 +41,12 @@ impl DtbInfo {
         total_size: 0,
         cpu_count: 1,
         has_psci: false,
+        psci_use_smc: false,
         has_pcie: false,
         pcie_ecam_base: None,
+        gicd_base: None,
+        gicc_base: None,
+        pl011_base: None,
         model: [0; 48],
         model_len: 0,
     };
@@ -94,8 +109,11 @@ pub fn parse(dtb_virt: Option<usize>) -> DtbInfo {
     let mut cur = off_struct;
     let end = off_struct + size_struct;
     let mut depth = 0usize;
-    let mut in_cpus = false;
-    let mut in_pcie = false;
+    let mut cpus_depth: Option<usize> = None;
+    let mut pcie_depth: Option<usize> = None;
+    let mut gic_depth: Option<usize> = None;
+    let mut uart_depth: Option<usize> = None;
+    let mut psci_depth: Option<usize> = None;
     let mut cpus = 0usize;
 
     while cur + 4 <= end {
@@ -107,20 +125,36 @@ pub fn parse(dtb_virt: Option<usize>) -> DtbInfo {
                 cur = (cur + name.len() + 1 + 3) & !3;
                 depth += 1;
                 if name == b"cpus" {
-                    in_cpus = true;
-                } else if in_cpus && name.starts_with(b"cpu@") {
+                    cpus_depth = Some(depth);
+                } else if cpus_depth.is_some() && name.starts_with(b"cpu@") {
                     cpus += 1;
                 } else if name.starts_with(b"pcie@") || name.starts_with(b"pci@") {
-                    in_pcie = true;
+                    pcie_depth = Some(depth);
                     info.has_pcie = true;
+                } else if name.starts_with(b"intc@") || name.starts_with(b"gic@") {
+                    gic_depth = Some(depth);
+                } else if name.starts_with(b"pl011@") || name.starts_with(b"uart@") || name.starts_with(b"serial@") {
+                    uart_depth = Some(depth);
                 } else if name.starts_with(b"psci") {
+                    psci_depth = Some(depth);
                     info.has_psci = true;
                 }
             }
             FDT_END_NODE => {
-                if depth == 2 {
-                    in_cpus = false;
-                    in_pcie = false;
+                if cpus_depth == Some(depth) {
+                    cpus_depth = None;
+                }
+                if pcie_depth == Some(depth) {
+                    pcie_depth = None;
+                }
+                if gic_depth == Some(depth) {
+                    gic_depth = None;
+                }
+                if uart_depth == Some(depth) {
+                    uart_depth = None;
+                }
+                if psci_depth == Some(depth) {
+                    psci_depth = None;
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -153,15 +187,42 @@ pub fn parse(dtb_virt: Option<usize>) -> DtbInfo {
                         actual += 1;
                     }
                     info.model_len = actual;
-                } else if in_pcie && prop_name == b"reg" && prop_len >= 16 {
+                } else if pcie_depth.is_some() && prop_name == b"reg" && prop_len >= 16 {
                     let ecam = read_be64(base, cur);
                     if ecam != 0 {
                         info.pcie_ecam_base = Some(ecam);
+                    }
+                } else if gic_depth.is_some() && prop_name == b"reg" && prop_len >= 16 {
+                    let gicd = read_be64(base, cur);
+                    if gicd != 0 && info.gicd_base.is_none() {
+                        info.gicd_base = Some(gicd);
+                    }
+                    if prop_len >= 32 {
+                        let gicc = read_be64(base, cur + 16);
+                        if gicc != 0 && info.gicc_base.is_none() {
+                            info.gicc_base = Some(gicc);
+                        }
+                    }
+                } else if uart_depth.is_some() && prop_name == b"reg" && prop_len >= 16 {
+                    let uart = read_be64(base, cur);
+                    if uart != 0 && info.pl011_base.is_none() {
+                        info.pl011_base = Some(uart);
+                    }
+                } else if psci_depth.is_some() && prop_name == b"method" && prop_len > 0 {
+                    let val = cstr_bytes(base, cur, cur + prop_len);
+                    if val == b"smc" {
+                        info.psci_use_smc = true;
+                        PSCI_USE_SMC.store(true, Ordering::Release);
                     }
                 } else if prop_name == b"compatible" {
                     let val = cstr_bytes(base, cur, cur + prop_len);
                     if val.starts_with(b"arm,psci") {
                         info.has_psci = true;
+                        psci_depth = Some(depth);
+                    } else if val.starts_with(b"arm,cortex-a15-gic") || val.starts_with(b"arm,gic-v3") || val.starts_with(b"arm,gic-400") {
+                        gic_depth = Some(depth);
+                    } else if val.starts_with(b"arm,pl011") {
+                        uart_depth = Some(depth);
                     }
                 }
 
