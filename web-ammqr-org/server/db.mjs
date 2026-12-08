@@ -204,7 +204,7 @@ const OFFICIAL_PACKAGES = [
     kind: 'app',
     color: '38bdf8',
     description: 'GPU-accelerated structured shell with instant ABI v1 introspection, AQFS undo hooks, and RTL support.',
-    long_description: 'Modern structured command shell built natively for Ammqr OS v2. Inspect AMA buckets, manage initd services, trigger A/B OTA updates, and script pipelines cleanly.',
+    long_description: 'Modern structured command shell built natively for Ammqr OS 1.0. Inspect AMA buckets, manage initd services, trigger A/B OTA updates, and script pipelines cleanly.',
   },
   {
     name: 'vault-timemachine',
@@ -237,7 +237,7 @@ const OFFICIAL_PACKAGES = [
     kind: 'app',
     color: '38bdf8',
     description: 'Native Rust, C, and Zig code editor with integrated ABI v1 debugger and .aqp v2 package signer.',
-    long_description: 'Fast, low-RAM Obsidian & Titanium native IDE tailored for building userland Ring-3 services and signed Orb Store apps for x86_64 and ARM64.',
+    long_description: 'Fast, low-RAM native IDE tailored for building userland Ring-3 services and signed Orb Store apps for x86_64 and ARM64.',
   },
   {
     name: 'nex-local-engine',
@@ -259,7 +259,7 @@ const OFFICIAL_PACKAGES = [
     kind: 'runtime',
     color: '38bdf8',
     description: 'On-demand dual-arch x86_64 & ARM64 Linux/POSIX syscall translation with zero-copy Wayland bridge.',
-    long_description: 'Run existing Linux CLI and GUI applications seamlessly on Ammqr OS v2 inside capability-restricted sandboxes with 0 B boot cost.',
+    long_description: 'Run existing Linux CLI and GUI applications seamlessly on Ammqr OS 1.0 inside capability-restricted sandboxes with 0 B boot cost.',
   },
   {
     name: 'mixer-studio',
@@ -281,21 +281,21 @@ export function syncOfficialArtifacts(db) {
   const releaseSpecs = [
     {
       arch: 'x86_64',
-      candidates: ['ammqr-v11-x86_64.iso', 'ammqr-v10-x86_64.iso', 'ammqr-v7-x86_64.iso', 'ammqr-v2-x86_64.iso', 'ammqr-x86_64.iso'],
-      title: 'Ammqr OS 1.0 · Project Asteria (x86_64 UEFI)',
+      candidates: ['ammqr-v1-x86_64.iso', 'ammqr-v11-x86_64.iso', 'ammqr-v10-x86_64.iso', 'ammqr-v7-x86_64.iso', 'ammqr-v2-x86_64.iso', 'ammqr-x86_64.iso'],
+      title: 'Ammqr OS 1.0 (x86_64 UEFI)',
       notes: 'Boot-verified UEFI ISO with 0-unsafe OSTD Rust Framekernel (29 safe files), real hardware COW fork & Ring-3 zero-syscall vDSO, 13 filesystems (AQFS3/Ext2/exFAT/OverlayFS/SysFS/ConfigFS/FUSE/CPIO), Cgroups v2, 6 Namespaces, AF_UNIX/Netlink/VSOCK, 4-Class Scheduler, Yama LSM, DRM/KMS, 279 x86_64 Linux syscalls, aqc, Prism3D, vector_font, AC’97, AmmqrMesh, Cortex, and 72/72 dual-arch + 2-reboot NVMe gates verified.',
     },
     {
       arch: 'arm64',
-      candidates: ['ammqr-v11-arm64.iso', 'ammqr-v10-arm64.iso', 'ammqr-v7-arm64.iso', 'ammqr-v2-arm64.iso', 'ammqr-arm64.iso'],
-      title: 'Ammqr OS 1.0 · Project Asteria (ARM64 / AArch64 UEFI)',
+      candidates: ['ammqr-v1-arm64.iso', 'ammqr-v11-arm64.iso', 'ammqr-v10-arm64.iso', 'ammqr-v7-arm64.iso', 'ammqr-v2-arm64.iso', 'ammqr-arm64.iso'],
+      title: 'Ammqr OS 1.0 (ARM64 / AArch64 UEFI)',
       notes: 'Boot-verified UEFI ISO with 0-unsafe OSTD Rust Framekernel (29 safe files), real hardware COW fork & EL0 zero-syscall vDSO, 13 filesystems (AQFS3/Ext2/exFAT/OverlayFS/SysFS/ConfigFS/FUSE/CPIO), Cgroups v2, 6 Namespaces, AF_UNIX/Netlink/VSOCK, 4-Class Scheduler, Yama LSM, DRM/KMS, 243 AArch64 Linux syscalls, aqc, Prism3D, vector_font, AC’97, AmmqrMesh, Cortex, and 72/72 dual-arch + 2-reboot NVMe gates verified.',
     },
   ];
 
   const upsertRel = db.prepare(`
     INSERT INTO releases (arch, version, title, filename, size, sha256, notes, updated_at)
-    VALUES (?, '11.0.0', ?, ?, ?, ?, ?, datetime('now'))
+    VALUES (?, '1.0.0', ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(arch) DO UPDATE SET
       version = excluded.version,
       title = excluded.title,

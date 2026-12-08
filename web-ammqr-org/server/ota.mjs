@@ -63,8 +63,8 @@ export function buildSignedOtaManifest(rawArch, rawChannel = 'stable') {
   }
 
   const payload = {
-    version: '11.0.0',
-    codename: 'Project Asteria',
+    version: '1.0.0',
+    edition: 'Ammqr OS 1.0 GA',
     channel,
     abi_version: 1,
     security_version: 25,
@@ -77,12 +77,12 @@ export function buildSignedOtaManifest(rawArch, rawChannel = 'stable') {
     sha256,
     available,
     changelog: [
-      'Ammqr OS 1.0 (Project Asteria, Build v11.0.0 · Phases 59-72, +120 Asterinas-Class & v1 Ported Features): OSTD Typed Frames/USegment, DmaCoherent/DmaStream, IoMem/IoPort, CpuLocal, VmReader/VmWriter, XArray, AtomicModeGuard, WaitQueue/SleepMutex/RwMutex/SoftIrq/WorkQueue',
+      'Ammqr OS 1.0 GA (Phases 1-72): OSTD Typed Frames/USegment, DmaCoherent/DmaStream, IoMem/IoPort, CpuLocal, VmReader/VmWriter, XArray, AtomicModeGuard, WaitQueue/SleepMutex/RwMutex/SoftIrq/WorkQueue',
       'Hardware Copy-on-Write fork() & Ring-3/EL0 Zero-Syscall vDSO: PageCache, VMO COW, Interval-Tree VMAR splitting, Rmap, real hardware MMU COW fork PTE cloning, and hardware Ring-3/EL0 zero-syscall __vdso_clock_gettime & __vdso_time',
       '13 Pluggable Filesystems & Containers: Native on-disk R/W Ext2 (indirect blocks + fast symlinks), exFAT (UTF-16LE + FAT chains), OverlayFS (copy-up/whiteout/opaque), SysFS/ConfigFS, FUSE/VirtioFS, CPIO initramfs, Cgroups v2 (cpu/memory/pids/cpuset), 6 Namespaces, pivot_root & fsopen/fsmount',
       'Networking, Security, Devices & Toolchain: AF_UNIX (abstract + SCM_RIGHTS + SO_PEERCRED), AF_NETLINK, AF_VSOCK, 4-Class Scheduler, 41-bit POSIX Caps, Yama LSM, TSM Attestation, EPT Hypervisor, DRM/KMS, Evdev, N_TTY/VT1..6, 279 x86_64 / 243 AArch64 Linux Syscalls, aqc compiler, Prism3D, vector_font, AC’97, AmmqrMesh & Cortex — 72/72 Dual-Arch QEMU PASS, 0 unsafe in 29 kernel files, 0 Clippy warnings',
     ],
-    released_at: '2026-12-05T15:30:00Z',
+    released_at: '2026-12-08T15:00:00Z',
   };
 
   const sig = signCanonicalJson(payload);

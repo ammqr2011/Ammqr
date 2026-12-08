@@ -52,9 +52,10 @@ const app = express();
 app.disable('x-powered-by');
 
 function getClientIp(req) {
-  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local')
-    .split(',')[0]
-    .trim();
+  if (CONFIG.trustProxy && req.headers['x-forwarded-for']) {
+    return String(req.headers['x-forwarded-for']).split(',')[0].trim();
+  }
+  return String(req.socket?.remoteAddress || 'local').trim();
 }
 
 // Generic sliding-window rate limiter feeding Praetorium Watchtower WAF metrics
@@ -201,8 +202,7 @@ app.get('/api/v1/health', (_req, res) => {
     ok: true,
     service: 'ammqr.org',
     version: '1.0.0',
-    internal_build: '11.0.0-asteria',
-    codename: 'Project Asteria',
+    edition: 'GA',
     owner: 'ammqr2011',
     repository: 'https://github.com/ammqr2011/Ammqr',
     design_system: 'Glacier Sapphire',
@@ -220,9 +220,8 @@ app.get('/api/v1/health', (_req, res) => {
 app.get('/api/v1/changelog', (_req, res) => {
   res.json({
     version: '1.0.0',
-    internal_build: '11.0.0-asteria',
-    codename: 'Project Asteria',
-    released_at: '2026-12-05',
+    edition: 'Ammqr OS 1.0 GA',
+    released_at: '2026-12-08',
     owner: 'ammqr2011',
     repository: 'https://github.com/ammqr2011/Ammqr',
     gates_passed: '72/72',
@@ -240,7 +239,7 @@ app.get('/api/v1/changelog', (_req, res) => {
 app.get('/api/v1/benchmarks', (_req, res) => {
   res.json({
     version: '1.0.0',
-    codename: 'Project Asteria',
+    edition: 'Ammqr OS 1.0 GA',
     architectures: ['x86_64', 'ARM64 (AArch64)'],
     gates_passed: '72/72',
     unsafe_in_kernel: 0,
@@ -287,6 +286,10 @@ app.get('/api/v1/i18n/contributions', (_req, res) => {
 });
 
 app.post('/api/v1/i18n/contribute', (req, res) => {
+  const rl = enforceRateLimit(`i18n:${getClientIp(req)}`, 20, 300_000);
+  if (rl.blocked) {
+    return res.status(429).json({ ok: false, error: `Rate limit exceeded. Retry in ${rl.retrySecs}s.` });
+  }
   const { lang, key_name, value, author } = req.body || {};
   if (!lang || !key_name || !value || !author) {
     return res.status(400).json({ error: 'All fields (lang, key_name, value, author) are required.' });
@@ -317,7 +320,7 @@ app.get('/api/v1/releases', (_req, res) => {
   const releases = db.prepare('SELECT * FROM releases ORDER BY arch DESC').all();
   res.json({
     version: '1.0.0',
-    codename: 'Project Asteria',
+    edition: 'Ammqr OS 1.0 GA',
     releases: releases.map((r) => ({
       ...r,
       download_url: `/downloads/releases/${r.filename}`,
@@ -1209,6 +1212,10 @@ app.post('/api/v1/converter/convert', convertUpload.single('file'), (req, res) =
 
 // ---------- Developer Auth, API Tokens & .aqp v2 Publishing ----------
 app.post('/api/v1/auth/register', (req, res) => {
+  const rl = enforceRateLimit(`reg:${getClientIp(req)}`, 10, 600_000);
+  if (rl.blocked) {
+    return res.status(429).json({ error: `Too many registration attempts. Retry in ${rl.retrySecs}s.` });
+  }
   const { email, username, password } = req.body || {};
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanUser = String(username || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
@@ -1336,7 +1343,7 @@ app.get('/api/v1/try/http-proxy', (req, res) => {
     return res.status(400).json({ ok: false, error: 'Only local /api/v1/* allowlisted paths permitted.' });
   }
   if (target === '/api/v1/health') {
-    return res.json({ ok: true, service: 'ammqr.org', version: '1.0.0', codename: 'Project Asteria', telemetry_bytes: 0 });
+    return res.json({ ok: true, service: 'ammqr.org', version: '1.0.0', edition: 'GA', telemetry_bytes: 0 });
   }
   return res.json({ ok: true, proxied_path: target, status: 200 });
 });
@@ -1461,6 +1468,10 @@ async function readBoundedBody(upstream, maxBytes = 2 * 1024 * 1024) {
 }
 
 app.get('/api/v1/atlas/fetch', async (req, res) => {
+  const rl = enforceRateLimit(`atlas-fetch:${getClientIp(req)}`, 60, 60_000);
+  if (rl.blocked) {
+    return res.status(429).json({ ok: false, error: `Atlas fetch rate limit exceeded. Retry in ${rl.retrySecs}s.` });
+  }
   const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl || rawUrl.length > 2048) {
     return res.status(400).json({ ok: false, error: 'Missing or invalid url parameter' });
@@ -1524,6 +1535,10 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
 
 // Atlas v3 SSRF-hardened POST Form Bridge (`application/x-www-form-urlencoded` / JSON)
 app.post('/api/v1/atlas/fetch', async (req, res) => {
+  const rl = enforceRateLimit(`atlas-post:${getClientIp(req)}`, 30, 60_000);
+  if (rl.blocked) {
+    return res.status(429).json({ ok: false, error: `Atlas POST rate limit exceeded. Retry in ${rl.retrySecs}s.` });
+  }
   const rawUrl = String(req.body?.url || '').trim();
   const payload = String(req.body?.body || '');
   const reqCtype = String(req.body?.contentType || 'application/x-www-form-urlencoded');
@@ -1571,9 +1586,13 @@ app.post('/api/v1/atlas/fetch', async (req, res) => {
   }
 });
 
-// Atlas v3 SSRF-hardened Subresource Asset Proxy (CSS / Images / SVG / Icons / JS / JSON — max 2 MiB, strict MIME, redirect-validated)
-const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/javascript', 'text/javascript', 'application/json', 'font/'];
+// Atlas v3 SSRF-hardened Subresource Asset Proxy (Images / CSS / JSON / Fonts — NO raw JS execution on same origin, sandboxed CSP)
+const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/json', 'font/'];
 app.get('/api/v1/atlas/asset', async (req, res) => {
+  const rl = enforceRateLimit(`atlas-asset:${getClientIp(req)}`, 120, 60_000);
+  if (rl.blocked) {
+    return res.status(429).json({ ok: false, error: `Atlas asset rate limit exceeded. Retry in ${rl.retrySecs}s.` });
+  }
   const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl || rawUrl.length > 2048) {
     return res.status(400).json({ ok: false, error: 'Missing asset url' });
@@ -1614,6 +1633,11 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
         }
         const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
         res.setHeader('Content-Type', ctype);
+        res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (ctype.startsWith('image/svg+xml')) {
+          res.setHeader('Content-Disposition', 'attachment');
+        }
         res.setHeader('Cache-Control', 'public, max-age=600');
         res.setHeader('X-Atlas-Asset-Bytes', String(buf.length));
         return res.status(upstream.status).send(buf);
@@ -1656,6 +1680,10 @@ function unwrapDdgHref(rawHref) {
 }
 
 app.get('/api/v1/atlas/search', async (req, res) => {
+  const rl = enforceRateLimit(`atlas-search:${getClientIp(req)}`, 30, 60_000);
+  if (rl.blocked) {
+    return res.status(429).json({ ok: false, error: `Atlas search rate limit exceeded. Retry in ${rl.retrySecs}s.` });
+  }
   const q = String(req.query.q || '').trim().slice(0, 256);
   if (!q) {
     return res.status(400).json({ ok: false, error: 'Missing query parameter q' });
@@ -1944,11 +1972,11 @@ function getIndexHtml() {
 
 const ROUTE_SEO = {
   '/releases': {
-    title: 'Release Notes — Ammqr OS v1.0.0 Project Asteria',
+    title: 'Release Notes — Ammqr OS v1.0.0',
     desc: 'What is new in Ammqr OS v1.0.0: 0-unsafe OSTD Rust Framekernel, real hardware COW fork & zero-syscall vDSO, 13 filesystems, Cgroups v2, 6 Namespaces, 279/243 syscalls, aqc, Prism3D & 72/72 Dual-Arch QEMU verification.',
   },
   '/changelog': {
-    title: 'Changelog — Ammqr OS v1.0.0 Project Asteria',
+    title: 'Changelog — Ammqr OS v1.0.0',
     desc: 'Complete engineering changelog and verified bare-metal proofs for Ammqr OS v1.0.0 maintained by ammqr2011.',
   },
   '/try': {
@@ -2118,5 +2146,5 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(CONFIG.port, CONFIG.host, () => {
-  console.log(`[ammqr.org v2] Obsidian & Titanium server running at http://${CONFIG.host}:${CONFIG.port}`);
+  console.log(`[ammqr.org v1.0] Server running at http://${CONFIG.host}:${CONFIG.port}`);
 });

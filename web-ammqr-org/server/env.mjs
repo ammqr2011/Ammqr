@@ -31,7 +31,8 @@ export const CONFIG = {
   host: process.env.HOST || '127.0.0.1',
   port: Number.parseInt(process.env.PORT || '4100', 10),
   baseUrl: (process.env.BASE_URL || 'https://ammqr.org').replace(/\/+$/, ''),
-  jwtSecret: process.env.JWT_SECRET || 'ammqr-v2-dev-secret-change-in-prod',
+  trustProxy: process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true',
+  jwtSecret: process.env.JWT_SECRET || 'ammqr-v1-dev-secret-change-in-prod',
   dataDir: path.resolve(ROOT_DIR, process.env.DATA_DIR || './storage'),
   ed25519SeedHex: (process.env.AMMQR_ED25519_SEED || '').trim(),
 };
