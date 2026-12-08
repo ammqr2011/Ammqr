@@ -645,6 +645,160 @@ fn glyph_spec(ch: char) -> GlyphSpec {
             advance: 52,
             prims: &[Seg(26, 20, 26, 72), Seg(14, 58, 26, 72), Seg(38, 58, 26, 72)],
         },
+        // Turkish & European Unicode glyphs (ğ Ğ ü Ü ş Ş ı İ ö Ö ç Ç é É ñ Ñ € °)
+        'ğ' => GlyphSpec {
+            advance: 58,
+            prims: &[
+                Quad(18, 22, 29, 30, 40, 22),
+                Oval(28, 55, 16, 19),
+                Seg(44, 36, 44, 80),
+                Quad(44, 80, 42, 94, 24, 94),
+                Quad(24, 94, 16, 93, 12, 88),
+            ],
+        },
+        'Ğ' => GlyphSpec {
+            advance: 70,
+            prims: &[
+                Quad(24, 6, 36, 13, 48, 6),
+                Quad(56, 26, 38, 12, 20, 22),
+                Quad(20, 22, 8, 46, 20, 70),
+                Quad(20, 70, 40, 80, 56, 68),
+                Seg(56, 68, 56, 48),
+                Seg(38, 48, 56, 48),
+            ],
+        },
+        'ü' => GlyphSpec {
+            advance: 56,
+            prims: &[
+                Dot(20, 22, 4),
+                Dot(36, 22, 4),
+                Seg(14, 36, 14, 62),
+                Quad(14, 62, 16, 76, 29, 76),
+                Quad(29, 76, 40, 76, 44, 64),
+                Seg(44, 36, 44, 76),
+            ],
+        },
+        'Ü' => GlyphSpec {
+            advance: 68,
+            prims: &[
+                Dot(24, 6, 4),
+                Dot(44, 6, 4),
+                Seg(14, 16, 14, 54),
+                Quad(14, 54, 16, 76, 34, 76),
+                Quad(34, 76, 52, 76, 54, 54),
+                Seg(54, 54, 54, 16),
+            ],
+        },
+        'ş' => GlyphSpec {
+            advance: 52,
+            prims: &[
+                Quad(42, 42, 28, 32, 14, 40),
+                Quad(14, 40, 10, 52, 26, 56),
+                Quad(26, 56, 44, 60, 40, 70),
+                Quad(40, 70, 26, 80, 12, 70),
+                Quad(26, 80, 32, 88, 22, 92),
+            ],
+        },
+        'Ş' => GlyphSpec {
+            advance: 62,
+            prims: &[
+                Quad(50, 24, 34, 12, 16, 22),
+                Quad(16, 22, 10, 38, 32, 45),
+                Quad(32, 45, 56, 52, 50, 68),
+                Quad(50, 68, 32, 80, 12, 68),
+                Quad(30, 80, 36, 88, 26, 92),
+            ],
+        },
+        'ı' => GlyphSpec {
+            advance: 28,
+            prims: &[Seg(14, 36, 14, 76)],
+        },
+        'İ' => GlyphSpec {
+            advance: 32,
+            prims: &[Dot(16, 6, 4), Seg(16, 16, 16, 76)],
+        },
+        'ö' => GlyphSpec {
+            advance: 58,
+            prims: &[Dot(21, 22, 4), Dot(37, 22, 4), Oval(29, 56, 18, 20)],
+        },
+        'Ö' => GlyphSpec {
+            advance: 72,
+            prims: &[Dot(26, 6, 4), Dot(46, 6, 4), Oval(36, 46, 24, 30)],
+        },
+        'ç' => GlyphSpec {
+            advance: 54,
+            prims: &[
+                Quad(44, 44, 30, 32, 16, 42),
+                Quad(16, 42, 8, 56, 16, 70),
+                Quad(16, 70, 30, 80, 44, 68),
+                Quad(28, 78, 34, 88, 24, 92),
+            ],
+        },
+        'Ç' => GlyphSpec {
+            advance: 66,
+            prims: &[
+                Quad(54, 26, 36, 12, 20, 22),
+                Quad(20, 22, 8, 46, 20, 70),
+                Quad(20, 70, 36, 80, 54, 66),
+                Quad(34, 78, 40, 88, 30, 92),
+            ],
+        },
+        'é' => GlyphSpec {
+            advance: 56,
+            prims: &[
+                Seg(34, 18, 24, 28),
+                Seg(12, 55, 46, 55),
+                Quad(46, 55, 46, 36, 28, 36),
+                Quad(28, 36, 10, 38, 12, 58),
+                Quad(12, 58, 14, 78, 32, 76),
+                Quad(32, 76, 40, 75, 44, 70),
+            ],
+        },
+        'É' => GlyphSpec {
+            advance: 58,
+            prims: &[
+                Seg(36, 4, 26, 12),
+                Seg(14, 16, 14, 76),
+                Seg(14, 16, 48, 16),
+                Seg(14, 45, 44, 45),
+                Seg(14, 76, 48, 76),
+            ],
+        },
+        'ñ' => GlyphSpec {
+            advance: 56,
+            prims: &[
+                Quad(16, 24, 24, 18, 28, 24),
+                Quad(28, 24, 34, 29, 42, 22),
+                Seg(14, 36, 14, 76),
+                Quad(14, 48, 22, 34, 34, 36),
+                Quad(34, 36, 44, 38, 44, 52),
+                Seg(44, 52, 44, 76),
+            ],
+        },
+        'Ñ' => GlyphSpec {
+            advance: 68,
+            prims: &[
+                Quad(20, 8, 28, 2, 34, 8),
+                Quad(34, 8, 40, 13, 48, 6),
+                Seg(14, 76, 14, 16),
+                Seg(14, 16, 54, 76),
+                Seg(54, 76, 54, 16),
+            ],
+        },
+        '€' => GlyphSpec {
+            advance: 66,
+            prims: &[
+                Quad(54, 26, 36, 12, 20, 22),
+                Quad(20, 22, 10, 46, 20, 70),
+                Quad(20, 70, 36, 80, 54, 66),
+                Seg(8, 40, 44, 40),
+                Seg(8, 54, 42, 54),
+            ],
+        },
+        '°' => GlyphSpec {
+            advance: 38,
+            prims: &[Oval(19, 26, 9, 9)],
+        },
         _ => GlyphSpec {
             advance: 52,
             prims: &[
@@ -660,9 +814,10 @@ fn glyph_spec(ch: char) -> GlyphSpec {
 /// Computes the proportional advance width in pixels of a single character at `px_h`.
 #[inline]
 pub fn char_advance(ch: char, px_h: i32, bold: bool) -> i32 {
+    let h = px_h.max(8);
     let spec = glyph_spec(ch);
     let extra = if bold && spec.advance > 30 { 4 } else { 0 };
-    (((spec.advance as i32 + extra) * px_h + 50) / DESIGN_H).max(3)
+    (((spec.advance as i32 + extra) * h + 50) / DESIGN_H).max(3)
 }
 
 /// Computes exact proportional pixel width of `text` at pixel height `px_h`.
@@ -776,14 +931,15 @@ pub fn draw_text(
     px_h: i32,
     bold: bool,
 ) -> i32 {
+    let h = px_h.max(8);
     let clip = canvas.clip();
-    if y >= clip.bottom() || y + px_h <= clip.y {
-        return measure_text(text, px_h, bold);
+    if y >= clip.bottom() || y + h <= clip.y {
+        return measure_text(text, h, bold);
     }
 
     // Work in `x16` design space (so 1 design unit = 16 fixed-point units).
-    // 1 pixel in design space is `px_step = (100 * 16) / px_h`.
-    let px_step = (DESIGN_H * 16) / px_h.max(8);
+    // 1 pixel in design space is `px_step = (100 * 16) / h`.
+    let px_step = (DESIGN_H * 16) / h;
     // Stroke half-width in `x16` design units (crisp ~1.15px regular, ~1.55px bold at 16px).
     let half_w = if bold {
         (px_step * 78 / 100).max(66)
@@ -800,7 +956,7 @@ pub fn draw_text(
 
     let mut cx = x;
     for ch in text.chars() {
-        let adv = char_advance(ch, px_h, bold);
+        let adv = char_advance(ch, h, bold);
         if cx >= clip.right() {
             cx += adv;
             continue;
@@ -818,13 +974,13 @@ pub fn draw_text(
         let gx0 = (cx - 1).max(clip.x);
         let gx1 = (cx + adv + 1).min(clip.right());
         let gy0 = y.max(clip.y);
-        let gy1 = (y + px_h).min(clip.bottom());
+        let gy1 = (y + h).min(clip.bottom());
 
         for py_scr in gy0..gy1 {
             // Pixel center in `x16` design units.
-            let dy_fp = ((py_scr - y) * 2 + 1) * (DESIGN_H * 8) / px_h.max(8);
+            let dy_fp = ((py_scr - y) * 2 + 1) * (DESIGN_H * 8) / h;
             for px_scr in gx0..gx1 {
-                let dx_fp = ((px_scr - cx) * 2 + 1) * (DESIGN_H * 8) / px_h.max(8);
+                let dx_fp = ((px_scr - cx) * 2 + 1) * (DESIGN_H * 8) / h;
                 let mut best_d2 = i64::MAX;
                 let mut dot_cov = 0u32;
 
@@ -910,4 +1066,35 @@ pub fn draw_text(
         cx += adv;
     }
     cx - x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_font_measure_matches_draw_and_clamps_sub_8px() {
+        let mut canvas = Canvas::new(256, 64);
+        for &h in &[2, 6, 8, 14, 22] {
+            for bold in [false, true] {
+                let sample = "Ammqr OS 1.0";
+                let measured = measure_text(sample, h, bold);
+                let drawn = draw_text(&mut canvas, 4, 4, sample, 0xFFFFFF, h, bold);
+                assert_eq!(drawn, measured);
+                if h < 8 {
+                    assert_eq!(measured, measure_text(sample, 8, bold));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_font_renders_turkish_and_european_unicode_glyphs() {
+        let glyphs = "ğĞüÜşŞıİöÖçÇéÉñÑ€°•—→";
+        let mut canvas = Canvas::new(400, 48);
+        let w = draw_text(&mut canvas, 4, 8, glyphs, 0x38BDF8, 18, false);
+        assert!(w > 120);
+        let lit = canvas.px.iter().filter(|&&p| p != 0).count();
+        assert!(lit > 100, "Turkish & European glyphs must rasterize non-zero pixels");
+    }
 }
