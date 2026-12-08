@@ -188,6 +188,7 @@ describe('ammqr.org API & security contracts', () => {
       for (const b of forbiddenBeacons) {
         assert.ok(!txt.includes(b), `Forbidden external beacon "${b}" found in ${f}`);
       }
+      assert.ok(!txt.toLowerCase().includes('project asteria'), `Stale codename found in ${f}`);
     }
     const serverFiles = fs
       .readdirSync(path.join(WEB_ROOT, 'server'))

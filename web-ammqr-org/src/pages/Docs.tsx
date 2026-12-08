@@ -27,7 +27,7 @@ const BOOKS: DocBook[] = [
       {
         id: 'acquire-verify',
         heading: '1.1 Acquire & Verify Cryptographic Integrity',
-        body: 'Every official Ammqr OS 1.0 (Project Asteria) release image is built deterministically (SOURCE_DATE_EPOCH) as a pure-Rust UEFI El Torito ISO and verified across 72 dual-architecture QEMU gates (including 2-reboot NVMe persistence) before publishing. Always confirm both SHA256SUMS.txt and the detached Ed25519 .sig before flashing.',
+        body: 'Every official Ammqr OS 1.0 release image is built deterministically (SOURCE_DATE_EPOCH) as a pure-Rust UEFI El Torito ISO and verified across 72 dual-architecture QEMU gates (including 2-reboot NVMe persistence) before publishing. Always confirm both SHA256SUMS.txt and the detached Ed25519 .sig before flashing.',
         code: `# Download checksums + Ed25519 detached signature and verify
 curl -fsSLO https://ammqr.org/downloads/SHA256SUMS.txt
 curl -fsSLO https://ammqr.org/downloads/releases/ammqr-v11-x86_64.iso.sig
@@ -225,15 +225,15 @@ root@ammqr:~$ orb alchemy ./btop_1.3.2_amd64.deb --out ./btop.aqp`,
       {
         id: 'sovereign-live-net',
         heading: '4.6 Sovereign Live Internet, Pure-Rust TLS 1.3 & Bare-Metal Debian curl',
-        body: 'Ammqr OS 1.0 (Project Asteria) includes a zero-unsafe, zero-dependency RFC 8446 TLS 1.3 (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + X.509 RSA-PSS/PKCS#1 v1.5/Ed25519 chain verification) & RFC 8032 Ed25519 engine inside kernel/src/net (29 safe kernel files, 0 unsafe). Paired with VirtIO-Net/e1000 DMA rings and full AF_INET/AF_UNIX/Netlink/VSOCK sockets, unmodified Debian curl executes live HTTPS natively on x86_64 & ARM64.',
+        body: 'Ammqr OS 1.0 includes a zero-unsafe, zero-dependency RFC 8446 TLS 1.3 (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + X.509 RSA-PSS/PKCS#1 v1.5/Ed25519/ECDSA P-256 chain verification) & RFC 8032 Ed25519 engine inside kernel/src/net (29 safe kernel files, 0 unsafe). Paired with VirtIO-Net/e1000 DMA rings and full AF_INET/AF_UNIX/Netlink/VSOCK sockets, unmodified Debian curl executes live HTTPS natively on x86_64 & ARM64.',
         code: `# Live kernel TLS 1.3 + Ed25519 OTA & Orb .aqp verification
 root@ammqr:~$ ota check --ed25519
-[OTA HTTPS] GET https://ammqr.org/api/v1/ota/manifest -> Project Asteria (sec_ver=25)
+[OTA HTTPS] GET https://ammqr.org/api/v1/ota/manifest -> Ammqr OS v1.0.0 (sec_ver=25)
 [ED25519]   RFC 8032 Pinned Root Key VERIFIED · Anti-Rollback=PASS
 
 # Real unmodified Debian curl over POSIX AF_INET sockets
 root@ammqr:~$ curl -4 -sS --http1.1 https://ammqr.org/api/v1/health
-{"ok":true,"service":"ammqr.org","version":"1.0.0","codename":"Project Asteria","telemetry_bytes":0}`,
+{"ok":true,"service":"ammqr.org","version":"1.0.0","edition":"GA","telemetry_bytes":0}`,
       },
       {
         id: 'winebridge-v2',
@@ -253,6 +253,44 @@ ammar@ammqr ~ > js let x = 21; x * 2
       },
     ],
   },
+  {
+    numeral: 'BOOK V',
+    id: 'aqc-prism-sdk',
+    title: 'aqc Compiler, Prism3D & SDK',
+    subtitle: 'Native .aq->ELF64 compilation, fixed-point 3D, SDF typography & libammqr.',
+    sections: [
+      {
+        id: 'aqc-compiler',
+        heading: '5.1 Native Dual-Arch aqc Language & ELF64 Compiler',
+        body: 'aqc is a #![forbid(unsafe_code)] native compiler built directly into Ammqr OS that compiles .aq source files into standalone static x86_64 and AArch64 ELF64 binaries plus .aqp packages. Version 1.0 supports scoped locals, bitwise/shift operators (& | ^ ~ << >>), short-circuit logic (&& ||), for/while/break/continue loops, compound assignments (+= -=), fixed stack arrays, and safe i64::MIN division guards.',
+        code: `// Compile & inspect natively inside bare-metal aqsh or Live OS ShellX
+fn main() {
+    let arr[4];
+    let sum = 0;
+    for (let i = 0; i < 4; i += 1) {
+        arr[i] = (i + 1) << 2;
+        sum += arr[i];
+    }
+    println(sum);
+    return 0;
+}`,
+      },
+      {
+        id: 'prism3d-vector-font',
+        heading: '5.2 Prism3D Fixed-Point Engine & SDF Vector Font',
+        body: 'Prism3D renders Z-buffered, perspective-correct (1/z reciprocal depth), Sutherland-Hodgman near-plane clipped 3D scenes in 16.16 fixed-point integer math with zero FPU dependency inside the kernel. Paired with analytic quadratic Bézier SDF typography (vector_font) supporting full Latin & Turkish Unicode glyphs (ğüşıöçĞÜŞİÖÇ€°).',
+      },
+      {
+        id: 'libammqr-sdk',
+        heading: '5.3 Ring-3 Rust SDK (sdk/libammqr) & orb-alchemy CLI',
+        body: 'sdk/libammqr provides a standalone no_std Rust crate for Ring-3 applications with write_all() file I/O, overflow-checked heap allocation, and UTF-8-aware Prism GUI primitives. Use orb-alchemy inspect/verify/extract on the host to audit .aqp v2 packages.',
+        code: `# Inspect, verify SHA-256 and extract any .aqp v2 package on the host
+cargo run -p orb-alchemy -- inspect ./demo.aqp
+cargo run -p orb-alchemy -- verify  ./demo.aqp --sha256 <hex>
+cargo run -p orb-alchemy -- extract ./demo.aqp --out ./unpacked`,
+      },
+    ],
+  },
 ];
 
 export const DocsPage: React.FC = () => {
@@ -261,6 +299,24 @@ export const DocsPage: React.FC = () => {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
+
+  // Sync URL hash (`#section-id` or `#book-id`) to active Book on load & hashchange
+  useEffect(() => {
+    const syncFromHash = () => {
+      const h = window.location.hash.replace(/^#/, '').trim();
+      if (!h) return;
+      const bi = BOOKS.findIndex((b) => b.id === h || b.sections.some((s) => s.id === h));
+      if (bi >= 0) {
+        setActiveBookIdx(bi);
+        setTimeout(() => {
+          document.getElementById(h)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 40);
+      }
+    };
+    syncFromHash();
+    window.addEventListener('hashchange', syncFromHash);
+    return () => window.removeEventListener('hashchange', syncFromHash);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

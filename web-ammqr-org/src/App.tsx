@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
+import { CommandPalette } from './components/CommandPalette';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Footer } from './components/Footer';
 import { Navbar } from './components/Navbar';
@@ -110,6 +111,7 @@ const RouterShell: React.FC = () => {
         Skip to content
       </a>
       <Navbar user={user} />
+      <CommandPalette />
       <main id="main-content">
         <ErrorBoundary>
           <Suspense fallback={<RouteFallback />}>{renderPage()}</Suspense>

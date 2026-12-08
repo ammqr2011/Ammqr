@@ -1,0 +1,17 @@
+{
+  "name": "Ammqr OS 1.0",
+  "short_name": "Ammqr OS",
+  "description": "Sovereign 68 MiB Rust Framekernel operating system for x86_64 & ARM64 with 0 unsafe kernel code, 0.39s boot, and 0 B telemetry.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#040814",
+  "theme_color": "#040814",
+  "icons": [
+    {
+      "src": "/brand/ammqr-mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
