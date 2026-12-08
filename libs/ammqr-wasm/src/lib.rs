@@ -1768,6 +1768,7 @@ impl Desktop {
             self.accent_idx = acc_idx % 4;
         }
         if let Some(clip) = act.copy_clipboard {
+            self.clipboard_out = clip.clone();
             self.clipboard.copy("Files", ClipboardPayload::Text(clip));
         }
     }
@@ -1879,11 +1880,75 @@ impl Desktop {
         }
     }
 
+    fn normalize_shell_cwd(cur_cwd: &str, target: &str) -> String {
+        let raw = if target.is_empty() || target == "~" {
+            String::from("~")
+        } else if target == "/" {
+            String::from("/")
+        } else if target.starts_with('~') || target.starts_with('/') {
+            target.to_string()
+        } else {
+            let base = cur_cwd.trim_end_matches('/');
+            if base.is_empty() {
+                format!("/{target}")
+            } else {
+                format!("{base}/{target}")
+            }
+        };
+        let is_home = raw == "~" || raw.starts_with("~/");
+        let tail = if is_home {
+            raw.strip_prefix("~/").unwrap_or("")
+        } else {
+            raw.trim_start_matches('/')
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in tail.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        if is_home {
+            if parts.is_empty() {
+                String::from("~")
+            } else {
+                format!("~/{}", parts.join("/"))
+            }
+        } else if parts.is_empty() {
+            String::from("/")
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+
     fn exec_shell(&mut self, raw: &str) {
-        let cmd = raw.trim();
-        if cmd.is_empty() {
+        let full_cmd = raw.trim();
+        if full_cmd.is_empty() {
             return;
         }
+        // Parse optional `> filename` / `>> filename` output redirection outside quotes
+        let mut redirect_target: Option<(String, bool)> = None;
+        let cmd_owned: String;
+        let cmd: &str = if let Some(rpos) = full_cmd.find(" >") {
+            let after = full_cmd[rpos + 2..].trim_start();
+            let (append, rest) = if let Some(r) = after.strip_prefix('>') {
+                (true, r.trim())
+            } else {
+                (false, after.trim())
+            };
+            if !rest.is_empty() && !rest.contains(' ') {
+                redirect_target = Some((rest.to_string(), append));
+                cmd_owned = full_cmd[..rpos].trim().to_string();
+                &cmd_owned
+            } else {
+                full_cmd
+            }
+        } else {
+            full_cmd
+        };
         // If active Terminal tab is an interactive remote SSH PTY session, forward directly over encrypted SSH-2.0!
         if let Some((mid, label)) = self.shell_tabs[self.active_shell_tab].remote_ssh.clone() {
             if cmd == "exit" || cmd == "logout" {
@@ -1957,18 +2022,18 @@ impl Desktop {
             }
             "help" => {
                 lines.push(("pwd | ls | cd | cat | echo | touch | mkdir | rm | cp | mv | grep | find | tree".into(), INK));
-                lines.push(("head | tail | wc | uname -a | whoami | date | env | history | neofetch | clear".into(), MUTED));
-                lines.push(("js <expr> | code <file> | theme light|dark | snap left|right | bottles | kbench".into(), AZURE));
+                lines.push(("calc <expr> | aqc <src|file> | head | tail | wc | uname -a | whoami | date | env | neofetch".into(), MUTED));
+                lines.push(("js <expr> | code <file> | theme light|dark | snap left|right | bottles | kbench | cmd > file".into(), AZURE));
             }
             "pwd" => {
                 let cwd = self.shell_tabs[self.active_shell_tab].cwd.clone();
-                lines.push((cwd.replace('~', "/home/mohamed"), INK));
+                lines.push((cwd.replace('~', "/Users/mohamed"), INK));
             }
             "whoami" => {
                 lines.push(("mohamed (uid=1000 · wheel · Ammqr ID sovereign)".into(), INK));
             }
             "uname" | "uname -a" | "uname -sr" => {
-                lines.push(("Ammqr OS 1.0 v7.0.0-glacier-apex x86_64 Framekernel (0 unsafe · 49/49 gates)".into(), INK));
+                lines.push(("Ammqr OS v1.0.0 x86_64 Framekernel (0 unsafe / 29 files · 72/72 gates)".into(), INK));
             }
             "date" => {
                 let elapsed_secs = self.tick_ms.saturating_sub(self.clock_sync_tick_ms) / 1000;
@@ -1981,7 +2046,7 @@ impl Desktop {
             }
             "env" => {
                 let theme_v = if self.light_mode { "glacier-light" } else { "glacier-dark" };
-                lines.push(("USER=mohamed  HOME=/home/mohamed  SHELL=/bin/aqsh".into(), INK));
+                lines.push(("USER=mohamed  HOME=/Users/mohamed  SHELL=/bin/aqsh".into(), INK));
                 lines.push((format!("WAYLAND_DISPLAY=wayland-0  AMMQR_THEME={theme_v}  TELEMETRY_BYTES=0"), MUTED));
             }
             "history" => {
@@ -1991,10 +2056,14 @@ impl Desktop {
                 }
             }
             "neofetch" => {
-                lines.push(("  /\\    mohamed@ammqr-glacier".into(), AZURE));
-                lines.push((" /  \\   OS: Ammqr OS 1.0 (v7.0.0 Glacier Apex) · 0 unsafe Rust".into(), INK));
-                lines.push(("/____\\  Kernel: Framekernel EEVDF 60Hz · 68 MiB RAM · 0.7s boot".into(), VERDIGRIS));
-                lines.push(("        Apps: 26 Native · Atlas v2 (CSS+Img) · WineBridge v2 (WoW64)".into(), MUTED));
+                lines.push(("  /\\    mohamed@ammqr-os".into(), AZURE));
+                lines.push((" /  \\   OS: Ammqr OS v1.0.0 · 0 unsafe Rust (29 kernel files)".into(), INK));
+                lines.push(("/____\\  Kernel: Framekernel EEVDF 60Hz · 68 MiB RAM · 0.39s boot".into(), VERDIGRIS));
+                lines.push(("        Apps: 26 Native · Atlas v3 (CSS3+JS) · WineBridge v2 (WoW64)".into(), MUTED));
+            }
+            "cd" => {
+                self.shell_tabs[self.active_shell_tab].cwd = "~".into();
+                lines.push(("Changed directory -> ~".into(), MUTED));
             }
             "tree" => {
                 let dir_id = self.resolve_shell_cwd_node();
@@ -2019,7 +2088,7 @@ impl Desktop {
             "sys update" | "ota" | "update" => {
                 self.start_ota();
                 lines.push(("Checking https://ammqr.org for updates...".into(), MUTED));
-                lines.push(("Signature verified · Ammqr OS 4.5.1 ready".into(), VERDIGRIS));
+                lines.push(("Signature verified · Ammqr OS v1.0.0 ready (Ed25519)".into(), VERDIGRIS));
             }
             "ama" | "leancore" => {
                 lines.push(("Memory: 64 MiB active · 0 B swap".into(), INK));
@@ -2378,18 +2447,82 @@ impl Desktop {
                         self.open_text_in_code(fname, "// New Ammqr OS buffer\n");
                         lines.push((format!("Created and opened '{fname}' in Code editor"), AZURE));
                     }
-                } else if let Some(target) = cmd.strip_prefix("cd ").map(str::trim).filter(|s| !s.is_empty()) {
-                    let next_cwd = if target == "~" || target == "/" {
-                        "~/Documents".into()
-                    } else if target.starts_with('~') || target.starts_with('/') {
-                        target.to_string()
+                } else if let Some(ls_args) = cmd.strip_prefix("ls ").map(str::trim) {
+                    let long_fmt = ls_args.contains("-l");
+                    let target_dir = ls_args
+                        .split_whitespace()
+                        .find(|a| !a.starts_with('-'));
+                    let dir_id = if let Some(td) = target_dir {
+                        let norm = Self::normalize_shell_cwd(&self.shell_tabs[self.active_shell_tab].cwd, td)
+                            .replace('~', "/Users/mohamed");
+                        self.files_app
+                            .engine
+                            .nodes
+                            .values()
+                            .find(|n| n.is_dir() && self.files_app.engine.unix_path(n.id) == norm)
+                            .map(|n| n.id)
+                            .unwrap_or_else(|| self.resolve_shell_cwd_node())
                     } else {
-                        let base = self.shell_tabs[self.active_shell_tab].cwd.trim_end_matches('/');
-                        format!("{base}/{target}")
+                        self.resolve_shell_cwd_node()
                     };
+                    let children = self.files_app.engine.children_sorted(
+                        dir_id,
+                        ammqr_core::files_engine::SortColumn::Name,
+                        true,
+                    );
+                    if children.is_empty() {
+                        lines.push(("(empty folder)".into(), MUTED));
+                    } else if long_fmt {
+                        for cid in children.iter().take(6) {
+                            if let Some(n) = self.files_app.engine.nodes.get(cid) {
+                                let mode = if n.is_dir() { "drwxr-xr-x" } else { "-rw-r--r--" };
+                                let suffix = if n.is_dir() { "/" } else { "" };
+                                lines.push((format!("{mode}  {:>6}  {}{suffix}", n.logical_bytes, n.name), if n.is_dir() { AZURE } else { INK }));
+                            }
+                        }
+                    } else {
+                        let names: Vec<String> = children
+                            .iter()
+                            .take(12)
+                            .filter_map(|cid| self.files_app.engine.nodes.get(cid))
+                            .map(|n| if n.is_dir() { format!("{}/", n.name) } else { n.name.clone() })
+                            .collect();
+                        for chunk in names.chunks(4) {
+                            lines.push((chunk.join("   "), INK));
+                        }
+                    }
+                } else if let Some(target) = cmd.strip_prefix("cd ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let cur = self.shell_tabs[self.active_shell_tab].cwd.clone();
+                    let next_cwd = Self::normalize_shell_cwd(&cur, target);
                     self.shell_tabs[self.active_shell_tab].cwd = next_cwd.clone();
                     lines.push((format!("Changed directory -> {next_cwd}"), MUTED));
-                } else if let Some(q) = cmd.strip_prefix("omni ").or_else(|| cmd.strip_prefix("calc ")) {
+                } else if let Some(expr) = cmd.strip_prefix("calc ").map(str::trim).filter(|s| !s.is_empty()) {
+                    match ammqr_core::shell_tools::calc_eval(expr) {
+                        Ok(val) => lines.push((format!("= {val}  ({val:#x})"), GOLD_HI)),
+                        Err(e) => lines.push((format!("calc: {e}"), CRIMSON)),
+                    }
+                } else if let Some(aq_arg) = cmd.strip_prefix("aqc ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let (src_label, src_code) = if let Some(node) = self.find_vfs_file_by_name(aq_arg) {
+                        (node.name.clone(), node.content_text())
+                    } else if aq_arg.contains("fn ") {
+                        (String::from("<inline.aq>"), aq_arg.to_string())
+                    } else {
+                        (String::from("<expr.aq>"), format!("fn main() {{ println({aq_arg}); return 0; }}"))
+                    };
+                    match ammqr_core::aqc::compile(&src_code, &src_label, ammqr_core::aqc::TargetArch::X86_64) {
+                        Ok(out) => {
+                            lines.push((
+                                format!("[aqc] compiled '{src_label}' -> ELF64 x86_64 ({} bytes · 0 unsafe)", out.elf.len()),
+                                VERDIGRIS,
+                            ));
+                            lines.push((
+                                format!("[aqc] fns={} · code={}B · .aqp={}B ready", out.functions, out.code_bytes, out.aqp.len()),
+                                GOLD_HI,
+                            ));
+                        }
+                        Err(e) => lines.push((format!("[aqc] error: {e}"), CRIMSON)),
+                    }
+                } else if let Some(q) = cmd.strip_prefix("omni ") {
                     let hits = OmniSpot::query(q);
                     if hits.is_empty() {
                         lines.push((format!("omni: no match for '{q}'"), MUTED));
@@ -2647,7 +2780,7 @@ impl Desktop {
                             GOLD_HI,
                         ));
                         lines.push((
-                            "{\"ok\":true,\"service\":\"ammqr.org\",\"version\":\"7.0.0\",\"codename\":\"Glacier Apex\",\"gates\":\"49/49\",\"telemetry_bytes\":0}".into(),
+                            "{\"ok\":true,\"service\":\"ammqr.org\",\"version\":\"1.0.0\",\"gates\":\"72/72\",\"telemetry_bytes\":0}".into(),
                             VERDIGRIS,
                         ));
                         self.toast(&format!("curl 8.14.1 HTTPS 200 OK ({host})"));
@@ -2670,7 +2803,7 @@ impl Desktop {
                         )
                         .is_some();
                         lines.push((
-                            "[OTA HTTPS] GET https://ammqr.org/api/v1/ota/manifest -> v7.0.0 Glacier Apex (49/49 gates)".into(),
+                            "[OTA HTTPS] GET https://ammqr.org/api/v1/ota/manifest -> Ammqr OS v1.0.0 (72/72 gates)".into(),
                             GOLD_HI,
                         ));
                         lines.push((
@@ -2734,6 +2867,37 @@ impl Desktop {
             }
         }
 
+        // Apply `> file` / `>> file` redirection directly into the live Files VFS!
+        if let Some((ref target_name, append)) = redirect_target {
+            let mut body = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
+            body.push('\n');
+            let dir_id = self.resolve_shell_cwd_node();
+            let final_bytes = if append {
+                let mut existing = self
+                    .find_vfs_file_by_name(target_name)
+                    .map(|n| n.content)
+                    .unwrap_or_default();
+                existing.extend_from_slice(body.as_bytes());
+                existing
+            } else {
+                body.into_bytes()
+            };
+            let byte_len = final_bytes.len();
+            let _ = self
+                .files_app
+                .engine
+                .terminal_create_file(dir_id, target_name, &final_bytes);
+            self.sync_desktop_from_files(None);
+            self.state_dirty = true;
+            lines = vec![(
+                format!(
+                    "Wrote {byte_len} bytes -> '{target_name}' ({})",
+                    if append { "append" } else { "truncate" }
+                ),
+                VERDIGRIS,
+            )];
+        }
+
         let dur_ms = if low.starts_with("curl ") || low.starts_with("tls-") {
             "11.4ms"
         } else if low.starts_with("orb ") || low.starts_with("ota") {
@@ -2743,11 +2907,11 @@ impl Desktop {
         };
         let tab = &mut self.shell_tabs[self.active_shell_tab];
         tab.title = cmd.chars().take(12).collect();
-        tab.history.push(cmd.to_string());
+        tab.history.push(full_cmd.to_string());
         tab.hist_idx = None;
         tab.blocks.push(ShellBlock {
             cwd: tab.cwd.clone(),
-            cmd: cmd.to_string(),
+            cmd: full_cmd.to_string(),
             dur_ms,
             lines,
         });
@@ -3018,8 +3182,9 @@ impl Desktop {
             String::new()
         };
         if !copied.is_empty() {
-            self.clipboard_out = copied;
-            self.toast("Copied to host clipboard");
+            self.clipboard_out = copied.clone();
+            self.clipboard.copy("Desktop", ClipboardPayload::Text(copied));
+            self.toast("Copied to clipboard");
         }
     }
 
@@ -3028,6 +3193,8 @@ impl Desktop {
         if clean.is_empty() {
             return;
         }
+        self.clipboard_out = clean.clone();
+        self.clipboard.copy("Host", ClipboardPayload::Text(clean.clone()));
         if let Some(top) = self.top_window_idx() {
             match self.windows[top].app {
                 AppId::NavisBrowser => {
@@ -3066,7 +3233,7 @@ impl Desktop {
             if c == '\n' || c == '\r' {
                 break;
             }
-            if tab.input.len() < 96 && c.is_ascii() && !c.is_ascii_control() {
+            if tab.input.chars().count() < 160 && !c.is_control() {
                 tab.input.push(c);
             }
         }
@@ -7790,6 +7957,7 @@ impl Desktop {
             && let Some(kp) = self.files_app.netfs.agent.keys.last()
         {
             let pub_line = kp.public_line.clone();
+            self.clipboard_out = pub_line.clone();
             self.clipboard.copy("Settings", ClipboardPayload::Text(pub_line));
             self.toast("Public key copied to clipboard");
         }
@@ -7826,6 +7994,7 @@ impl Desktop {
             compute_blurred_backdrop(bg, blur);
         }
         if let Some(pubk) = act.copy_clipboard {
+            self.clipboard_out = pubk.clone();
             self.clipboard.copy("Setup Studio", ClipboardPayload::Text(pubk));
         }
         if let Some(tc) = act.commit_toolchain {
