@@ -2245,6 +2245,9 @@ pub fn parse_color(s: &str, current: Color) -> Option<Color> {
 }
 
 fn parse_hex_color(h: &str) -> Option<Color> {
+    if !h.is_ascii() {
+        return None;
+    }
     let b = h.as_bytes();
     let hex2 = |s: &str| u8::from_str_radix(s, 16).ok();
     match b.len() {
@@ -2492,5 +2495,11 @@ mod tests {
         doc.hovered_node = Some(hero);
         let tree2 = compute_styles(&doc, &sheets, &media);
         assert_eq!(tree2.get(hero).unwrap().background_color, Color::rgb(0x2d, 0xd4, 0xbf));
+
+        // Regression: non-ASCII 3/4/6/8-byte strings after '#' must return None, never panic
+        assert_eq!(parse_color("#€", Color::BLACK), None);
+        assert_eq!(parse_color("#ğü", Color::BLACK), None);
+        assert_eq!(parse_color("#ğüşı", Color::BLACK), None);
+        assert_eq!(parse_color("#0ea5e9", Color::BLACK), Some(Color::rgb(0x0e, 0xa5, 0xe9)));
     }
 }

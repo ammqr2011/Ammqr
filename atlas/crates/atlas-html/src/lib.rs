@@ -212,8 +212,25 @@ impl Document {
         }
     }
 
+    /// Returns `true` if `ancestor` is equal to `node` or an ancestor of `node`.
+    pub fn is_ancestor(&self, ancestor: NodeId, mut node: NodeId) -> bool {
+        let mut steps = 0usize;
+        let limit = self.nodes.len();
+        while steps <= limit {
+            if node == ancestor {
+                return true;
+            }
+            let Some(p) = self.nodes.get(node).and_then(|n| n.parent) else {
+                return false;
+            };
+            node = p;
+            steps += 1;
+        }
+        false
+    }
+
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        if parent == child || parent >= self.nodes.len() || child >= self.nodes.len() {
+        if parent >= self.nodes.len() || child >= self.nodes.len() || self.is_ancestor(child, parent) {
             return;
         }
         self.detach(child);
@@ -223,7 +240,7 @@ impl Document {
     }
 
     pub fn prepend_child(&mut self, parent: NodeId, child: NodeId) {
-        if parent == child || parent >= self.nodes.len() || child >= self.nodes.len() {
+        if parent >= self.nodes.len() || child >= self.nodes.len() || self.is_ancestor(child, parent) {
             return;
         }
         self.detach(child);
@@ -233,6 +250,12 @@ impl Document {
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
+        if parent >= self.nodes.len()
+            || new_child >= self.nodes.len()
+            || self.is_ancestor(new_child, parent)
+        {
+            return;
+        }
         if let Some(rc) = ref_child {
             self.detach(new_child);
             if let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == rc) {
@@ -864,5 +887,20 @@ mod tests {
         let chips = doc.get_elements_by_class_name(host, "chip");
         assert_eq!(chips.len(), 2);
         assert_eq!(doc.text_content(chips[1]), "Two");
+
+        // Regression: ancestor-cycle insertions must be rejected cleanly
+        let parent = doc.create_element("div");
+        let child = doc.create_element("section");
+        let grand = doc.create_element("span");
+        doc.append_child(host, parent);
+        doc.append_child(parent, child);
+        doc.append_child(child, grand);
+        // Attempting to attach an ancestor beneath its descendant must be a no-op
+        doc.append_child(grand, parent);
+        doc.prepend_child(child, parent);
+        doc.insert_before(grand, parent, None);
+        assert_eq!(doc.nodes[parent].parent, Some(host));
+        assert!(!doc.nodes[grand].children.contains(&parent));
+        assert!(!doc.nodes[child].children.contains(&parent));
     }
 }

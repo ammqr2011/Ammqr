@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use atlas_css::{BackgroundImage, BoxShadow, Color, GradientStop};
 use atlas_layout::{BoxKind, FontStore, LayoutBox, LayoutTree, Rect};
@@ -14,13 +15,46 @@ use tiny_skia::{
     PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
-/// Decoded image asset cache keyed by resolved URL / raw `src`.
+/// Decoded image & rasterized SVG asset cache keyed by resolved URL / content hash.
 #[derive(Default)]
 pub struct DecodedAssetCache {
     pub images: HashMap<String, Pixmap>,
+    svgs: Mutex<HashMap<(u64, u32, u32), Pixmap>>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl DecodedAssetCache {
+    /// Returns a cached rasterized `<svg>` pixmap across frames, rendering via `resvg` only on miss.
+    pub fn get_or_render_svg(&self, markup: &str, target_w: u32, target_h: u32) -> Pixmap {
+        let key = (fnv1a_64(markup.as_bytes()), target_w, target_h);
+        if let Ok(cache) = self.svgs.lock()
+            && let Some(existing) = cache.get(&key)
+        {
+            return existing.clone();
+        }
+        let rendered = render_svg_to_pixmap(markup, target_w, target_h)
+            .unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 fallback pixmap"));
+        if let Ok(mut cache) = self.svgs.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, rendered.clone());
+        }
+        rendered
+    }
+
+    pub fn cached_svg_count(&self) -> usize {
+        self.svgs.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
     pub fn decode_and_insert(&mut self, key: String, bytes: &[u8]) -> Option<(f32, f32)> {
         // Support inline SVG files delivered via `<img src="...svg">` as well!
         if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
@@ -446,7 +480,6 @@ pub fn paint_page(
     });
 
     let vp_h = height as f32;
-    let mut svg_cache: HashMap<usize, Pixmap> = HashMap::new();
 
     for bx in sorted {
         if bx.style.visibility_hidden || bx.style.opacity <= 0.001 {
@@ -627,12 +660,7 @@ pub fn paint_page(
             BoxKind::Svg { markup } => {
                 let target_w = shifted.w.ceil().clamp(8.0, 960.0) as u32;
                 let target_h = shifted.h.ceil().clamp(8.0, 640.0) as u32;
-                let entry = svg_cache
-                    .entry(bx.node_id)
-                    .or_insert_with(|| {
-                        render_svg_to_pixmap(markup, target_w, target_h)
-                            .unwrap_or_else(|| Pixmap::new(1, 1).unwrap())
-                    });
+                let entry = assets.get_or_render_svg(markup, target_w, target_h);
                 if entry.width() > 1 || entry.height() > 1 {
                     let sx = shifted.w / entry.width() as f32;
                     let sy = shifted.h / entry.height() as f32;
@@ -720,4 +748,26 @@ pub fn paint_page(
 
 pub fn save_pixmap_png(pm: &Pixmap, path: impl AsRef<Path>) -> Result<(), String> {
     pm.save_png(path).map_err(|e| format!("save_png failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_asset_cache_persists_rasterized_svgs_across_frames() {
+        let assets = DecodedAssetCache::default();
+        let svg = r##"<svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" fill="#0ea5e9"/></svg>"##;
+        assert_eq!(assets.cached_svg_count(), 0);
+        let pm1 = assets.get_or_render_svg(svg, 32, 32);
+        assert_eq!(pm1.width(), 32);
+        assert_eq!(assets.cached_svg_count(), 1);
+        let pm2 = assets.get_or_render_svg(svg, 32, 32);
+        assert_eq!(pm2.width(), 32);
+        assert_eq!(assets.cached_svg_count(), 1);
+        // Different target size caches a separate entry
+        let pm3 = assets.get_or_render_svg(svg, 64, 64);
+        assert_eq!(pm3.width(), 64);
+        assert_eq!(assets.cached_svg_count(), 2);
+    }
 }
