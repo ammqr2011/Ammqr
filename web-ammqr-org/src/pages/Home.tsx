@@ -695,7 +695,7 @@ export const Home: React.FC = () => {
             <p style={{ margin: '0 0 20px', color: 'var(--muted)', fontSize: '0.86rem' }}>
               {isTr
                 ? 'ammqr2011 tarafından GPL-3.0 ile geliştirilen tam kernel, HAL ve SDK kaynak kodu ile v1.0 sürüm notları.'
-                : 'Inspect full GPL-3.0 kernel, HAL & SDK source by ammqr2011 and read the complete v1.0 Project Asteria changelog.'}
+                : 'Inspect full GPL-3.0 kernel, HAL & SDK source by ammqr2011 and read the complete v1.0 changelog.'}
             </p>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
               <a

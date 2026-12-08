@@ -166,8 +166,9 @@ export function normalizeLangCode(raw) {
     return BY_LOWER.get(cleaned.toLowerCase()).code;
   }
   const base = cleaned.split('-')[0].toLowerCase();
-  if (base === 'zh') return cleaned.toLowerCase().includes('tw') || cleaned.toLowerCase().includes('hk') ? 'zh-TW' : 'zh-CN';
-  if (base === 'pt') return cleaned.toLowerCase().includes('pt') && cleaned.includes('-') ? 'pt-PT' : 'pt-BR';
+  const region = (cleaned.split('-')[1] || '').toLowerCase();
+  if (base === 'zh') return region === 'tw' || region === 'hk' || region === 'hant' ? 'zh-TW' : 'zh-CN';
+  if (base === 'pt') return region === 'pt' ? 'pt-PT' : 'pt-BR';
   if (BY_LOWER.has(base)) return BY_LOWER.get(base).code;
   return 'en';
 }

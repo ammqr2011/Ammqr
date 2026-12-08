@@ -26,6 +26,9 @@ describe('ammqr.org i18n & localization engine', () => {
     assert.equal(normalizeLangCode('zh-TW'), 'zh-TW');
     assert.equal(normalizeLangCode('zh-CN'), 'zh-CN');
     assert.equal(normalizeLangCode('pt-BR'), 'pt-BR');
+    assert.equal(normalizeLangCode('pt_BR'), 'pt-BR');
+    assert.equal(normalizeLangCode('pt-PT'), 'pt-PT');
+    assert.equal(normalizeLangCode('pt'), 'pt-BR');
     assert.equal(isKnownLangSegment('tr'), true);
     assert.equal(isKnownLangSegment('not-a-lang'), false);
     assert.equal(isRtlLang('ar'), true);
@@ -34,15 +37,17 @@ describe('ammqr.org i18n & localization engine', () => {
     assert.ok(RTL_LANGS.has('ar'));
   });
 
-  it('ensures EN and TR dictionaries have complete non-empty strings', () => {
+  it('ensures ALL 10 Tier-1 dictionaries have 100% key parity and zero stale codenames/v2.0 branding', () => {
     const enKeys = Object.keys(BASE_EN);
-    assert.ok(enKeys.length >= 200);
-    for (const key of enKeys) {
-      assert.ok(typeof BASE_EN[key] === 'string' && BASE_EN[key].trim().length > 0, `Empty en key: ${key}`);
-      assert.ok(
-        typeof TIER1_TRANSLATIONS.tr[key] === 'string' && TIER1_TRANSLATIONS.tr[key].trim().length > 0,
-        `Missing/empty tr key: ${key}`,
-      );
+    assert.ok(enKeys.length >= 210);
+    for (const code of TIER1_CODES) {
+      const dict = TIER1_TRANSLATIONS[code];
+      const missing = enKeys.filter((k) => !(k in dict) || typeof dict[k] !== 'string' || !dict[k].trim());
+      assert.deepEqual(missing, [], `Locale "${code}" has missing/empty keys: ${missing.join(', ')}`);
+      const blob = JSON.stringify(dict);
+      assert.ok(!/project asteria/i.test(blob), `Stale codename found in locale "${code}"`);
+      assert.ok(!/obsidian & titanium/i.test(blob), `Stale "Obsidian & Titanium" found in locale "${code}"`);
+      assert.ok(!/\bv2\.0\.0\b/i.test(blob), `Stale "v2.0.0" found in locale "${code}"`);
     }
   });
 });

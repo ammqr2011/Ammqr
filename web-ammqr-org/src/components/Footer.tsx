@@ -15,7 +15,7 @@ export const Footer: React.FC = () => {
     { label: t('nav.telemetry'), path: '/telemetry' },
     { label: t('nav.gaming'), path: '/gaming' },
     { label: t('nav.hcl'), path: '/hcl' },
-    { label: 'Report Issue', path: '/report' },
+    { label: t('nav.report'), path: '/report' },
     { label: t('nav.legal'), path: '/legal' },
   ];
 
