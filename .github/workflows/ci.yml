@@ -24,8 +24,14 @@ jobs:
           targets: x86_64-unknown-none, aarch64-unknown-none, wasm32-unknown-unknown
       - name: Enforce ADR-0001 (0 unsafe in kernel/src/) & Dual-Arch Clippy (-D warnings)
         run: cargo run -p xtask -- clippy
-      - name: Host Workspace Unit Tests (ammqr-core, ammqr-abi, atlas-web, redteam, kbench)
+      - name: Host Workspace Unit Tests (ammqr-core, ammqr-abi, atlas-web, orb-alchemy, redteam, kbench)
         run: cargo test --workspace
+      - name: Atlas Standalone Crate Tests & Clippy (-D warnings)
+        run: |
+          cargo test --manifest-path atlas/Cargo.toml -p atlas-css -p atlas-html -p atlas-paint
+          cargo clippy --manifest-path atlas/Cargo.toml -p atlas-css -p atlas-html -p atlas-paint -- -D warnings
+      - name: SDK libammqr Standalone No-Std Check (x86_64-unknown-none)
+        run: cargo check --manifest-path sdk/libammqr/Cargo.toml --target x86_64-unknown-none -Z build-std=core,alloc
       - name: Clippy & Release Build for WASM32 Live Runtime
         run: |
           cargo clippy --manifest-path libs/ammqr-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
@@ -66,12 +72,14 @@ jobs:
             echo "ZERO-TELEMETRY VIOLATION: external font/analytics URL found!"
             exit 1
           fi
-      - name: TypeScript, Vite Build & Node Server Syntax Check
+      - name: TypeScript, Vite Build, Node Tests & Server Syntax Check
         working-directory: web-ammqr-org
         run: |
           npm ci
           npx tsc --noEmit
           npm run build
+          npm test
+          node --check server/env.mjs
           node --check server/db.mjs
           node --check server/ota.mjs
           node --check server/index.mjs

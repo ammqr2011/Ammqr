@@ -6,8 +6,45 @@
 //! `x86_64` (`BOOTX64.EFI`) and `ARM64` (`BOOTAA64.EFI`) with zero external
 //! tools (`xorriso`/`mtools` not required).
 
+use std::env;
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Converts a UNIX epoch timestamp into UTC `(year, month, day, hour, minute, second)`.
+fn unix_to_utc_ymdhms(secs: u64) -> (i32, u8, u8, u8, u8, u8) {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = (sod / 3600) as u8;
+    let min = ((sod % 3600) / 60) as u8;
+    let sec = (sod % 60) as u8;
+    // Howard Hinnant's civil_from_days algorithm (exact Gregorian calendar)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u8, d as u8, hour, min, sec)
+}
+
+/// Resolves deterministic ISO build timestamp from `SOURCE_DATE_EPOCH` (falling back to wall clock).
+fn iso_build_timestamp() -> (i32, u8, u8, u8, u8, u8) {
+    let epoch = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1_764_460_800)
+        });
+    unix_to_utc_ymdhms(epoch)
+}
 
 const SECTOR_512: usize = 512;
 const SECTOR_ISO: usize = 2048;
@@ -253,13 +290,13 @@ fn make_iso_dir_record(lba: u32, size: u32, flags: u8, name: &[u8]) -> Vec<u8> {
     rec[1] = 0; // Extended attribute length
     write_both_u32(&mut rec[2..10], lba);
     write_both_u32(&mut rec[10..18], size);
-    // Recording date: 2026-11-29 12:00:00 UTC
-    rec[18] = 126; // years since 1900
-    rec[19] = 11;
-    rec[20] = 29;
-    rec[21] = 12;
-    rec[22] = 0;
-    rec[23] = 0;
+    let (yr, mo, dy, hr, mi, sc) = iso_build_timestamp();
+    rec[18] = (yr - 1900).clamp(70, 255) as u8; // years since 1900
+    rec[19] = mo;
+    rec[20] = dy;
+    rec[21] = hr;
+    rec[22] = mi;
+    rec[23] = sc;
     rec[24] = 0;
     rec[25] = flags;
     write_both_u16(&mut rec[28..32], 1); // Volume sequence number
@@ -287,10 +324,10 @@ pub fn build_uefi_iso(
 ) {
     let limine_bytes = fs::read(limine_efi_path).expect("read limine EFI");
     let kernel_bytes = fs::read(kernel_elf_path).expect("read release kernel ELF");
-    let limine_conf = b"timeout: 0\nserial: yes\n\n/Ammqr OS v2.5 Obsidian\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n    cmdline: ammqr.mode=desktop\n";
+    let limine_conf = b"timeout: 0\nserial: yes\n\n/Ammqr OS v1.0.0\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n    cmdline: ammqr.mode=desktop\n";
 
     // 1. Build embedded 8 MiB FAT16 EFI System Partition image
-    let mut fat = Fat16Builder::new(b"AMMQR_V2_OS");
+    let mut fat = Fat16Builder::new(b"AMMQR_OS_10");
     let efi_dir = fat.add_dir(0, b"EFI        ", None);
     let efi_boot_dir = fat.add_dir(efi_dir, b"BOOT       ", None);
 
@@ -426,14 +463,17 @@ pub fn build_uefi_iso(
     pvd[148..152].copy_from_slice(&LBA_PT_M.to_be_bytes());
     // Root directory record inside PVD (bytes 156..190)
     pvd[156..156 + dot_rec.len()].copy_from_slice(&dot_rec);
-    pad_ascii(&mut pvd[190..318], "AMMQR OS V2 LEANCORE");
+    pad_ascii(&mut pvd[190..318], "AMMQR OS V1.0 LEANCORE");
     pad_ascii(&mut pvd[318..446], "AMMQR PROJECT (AMMQR.ORG)");
     pad_ascii(&mut pvd[446..574], "XTASK PURE-RUST UEFI ISO BUILDER");
-    pad_ascii(&mut pvd[574..702], "AMMQR OS V2 RELEASE");
-    pvd[813..830].copy_from_slice(b"2026112912000000\0");
-    pvd[830..847].copy_from_slice(b"2026112912000000\0");
+    pad_ascii(&mut pvd[574..702], "AMMQR OS V1.0.0 RELEASE");
+    let (yr, mo, dy, hr, mi, sc) = iso_build_timestamp();
+    let pvd_ts = format!("{yr:04}{mo:02}{dy:02}{hr:02}{mi:02}{sc:02}00\0");
+    let pvd_ts_bytes = pvd_ts.as_bytes();
+    pvd[813..830].copy_from_slice(&pvd_ts_bytes[..17]);
+    pvd[830..847].copy_from_slice(&pvd_ts_bytes[..17]);
     pvd[847..864].copy_from_slice(b"0000000000000000\0");
-    pvd[864..881].copy_from_slice(b"2026112912000000\0");
+    pvd[864..881].copy_from_slice(&pvd_ts_bytes[..17]);
     pvd[881] = 0x01; // File structure version
 
     // El Torito Boot Record Volume Descriptor (LBA 17)
@@ -456,7 +496,7 @@ pub fn build_uefi_iso(
     // Validation Entry (32 bytes)
     cat[0] = 0x01; // Header ID
     cat[1] = 0xEF; // Platform ID: UEFI (0xEF)
-    let dev_id = b"AMMQR OS V2 UEFI";
+    let dev_id = b"AMMQR OS V1 UEFI";
     cat[4..4 + dev_id.len()].copy_from_slice(dev_id);
     cat[30] = 0x55;
     cat[31] = 0xAA;

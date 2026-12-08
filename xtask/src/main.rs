@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Ammqr OS v2 `xtask` — Dual-Arch (`x86_64` + `ARM64`) build, UEFI ESP
+//! Ammqr OS v1.0.0 `xtask` — Dual-Arch (`x86_64` + `ARM64`) build, UEFI ESP
 //! staging, pure-Rust El Torito UEFI ISO generation, `.aqp` v2 release packager,
 //! automated QEMU CI verification, and disk artifact GC (`xtask gc`).
 
@@ -109,12 +109,16 @@ fn ensure_limine(root: &Path, arch: Arch) -> PathBuf {
         "https://raw.githubusercontent.com/limine-bootloader/limine/v8.7.0-binary/{efi}"
     );
     println!("[xtask] Downloading Limine {efi} from {url}...");
-    let status = Command::new("curl.exe")
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let status = Command::new(curl_bin)
         .args(["-fsSL", "--retry", "3", &url, "-o"])
         .arg(&dst)
         .status()
-        .expect("run curl.exe to download Limine EFI");
+        .unwrap_or_else(|e| panic!("run {curl_bin} to download Limine EFI: {e}"));
     assert!(status.success(), "Failed to download {url}");
+    let (sha, size) = sha256_file(&dst);
+    assert!(size > 10_000, "Downloaded Limine {efi} unexpectedly small ({size} B)");
+    println!("[xtask] Verified Limine {efi} ({size} B, sha256={sha})");
     dst
 }
 
@@ -140,6 +144,80 @@ fn sha256_file(path: &Path) -> (String, u64) {
     (hex_lower(&digest), bytes.len() as u64)
 }
 
+/// Strips Rust comments (`//`, `/* */`) and double-quoted string literals so ADR-0001
+/// auditing scans real code tokens without false positives or comment-hiding bypasses.
+fn strip_rust_comments_and_strings(src: &str) -> Vec<(usize, String)> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+    let mut block_depth = 0usize;
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut cur = String::new();
+
+    while i < n {
+        if block_depth > 0 {
+            if bytes[i] == b'\n' {
+                out.push((line_no, core::mem::take(&mut cur)));
+                line_no += 1;
+                i += 1;
+            } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push((line_no, core::mem::take(&mut cur)));
+                        line_no += 1;
+                    }
+                    i += 1;
+                }
+            }
+            cur.push(' ');
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            out.push((line_no, core::mem::take(&mut cur)));
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    if !cur.is_empty() {
+        out.push((line_no, cur));
+    }
+    out
+}
+
 fn check_no_unsafe_in_kernel(root: &Path) {
     let ksrc = root.join("kernel").join("src");
     let mut stack = vec![ksrc];
@@ -153,16 +231,19 @@ fn check_no_unsafe_in_kernel(root: &Path) {
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let text = fs::read_to_string(&path).expect("read rs");
                 checked += 1;
-                for (ln, line) in text.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") {
-                        continue;
-                    }
-                    if trimmed.contains("unsafe {") || trimmed.contains("unsafe fn") {
+                for (ln, code_line) in strip_rust_comments_and_strings(&text) {
+                    let tokens: Vec<&str> = code_line
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    if tokens.contains(&"unsafe")
+                        && !code_line.contains("forbid(unsafe_code)")
+                        && !code_line.contains("deny(unsafe_code)")
+                    {
                         panic!(
-                            "[xtask] ADR-0001 violation: `unsafe` found in safe kernel at {}:{}",
+                            "[xtask] ADR-0001 violation: `unsafe` token found in safe kernel at {}:{}",
                             path.display(),
-                            ln + 1
+                            ln
                         );
                     }
                 }
@@ -236,7 +317,7 @@ fn stage_uefi_esp(root: &Path, arch: Arch, kernel_elf: &Path, desktop_mode: bool
         "    cmdline: ammqr.mode=ci\n"
     };
     let limine_conf = format!(
-        "timeout: 0\nserial: yes\n\n/Ammqr OS v11.0.0 Project Asteria\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n{cmdline}"
+        "timeout: 0\nserial: yes\n\n/Ammqr OS v1.0.0\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n{cmdline}"
     );
     fs::write(limine_dir.join("limine.conf"), &limine_conf).expect("write limine.conf");
     fs::write(esp.join("limine.conf"), &limine_conf).expect("write root limine.conf");
@@ -244,7 +325,7 @@ fn stage_uefi_esp(root: &Path, arch: Arch, kernel_elf: &Path, desktop_mode: bool
 }
 
 fn verify_qemu_serial(mut cmd: Command, label: &str) -> String {
-    println!("[qemu:{label}] Booting Ammqr OS v11.0.0 UEFI image...");
+    println!("[qemu:{label}] Booting Ammqr OS v1.0.0 UEFI image...");
     let t0 = Instant::now();
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -676,16 +757,16 @@ fn build_release_bundle(root: &Path) {
             "    {{\"kind\":\"ota_kernel\",\"arch\":\"{tag}\",\"file\":\"{ota_name}\",\"bytes\":{ksize},\"sha256\":\"{khash}\"}}"
         ));
 
-        // 2. Build pure-Rust UEFI El Torito ISO (v11.0.0 Project Asteria + legacy v2 filename mirror)
-        let iso_name = format!("ammqr-v11-{tag}.iso");
+        // 2. Build pure-Rust UEFI El Torito ISO (v1.0.0 GA + legacy filename mirror)
+        let iso_name = format!("ammqr-v1-{tag}.iso");
         let iso_dst = rel_dir.join(&iso_name);
-        let vol_id = format!("AMMQR_V11_{}", tag.to_ascii_uppercase());
+        let vol_id = format!("AMMQR_V1_{}", tag.to_ascii_uppercase());
         iso::build_uefi_iso(&iso_dst, &limine_efi, arch.limine_efi(), &kernel_elf, &vol_id);
 
-        // 3. Boot-verify the actual ISO in QEMU UEFI (70/70 dual-arch gates)!
+        // 3. Boot-verify the actual ISO in QEMU UEFI (72/72 dual-arch gates)!
         test_qemu_iso(arch, &iso_dst);
 
-        let compat_iso = rel_dir.join(format!("ammqr-v2-{tag}.iso"));
+        let compat_iso = rel_dir.join(format!("ammqr-v11-{tag}.iso"));
         let _ = fs::copy(&iso_dst, &compat_iso);
 
         let (ihash, isize) = sha256_file(&iso_dst);
@@ -727,7 +808,7 @@ fn build_release_bundle(root: &Path) {
 
     fs::write(out_root.join("SHA256SUMS.txt"), sums.join("\n") + "\n").expect("write SHA256SUMS");
     let manifest_json = format!(
-        "{{\n  \"version\": \"11.0.0\",\n  \"codename\": \"Project Asteria\",\n  \"abi_version\": 1,\n  \"artifacts\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"version\": \"1.0.0\",\n  \"edition\": \"Ammqr OS 1.0 GA\",\n  \"abi_version\": 1,\n  \"artifacts\": [\n{}\n  ]\n}}\n",
         entries_json.join(",\n")
     );
     fs::write(out_root.join("release-manifest.json"), manifest_json).expect("write release-manifest.json");
@@ -761,7 +842,7 @@ fn run_qemu_gui(root: &Path, arch: Arch, release: bool) {
     let disk24_str = disk_24g.to_string_lossy().replace('\\', "/");
     let nvme_str = nvme_disk.to_string_lossy().replace('\\', "/");
 
-    println!("[xtask:run] Launching Ammqr OS v11.0.0 Project Asteria Desktop ({}) in QEMU GUI...", arch.name());
+    println!("[xtask:run] Launching Ammqr OS v1.0.0 Desktop ({}) in QEMU GUI...", arch.name());
     let mut cmd = Command::new(&qemu);
     match arch {
         Arch::X86_64 => {
