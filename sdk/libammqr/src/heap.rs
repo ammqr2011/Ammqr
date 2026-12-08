@@ -30,8 +30,14 @@ unsafe impl Sync for Allocator {}
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator(UnsafeCell::new(Heap { head: None }));
 
-const fn align_up(x: usize, a: usize) -> usize {
-    (x + a - 1) & !(a - 1)
+const fn align_up(x: usize, a: usize) -> Option<usize> {
+    if a == 0 || !a.is_power_of_two() {
+        return None;
+    }
+    match x.checked_add(a - 1) {
+        Some(v) => Some(v & !(a - 1)),
+        None => None,
+    }
 }
 
 impl Heap {
@@ -68,8 +74,13 @@ impl Heap {
     }
 
     unsafe fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
-        let size = align_up(size.max(GRANULE), GRANULE);
+        let Some(size) = align_up(size.max(GRANULE), GRANULE) else {
+            return null_mut();
+        };
         let align = align.max(GRANULE);
+        if !align.is_power_of_two() {
+            return null_mut();
+        }
         for _ in 0..2 {
             // SAFETY: every list node is a free block owned by the allocator.
             unsafe {
@@ -77,9 +88,11 @@ impl Heap {
                 let mut cur = self.head;
                 while let Some(c) = cur {
                     let start = c.as_ptr() as usize;
-                    let end = start + (*c.as_ptr()).size;
-                    let a = align_up(start, align);
-                    if a + size <= end {
+                    let end = start.saturating_add((*c.as_ptr()).size);
+                    if let Some(a) = align_up(start, align)
+                        && let Some(a_end) = a.checked_add(size)
+                        && a_end <= end
+                    {
                         let next = (*c.as_ptr()).next;
                         match prev {
                             Some(p) => (*p.as_ptr()).next = next,
@@ -88,21 +101,27 @@ impl Heap {
                         if a > start {
                             self.insert(start, a - start);
                         }
-                        if end > a + size {
-                            self.insert(a + size, end - a - size);
+                        if end > a_end {
+                            self.insert(a_end, end - a_end);
                         }
                         return a as *mut u8;
                     }
                     prev = cur;
                     cur = (*c.as_ptr()).next;
                 }
-                // Grow: ask the kernel for more pages.
-                let pages = (size + align).div_ceil(4096).max(CHUNK_PAGES);
+                // Grow: ask the kernel for more pages (overflow-checked).
+                let Some(needed) = size.checked_add(align) else {
+                    return null_mut();
+                };
+                let pages = needed.div_ceil(4096).max(CHUNK_PAGES);
+                let Some(bytes) = pages.checked_mul(4096) else {
+                    return null_mut();
+                };
                 let addr = sys::syscall1(sys::ALLOC_PAGES, pages as u64);
                 if addr <= 0 {
                     return null_mut();
                 }
-                self.insert(addr as usize, pages * 4096);
+                self.insert(addr as usize, bytes);
             }
         }
         null_mut()
@@ -112,14 +131,21 @@ impl Heap {
 // SAFETY: blocks are disjoint and correctly aligned; single-threaded use.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == 0 {
+            return layout.align() as *mut u8;
+        }
         // SAFETY: single-threaded, so this is the only reference.
         unsafe { (*self.0.get()).alloc(layout.size(), layout.align()) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `alloc` with this layout.
-        unsafe {
-            (*self.0.get()).insert(ptr as usize, align_up(layout.size().max(GRANULE), GRANULE))
+        if ptr.is_null() || layout.size() == 0 {
+            return;
         }
+        let Some(size) = align_up(layout.size().max(GRANULE), GRANULE) else {
+            return;
+        };
+        // SAFETY: `ptr` came from `alloc` with this layout.
+        unsafe { (*self.0.get()).insert(ptr as usize, size) }
     }
 }

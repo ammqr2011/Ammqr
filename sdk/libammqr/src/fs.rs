@@ -60,6 +60,18 @@ impl File {
         check(sys::write(self.fd, data)).map(|n| n as usize)
     }
 
+    /// Writes the entire slice, retrying on partial writes until complete.
+    pub fn write_all(&mut self, mut data: &[u8]) -> Result<(), Error> {
+        while !data.is_empty() {
+            let n = self.write(data)?;
+            if n == 0 {
+                return Err(Error(-5)); // -EIO on zero-progress write
+            }
+            data = &data[n.min(data.len())..];
+        }
+        Ok(())
+    }
+
     pub fn read_to_end(&mut self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         let mut buf = [0u8; 4096];
@@ -88,7 +100,7 @@ pub fn read_to_string(path: &str) -> Result<String, Error> {
 }
 
 pub fn write(path: &str, data: &[u8]) -> Result<(), Error> {
-    File::create(path)?.write(data).map(|_| ())
+    File::create(path)?.write_all(data)
 }
 
 /// Names in a directory; directories end with `/`.

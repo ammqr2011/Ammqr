@@ -21,7 +21,7 @@ use ammqr_core::alchemy::{
     lookup_in_apt_packages, lookup_in_rpm_primary_xml, pack_alchemy_aqp2, parse_arch_compat,
     parse_cpio_newc, parse_deb_archive, parse_deb_control, parse_desktop_entry,
     parse_repomd_primary, parse_rpm_package, parse_tar_entries, resolve_dependency_dag,
-    sanitize_maintainer_script,
+    sanitize_maintainer_script, unpack_alchemy_aqp2,
 };
 use ammqr_core::linux_abi::parse_linux_elf64;
 
@@ -138,6 +138,103 @@ fn detect_license_from_deb_files(entries: &[ArchiveEntry]) -> String {
     String::new()
 }
 
+/// Escapes arbitrary strings cleanly for TOML basic string literals (`"..."`).
+fn toml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7F' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn inspect_aqp2(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let sha = hex_sha256(&bytes);
+    let (manifest, files) =
+        unpack_alchemy_aqp2(&bytes).map_err(|e| format!("invalid .aqp2 archive: {e:?}"))?;
+    println!("=== AQP2 INSPECT: {} ===", path.display());
+    println!("Size   : {} bytes", bytes.len());
+    println!("SHA-256: {sha}");
+    println!("Files  : {}", files.len());
+    println!("--- Manifest ---\n{}", manifest.trim());
+    println!("--- Payload Entries ---");
+    for f in &files {
+        let kind = if f.is_symlink { "symlink" } else { "file" };
+        println!("  [{kind:<7}] {:04o} {:>8} B  {}", f.mode, f.data.len(), f.path);
+    }
+    Ok(())
+}
+
+fn verify_aqp2(path: &Path, expected_sha: Option<&str>) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let sha = hex_sha256(&bytes);
+    if let Some(exp) = expected_sha
+        && !sha.eq_ignore_ascii_case(exp.trim())
+    {
+        return Err(format!("SHA-256 mismatch: expected {}, got {sha}", exp.trim()));
+    }
+    let (manifest, files) =
+        unpack_alchemy_aqp2(&bytes).map_err(|e| format!("AQP2 verification failed: {e:?}"))?;
+    if !manifest.contains("format = \"aqp2\"") {
+        return Err(String::from("AQP2 manifest missing required `format = \"aqp2\"` header"));
+    }
+    for f in &files {
+        if f.path.contains("..") || f.path.contains('\\') {
+            return Err(format!("AQP2 contains unsafe traversal path: {}", f.path));
+        }
+    }
+    println!(
+        "[verify] OK: {} ({} files, {} B, sha256={sha})",
+        path.display(),
+        files.len(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+fn extract_aqp2(path: &Path, out_dir: &Path) -> Result<usize, String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let (manifest, files) =
+        unpack_alchemy_aqp2(&bytes).map_err(|e| format!("invalid .aqp2 archive: {e:?}"))?;
+    fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    fs::write(out_dir.join("MANIFEST.toml"), manifest.as_bytes())
+        .map_err(|e| format!("write MANIFEST.toml: {e}"))?;
+    let mut written = 0usize;
+    for f in &files {
+        if f.is_symlink {
+            continue;
+        }
+        let rel = f.path.trim_start_matches('/');
+        if rel.is_empty()
+            || rel.contains('\\')
+            || rel.split('/').any(|seg| seg == ".." || seg.is_empty())
+        {
+            return Err(format!("refusing unsafe extract path: {}", f.path));
+        }
+        let dst = out_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        fs::write(&dst, &f.data).map_err(|e| format!("write {}: {e}", dst.display()))?;
+        written += 1;
+    }
+    println!(
+        "[extract] Extracted {written} files + MANIFEST.toml -> {}",
+        out_dir.display()
+    );
+    Ok(written)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_converted_aqp2(
     name: &str,
@@ -223,26 +320,26 @@ fn build_converted_aqp2(
 
     let layers_toml = layers
         .iter()
-        .map(|l| format!("\"{l}\""))
+        .map(|l| format!("\"{}\"", toml_escape(l)))
         .collect::<Vec<_>>()
         .join(", ");
     let hooks_toml = script_report
         .declarative_hooks
         .iter()
-        .map(|h| format!("\"{h}\""))
+        .map(|h| format!("\"{}\"", toml_escape(h)))
         .collect::<Vec<_>>()
         .join(", ");
-    let desktop_name = desktop.as_ref().map(|d| d.name.as_str()).unwrap_or("");
-    let desktop_exec = desktop.as_ref().map(|d| d.exec.as_str()).unwrap_or("");
+    let desktop_name = toml_escape(desktop.as_ref().map(|d| d.name.as_str()).unwrap_or(""));
+    let desktop_exec = toml_escape(desktop.as_ref().map(|d| d.exec.as_str()).unwrap_or(""));
 
     let manifest = format!(
         "format = \"aqp2\"\n\
-         name = \"{name}\"\n\
-         version = \"{version}\"\n\
-         arch = \"{arch}\"\n\
-         origin_manager = \"{origin_manager}\"\n\
-         origin_format = \"{origin_format}\"\n\
-         origin_url = \"{origin_url}\"\n\
+         name = \"{}\"\n\
+         version = \"{}\"\n\
+         arch = \"{}\"\n\
+         origin_manager = \"{}\"\n\
+         origin_format = \"{}\"\n\
+         origin_url = \"{}\"\n\
          runtime_bridge = \"linuxd\"\n\
          spdx_license = \"{}\"\n\
          cloud_cacheable = {}\n\
@@ -252,7 +349,13 @@ fn build_converted_aqp2(
          stripped_root_cmds = {}\n\
          desktop_name = \"{desktop_name}\"\n\
          desktop_exec = \"{desktop_exec}\"\n",
-        license.spdx,
+        toml_escape(name),
+        toml_escape(version),
+        toml_escape(arch),
+        toml_escape(origin_manager),
+        toml_escape(origin_format),
+        toml_escape(origin_url),
+        toml_escape(&license.spdx),
         license.cloud_cacheable,
         script_report.stripped_commands.len(),
     );
@@ -833,6 +936,9 @@ fn main() {
         eprintln!(
             "Usage:\n  \
              orb-alchemy alchemy <file.deb|file.rpm> --out <out.aqp>\n  \
+             orb-alchemy inspect <file.aqp>\n  \
+             orb-alchemy verify <file.aqp> [--sha256 <hex>]\n  \
+             orb-alchemy extract <file.aqp> --out <dir>\n  \
              orb-alchemy bridge <apt|dnf> <pkg> [--arch x86_64|arm64] [--out <dir>]\n  \
              orb-alchemy install <pkg> [--arch x86_64|arm64] [--server https://ammqr.org]\n  \
              orb-alchemy batch-verify [--arch x86_64|arm64] [--out <dir>]\n  \
@@ -851,6 +957,33 @@ fn main() {
         .unwrap_or(ArchId::X86_64);
 
     let res = match args[0].as_str() {
+        "inspect" => {
+            let input = PathBuf::from(args.get(1).ok_or("missing .aqp path").unwrap_or_else(|e| {
+                eprintln!("[orb-alchemy] ERROR: {e}");
+                std::process::exit(1);
+            }));
+            inspect_aqp2(&input)
+        }
+        "verify" => {
+            let input = PathBuf::from(args.get(1).ok_or("missing .aqp path").unwrap_or_else(|e| {
+                eprintln!("[orb-alchemy] ERROR: {e}");
+                std::process::exit(1);
+            }));
+            let sha = parse_flag("--sha256");
+            verify_aqp2(&input, sha.as_deref())
+        }
+        "extract" => {
+            let input = PathBuf::from(args.get(1).ok_or("missing .aqp path").unwrap_or_else(|e| {
+                eprintln!("[orb-alchemy] ERROR: {e}");
+                std::process::exit(1);
+            }));
+            let out_dir = PathBuf::from(
+                parse_flag("--out")
+                    .or_else(|| parse_flag("-o"))
+                    .unwrap_or_else(|| String::from("target/aqp-extracted")),
+            );
+            extract_aqp2(&input, &out_dir).map(|_| ())
+        }
         "alchemy" => {
             let input = PathBuf::from(args.get(1).expect("missing input file"));
             let out = PathBuf::from(
@@ -943,5 +1076,57 @@ fn main() {
     if let Err(e) = res {
         eprintln!("[orb-alchemy] ERROR: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_escape_handles_quotes_backslashes_and_controls() {
+        assert_eq!(toml_escape(r#"foo "bar"\baz"#), r#"foo \"bar\"\\baz"#);
+        assert_eq!(toml_escape("line1\nline2\t\x07"), "line1\\nline2\\t\\u0007");
+    }
+
+    #[test]
+    fn aqp2_build_verify_and_extract_roundtrip_escapes_manifest() {
+        let mut cow = CowLayerStore::default();
+        let art = build_converted_aqp2(
+            "demo-\"app\"",
+            "1.0.0\ninjected = true",
+            "x86_64",
+            "apt",
+            "deb",
+            "https://example.org/demo.deb",
+            &[],
+            "MIT",
+            None,
+            vec![ArchiveEntry {
+                path: String::from("/usr/bin/demo"),
+                kind: ArchiveEntryKind::File,
+                mode: 0o755,
+                data: b"HELLO_AQP2".to_vec(),
+                link_target: None,
+            }],
+            &mut cow,
+        );
+        let (manifest, files) = unpack_alchemy_aqp2(&art.aqp2_bytes).unwrap();
+        assert!(manifest.contains(r#"name = "demo-\"app\"""#));
+        assert!(manifest.contains(r#"version = "1.0.0\ninjected = true""#));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "/usr/bin/demo");
+
+        let tmp = env::temp_dir().join("ammqr_orb_alchemy_test_roundtrip");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let aqp_path = tmp.join("demo.aqp");
+        fs::write(&aqp_path, &art.aqp2_bytes).unwrap();
+        verify_aqp2(&aqp_path, Some(&art.aqp2_sha256)).unwrap();
+        assert!(verify_aqp2(&aqp_path, Some("0000")).is_err());
+        let out_dir = tmp.join("out");
+        assert_eq!(extract_aqp2(&aqp_path, &out_dir).unwrap(), 1);
+        assert_eq!(fs::read(out_dir.join("usr/bin/demo")).unwrap(), b"HELLO_AQP2");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

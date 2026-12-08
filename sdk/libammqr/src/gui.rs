@@ -24,8 +24,12 @@ pub struct Window {
 }
 
 impl Window {
-    /// Creates the program's window. Fails when there is no desktop.
+    /// Creates the program's window. Fails when there is no desktop or dimensions are invalid.
     pub fn new(title: &str, width: usize, height: usize) -> Result<Window, i64> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return Err(-22); // -EINVAL
+        }
+        let total = width.checked_mul(height).ok_or(-22i64)?;
         let r = sys::syscall4(
             sys::WINDOW_CREATE,
             width as u64,
@@ -39,7 +43,7 @@ impl Window {
         Ok(Window {
             width,
             height,
-            pixels: vec![0; width * height],
+            pixels: vec![0; total],
         })
     }
 
@@ -63,24 +67,34 @@ impl Window {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        for yy in y.max(0)..(y + h).min(self.height as i32) {
-            for xx in x.max(0)..(x + w).min(self.width as i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let y0 = y.max(0);
+        let y1 = y.saturating_add(h).min(self.height as i32);
+        let x0 = x.max(0);
+        let x1 = x.saturating_add(w).min(self.width as i32);
+        for yy in y0..y1 {
+            for xx in x0..x1 {
                 self.pixels[yy as usize * self.width + xx as usize] = color;
             }
         }
     }
 
     pub fn outline_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h - 1, w, 1, color);
+        self.fill_rect(x, y.saturating_add(h - 1), w, 1, color);
         self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w - 1, y, 1, h, color);
+        self.fill_rect(x.saturating_add(w - 1), y, 1, h, color);
     }
 
     pub fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: u32) {
-        let dx = (x1 - x0).abs();
+        let dx = (x1 as i64 - x0 as i64).abs();
         let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
+        let dy = -(y1 as i64 - y0 as i64).abs();
         let sy = if y0 < y1 { 1 } else { -1 };
         let mut err = dx + dy;
         loop {
@@ -91,11 +105,11 @@ impl Window {
             let e2 = 2 * err;
             if e2 >= dy {
                 err += dy;
-                x0 += sx;
+                x0 = x0.saturating_add(sx);
             }
             if e2 <= dx {
                 err += dx;
-                y0 += sy;
+                y0 = y0.saturating_add(sy);
             }
         }
     }
@@ -106,7 +120,8 @@ impl Window {
         let fg = if active { 0xffffff } else { 0x141413 };
         self.fill_rect(x, y, w, h, bg);
         self.outline_rect(x, y, w, h, bd);
-        let tw = label.len() as i32 * 8;
+        let glyph_w = get_raster_width(FontWeight::Regular, RasterHeight::Size16) as i32;
+        let tw = label.chars().count() as i32 * glyph_w;
         self.text(x + (w - tw) / 2, y + (h - 16) / 2, label, fg);
     }
 
@@ -132,10 +147,14 @@ impl Window {
 
     /// A filled circle.
     pub fn circle(&mut self, cx: i32, cy: i32, r: i32, color: u32) {
+        if r < 0 {
+            return;
+        }
+        let r2 = (r as i64) * (r as i64);
         for dy in -r..=r {
             for dx in -r..=r {
-                if dx * dx + dy * dy <= r * r {
-                    self.put(cx + dx, cy + dy, color);
+                if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64) <= r2 {
+                    self.put(cx.saturating_add(dx), cy.saturating_add(dy), color);
                 }
             }
         }

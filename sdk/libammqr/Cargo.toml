@@ -5,5 +5,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 description = "The Ammqr user-space SDK: system calls, I/O, files, memory and windows"
 
+[workspace]
+
 [dependencies]
 noto-sans-mono-bitmap = { version = "0.4.0", default-features = false, features = ["regular", "bold", "size_16", "unicode-basic-latin"] }
