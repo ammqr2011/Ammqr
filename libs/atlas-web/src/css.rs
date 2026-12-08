@@ -586,13 +586,36 @@ impl StyleContext {
             return val.to_string();
         }
         let mut out = val.to_string();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Some(start) = out.find("var(") else { break };
-            let Some(rel_end) = out[start..].find(')') else { break };
-            let inner = out[start + 4..start + rel_end].trim();
-            let (name, fallback) = match inner.split_once(',') {
-                Some((n, f)) => (n.trim(), Some(f.trim())),
-                None => (inner, None),
+            // Find the matching closing `)` accounting for nested `var(...)` / `rgb(...)`
+            let bytes = out.as_bytes();
+            let mut depth = 0i32;
+            let mut end_idx = None;
+            let mut top_comma = None;
+            for (idx, &b) in bytes.iter().enumerate().skip(start + 4) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        if depth == 0 {
+                            end_idx = Some(idx);
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    b',' if depth == 0 && top_comma.is_none() => {
+                        top_comma = Some(idx);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close_idx) = end_idx else { break };
+            let (name, fallback) = match top_comma {
+                Some(ci) => (
+                    out[start + 4..ci].trim(),
+                    Some(out[ci + 1..close_idx].trim()),
+                ),
+                None => (out[start + 4..close_idx].trim(), None),
             };
             let rep = self
                 .vars
@@ -603,7 +626,7 @@ impl StyleContext {
             let mut next = String::with_capacity(out.len());
             next.push_str(&out[..start]);
             next.push_str(rep);
-            next.push_str(&out[start + rel_end + 1..]);
+            next.push_str(&out[close_idx + 1..]);
             out = next;
         }
         out

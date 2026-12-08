@@ -223,12 +223,41 @@ impl DomTree {
         false
     }
 
+    /// Sets an inline CSS property (e.g. `display`) on the element with `id == target_id`.
+    pub fn set_inline_style_prop_by_id(&mut self, target_id: &str, prop: &str, value: &str) -> bool {
+        let Some(nid) = self.get_element_by_id(target_id) else {
+            return false;
+        };
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[nid].kind {
+            let mut decls: Vec<String> = attrs
+                .get("style")
+                .map(|s| {
+                    s.split(';')
+                        .map(str::trim)
+                        .filter(|d| {
+                            !d.is_empty()
+                                && d.split_once(':')
+                                    .is_none_or(|(k, _)| !k.trim().eq_ignore_ascii_case(prop))
+                        })
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !value.trim().is_empty() {
+                decls.push(alloc::format!("{prop}: {}", value.trim()));
+            }
+            attrs.insert(String::from("style"), decls.join("; "));
+            return true;
+        }
+        false
+    }
+
     /// Executes inline DOM JavaScript statements (e.g. `onclick="..."` or `<script>`) directly
     /// against this `atlas-web` `DomTree` (`getElementById(...).textContent = '...'`,
     /// `.innerHTML = '...'`, `.classList.toggle/add/remove('...')`, `.style.display = '...'`).
     pub fn execute_inline_js(&mut self, js: &str) -> bool {
         let mut mutated = false;
-        for stmt in js.split(';') {
+        for stmt in split_js_statements(js) {
             let s = stmt.trim();
             if s.is_empty() {
                 continue;
@@ -252,6 +281,11 @@ impl DomTree {
             {
                 self.set_inner_html(nid, val);
                 mutated = true;
+            } else if let Some(pos) = after_id.find(".style.display")
+                && let Some(rhs) = after_id[pos..].split_once('=')
+                && let Some((val, _)) = extract_quoted_arg(rhs.1.trim())
+            {
+                mutated |= self.set_inline_style_prop_by_id(target_id, "display", val);
             } else if let Some(pos) = after_id.find(".classList.toggle(")
                 && let Some((cls, _)) = extract_quoted_arg(&after_id[pos + ".classList.toggle(".len()..])
             {
@@ -298,6 +332,34 @@ impl Default for DomTree {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn split_js_statements(js: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = js.as_bytes();
+    let mut start = 0usize;
+    let mut quote: u8 = 0;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                quote = 0;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = b;
+        } else if b == b';' {
+            out.push(&js[start..i]);
+            start = i + 1;
+        }
+    }
+    if start < js.len() {
+        out.push(&js[start..]);
+    }
+    out
 }
 
 fn extract_quoted_arg(s: &str) -> Option<(&str, &str)> {
@@ -581,15 +643,31 @@ pub fn decode_html_entities(input: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" | "#39" | "#x27" => Some('\''),
-                "nbsp" => Some(' '),
+                "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
                 "middot" | "bull" => Some('·'),
                 "mdash" => Some('—'),
                 "ndash" => Some('–'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
                 "rarr" => Some('→'),
                 "larr" => Some('←'),
+                "uarr" => Some('↑'),
+                "darr" => Some('↓'),
+                "harr" => Some('↔'),
                 "copy" => Some('©'),
                 "reg" => Some('®'),
                 "trade" => Some('™'),
+                "euro" => Some('€'),
+                "pound" => Some('£'),
+                "yen" => Some('¥'),
+                "deg" => Some('°'),
+                "plusmn" => Some('±'),
+                "divide" => Some('÷'),
+                "frac12" => Some('½'),
+                "sect" => Some('§'),
+                "para" => Some('¶'),
                 "hellip" => Some('…'),
                 "laquo" => Some('«'),
                 "raquo" => Some('»'),

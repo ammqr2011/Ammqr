@@ -366,4 +366,71 @@ mod tests {
             Some("https://a.com/docs/assets/logo.png?v=1")
         );
     }
+
+    #[test]
+    fn nested_css_vars_grid_no_trailing_gap_overflow_height_and_inline_js_display() {
+        // 1. Nested var() fallback & rgb() comma inside var() fallback
+        let html = r##"<!doctype html><html><head><style>
+          :root { --accent: #10B981; }
+          .nested { color: var(--missing, var(--accent, #FF0000)); }
+          .rgb-fb { background-color: var(--absent, rgb(12, 34, 56)); }
+        </style></head><body>
+          <div id="box" class="nested rgb-fb">NestedVar</div>
+        </body></html>"##;
+        let (_, out) = render_html_document(html, &[], &BTreeMap::new(), "https://ammqr.org/", 800);
+        assert!(out.paint_ops.iter().any(|op| matches!(
+            op,
+            PaintOp::DrawText { text, color, .. }
+                if text.contains("NestedVar") && *color == Rgba::rgb(0x10B981)
+        )));
+        assert!(out.paint_ops.iter().any(|op| matches!(
+            op,
+            PaintOp::FillRect { color, .. } | PaintOp::FillRoundedRect { color, .. }
+                if *color == Rgba::rgb(0x0C2238)
+        )));
+
+        // 2. Fixed-height overflow:hidden container must NOT inflate layout height past 40px
+        let clip_html = r#"<html><body>
+          <div style="overflow: hidden; height: 40px;">
+            <p>Line 1</p><p>Line 2</p><p>Line 3</p><p>Line 4</p><p>Line 5</p>
+          </div>
+          <p id="after">AfterClip</p>
+        </body></html>"#;
+        let (_, clip_out) = render_html_document(clip_html, &[], &BTreeMap::new(), "https://ammqr.org/", 800);
+        let after_y = clip_out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { y, text, .. } if text.contains("AfterClip") => Some(*y),
+            _ => None,
+        }).expect("AfterClip missing");
+        assert!(after_y < 90, "overflow:hidden fixed-height box must not create giant gap (after_y={after_y})");
+
+        // 3. CSS Grid with exact full row must NOT add phantom trailing gap-y
+        let grid_html = r#"<html><body>
+          <div class="grid grid-cols-2 gap-16">
+            <div style="height: 30px;">A</div>
+            <div style="height: 30px;">B</div>
+          </div>
+          <p>AfterGrid</p>
+        </body></html>"#;
+        let (_, grid_out) = render_html_document(grid_html, &[], &BTreeMap::new(), "https://ammqr.org/", 800);
+        let after_grid_y = grid_out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { y, text, .. } if text.contains("AfterGrid") => Some(*y),
+            _ => None,
+        }).expect("AfterGrid missing");
+        assert!(after_grid_y <= 60, "Grid must not emit phantom trailing gap-y (after_grid_y={after_grid_y})");
+
+        // 4. Inline JS supports quoted semicolons and .style.display = 'none'
+        let js_html = r#"<html><body><p id="msg">Before</p><p id="hide_me">Visible</p></body></html>"#;
+        let (mut dom, _) = render_html_document(js_html, &[], &BTreeMap::new(), "https://ammqr.org/", 800);
+        assert!(dom.execute_inline_js("document.getElementById('msg').textContent = 'A; B'; document.getElementById('hide_me').style.display = 'none';"));
+        let out_after = render_dom_tree(&dom, &[], &BTreeMap::new(), "https://ammqr.org/", 800);
+        assert!(out_after.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("A; B"))));
+        assert!(!out_after.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Visible"))));
+
+        // 5. Extended HTML5 entities & surrogate-pair JSON search decoding
+        assert_eq!(decode_html_entities("&ldquo;Ammqr&rdquo; 25&deg;C &euro;0 &plusmn;1"), "“Ammqr” 25°C €0 ±1");
+        let sj = r#"{"query":"rocket","engine":"DDG","results":[{"title":"Launch \uD83D\uDE80","url":"https://ammqr.org","domain":"ammqr.org","snippet":"OK"}]}"#;
+        let (_, _, items) = parse_search_json(sj);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].title.contains('🚀'));
+    }
 }

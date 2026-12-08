@@ -106,10 +106,30 @@ fn extract_json_str(obj: &str, key: &str) -> Option<String> {
                             hex.push(h);
                         }
                     }
-                    if let Ok(cp) = u32::from_str_radix(&hex, 16)
-                        && let Some(uc) = char::from_u32(cp)
-                    {
-                        out.push(uc);
+                    if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                        if (0xD800..=0xDBFF).contains(&cp) {
+                            // Handle UTF-16 surrogate pair (`\uD83D\uDE80`) cleanly
+                            let mut clone_it = chars.clone();
+                            if clone_it.next() == Some('\\') && clone_it.next() == Some('u') {
+                                let mut lo_hex = String::new();
+                                for _ in 0..4 {
+                                    if let Some(h) = clone_it.next() {
+                                        lo_hex.push(h);
+                                    }
+                                }
+                                if let Ok(lo) = u32::from_str_radix(&lo_hex, 16)
+                                    && (0xDC00..=0xDFFF).contains(&lo)
+                                {
+                                    chars = clone_it;
+                                    let combined = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    if let Some(uc) = char::from_u32(combined) {
+                                        out.push(uc);
+                                    }
+                                }
+                            }
+                        } else if let Some(uc) = char::from_u32(cp) {
+                            out.push(uc);
+                        }
                     }
                 }
                 Some(o) => out.push(o),

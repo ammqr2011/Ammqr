@@ -1122,7 +1122,7 @@ impl<'a> LayoutCtx<'a> {
 
                 let mut total_h = (cur_y + st.pad_b - start_y).max(st.pad_t + st.pad_b);
                 if let Some(hpx) = st.height_px {
-                    total_h = total_h.max(hpx);
+                    total_h = if st.overflow_hidden { hpx } else { total_h.max(hpx) };
                 }
                 if let Some(mh) = st.min_height_px {
                     total_h = total_h.max(mh);
@@ -1400,6 +1400,7 @@ impl<'a> LayoutCtx<'a> {
         let mut cur_col = 0usize;
         let mut row_start_y = *y;
         let mut row_max_y = row_start_y;
+        let mut row_has_items = false;
 
         for &cid in kids {
             let span = if matches!(self.dom.nodes[cid].kind, NodeKind::Element { .. }) {
@@ -1416,7 +1417,7 @@ impl<'a> LayoutCtx<'a> {
                 1
             };
 
-            if cur_col > 0 && cur_col + span > cols {
+            if row_has_items && (cur_col >= cols || (cur_col > 0 && cur_col + span > cols)) {
                 row_start_y = row_max_y + gy;
                 row_max_y = row_start_y;
                 cur_col = 0;
@@ -1430,11 +1431,7 @@ impl<'a> LayoutCtx<'a> {
                 row_max_y = cy;
             }
             cur_col += span;
-            if cur_col >= cols {
-                row_start_y = row_max_y + gy;
-                row_max_y = row_start_y;
-                cur_col = 0;
-            }
+            row_has_items = true;
         }
         *y = row_max_y;
     }
