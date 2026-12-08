@@ -123,6 +123,7 @@ impl AtlasJsV2 {
     }
 
     pub fn exec(&mut self, script: &str, dom: &mut DomTree) -> JsValue {
+        self.steps = 0;
         self.aborted = None;
         self.return_slot = None;
         let last = self.exec_block(script, dom);
@@ -217,9 +218,18 @@ impl AtlasJsV2 {
         }
     }
 
+    fn strip_keyword<'a>(stmt: &'a str, kw: &str) -> Option<&'a str> {
+        let rest = stmt.strip_prefix(kw)?;
+        match rest.chars().next() {
+            None => Some(rest),
+            Some(c) if !c.is_ascii_alphanumeric() && c != '_' && c != '$' => Some(rest),
+            _ => None,
+        }
+    }
+
     fn exec_stmt(&mut self, stmt: &str, dom: &mut DomTree) -> JsValue {
         // `return expr`
-        if let Some(rest) = stmt.strip_prefix("return") {
+        if let Some(rest) = Self::strip_keyword(stmt, "return") {
             let v = if rest.trim().is_empty() {
                 JsValue::Undefined
             } else {
@@ -248,7 +258,7 @@ impl AtlasJsV2 {
         }
 
         // `if (cond) { then } else { els }`
-        if stmt.starts_with("if")
+        if Self::strip_keyword(stmt, "if").is_some()
             && let Some(po) = stmt.find('(')
             && let Some(pc) = find_matching(stmt, po, '(', ')')
         {
@@ -261,7 +271,7 @@ impl AtlasJsV2 {
                 let tail = after[bc + 1..].trim();
                 if cond.is_truthy() {
                     return self.exec_block(then_body, dom);
-                } else if let Some(else_rest) = tail.strip_prefix("else") {
+                } else if let Some(else_rest) = Self::strip_keyword(tail, "else") {
                     let er = else_rest.trim();
                     if let Some(ebo) = er.find('{')
                         && let Some(ebc) = find_matching(er, ebo, '{', '}')
@@ -275,7 +285,7 @@ impl AtlasJsV2 {
         }
 
         // `while (cond) { body }`
-        if stmt.starts_with("while")
+        if Self::strip_keyword(stmt, "while").is_some()
             && let Some(po) = stmt.find('(')
             && let Some(pc) = find_matching(stmt, po, '(', ')')
         {
@@ -297,7 +307,7 @@ impl AtlasJsV2 {
         }
 
         // `for (init; cond; step) { body }`
-        if stmt.starts_with("for")
+        if Self::strip_keyword(stmt, "for").is_some()
             && let Some(po) = stmt.find('(')
             && let Some(pc) = find_matching(stmt, po, '(', ')')
         {

@@ -843,3 +843,47 @@ impl Default for RcuProcessCapTable {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eevdf_deadline_no_hz_slab_rcu_dcache_and_cap_table_work() {
+        let mut sched = HybridEevdfScheduler::new(2);
+        sched.enqueue(HybridTask::new_eevdf(10, "worker", 1024, 4_000_000, 1), Some(0));
+        sched.enqueue(
+            HybridTask::new_deadline(1, "prism", 2_000_000, 16_000_000, 16_000_000, 2),
+            Some(0),
+        );
+        // Deadline preempts EEVDF on CPU 0; idle CPU 1 saves NO_HZ ticks
+        let pick0 = sched.schedule_tick(0, 500_000).unwrap();
+        assert_eq!(pick0.tid, 1);
+        assert!(sched.schedule_tick(1, 500_000).is_none());
+        assert_eq!(sched.cpus[1].no_hz_ticks_saved, 1);
+
+        // Per-CPU Magazine Slab lock-free alloc + free
+        let mut slab = PerCpuMagazineSlab::new(64, 2, 0x1000_0000);
+        let obj = slab.alloc(0);
+        assert!(obj >= 0x1000_0000);
+        slab.free(0, obj);
+        assert!(slab.total_lock_free_ops >= 2);
+
+        // Lock-free RCU Dcache path walk
+        let mut dcache = RcuDcache::new();
+        dcache.insert_path("/etc/ammqr/config.toml", 77, false, 512);
+        assert_eq!(dcache.walk_path_lock_free(0, "/etc/ammqr/config.toml"), Some(77));
+        assert_eq!(dcache.walk_path_lock_free(0, "/etc/missing"), None);
+
+        // Lock-free RCU Capability table
+        let mut caps = RcuProcessCapTable::new();
+        caps.register_process(ProcCapEntry {
+            pid: 55,
+            uid: 1000,
+            cap_mask: CAP_FS_READ | CAP_IPC_SEND,
+            pcid_tag: 5,
+        });
+        assert!(caps.check_cap_lock_free(0, 55, CAP_FS_READ));
+        assert!(!caps.check_cap_lock_free(0, 55, CAP_DRIVER_DMA));
+    }
+}

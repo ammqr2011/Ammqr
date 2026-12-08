@@ -340,22 +340,32 @@ pub fn inflate_raw_bounded(src: &[u8], max_out: usize) -> Result<Vec<u8>, &'stat
                         cl[ORDER[i]] = br.read_bits(3).ok_or("cl")? as u8;
                     }
                     let ct = HuffTable::from_lengths(&cl)?;
-                    let mut lens = Vec::with_capacity(hlit + hdist);
-                    while lens.len() < hlit + hdist {
+                    let total_codes = hlit + hdist;
+                    let mut lens = Vec::with_capacity(total_codes);
+                    while lens.len() < total_codes {
                         let s = ct.decode(&mut br).ok_or("cl decode")?;
                         if s < 16 {
                             lens.push(s as u8);
                         } else if s == 16 {
                             let rep = br.read_bits(2).ok_or("rep16")? as usize + 3;
+                            if lens.len() + rep > total_codes {
+                                return Err("huffman repeat overflow");
+                            }
                             let prev = *lens.last().ok_or("rep16 empty")?;
                             for _ in 0..rep {
                                 lens.push(prev);
                             }
                         } else if s == 17 {
                             let rep = br.read_bits(3).ok_or("rep17")? as usize + 3;
+                            if lens.len() + rep > total_codes {
+                                return Err("huffman repeat overflow");
+                            }
                             lens.extend(core::iter::repeat_n(0u8, rep));
                         } else {
                             let rep = br.read_bits(7).ok_or("rep18")? as usize + 11;
+                            if lens.len() + rep > total_codes {
+                                return Err("huffman repeat overflow");
+                            }
                             lens.extend(core::iter::repeat_n(0u8, rep));
                         }
                     }

@@ -18,6 +18,21 @@ pub const MESH_TCP_PORT: u16 = 7778;
 pub const MESH_BEACON_MAGIC: [u8; 4] = *b"AQM1";
 pub const MESH_FRAME_MAGIC: [u8; 4] = *b"AQMF";
 pub const PEER_TTL_MS: u64 = 15_000;
+pub const MAX_MESH_PEERS: usize = 128;
+pub const MAX_INBOX_FILES: usize = 64;
+pub const MAX_MESH_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Truncates a UTF-8 string to at most `max_bytes` on a valid UTF-8 character boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,14 +61,14 @@ pub struct MeshFrame {
 
 /// Encodes a UDP `7777` `AQM1` LAN discovery beacon.
 pub fn encode_beacon(hostname: &str, tcp_port: u16, caps_flags: u32) -> Vec<u8> {
-    let hb = hostname.as_bytes();
-    let hlen = hb.len().min(63) as u8;
-    let mut out = Vec::with_capacity(11 + hlen as usize);
+    let hb = truncate_utf8(hostname, 63);
+    let hlen = hb.len() as u8;
+    let mut out = Vec::with_capacity(11 + hb.len());
     out.extend_from_slice(&MESH_BEACON_MAGIC);
     out.extend_from_slice(&tcp_port.to_le_bytes());
     out.extend_from_slice(&caps_flags.to_le_bytes());
     out.push(hlen);
-    out.extend_from_slice(&hb[..hlen as usize]);
+    out.extend_from_slice(hb);
     out
 }
 
@@ -76,19 +91,19 @@ pub fn decode_beacon(raw: &[u8]) -> Result<(String, u16, u32), Errno> {
 
 impl MeshFrame {
     pub fn encode(&self) -> Vec<u8> {
-        let sb = self.sender.as_bytes();
-        let nb = self.name.as_bytes();
-        let slen = sb.len().min(63) as u8;
-        let nlen = nb.len().min(127) as u8;
+        let sb = truncate_utf8(&self.sender, 63);
+        let nb = truncate_utf8(&self.name, 127);
+        let slen = sb.len() as u8;
+        let nlen = nb.len() as u8;
         let plen = self.payload.len() as u32;
-        let mut out = Vec::with_capacity(11 + slen as usize + nlen as usize + self.payload.len());
+        let mut out = Vec::with_capacity(11 + sb.len() + nb.len() + self.payload.len());
         out.extend_from_slice(&MESH_FRAME_MAGIC);
         out.push(self.kind as u8);
         out.push(slen);
         out.push(nlen);
         out.extend_from_slice(&plen.to_le_bytes());
-        out.extend_from_slice(&sb[..slen as usize]);
-        out.extend_from_slice(&nb[..nlen as usize]);
+        out.extend_from_slice(sb);
+        out.extend_from_slice(nb);
         out.extend_from_slice(&self.payload);
         out
     }
@@ -154,6 +169,17 @@ impl AmmqrMeshNode {
         if hostname == self.local_hostname {
             return Ok(());
         }
+        if !self.peers.contains_key(&src_ip) && self.peers.len() >= MAX_MESH_PEERS {
+            // Evict the stalest peer before inserting a new one
+            if let Some(oldest_ip) = self
+                .peers
+                .iter()
+                .min_by_key(|(_, p)| p.last_seen_ms)
+                .map(|(&ip, _)| ip)
+            {
+                self.peers.remove(&oldest_ip);
+            }
+        }
         self.peers.insert(
             src_ip,
             MeshPeer {
@@ -176,6 +202,9 @@ impl AmmqrMeshNode {
 
     pub fn receive_frame(&mut self, raw: &[u8]) -> Result<MeshTransferKind, Errno> {
         let frame = MeshFrame::decode(raw)?;
+        if frame.payload.len() > MAX_MESH_PAYLOAD_BYTES {
+            return Err(Errno::Inval);
+        }
         match frame.kind {
             MeshTransferKind::File => {
                 let raw_leaf = frame.name.rsplit(['/', '\\']).next().unwrap_or("");
@@ -184,6 +213,9 @@ impl AmmqrMeshNode {
                 } else {
                     raw_leaf
                 };
+                if self.inbox_files.len() >= MAX_INBOX_FILES {
+                    self.inbox_files.remove(0);
+                }
                 self.inbox_files
                     .push((alloc::format!("/home/user/inbox/{clean}"), frame.payload));
             }
@@ -243,5 +275,11 @@ mod tests {
             node.receive_frame(&f).unwrap();
             assert_eq!(node.inbox_files.last().unwrap().0, "/home/user/inbox/unnamed.bin");
         }
+
+        // Multi-byte UTF-8 hostnames/filenames longer than 63/127 bytes must truncate on char boundary
+        let utf8_host = "ğ".repeat(40); // 80 UTF-8 bytes
+        let b_utf8 = encode_beacon(&utf8_host, MESH_TCP_PORT, 0);
+        let (dec_host, _, _) = decode_beacon(&b_utf8).unwrap();
+        assert!(dec_host.len() <= 63 && dec_host.chars().all(|c| c == 'ğ'));
     }
 }

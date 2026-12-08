@@ -31,6 +31,7 @@ pub struct SchedEntity {
     pub cpu_affinity_mask: u64,
     pub ioprio: u16,
     pub runnable: bool,
+    pub rr_seq: u64,
 }
 
 impl SchedEntity {
@@ -44,6 +45,7 @@ impl SchedEntity {
             cpu_affinity_mask: u64::MAX,
             ioprio: (2 << 13) | 4, // IOPRIO_CLASS_BE, level 4
             runnable: true,
+            rr_seq: 0,
         }
     }
 
@@ -68,6 +70,7 @@ pub struct FourClassScheduler {
     pub load_5m_fp: u32,
     pub load_15m_fp: u32,
     pub total_picks: u64,
+    rr_clock: u64,
 }
 
 impl FourClassScheduler {
@@ -130,14 +133,21 @@ impl FourClassScheduler {
             self.total_picks += 1;
             return Some(t.tid);
         }
-        // 2. RealTime class (`SCHED_FIFO` / `SCHED_RR`, highest rt_priority wins!)
-        if let Some(t) = eligible
+        // 2. RealTime class (`SCHED_FIFO` / `SCHED_RR`, highest rt_priority wins; equal-priority RR rotates!)
+        if let Some((tid, policy)) = eligible
             .iter()
             .filter(|t| matches!(t.policy, SchedPolicy::Fifo | SchedPolicy::RoundRobin))
-            .max_by_key(|t| (t.rt_priority, u32::MAX - t.tid))
+            .max_by_key(|t| (t.rt_priority, u64::MAX - t.rr_seq, u32::MAX - t.tid))
+            .map(|t| (t.tid, t.policy))
         {
+            if policy == SchedPolicy::RoundRobin {
+                self.rr_clock = self.rr_clock.wrapping_add(1);
+                if let Some(task) = self.tasks.get_mut(&tid) {
+                    task.rr_seq = self.rr_clock;
+                }
+            }
             self.total_picks += 1;
-            return Some(t.tid);
+            return Some(tid);
         }
         // 3. Fair class (`SCHED_NORMAL` / `SCHED_BATCH`, lowest vruntime wins!)
         if let Some(t) = eligible
@@ -246,6 +256,19 @@ mod tests {
         prof.record(1, 120);
         prof.record(228, 35);
         assert_eq!(prof.unique_syscalls_hit(), 2);
+
+        // Equal-priority SCHED_RR tasks must rotate fairly instead of starving higher TIDs
+        let mut rr = FourClassScheduler::new();
+        rr.enqueue(SchedEntity::fair(20, 0));
+        rr.enqueue(SchedEntity::fair(21, 0));
+        rr.enqueue(SchedEntity::fair(22, 0));
+        rr.set_scheduler(20, SchedPolicy::RoundRobin, 50).unwrap();
+        rr.set_scheduler(21, SchedPolicy::RoundRobin, 50).unwrap();
+        rr.set_scheduler(22, SchedPolicy::RoundRobin, 50).unwrap();
+        assert_eq!(rr.pick_next(0), Some(20));
+        assert_eq!(rr.pick_next(0), Some(21));
+        assert_eq!(rr.pick_next(0), Some(22));
+        assert_eq!(rr.pick_next(0), Some(20));
 
         // Regression: nice -20..+19 weights must be strictly decreasing (no -4..-1 inversion!)
         for n in -20i8..19 {

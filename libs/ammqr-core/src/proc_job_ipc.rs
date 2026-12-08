@@ -88,6 +88,9 @@ impl JobControlTable {
             && let Some(pg) = self.pgroups.get_mut(&old_pg)
         {
             pg.members.remove(&pid);
+            if pg.members.is_empty() {
+                self.pgroups.remove(&old_pg);
+            }
         }
         let mut members = BTreeSet::new();
         members.insert(pid);
@@ -111,6 +114,9 @@ impl JobControlTable {
         let sid = self.pgroups.get(&cur_pgid).map_or(1, |g| g.sid);
         if let Some(old) = self.pgroups.get_mut(&cur_pgid) {
             old.members.remove(&pid);
+            if old.members.is_empty() && cur_pgid != pgid {
+                self.pgroups.remove(&cur_pgid);
+            }
         }
         self.pgroups
             .entry(pgid)
@@ -136,6 +142,10 @@ impl JobControlTable {
 
     /// `TIOCSPGRP`: sets foreground process group of a session's controlling terminal.
     pub fn set_fg_pgid(&mut self, sid: u32, fg_pgid: u32) -> Result<(), Errno> {
+        let pg = self.pgroups.get(&fg_pgid).ok_or(Errno::NoEnt)?;
+        if pg.sid != sid {
+            return Err(Errno::Perm);
+        }
         let sess = self.sessions.get_mut(&sid).ok_or(Errno::NoEnt)?;
         sess.fg_pgid = fg_pgid;
         Ok(())

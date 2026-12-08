@@ -153,7 +153,20 @@ impl DrmKmsDevice {
     }
 
     pub fn destroy_dumb(&mut self, handle: u32) -> Result<(), Errno> {
-        self.dumb_bufs.remove(&handle).map(|_| ()).ok_or(Errno::NoEnt)
+        self.dumb_bufs.remove(&handle).ok_or(Errno::NoEnt)?;
+        let stale_fbs: Vec<u32> = self
+            .fbs
+            .iter()
+            .filter(|(_, fb)| fb.gem_handle == handle)
+            .map(|(&id, _)| id)
+            .collect();
+        for fb_id in stale_fbs {
+            self.fbs.remove(&fb_id);
+            if self.active_fb_id == fb_id {
+                self.active_fb_id = 0;
+            }
+        }
+        Ok(())
     }
 
     /// Encodes Linux `/dev/fb0` `fb_var_screeninfo` (`xres`, `yres`, `bpp`, RGB bitfields, `#91`).
@@ -274,6 +287,11 @@ impl NTtyLineDiscipline {
 
     /// Feeds one input byte from keyboard/serial/PTY master through `N_TTY` discipline!
     pub fn input_byte(&mut self, mut b: u8) {
+        const MAX_CANON: usize = 4096;
+        const MAX_READY: usize = 16_384;
+        const MAX_ECHO: usize = 16_384;
+        const MAX_PENDING_SIGS: usize = 64;
+
         if (self.termios.iflag & ICRNL) != 0 && b == b'\r' {
             b = b'\n';
         }
@@ -287,7 +305,9 @@ impl NTtyLineDiscipline {
             };
             if let Some(s) = sig {
                 self.edit_buf.clear();
-                self.pending_signals.push(s);
+                if self.pending_signals.len() < MAX_PENDING_SIGS {
+                    self.pending_signals.push(s);
+                }
                 return;
             }
         }
@@ -295,32 +315,49 @@ impl NTtyLineDiscipline {
         if (self.termios.lflag & ICANON) != 0 {
             match b {
                 0x08 | 0x7F => {
-                    if self.edit_buf.pop().is_some() && (self.termios.lflag & ECHO) != 0 {
+                    if self.edit_buf.pop().is_some()
+                        && (self.termios.lflag & ECHO) != 0
+                        && self.echo_out.len() + 3 <= MAX_ECHO
+                    {
                         self.echo_out.extend_from_slice(b"\x08 \x08");
                     }
                 }
                 0x04 => {
                     // Ctrl+D (VEOF): flush current edit buffer immediately!
-                    self.ready_buf.extend(self.edit_buf.drain(..));
+                    for ch in self.edit_buf.drain(..) {
+                        if self.ready_buf.len() < MAX_READY {
+                            self.ready_buf.push_back(ch);
+                        }
+                    }
                 }
                 b'\n' => {
-                    self.edit_buf.push(b'\n');
-                    self.ready_buf.extend(self.edit_buf.drain(..));
-                    if (self.termios.lflag & ECHO) != 0 {
+                    if self.edit_buf.len() < MAX_CANON {
+                        self.edit_buf.push(b'\n');
+                    }
+                    for ch in self.edit_buf.drain(..) {
+                        if self.ready_buf.len() < MAX_READY {
+                            self.ready_buf.push_back(ch);
+                        }
+                    }
+                    if (self.termios.lflag & ECHO) != 0 && self.echo_out.len() + 2 <= MAX_ECHO {
                         self.echo_out.extend_from_slice(b"\r\n");
                     }
                 }
                 other => {
-                    self.edit_buf.push(other);
-                    if (self.termios.lflag & ECHO) != 0 {
-                        self.echo_out.push(other);
+                    if self.edit_buf.len() < MAX_CANON {
+                        self.edit_buf.push(other);
+                        if (self.termios.lflag & ECHO) != 0 && self.echo_out.len() < MAX_ECHO {
+                            self.echo_out.push(other);
+                        }
                     }
                 }
             }
         } else {
             // Raw mode: deliver byte immediately
-            self.ready_buf.push_back(b);
-            if (self.termios.lflag & ECHO) != 0 {
+            if self.ready_buf.len() < MAX_READY {
+                self.ready_buf.push_back(b);
+            }
+            if (self.termios.lflag & ECHO) != 0 && self.echo_out.len() < MAX_ECHO {
                 self.echo_out.push(b);
             }
         }

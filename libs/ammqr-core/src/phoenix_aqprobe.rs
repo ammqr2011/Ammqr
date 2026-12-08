@@ -909,3 +909,57 @@ pub fn run_kbench_suite(
         verifier_rejected_oob: ver_rej_oob,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn iommu_fencing_and_dma_window_bounds_enforced() {
+        let mut dom = IommuDomain {
+            domain_id: 1,
+            bdf: 0x00_04_00,
+            driver_name: String::from("nvme"),
+            driver_pid: 42,
+            fenced: false,
+            windows: vec![IommuDmaWindow {
+                iova_start: 0x1000,
+                iova_end: 0x3000,
+                phys_base: 0x2000_0000,
+                writable: false,
+            }],
+            blocked_rogue_dmas: 0,
+            flr_resets: 0,
+        };
+        assert_eq!(dom.check_dma_access(0x1000, 0x1000, false), Ok(0x2000_0000));
+        assert!(dom.check_dma_access(0x1000, 0x1000, true).is_err()); // read-only window rejects write
+        assert!(dom.check_dma_access(0x2800, 0x1000, false).is_err()); // OOB
+        dom.fenced = true;
+        assert!(dom.check_dma_access(0x1000, 0x100, false).is_err()); // fenced
+        assert_eq!(dom.blocked_rogue_dmas, 3);
+    }
+
+    #[test]
+    fn kbench_phoenix_xdp_and_aqprobe_verifier_pass_end_to_end() {
+        let tick = Cell::new(1_000u64);
+        let rep = run_kbench_suite(
+            || {
+                let v = tick.get();
+                tick.set(v + 25);
+                v
+            },
+            1_000_000_000,
+            64,
+            64,
+            64,
+        );
+        assert!(rep.phoenix_sha256_exact);
+        assert!(rep.phoenix_replayed_txns >= 4);
+        assert!(rep.zram_integrity_ok);
+        assert!(rep.verifier_rejected_loop);
+        assert!(rep.verifier_rejected_oob);
+        assert_eq!(rep.xdp_passed, 100);
+        assert_eq!(rep.xdp_dropped, 200);
+    }
+}

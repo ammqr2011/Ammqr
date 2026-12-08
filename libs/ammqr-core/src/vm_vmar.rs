@@ -231,9 +231,20 @@ impl Vmo {
         to_read
     }
 
+    pub fn resize(&mut self, new_size: usize) -> Result<(), Errno> {
+        if !self.resizable {
+            return Err(Errno::Perm);
+        }
+        self.cache.resize(new_size);
+        Ok(())
+    }
+
     pub fn write_at(&mut self, offset: usize, src: &[u8]) -> usize {
+        if src.is_empty() {
+            return 0;
+        }
         let first_p = (offset / PAGE_SIZE) as u64;
-        let last_p = (offset.saturating_add(src.len().saturating_sub(1)) / PAGE_SIZE) as u64;
+        let last_p = (offset.saturating_add(src.len() - 1) / PAGE_SIZE) as u64;
         if let Some(parent) = &self.cow_parent {
             for p in first_p..=last_p {
                 if self.cache.pages.load(p).is_none() {
@@ -331,6 +342,9 @@ impl Vmar {
 
     /// Partial-range splitting `munmap` returning exact removed byte count.
     pub fn unmap_split(&mut self, start: u64, len: u64) -> u64 {
+        if len == 0 || (start & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+            return 0;
+        }
         let end = start.saturating_add(len);
         let affected: Vec<VmMapping> = self
             .mappings
@@ -362,6 +376,9 @@ impl Vmar {
 
     /// Partial-range splitting `mprotect(start, len, new_perms)` with W^X enforcement.
     pub fn protect_split(&mut self, start: u64, len: u64, new_perms: VmPerms) -> Result<usize, Errno> {
+        if len == 0 || (start & 0xFFF) != 0 || (len & 0xFFF) != 0 {
+            return Err(Errno::Inval);
+        }
         if new_perms.writable() && new_perms.executable() {
             return Err(Errno::Perm);
         }

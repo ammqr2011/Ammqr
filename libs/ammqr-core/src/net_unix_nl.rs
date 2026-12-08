@@ -235,6 +235,32 @@ impl AfUnixSubsystem {
             s.pass_cred = enable;
         }
     }
+
+    /// Closes an `AF_UNIX` socket, reclaiming its `bound_map` entry and detaching its connected peer.
+    pub fn close(&mut self, id: u32) -> Result<(), Errno> {
+        let sock = self.socks.remove(&id).ok_or(Errno::BadHandle)?;
+        if sock.bound != UnixAddr::Unnamed
+            && self.bound_map.get(&sock.bound).copied() == Some(id)
+        {
+            self.bound_map.remove(&sock.bound);
+        }
+        if let Some(peer_id) = sock.peer
+            && let Some(peer) = self.socks.get_mut(&peer_id)
+            && peer.peer == Some(id)
+        {
+            peer.peer = None;
+        }
+        for queued_id in sock.accept_q {
+            if let Some(q) = self.socks.remove(&queued_id)
+                && let Some(peer_id) = q.peer
+                && let Some(peer) = self.socks.get_mut(&peer_id)
+                && peer.peer == Some(queued_id)
+            {
+                peer.peer = None;
+            }
+        }
+        Ok(())
+    }
 }
 
 // =============================================================================

@@ -530,3 +530,47 @@ impl ZramThpManager {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aqring_sq_cq_roundtrip_and_thp_zram_bit_exact_integrity() {
+        let mut ring = AqRing::setup(
+            1,
+            AqRingParams {
+                sq_entries: 16,
+                cq_entries: 16,
+                flags: AQRING_SETUP_SQPOLL,
+                sq_thread_idle_ticks: 4,
+            },
+        );
+        let sqe = AqSqe {
+            opcode: AqOp::Writev as u8,
+            len: 128,
+            user_data: 0xCAFE,
+            ..AqSqe::default()
+        };
+        assert!(ring.submit_sqe_userspace(sqe));
+        assert_eq!(ring.kernel_drain_sq(16), 1);
+        let cqe = ring.pop_cqe_userspace().unwrap();
+        assert_eq!(cqe.user_data, 0xCAFE);
+        assert_eq!(cqe.res, 128);
+
+        // THP promotion, split into 512x4K, and LZ4 zram SHA-256 bit-exact fault-in
+        let mut mgr = ZramThpManager::new(4 * 1024 * 1024);
+        assert_eq!(
+            mgr.promote_transparent_hugepage(0x0020_0000, 0x0400_0000, 2 * 1024 * 1024, "test"),
+            1
+        );
+        assert_eq!(mgr.split_huge_page(0x0020_0000), Ok(512));
+        let mut page = [0u8; PAGE_4K];
+        page[0..16].copy_from_slice(b"AMMQROS_ZRAM_V10");
+        let clen = mgr.compress_cold_page_to_zram(0x0020_1000, &page).unwrap();
+        assert!(clen < PAGE_4K);
+        let restored = mgr.fault_in_zram_page(0x0020_1000).unwrap();
+        assert_eq!(restored, page);
+        assert_eq!(mgr.stats.zram_integrity_verified, 1);
+    }
+}

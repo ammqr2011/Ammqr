@@ -73,7 +73,8 @@ pub fn parse_full_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, Errno> {
         return Err(Errno::Inval);
     }
     let pe_off = u32::from_le_bytes(bytes[0x3C..0x40].try_into().map_err(|_| Errno::Inval)?) as usize;
-    if pe_off + 24 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+    let pe_end = pe_off.checked_add(24).ok_or(Errno::Inval)?;
+    if pe_end > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
         return Err(Errno::Inval);
     }
     let coff = pe_off + 4;
@@ -82,9 +83,13 @@ pub fn parse_full_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, Errno> {
         return Err(Errno::NotSupported);
     }
     let num_sections = u16::from_le_bytes([bytes[coff + 2], bytes[coff + 3]]) as usize;
+    if num_sections > 128 {
+        return Err(Errno::Inval);
+    }
     let opt_size = u16::from_le_bytes([bytes[coff + 16], bytes[coff + 17]]) as usize;
-    let opt = coff + 20;
-    if opt_size < 112 || opt + opt_size > bytes.len() {
+    let opt = coff.checked_add(20).ok_or(Errno::Inval)?;
+    let sec_table = opt.checked_add(opt_size).ok_or(Errno::Inval)?;
+    if opt_size < 112 || sec_table > bytes.len() {
         return Err(Errno::Inval);
     }
     let magic = u16::from_le_bytes([bytes[opt], bytes[opt + 1]]);
@@ -102,11 +107,14 @@ pub fn parse_full_pe32_plus(bytes: &[u8]) -> Result<Pe32PlusImage, Errno> {
         return Err(Errno::Perm);
     }
 
-    let sec_table = opt + opt_size;
     let mut sections = Vec::with_capacity(num_sections);
     for i in 0..num_sections {
-        let s = sec_table + i * 40;
-        if s + 40 > bytes.len() {
+        let s = i
+            .checked_mul(40)
+            .and_then(|o| sec_table.checked_add(o))
+            .ok_or(Errno::Inval)?;
+        let s_end = s.checked_add(40).ok_or(Errno::Inval)?;
+        if s_end > bytes.len() {
             return Err(Errno::Inval);
         }
         let raw_name = &bytes[s..s + 8];
@@ -159,14 +167,15 @@ pub fn apply_pe_relocations(
     let mut off = 0usize;
     let mut patched = 0usize;
 
-    while off + 8 <= reloc_bytes.len() {
+    while off.checked_add(8).is_some_and(|e| e <= reloc_bytes.len()) {
         let page_rva = u32::from_le_bytes(
             reloc_bytes[off..off + 4].try_into().map_err(|_| Errno::Inval)?,
         ) as usize;
         let block_size = u32::from_le_bytes(
             reloc_bytes[off + 4..off + 8].try_into().map_err(|_| Errno::Inval)?,
         ) as usize;
-        if block_size < 8 || off + block_size > reloc_bytes.len() {
+        let block_end = off.checked_add(block_size).ok_or(Errno::Inval)?;
+        if block_size < 8 || block_end > reloc_bytes.len() {
             return Err(Errno::Inval);
         }
         let entries = (block_size - 8) / 2;
@@ -174,24 +183,27 @@ pub fn apply_pe_relocations(
             let eoff = off + 8 + ei * 2;
             let raw = u16::from_le_bytes([reloc_bytes[eoff], reloc_bytes[eoff + 1]]);
             let rtype = raw >> 12;
-            let rva = page_rva + ((raw & 0x0FFF) as usize);
+            let rva = page_rva
+                .checked_add((raw & 0x0FFF) as usize)
+                .ok_or(Errno::Inval)?;
             match rtype {
                 IMAGE_REL_BASED_ABSOLUTE => {}
                 IMAGE_REL_BASED_DIR64 => {
-                    if rva + 8 > image_mem.len() {
+                    let rva_end = rva.checked_add(8).ok_or(Errno::Inval)?;
+                    if rva_end > image_mem.len() {
                         return Err(Errno::Inval);
                     }
                     let cur = u64::from_le_bytes(
-                        image_mem[rva..rva + 8].try_into().map_err(|_| Errno::Inval)?,
+                        image_mem[rva..rva_end].try_into().map_err(|_| Errno::Inval)?,
                     );
                     let updated = cur.wrapping_add(delta);
-                    image_mem[rva..rva + 8].copy_from_slice(&updated.to_le_bytes());
+                    image_mem[rva..rva_end].copy_from_slice(&updated.to_le_bytes());
                     patched += 1;
                 }
                 _ => return Err(Errno::NotSupported),
             }
         }
-        off += block_size;
+        off = block_end;
     }
     Ok(patched)
 }

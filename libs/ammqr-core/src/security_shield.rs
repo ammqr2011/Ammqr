@@ -511,3 +511,55 @@ impl PersistenceGuard {
         Err(Errno::Perm)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroize_wine_jail_deception_malware_and_persistence_guards() {
+        let mut secret = ZeroizeSecret::new(b"top-secret-ed25519-key".to_vec());
+        assert!(secret.mlock_no_swap);
+        assert!(!secret.as_slice().is_empty());
+        secret.zeroize_now();
+        assert!(secret.as_slice().is_empty());
+
+        let mut jail = WineSecurityJail::new();
+        let prof = jail.register_bottle("NotepadApp");
+        assert!(prof.sandbox_uid >= 10_001);
+        jail.bind_pid("NotepadApp", 101);
+        jail.bind_pid("OtherApp", 202);
+        // Z:\ read-only runtime allowed, Z:\ escape & ~/.ssh denied
+        assert!(jail.check_wine_path_access("NotepadApp", "Z:\\sys\\layers\\wine-x64\\ntdll.dll", false).is_ok());
+        assert_eq!(jail.check_wine_path_access("NotepadApp", "Z:\\Users\\mohamed\\.ssh\\id_ed25519", false), Err(Errno::Perm));
+        assert_eq!(jail.check_wine_path_access("NotepadApp", "C:\\..\\..\\etc\\passwd", false), Err(Errno::Perm));
+        // Powerbox portal grant allows explicit single file
+        jail.grant_portal_file("NotepadApp", "/Users/mohamed/Documents/notes.txt");
+        assert!(jail.check_wine_path_access("NotepadApp", "/Users/mohamed/Documents/notes.txt", false).is_ok());
+        // Cross-bottle process injection blocked
+        assert_eq!(jail.check_cross_process_access(101, 202, "WriteProcessMemory"), Err(Errno::Perm));
+
+        // Filename deception (double extension & BiDi RTL override)
+        let d1 = inspect_filename_deception("invoice.pdf.exe");
+        assert!(d1.deceptive && d1.has_double_extension);
+        let d2 = inspect_filename_deception("photo\u{202E}gpj.exe");
+        assert!(d2.deceptive && d2.has_rtl_override);
+
+        // Static malware scanner blocks process injector + Ring-0 .sys, passes clean signed
+        assert!(matches!(
+            scan_static_malware("dropper.exe", b"OpenProcess WriteProcessMemory", false, true),
+            MalwareVerdict::BlockedMalware { .. }
+        ));
+        assert!(matches!(
+            scan_static_malware("rootkit.sys", b"MZ\x90\x00ntoskrnl.exe", false, true),
+            MalwareVerdict::BlockedMalware { .. }
+        ));
+        assert_eq!(scan_static_malware("hello.elf", b"\x7fELF clean", true, false), MalwareVerdict::CleanSigned);
+
+        // PersistenceGuard blocks silent autorun tampering unless approved
+        let mut pg = PersistenceGuard::new();
+        assert_eq!(pg.check_persistence_write("untrusted", "/Users/mohamed/.bashrc", false), Err(Errno::Perm));
+        pg.approve_for_user("/Users/mohamed/.bashrc");
+        assert!(pg.check_persistence_write("untrusted", "/Users/mohamed/.bashrc", false).is_ok());
+    }
+}

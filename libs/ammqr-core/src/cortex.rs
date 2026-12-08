@@ -92,11 +92,17 @@ pub fn rle32_compress(pixels: &[u32]) -> Vec<u32> {
 }
 
 /// Exact lossless RLE32 decompressor restoring original `0xRRGGBB` pixel buffer.
+/// Caps total output length to `MAX_RLE_PIXELS` (16 MiB) so malicious multi-run payloads cannot OOM.
 pub fn rle32_decompress(encoded: &[u32]) -> Vec<u32> {
+    const MAX_RLE_PIXELS: usize = 4_194_304;
     let mut out = Vec::new();
     let (pairs, _) = encoded.as_chunks::<2>();
     for &[run, px] in pairs {
-        let count = (run as usize).min(4_194_304);
+        let remaining = MAX_RLE_PIXELS.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let count = (run as usize).min(remaining);
         out.resize(out.len() + count, px);
     }
     out
@@ -124,5 +130,10 @@ mod tests {
         let comp = rle32_compress(&frame);
         assert!(comp.len() < 16); // >250x compression on uniform surface!
         assert_eq!(rle32_decompress(&comp), frame);
+
+        // Regression: multi-pair RLE bomb must cap total output length at 4,194,304 pixels
+        let bomb = [3_000_000u32, 0x112233, 3_000_000u32, 0x445566];
+        let safe = rle32_decompress(&bomb);
+        assert_eq!(safe.len(), 4_194_304);
     }
 }

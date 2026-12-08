@@ -271,6 +271,7 @@ pub enum SyntaxLang {
     Rust,
     Aq,
     Json,
+    Toml,
     Markdown,
 }
 
@@ -291,10 +292,14 @@ pub fn tokenize_line(line: &str, lang: SyntaxLang) -> Vec<(TokenKind, String)> {
         out.push((TokenKind::Comment, line.to_string()));
         return out;
     }
+    if lang == SyntaxLang::Toml && trimmed.starts_with('#') {
+        out.push((TokenKind::Comment, line.to_string()));
+        return out;
+    }
     let keywords: &[&str] = match lang {
         SyntaxLang::Rust => &["fn", "let", "mut", "pub", "struct", "enum", "impl", "if", "else", "while", "for", "return", "use", "match"],
-        SyntaxLang::Aq => &["fn", "let", "if", "else", "while", "return", "print", "println"],
-        SyntaxLang::Json => &["true", "false", "null"],
+        SyntaxLang::Aq => &["fn", "let", "if", "else", "while", "for", "break", "continue", "return", "print", "println"],
+        SyntaxLang::Json | SyntaxLang::Toml => &["true", "false", "null"],
         SyntaxLang::Markdown => &["#", "##", "###"],
     };
     let bytes = line.as_bytes();
@@ -304,6 +309,19 @@ pub fn tokenize_line(line: &str, lang: SyntaxLang) -> Vec<(TokenKind, String)> {
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
+        }
+        // Inline `//` comment in Rust/Aq or `#` comment in TOML
+        if matches!(lang, SyntaxLang::Rust | SyntaxLang::Aq)
+            && b == b'/'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+        {
+            out.push((TokenKind::Comment, line[i..].to_string()));
+            break;
+        }
+        if lang == SyntaxLang::Toml && b == b'#' {
+            out.push((TokenKind::Comment, line[i..].to_string()));
+            break;
         }
         if b == b'"' {
             let start = i;
@@ -324,9 +342,13 @@ pub fn tokenize_line(line: &str, lang: SyntaxLang) -> Vec<(TokenKind, String)> {
                 i += 1;
             }
             out.push((TokenKind::Number, line[start..i].to_string()));
-        } else if b.is_ascii_alphabetic() || b == b'_' || b == b'#' {
+        } else if b.is_ascii_alphabetic() || b == b'_' || (b == b'#' && lang == SyntaxLang::Markdown) {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'#') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || (bytes[i] == b'#' && lang == SyntaxLang::Markdown))
+            {
                 i += 1;
             }
             let word = &line[start..i];
@@ -405,7 +427,15 @@ pub fn decode_ustar(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
             break;
         }
         let end_name = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let name = core::str::from_utf8(&hdr[..end_name]).unwrap_or("").trim_start_matches("./");
+        let raw_name = core::str::from_utf8(&hdr[..end_name]).unwrap_or("");
+        let end_prefix = hdr[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let raw_prefix = core::str::from_utf8(&hdr[345..345 + end_prefix]).unwrap_or("");
+        let full_owned = if !raw_prefix.is_empty() && &hdr[257..262] == b"ustar" {
+            format!("{}/{}", raw_prefix.trim_end_matches('/'), raw_name)
+        } else {
+            raw_name.to_string()
+        };
+        let name = full_owned.trim_start_matches("./");
         let safe_name = !name.is_empty()
             && !name.starts_with('/')
             && !name.contains('\\')
@@ -625,5 +655,23 @@ mod tests {
 
         // 4. Non-positive BMP framebuffer dimensions return empty instead of panicking in clamp
         assert!(encode_bmp_24(0, -10, &[], Rect::new(0, 0, 4, 4)).is_empty());
+
+        // 5. Inline comments in Rust/Aq & TOML language support
+        let inline = tokenize_line("let x = 1; // trailing note", SyntaxLang::Rust);
+        assert!(inline.iter().any(|(k, t)| *k == TokenKind::Comment && t.contains("trailing note")));
+        let toml_toks = tokenize_line("enabled = true # inline toml", SyntaxLang::Toml);
+        assert!(toml_toks.iter().any(|(k, t)| *k == TokenKind::Keyword && t == "true"));
+        assert!(toml_toks.iter().any(|(k, t)| *k == TokenKind::Comment && t.contains("inline toml")));
+
+        // 6. POSIX USTAR prefix field (`hdr[345..500]`) combines cleanly into full path
+        let mut ptar = encode_ustar(&[("file.txt", b"PREFIX_OK")]);
+        ptar[345..354].copy_from_slice(b"long/dir\0");
+        ptar[148..156].fill(b' ');
+        let csum: u32 = ptar[..512].iter().map(|&b| b as u32).sum();
+        let cs_oct = format!("{csum:06o}\0 ");
+        ptar[148..156].copy_from_slice(cs_oct.as_bytes());
+        let pdec = decode_ustar(&ptar);
+        assert_eq!(pdec.len(), 1);
+        assert_eq!(pdec[0].0, "long/dir/file.txt");
     }
 }

@@ -174,6 +174,31 @@ impl AfVsockSubsystem {
         s.fwd_cnt = s.fwd_cnt.wrapping_add(take as u32);
         Ok(out)
     }
+
+    /// Closes an `AF_VSOCK` socket, removing any listener binding and clearing peer references.
+    pub fn close(&mut self, id: u32) -> Result<(), Errno> {
+        let sock = self.socks.remove(&id).ok_or(Errno::BadHandle)?;
+        let key = (sock.local.cid, sock.local.port);
+        if self.listeners.get(&key).copied() == Some(id) {
+            self.listeners.remove(&key);
+        }
+        if let Some(peer_id) = sock.peer_handle
+            && let Some(peer) = self.socks.get_mut(&peer_id)
+            && peer.peer_handle == Some(id)
+        {
+            peer.peer_handle = None;
+        }
+        for queued_id in sock.accept_q {
+            if let Some(q) = self.socks.remove(&queued_id)
+                && let Some(peer_id) = q.peer_handle
+                && let Some(peer) = self.socks.get_mut(&peer_id)
+                && peer.peer_handle == Some(queued_id)
+            {
+                peer.peer_handle = None;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -192,5 +217,12 @@ mod tests {
         let (acc, _) = vs.accept(srv).unwrap();
         assert_eq!(vs.send(cli, b"KATA_AGENT_RPC").unwrap(), 14);
         assert_eq!(vs.recv(acc, 64).unwrap(), b"KATA_AGENT_RPC");
+
+        // Closing listener & peer releases port binding and detaches peer cleanly
+        vs.close(acc).unwrap();
+        assert_eq!(vs.send(cli, b"after-close"), Err(Errno::NotConn));
+        vs.close(srv).unwrap();
+        let srv2 = vs.socket();
+        vs.bind(srv2, VsockAddr { cid: VMADDR_CID_ANY, port: 4040 }).unwrap();
     }
 }
