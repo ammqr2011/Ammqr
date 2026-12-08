@@ -86,12 +86,51 @@ impl CgroupFsV2 {
         }
     }
 
+    fn ancestor_paths(cg_path: &str) -> Vec<String> {
+        let p = MemFs::normalize(cg_path);
+        let mut out = vec![p.clone()];
+        let mut cur = p;
+        while cur != "/" {
+            let parent = match cur.rsplit_once('/') {
+                Some(("", _)) | None => String::from("/"),
+                Some((head, _)) => head.to_string(),
+            };
+            out.push(parent.clone());
+            cur = parent;
+        }
+        out
+    }
+
+    fn subtree_pid_count(&self, anc_path: &str) -> u32 {
+        let prefix = if anc_path == "/" {
+            String::from("/")
+        } else {
+            format!("{anc_path}/")
+        };
+        let mut total = 0u32;
+        for (k, node) in &self.nodes {
+            if k == anc_path || k.starts_with(&prefix) {
+                total = total.saturating_add(node.procs.len() as u32);
+            }
+        }
+        total
+    }
+
     pub fn mkdir(&mut self, cg_path: &str) -> Result<(), Errno> {
         let p = MemFs::normalize(cg_path);
         if self.nodes.contains_key(&p) {
             return Err(Errno::Exist);
         }
-        self.nodes.insert(p.clone(), CgroupV2Node::new(&p, self.all_cpus_mask));
+        let parent = match p.rsplit_once('/') {
+            Some(("", _)) | None => String::from("/"),
+            Some((head, _)) => head.to_string(),
+        };
+        let parent_cpus = self
+            .nodes
+            .get(&parent)
+            .ok_or(Errno::NoEnt)?
+            .cpuset_cpus_mask;
+        self.nodes.insert(p.clone(), CgroupV2Node::new(&p, parent_cpus));
         Ok(())
     }
 
@@ -102,6 +141,10 @@ impl CgroupFsV2 {
         }
         let node = self.nodes.get(&p).ok_or(Errno::NoEnt)?;
         if !node.procs.is_empty() {
+            return Err(Errno::Busy);
+        }
+        let child_prefix = format!("{p}/");
+        if self.nodes.keys().any(|k| k.starts_with(&child_prefix)) {
             return Err(Errno::Busy);
         }
         self.nodes.remove(&p);
@@ -116,12 +159,20 @@ impl CgroupFsV2 {
         match file {
             "cgroup.procs" => {
                 let pid = val.parse::<u32>().map_err(|_| Errno::Inval)?;
-                let target = self.nodes.get(&p).ok_or(Errno::NoEnt)?;
-                if let Some(limit) = target.pids_max
-                    && !target.procs.contains(&pid)
-                    && (target.procs.len() as u32) >= limit
-                {
-                    return Err(Errno::Again); // -EAGAIN fork/attach rejected by pids.max!
+                if !self.nodes.contains_key(&p) {
+                    return Err(Errno::NoEnt);
+                }
+                let already_here = self.nodes.get(&p).is_some_and(|n| n.procs.contains(&pid));
+                if !already_here {
+                    // Enforce hierarchical `pids.max` across target and every ancestor!
+                    for anc in Self::ancestor_paths(&p) {
+                        if let Some(an) = self.nodes.get(&anc)
+                            && let Some(limit) = an.pids_max
+                            && self.subtree_pid_count(&anc) >= limit
+                        {
+                            return Err(Errno::Again);
+                        }
+                    }
                 }
                 for n in self.nodes.values_mut() {
                     n.procs.remove(&pid);
@@ -207,29 +258,46 @@ impl CgroupFsV2 {
         }
     }
 
-    /// Charges memory bytes to `cg_path`, enforcing `memory.max` (increments `memory.events` OOM!).
+    /// Charges memory bytes hierarchically to `cg_path` and every ancestor,
+    /// enforcing `memory.max` atomically along the full cgroup v2 ancestry!
     pub fn charge_memory(&mut self, cg_path: &str, bytes: u64) -> Result<(), Errno> {
         let p = MemFs::normalize(cg_path);
-        let n = self.nodes.get_mut(&p).ok_or(Errno::NoEnt)?;
-        let next = n.memory_current.saturating_add(bytes);
-        if let Some(limit) = n.memory_max
-            && next > limit
-        {
-            n.memory_oom_events += 1;
-            return Err(Errno::NoMem);
+        if !self.nodes.contains_key(&p) {
+            return Err(Errno::NoEnt);
         }
-        n.memory_current = next;
+        let chain = Self::ancestor_paths(&p);
+        for anc in &chain {
+            if let Some(n) = self.nodes.get(anc)
+                && let Some(limit) = n.memory_max
+                && n.memory_current.saturating_add(bytes) > limit
+            {
+                if let Some(nm) = self.nodes.get_mut(anc) {
+                    nm.memory_oom_events += 1;
+                }
+                return Err(Errno::NoMem);
+            }
+        }
+        for anc in &chain {
+            if let Some(n) = self.nodes.get_mut(anc) {
+                n.memory_current = n.memory_current.saturating_add(bytes);
+            }
+        }
         Ok(())
     }
 
-    /// Validates whether `cg_path` permits spawning another child PID under `pids.max`!
+    /// Validates whether `cg_path` (and every ancestor) permits spawning another child PID under `pids.max`!
     pub fn check_fork_allowed(&self, cg_path: &str) -> Result<(), Errno> {
         let p = MemFs::normalize(cg_path);
-        let n = self.nodes.get(&p).ok_or(Errno::NoEnt)?;
-        if let Some(limit) = n.pids_max
-            && (n.procs.len() as u32) >= limit
-        {
-            return Err(Errno::Again);
+        if !self.nodes.contains_key(&p) {
+            return Err(Errno::NoEnt);
+        }
+        for anc in Self::ancestor_paths(&p) {
+            if let Some(n) = self.nodes.get(&anc)
+                && let Some(limit) = n.pids_max
+                && self.subtree_pid_count(&anc) >= limit
+            {
+                return Err(Errno::Again);
+            }
         }
         Ok(())
     }
@@ -305,6 +373,8 @@ pub struct UserNamespace {
     pub ns_id: u64,
     pub uid_map: Vec<IdMapExtent>,
     pub gid_map: Vec<IdMapExtent>,
+    pub uid_map_written: bool,
+    pub gid_map_written: bool,
 }
 
 impl UserNamespace {
@@ -313,6 +383,8 @@ impl UserNamespace {
             ns_id: 4026531837,
             uid_map: vec![IdMapExtent { inside_id: 0, outside_id: 0, length: u32::MAX }],
             gid_map: vec![IdMapExtent { inside_id: 0, outside_id: 0, length: u32::MAX }],
+            uid_map_written: true,
+            gid_map_written: true,
         }
     }
 
@@ -321,11 +393,13 @@ impl UserNamespace {
             ns_id,
             uid_map: Vec::new(),
             gid_map: Vec::new(),
+            uid_map_written: false,
+            gid_map_written: false,
         }
     }
 
-    pub fn parse_and_set_uid_map(&mut self, text: &str) -> Result<(), Errno> {
-        let mut extents = Vec::new();
+    fn parse_id_map_extents(text: &str) -> Result<Vec<IdMapExtent>, Errno> {
+        let mut extents: Vec<IdMapExtent> = Vec::new();
         for line in text.lines() {
             let t = line.trim();
             if t.is_empty() {
@@ -340,10 +414,25 @@ impl UserNamespace {
                 return Err(Errno::Inval);
             }
             let max_u64 = u64::from(u32::MAX) + 1;
-            if u64::from(nums[0]) + u64::from(nums[2]) > max_u64
-                || u64::from(nums[1]) + u64::from(nums[2]) > max_u64
-            {
+            let in_start = u64::from(nums[0]);
+            let out_start = u64::from(nums[1]);
+            let len = u64::from(nums[2]);
+            let in_end = in_start + len;
+            let out_end = out_start + len;
+            if in_end > max_u64 || out_end > max_u64 {
                 return Err(Errno::Inval);
+            }
+            // Reject overlapping inside or outside extents per Linux `user_namespaces(7)`
+            for prev in &extents {
+                let p_in_s = u64::from(prev.inside_id);
+                let p_in_e = p_in_s + u64::from(prev.length);
+                let p_out_s = u64::from(prev.outside_id);
+                let p_out_e = p_out_s + u64::from(prev.length);
+                if (in_start < p_in_e && p_in_s < in_end)
+                    || (out_start < p_out_e && p_out_s < out_end)
+                {
+                    return Err(Errno::Inval);
+                }
             }
             extents.push(IdMapExtent {
                 inside_id: nums[0],
@@ -354,25 +443,62 @@ impl UserNamespace {
         if extents.is_empty() {
             return Err(Errno::Inval);
         }
-        self.uid_map = extents;
-        Ok(())
+        Ok(extents)
     }
 
-    pub fn map_uid_to_host(&self, inside_uid: u32) -> Option<u32> {
-        for e in &self.uid_map {
-            let inside_u64 = u64::from(inside_uid);
+    fn map_id_in_extents(extents: &[IdMapExtent], inside_id: u32) -> Option<u32> {
+        for e in extents {
+            let inside_u64 = u64::from(inside_id);
             let start_u64 = u64::from(e.inside_id);
             let end_u64 = start_u64 + u64::from(e.length);
             if inside_u64 >= start_u64 && inside_u64 < end_u64 {
-                return e.outside_id.checked_add(inside_uid - e.inside_id);
+                return e.outside_id.checked_add(inside_id - e.inside_id);
             }
         }
         None
     }
 
+    /// Write-once `/proc/<pid>/uid_map` setter enforcing non-overlapping extents.
+    pub fn parse_and_set_uid_map(&mut self, text: &str) -> Result<(), Errno> {
+        let extents = Self::parse_id_map_extents(text)?;
+        if self.uid_map_written {
+            return Err(Errno::Perm);
+        }
+        self.uid_map = extents;
+        self.uid_map_written = true;
+        Ok(())
+    }
+
+    /// Write-once `/proc/<pid>/gid_map` setter enforcing non-overlapping extents.
+    pub fn parse_and_set_gid_map(&mut self, text: &str) -> Result<(), Errno> {
+        let extents = Self::parse_id_map_extents(text)?;
+        if self.gid_map_written {
+            return Err(Errno::Perm);
+        }
+        self.gid_map = extents;
+        self.gid_map_written = true;
+        Ok(())
+    }
+
+    pub fn map_uid_to_host(&self, inside_uid: u32) -> Option<u32> {
+        Self::map_id_in_extents(&self.uid_map, inside_uid)
+    }
+
+    pub fn map_gid_to_host(&self, inside_gid: u32) -> Option<u32> {
+        Self::map_id_in_extents(&self.gid_map, inside_gid)
+    }
+
     pub fn format_uid_map(&self) -> String {
         let mut s = String::new();
         for e in &self.uid_map {
+            s.push_str(&format!("{:>10} {:>10} {:>10}\n", e.inside_id, e.outside_id, e.length));
+        }
+        s
+    }
+
+    pub fn format_gid_map(&self) -> String {
+        let mut s = String::new();
+        for e in &self.gid_map {
             s.push_str(&format!("{:>10} {:>10} {:>10}\n", e.inside_id, e.outside_id, e.length));
         }
         s
@@ -613,5 +739,40 @@ mod tests {
             ns.pivot_root("/mnt/root", "/mnt/rootfs_evil"),
             Err(Errno::Inval)
         );
+    }
+
+    #[test]
+    fn cgroup_v2_hierarchical_limits_rmdir_and_write_once_uid_gid_maps() {
+        let mut cg = CgroupFsV2::new(0b1111);
+        cg.mkdir("/pod").unwrap();
+        cg.mkdir("/pod/app").unwrap();
+        assert_eq!(cg.rmdir("/pod"), Err(Errno::Busy)); // Cannot rmdir non-empty parent!
+        cg.write_control("/pod", "memory.max", "1000").unwrap();
+        cg.write_control("/pod", "pids.max", "2").unwrap();
+        cg.write_control("/pod/app", "cgroup.procs", "10").unwrap();
+        cg.write_control("/pod/app", "cgroup.procs", "11").unwrap();
+        // Ancestor /pod pids.max=2 blocks a 3rd PID in child /pod/app!
+        assert_eq!(cg.check_fork_allowed("/pod/app"), Err(Errno::Again));
+        assert_eq!(cg.write_control("/pod/app", "cgroup.procs", "12"), Err(Errno::Again));
+        // Ancestor /pod memory.max=1000 blocks child charge > 1000 and charges ancestor!
+        assert!(cg.charge_memory("/pod/app", 600).is_ok());
+        assert_eq!(cg.read_control("/pod", "memory.current").unwrap(), "600\n");
+        assert_eq!(cg.charge_memory("/pod/app", 500), Err(Errno::NoMem));
+        assert!(cg.read_control("/pod", "memory.events").unwrap().contains("oom 1"));
+
+        // Write-once non-overlapping UserNS uid_map & gid_map
+        let mut child_ns = UserNamespace::new_child(100);
+        // Overlapping inside extents rejected
+        assert_eq!(
+            child_ns.parse_and_set_uid_map("0 1000 100\n50 2000 100\n"),
+            Err(Errno::Inval)
+        );
+        // Valid write succeeds once, second write returns EPERM!
+        child_ns.parse_and_set_uid_map("0 10000 65536\n").unwrap();
+        assert_eq!(child_ns.map_uid_to_host(42), Some(10042));
+        assert_eq!(child_ns.parse_and_set_uid_map("0 20000 100\n"), Err(Errno::Perm));
+        child_ns.parse_and_set_gid_map("0 20000 65536\n").unwrap();
+        assert_eq!(child_ns.map_gid_to_host(7), Some(20007));
+        assert_eq!(child_ns.parse_and_set_gid_map("0 30000 100\n"), Err(Errno::Perm));
     }
 }

@@ -88,13 +88,43 @@ impl CapSet {
     }
 
     pub fn capset(&mut self, eff: u64, perm: u64, inh: u64) -> Result<(), Errno> {
+        let eff = eff & CAP_FULL_MASK;
+        let perm = perm & CAP_FULL_MASK;
+        let inh = inh & CAP_FULL_MASK;
         if (perm & !self.permitted) != 0 || (eff & !perm) != 0 {
             return Err(Errno::Perm);
         }
-        self.permitted = perm & CAP_FULL_MASK;
-        self.effective = eff & CAP_FULL_MASK;
-        self.inheritable = inh & CAP_FULL_MASK;
+        // Linux capabilities(7): adding new bits to `inheritable` requires them in `permitted`
+        // (or `CAP_SETPCAP` AND present in `bounding`).
+        let added_inh = inh & !self.inheritable;
+        if added_inh != 0 {
+            if self.has_effective(CAP_SETPCAP) {
+                if (added_inh & !(self.permitted | self.bounding)) != 0 {
+                    return Err(Errno::Perm);
+                }
+            } else if (added_inh & !self.permitted) != 0 {
+                return Err(Errno::Perm);
+            }
+        }
+        self.permitted = perm;
+        self.effective = eff;
+        self.inheritable = inh;
         self.ambient &= self.permitted & self.inheritable;
+        Ok(())
+    }
+
+    pub fn raise_ambient(&mut self, cap: u32, secure_bits: u32) -> Result<(), Errno> {
+        if cap > CAP_LAST_CAP {
+            return Err(Errno::Inval);
+        }
+        if (secure_bits & SECBIT_NO_CAP_AMBIENT_RAISE) != 0 {
+            return Err(Errno::Perm);
+        }
+        let bit = 1u64 << cap;
+        if (self.permitted & bit) == 0 || (self.inheritable & bit) == 0 {
+            return Err(Errno::Perm);
+        }
+        self.ambient |= bit;
         Ok(())
     }
 }
@@ -150,13 +180,22 @@ impl Credentials {
         if let Some(v) = r && !allowed(v) { return Err(Errno::Perm); }
         if let Some(v) = e && !allowed(v) { return Err(Errno::Perm); }
         if let Some(v) = s && !allowed(v) { return Err(Errno::Perm); }
+        let old_ruid = self.ruid;
         let old_euid = self.euid;
+        let old_suid = self.suid;
         if let Some(v) = r { self.ruid = v; }
         if let Some(v) = e { self.euid = v; self.fsuid = v; }
         if let Some(v) = s { self.suid = v; }
+        // Linux commoncap: any UID transition drops ambient capabilities unless NO_SETUID_FIXUP.
+        if (self.ruid != old_ruid || self.euid != old_euid || self.suid != old_suid)
+            && (self.secure_bits & SECBIT_NO_SETUID_FIXUP) == 0
+        {
+            self.caps.ambient = 0;
+        }
         // Drop effective caps when leaving root unless SECBIT_KEEP_CAPS / NO_SETUID_FIXUP!
         if old_euid == 0 && self.euid != 0 && (self.secure_bits & SECBIT_NO_SETUID_FIXUP) == 0 {
             self.caps.effective = 0;
+            self.caps.ambient = 0;
             if (self.secure_bits & SECBIT_KEEP_CAPS) == 0 {
                 self.caps.permitted = 0;
             }
@@ -165,14 +204,19 @@ impl Credentials {
     }
 
     /// Applies Linux `execve` `setuid`/`setgid` & file capability (`security.capability`) elevation!
-    /// Strictly blocked when `PR_SET_NO_NEW_PRIVS` is enabled (`Feature #79, #85`)!
+    /// Strictly blocked when `PR_SET_NO_NEW_PRIVS` is enabled (`Feature #79, #85`) — non-ambient
+    /// capabilities are still dropped across `execve` per Linux `capabilities(7)`!
     pub fn apply_execve_file_caps(&mut self, file_uid: u32, is_suid: bool, file_perm_caps: u64, file_eff: bool) {
         if self.no_new_privs {
+            let keep = self.caps.ambient & self.caps.bounding;
+            self.caps.permitted = keep;
+            self.caps.effective = keep;
             return;
         }
         if is_suid {
             if file_uid != self.ruid {
                 self.dumpable = false;
+                self.caps.ambient = 0; // Ambient caps MUST NOT survive privileged setuid execve!
             }
             self.euid = file_uid;
             self.suid = file_uid;
@@ -348,5 +392,41 @@ mod tests {
         assert_eq!(lsm.check_ptrace(&parent, &child, true), Err(Errno::Perm));
         lsm.yama_scope = YamaScope::Classic;
         assert_eq!(lsm.check_ptrace(&parent, &child, true), Err(Errno::Perm));
+    }
+
+    #[test]
+    fn capset_inheritable_no_new_privs_drop_and_ambient_clearing() {
+        // 1. Unprivileged process CANNOT add arbitrary inheritable caps via capset()
+        let mut caps = CapSet::empty();
+        assert_eq!(caps.capset(0, 0, 1u64 << CAP_SYS_ADMIN), Err(Errno::Perm));
+
+        // 2. Even with CAP_SETPCAP, inheritable bits outside bounding set MUST fail
+        let mut root_caps = CapSet::root();
+        root_caps.drop_bounding(CAP_SYS_ADMIN).unwrap();
+        root_caps.permitted &= !(1u64 << CAP_SYS_ADMIN);
+        root_caps.effective &= !(1u64 << CAP_SYS_ADMIN);
+        assert_eq!(
+            root_caps.capset(root_caps.effective, root_caps.permitted, 1u64 << CAP_SYS_ADMIN),
+            Err(Errno::Perm)
+        );
+
+        // 3. Under no_new_privs, execve MUST drop non-ambient capabilities instead of leaking them
+        let mut nnp = Credentials::unprivileged(1000, 1000);
+        nnp.caps.permitted = (1u64 << CAP_NET_BIND_SERVICE) | (1u64 << CAP_NET_ADMIN);
+        nnp.caps.effective = nnp.caps.permitted;
+        nnp.caps.inheritable = 1u64 << CAP_NET_BIND_SERVICE;
+        nnp.caps.raise_ambient(CAP_NET_BIND_SERVICE, nnp.secure_bits).unwrap();
+        nnp.no_new_privs = true;
+        nnp.apply_execve_file_caps(0, true, CAP_FULL_MASK, true);
+        assert_eq!(nnp.euid, 1000);
+        assert!(nnp.caps.has_effective(CAP_NET_BIND_SERVICE));
+        assert!(!nnp.caps.has_effective(CAP_NET_ADMIN));
+
+        // 4. setresuid / setuid execve MUST clear ambient caps
+        let mut su = Credentials::root();
+        su.caps.inheritable = 1u64 << CAP_NET_BIND_SERVICE;
+        su.caps.raise_ambient(CAP_NET_BIND_SERVICE, su.secure_bits).unwrap();
+        su.setresuid(Some(1000), Some(1000), Some(1000)).unwrap();
+        assert_eq!(su.caps.ambient, 0);
     }
 }
