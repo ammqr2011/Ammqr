@@ -202,10 +202,13 @@ impl Ext2Fs {
         let free_blocks_count = u32::from_le_bytes(sb_raw[12..16].try_into().unwrap_or([0; 4]));
         let free_inodes_count = u32::from_le_bytes(sb_raw[16..20].try_into().unwrap_or([0; 4]));
         let log_blk = u32::from_le_bytes(sb_raw[24..28].try_into().unwrap_or([0; 4]));
-        if log_blk > 6 {
+        if log_blk != 2 {
             return Err(Errno::Inval);
         }
         let block_size = 1024u32.checked_shl(log_blk).ok_or(Errno::Inval)?;
+        if block_size != AQFS3_BLOCK_SIZE as u32 {
+            return Err(Errno::Inval);
+        }
         if !(EXT2_ROOT_INO..=MAX_INODES).contains(&inodes_count)
             || !(16..=32_768).contains(&blocks_count)
             || (blocks_count as u64) > dev.block_count()
@@ -280,6 +283,43 @@ impl Ext2Fs {
         }
     }
 
+    fn count_inode_blocks<D: BlockDevice>(&self, dev: &mut D, old: &Ext2Inode) -> usize {
+        if (old.mode & 0xF000) == 0xA000 && old.size <= 60 {
+            return 0;
+        }
+        let limit = (self.sb.blocks_count as usize).min(self.block_bitmap.len() * 8);
+        let is_alloc = |blk: u32| -> bool {
+            let b = blk as usize;
+            b > BLK_DATA_START as usize
+                && b < limit
+                && (self.block_bitmap[b / 8] & (1 << (b % 8))) != 0
+        };
+        let mut count = 0usize;
+        for &blk in &old.direct {
+            if blk != 0 && is_alloc(blk) {
+                count += 1;
+            }
+        }
+        if old.indirect != 0 && is_alloc(old.indirect) {
+            let mut ind_buf = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+            if dev.read_block(old.indirect as u64, &mut ind_buf).is_ok() {
+                for i in 0..1024 {
+                    let p = u32::from_le_bytes([
+                        ind_buf[i * 4],
+                        ind_buf[i * 4 + 1],
+                        ind_buf[i * 4 + 2],
+                        ind_buf[i * 4 + 3],
+                    ]);
+                    if p != 0 && is_alloc(p) {
+                        count += 1;
+                    }
+                }
+            }
+            count += 1;
+        }
+        count
+    }
+
     fn free_inode_blocks<D: BlockDevice>(&mut self, dev: &mut D, old: &Ext2Inode) {
         if (old.mode & 0xF000) == 0xA000 && old.size <= 60 {
             return;
@@ -318,6 +358,17 @@ impl Ext2Fs {
             }
         }
         Err(Errno::NoSpace)
+    }
+
+    fn free_inode(&mut self, ino: u32) {
+        if ino > EXT2_ROOT_INO && ino <= self.sb.inodes_count.min(MAX_INODES) {
+            let i = (ino - 1) as usize;
+            if (self.inode_bitmap[i / 8] & (1 << (i % 8))) != 0 {
+                self.inode_bitmap[i / 8] &= !(1 << (i % 8));
+                self.sb.free_inodes_count =
+                    self.sb.free_inodes_count.saturating_add(1).min(self.sb.inodes_count);
+            }
+        }
     }
 
     pub fn read_inode<D: BlockDevice>(&self, dev: &mut D, ino: u32) -> Result<Ext2Inode, Errno> {
@@ -409,6 +460,66 @@ impl Ext2Fs {
         Err(Errno::NoSpace)
     }
 
+    fn remove_dirent<D: BlockDevice>(&self, dev: &mut D, dir_ino: u32, name: &str) -> Result<u32, Errno> {
+        let dir = self.read_inode(dev, dir_ino)?;
+        let blk = dir.direct[0];
+        if blk == 0 {
+            return Err(Errno::NoEnt);
+        }
+        let mut buf = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        dev.read_block(blk as u64, &mut buf)?;
+        let mut off = 0usize;
+        let mut prev_off: Option<usize> = None;
+        while off + 8 <= AQFS3_BLOCK_SIZE {
+            let ino = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let rec_len = u16::from_le_bytes([buf[off + 4], buf[off + 5]]) as usize;
+            let name_len = buf[off + 6] as usize;
+            if rec_len < 8 || off + rec_len > AQFS3_BLOCK_SIZE {
+                break;
+            }
+            if ino != 0
+                && off + 8 + name_len <= off + rec_len
+                && &buf[off + 8..off + 8 + name_len] == name.as_bytes()
+            {
+                if let Some(po) = prev_off {
+                    let prev_rec = u16::from_le_bytes([buf[po + 4], buf[po + 5]]) as usize;
+                    let merged = (prev_rec + rec_len) as u16;
+                    buf[po + 4..po + 6].copy_from_slice(&merged.to_le_bytes());
+                } else {
+                    buf[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                }
+                dev.write_block(blk as u64, &buf)?;
+                return Ok(ino);
+            }
+            prev_off = Some(off);
+            off += rec_len;
+        }
+        Err(Errno::NoEnt)
+    }
+
+    fn split_parent<'a, D: BlockDevice>(&self, dev: &mut D, path: &'a str) -> Result<(u32, &'a str), Errno> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return Err(Errno::Inval);
+        }
+        if let Some((parent, base)) = trimmed.rsplit_once('/') {
+            if base.is_empty() || base.len() > 255 || base == "." || base == ".." {
+                return Err(Errno::Inval);
+            }
+            let parent_ino = self.lookup(dev, parent)?;
+            let parent_inode = self.read_inode(dev, parent_ino)?;
+            if (parent_inode.mode & 0xF000) != 0x4000 {
+                return Err(Errno::NotDir);
+            }
+            Ok((parent_ino, base))
+        } else {
+            if trimmed.len() > 255 || trimmed == "." || trimmed == ".." {
+                return Err(Errno::Inval);
+            }
+            Ok((EXT2_ROOT_INO, trimmed))
+        }
+    }
+
     pub fn lookup<D: BlockDevice>(&self, dev: &mut D, path: &str) -> Result<u32, Errno> {
         let mut cur = EXT2_ROOT_INO;
         for seg in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
@@ -422,88 +533,214 @@ impl Ext2Fs {
         Ok(cur)
     }
 
-    /// Writes a file (supports direct 0..11 + single-indirect block 12 for >48 KiB files!).
-    pub fn write_file<D: BlockDevice>(&mut self, dev: &mut D, name: &str, data: &[u8]) -> Result<u32, Errno> {
-        let fname = name.trim_start_matches('/');
-        if fname.is_empty() || fname.len() > 255 || fname.contains('/') {
-            return Err(Errno::Inval);
+    /// Creates a new subdirectory with standard `.` and `..` entries.
+    pub fn mkdir<D: BlockDevice>(&mut self, dev: &mut D, path: &str) -> Result<u32, Errno> {
+        let (parent_ino, fname) = self.split_parent(dev, path)?;
+        if self.readdir(dev, parent_ino)?.iter().any(|(n, _, _)| n == fname) {
+            return Err(Errno::Exist);
         }
-        let needed_blocks = data.len().div_ceil(AQFS3_BLOCK_SIZE);
-        if needed_blocks > 12 + 1024 {
+        if self.sb.free_blocks_count < 1 {
             return Err(Errno::NoSpace);
         }
-        let extra_ind = usize::from(needed_blocks > 12);
-        let existing_ino = self.lookup(dev, fname).ok();
-        if let Some(old_ino) = existing_ino
-            && let Ok(old_inode) = self.read_inode(dev, old_ino)
-        {
-            self.free_inode_blocks(dev, &old_inode);
-        }
-        if (self.sb.free_blocks_count as usize) < needed_blocks + extra_ind {
-            return Err(Errno::NoSpace);
-        }
-        let ino = match existing_ino {
-            Some(existing) => existing,
-            None => {
-                let fresh = self.alloc_inode()?;
-                self.add_dirent(dev, EXT2_ROOT_INO, fname, fresh, EXT2_FT_REG_FILE)?;
-                fresh
+        let ino = self.alloc_inode()?;
+        let blk = match self.alloc_block() {
+            Ok(b) => b,
+            Err(e) => {
+                self.free_inode(ino);
+                return Err(e);
             }
         };
-        let mut inode = Ext2Inode {
+        let mut dir_buf = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        write_dirent(&mut dir_buf[..], 0, ino, 12, EXT2_FT_DIR, b".");
+        write_dirent(
+            &mut dir_buf[..],
+            12,
+            parent_ino,
+            (AQFS3_BLOCK_SIZE - 12) as u16,
+            EXT2_FT_DIR,
+            b"..",
+        );
+        if let Err(e) = dev.write_block(blk as u64, &dir_buf) {
+            self.free_block(blk);
+            self.free_inode(ino);
+            return Err(e);
+        }
+        if let Err(e) = self.add_dirent(dev, parent_ino, fname, ino, EXT2_FT_DIR) {
+            self.free_block(blk);
+            self.free_inode(ino);
+            return Err(e);
+        }
+        let mut dir_inode = Ext2Inode {
             ino,
-            mode: 0x81A4, // S_IFREG | 0644
+            mode: 0x41ED,
             uid: 0,
-            size: data.len() as u32,
-            links_count: 1,
+            size: AQFS3_BLOCK_SIZE as u32,
+            links_count: 2,
             direct: [0; 12],
             indirect: 0,
             xattr_block: 0,
             fast_symlink: [0; 60],
         };
+        dir_inode.direct[0] = blk;
+        self.write_inode(dev, &dir_inode)?;
+        if let Ok(mut p_inode) = self.read_inode(dev, parent_ino) {
+            p_inode.links_count = p_inode.links_count.saturating_add(1);
+            let _ = self.write_inode(dev, &p_inode);
+        }
+        self.sync_metadata(dev)?;
+        Ok(ino)
+    }
+
+    /// Unlinks a regular file or symlink, reclaiming its blocks and inode bitmap bit.
+    pub fn unlink<D: BlockDevice>(&mut self, dev: &mut D, path: &str) -> Result<(), Errno> {
+        let (parent_ino, fname) = self.split_parent(dev, path)?;
+        let target_ino = self
+            .readdir(dev, parent_ino)?
+            .into_iter()
+            .find(|(n, _, _)| n == fname)
+            .map(|(_, ino, _)| ino)
+            .ok_or(Errno::NoEnt)?;
+        let inode = self.read_inode(dev, target_ino)?;
+        if (inode.mode & 0xF000) == 0x4000 {
+            return Err(Errno::IsDir);
+        }
+        self.remove_dirent(dev, parent_ino, fname)?;
+        self.free_inode_blocks(dev, &inode);
+        self.free_inode(target_ino);
+        self.sync_metadata(dev)
+    }
+
+    /// Writes a file (supports direct 0..11 + single-indirect block 12 for >48 KiB files!).
+    pub fn write_file<D: BlockDevice>(&mut self, dev: &mut D, name: &str, data: &[u8]) -> Result<u32, Errno> {
+        let (parent_ino, fname) = self.split_parent(dev, name)?;
+        let needed_blocks = data.len().div_ceil(AQFS3_BLOCK_SIZE);
+        if needed_blocks > 12 + 1024 {
+            return Err(Errno::NoSpace);
+        }
+        let extra_ind = usize::from(needed_blocks > 12);
+        let total_needed = needed_blocks + extra_ind;
+
+        let existing_ino = self
+            .readdir(dev, parent_ino)?
+            .into_iter()
+            .find(|(n, _, _)| n == fname)
+            .map(|(_, ino, _)| ino);
+        let old_inode = match existing_ino {
+            Some(old_ino) => {
+                let oi = self.read_inode(dev, old_ino)?;
+                if (oi.mode & 0xF000) == 0x4000 {
+                    return Err(Errno::IsDir);
+                }
+                Some(oi)
+            }
+            None => None,
+        };
+        let reclaimable = old_inode
+            .as_ref()
+            .map(|o| self.count_inode_blocks(dev, o))
+            .unwrap_or(0);
+        // Check capacity BEFORE mutating block_bitmap or freeing existing file blocks!
+        if (self.sb.free_blocks_count as usize) + reclaimable < total_needed {
+            return Err(Errno::NoSpace);
+        }
+
+        let freed_early = if (self.sb.free_blocks_count as usize) < total_needed {
+            // Only fits after reclaiming existing file blocks; snapshot bitmap for rollback on I/O error.
+            let saved_bitmap = self.block_bitmap.clone();
+            let saved_free = self.sb.free_blocks_count;
+            if let Some(ref oi) = old_inode {
+                self.free_inode_blocks(dev, oi);
+            }
+            Some((saved_bitmap, saved_free))
+        } else {
+            None
+        };
+
+        let mut allocated = Vec::with_capacity(total_needed);
         let mut ind_ptrs = Box::new([0u32; 1024]);
         let mut page = Box::new([0u8; AQFS3_BLOCK_SIZE]);
-        let mut allocated = Vec::with_capacity(needed_blocks);
-        for bi in 0..needed_blocks {
-            let blk = match self.alloc_block() {
-                Ok(b) => b,
-                Err(e) => {
-                    for b in allocated {
-                        self.free_block(b);
-                    }
-                    return Err(e);
+        let mut new_direct = [0u32; 12];
+        let mut new_indirect = 0u32;
+
+        let alloc_result: Result<(), Errno> = (|| {
+            for bi in 0..needed_blocks {
+                let blk = self.alloc_block()?;
+                allocated.push(blk);
+                let start = bi * AQFS3_BLOCK_SIZE;
+                let end = (start + AQFS3_BLOCK_SIZE).min(data.len());
+                page.fill(0);
+                page[..end - start].copy_from_slice(&data[start..end]);
+                dev.write_block(blk as u64, &page)?;
+                if bi < 12 {
+                    new_direct[bi] = blk;
+                } else {
+                    ind_ptrs[bi - 12] = blk;
                 }
-            };
-            allocated.push(blk);
-            let start = bi * AQFS3_BLOCK_SIZE;
-            let end = (start + AQFS3_BLOCK_SIZE).min(data.len());
-            page.fill(0);
-            page[..end - start].copy_from_slice(&data[start..end]);
-            dev.write_block(blk as u64, &page)?;
-            if bi < 12 {
-                inode.direct[bi] = blk;
+            }
+            if needed_blocks > 12 {
+                let ind_blk = self.alloc_block()?;
+                allocated.push(ind_blk);
+                let mut ind_page = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+                for (i, &p) in ind_ptrs.iter().enumerate() {
+                    ind_page[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                }
+                dev.write_block(ind_blk as u64, &ind_page)?;
+                new_indirect = ind_blk;
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = alloc_result {
+            if let Some((saved_bitmap, saved_free)) = freed_early {
+                self.block_bitmap = saved_bitmap;
+                self.sb.free_blocks_count = saved_free;
             } else {
-                ind_ptrs[bi - 12] = blk;
+                for b in allocated {
+                    self.free_block(b);
+                }
             }
+            return Err(e);
         }
-        if needed_blocks > 12 {
-            let ind_blk = match self.alloc_block() {
-                Ok(b) => b,
-                Err(e) => {
+
+        let ino = match existing_ino {
+            Some(existing) => existing,
+            None => {
+                let fresh = match self.alloc_inode() {
+                    Ok(i) => i,
+                    Err(e) => {
+                        for b in allocated {
+                            self.free_block(b);
+                        }
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self.add_dirent(dev, parent_ino, fname, fresh, EXT2_FT_REG_FILE) {
+                    self.free_inode(fresh);
                     for b in allocated {
                         self.free_block(b);
                     }
                     return Err(e);
                 }
-            };
-            let mut ind_page = Box::new([0u8; AQFS3_BLOCK_SIZE]);
-            for (i, &p) in ind_ptrs.iter().enumerate() {
-                ind_page[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                fresh
             }
-            dev.write_block(ind_blk as u64, &ind_page)?;
-            inode.indirect = ind_blk;
-        }
+        };
+        let inode = Ext2Inode {
+            ino,
+            mode: 0x81A4, // S_IFREG | 0644
+            uid: 0,
+            size: data.len() as u32,
+            links_count: 1,
+            direct: new_direct,
+            indirect: new_indirect,
+            xattr_block: 0,
+            fast_symlink: [0; 60],
+        };
         self.write_inode(dev, &inode)?;
+        if freed_early.is_none()
+            && let Some(ref oi) = old_inode
+        {
+            self.free_inode_blocks(dev, oi);
+        }
         self.sync_metadata(dev)?;
         Ok(ino)
     }
@@ -547,9 +784,15 @@ impl Ext2Fs {
         if target.len() > 60 {
             return Err(Errno::Inval);
         }
-        let fname = name.trim_start_matches('/');
+        let (parent_ino, fname) = self.split_parent(dev, name)?;
+        if self.readdir(dev, parent_ino)?.iter().any(|(n, _, _)| n == fname) {
+            return Err(Errno::Exist);
+        }
         let ino = self.alloc_inode()?;
-        self.add_dirent(dev, EXT2_ROOT_INO, fname, ino, EXT2_FT_SYMLINK)?;
+        if let Err(e) = self.add_dirent(dev, parent_ino, fname, ino, EXT2_FT_SYMLINK) {
+            self.free_inode(ino);
+            return Err(e);
+        }
         let mut sym = [0u8; 60];
         sym[..target.len()].copy_from_slice(target.as_bytes());
         let inode = Ext2Inode {
@@ -622,11 +865,43 @@ mod tests {
         }
         assert_eq!(fs.sb.free_blocks_count, free_after_first);
 
-        // Corrupt log_block_size = 31 on disk -> mount must return Err(Inval), never panic
+        // Corrupt log_block_size = 31 (or non-4KiB log_block_size = 0) -> mount must return Err(Inval)
         let mut b0 = [0u8; AQFS3_BLOCK_SIZE];
         dev.read_block(BLK_SUPER, &mut b0).unwrap();
+        b0[1024 + 24..1024 + 28].copy_from_slice(&0u32.to_le_bytes());
+        dev.write_block(BLK_SUPER, &b0).unwrap();
+        assert!(Ext2Fs::mount(&mut dev).is_err());
         b0[1024 + 24..1024 + 28].copy_from_slice(&31u32.to_le_bytes());
         dev.write_block(BLK_SUPER, &b0).unwrap();
         assert!(Ext2Fs::mount(&mut dev).is_err());
+    }
+
+    #[test]
+    fn ext2_nospace_preserves_existing_file_and_supports_mkdir_unlink() {
+        // Tiny 20-block disk: 9 reserved (0..=8) => 11 free data blocks!
+        let mut dev = MemBlockDevice::new(20);
+        let mut fs = Ext2Fs::format(&mut dev, "TINY").unwrap();
+        let original = alloc::vec![0x55u8; 8192]; // 2 blocks
+        fs.write_file(&mut dev, "/keep.bin", &original).unwrap();
+        let free_before = fs.sb.free_blocks_count;
+
+        // Attempt an oversized overwrite (20 blocks > 11 total free+reclaimable) -> NoSpace!
+        let too_big = alloc::vec![0xEEu8; 20 * AQFS3_BLOCK_SIZE];
+        assert_eq!(fs.write_file(&mut dev, "/keep.bin", &too_big), Err(Errno::NoSpace));
+        // Free block count and existing file bytes must be completely intact (no cross-link)!
+        assert_eq!(fs.sb.free_blocks_count, free_before);
+        assert_eq!(fs.read_file(&mut dev, "/keep.bin").unwrap(), original);
+        // Writing another file must NOT overwrite /keep.bin's blocks!
+        fs.write_file(&mut dev, "/other.bin", &alloc::vec![0xAAu8; 8192]).unwrap();
+        assert_eq!(fs.read_file(&mut dev, "/keep.bin").unwrap(), original);
+
+        // mkdir + nested file + unlink reclamation
+        fs.mkdir(&mut dev, "/docs").unwrap();
+        fs.write_file(&mut dev, "/docs/readme.txt", b"nested ext2").unwrap();
+        assert_eq!(fs.read_file(&mut dev, "/docs/readme.txt").unwrap(), b"nested ext2");
+        let free_before_unlink = fs.sb.free_blocks_count;
+        fs.unlink(&mut dev, "/docs/readme.txt").unwrap();
+        assert_eq!(fs.sb.free_blocks_count, free_before_unlink + 1);
+        assert_eq!(fs.read_file(&mut dev, "/docs/readme.txt"), Err(Errno::NoEnt));
     }
 }

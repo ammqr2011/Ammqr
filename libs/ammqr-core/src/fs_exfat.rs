@@ -257,22 +257,33 @@ impl ExFatFs {
             }
         }
 
-        // If file already exists (case-insensitive), update its Stream Extension in place & reclaim old chain!
+        // If file already exists (case-insensitive), update its Stream Extension in place,
+        // recompute the exFAT Entry Set Checksum & reclaim old chain!
         if let Some((ex_slot, old_cluster)) = existing {
+            let o0 = ex_slot * 32;
+            let sec_cnt = root[o0 + 1] as usize;
             let o1 = (ex_slot + 1) * 32;
             root[o1 + 8..o1 + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
             root[o1 + 20..o1 + 24].copy_from_slice(&chain[0].to_le_bytes());
             root[o1 + 24..o1 + 32].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            let set_end = ((ex_slot + 1 + sec_cnt) * 32).min(AQFS3_BLOCK_SIZE);
+            let csum = exfat_entry_set_checksum(&root[o0..set_end]);
+            root[o0 + 2..o0 + 4].copy_from_slice(&csum.to_le_bytes());
             dev.write_block(BLK_ROOT_DIR, &root)?;
             self.free_chain(old_cluster);
             self.sync_tables(dev)?;
             return Ok(());
         }
 
-        // Otherwise append directory entry set (0x85 File + 0xC0 Stream + N * 0xC1 FileName)
+        // Otherwise allocate directory entry set (0x85 File + 0xC0 Stream + N * 0xC1 FileName),
+        // reusing deleted (bit 7 == 0) or unused (0x00) contiguous slots!
         let mut slot = 0usize;
         while slot + total_slots <= 128 {
-            if (0..total_slots).all(|k| root[(slot + k) * 32] == 0x00) {
+            if (0..total_slots).all(|k| (root[(slot + k) * 32] & 0x80) == 0) {
+                for k in 0..total_slots {
+                    let s_off = (slot + k) * 32;
+                    root[s_off..s_off + 32].fill(0);
+                }
                 let o0 = slot * 32;
                 root[o0] = 0x85; // File entry
                 root[o0 + 1] = (1 + name_entries) as u8;
@@ -280,7 +291,10 @@ impl ExFatFs {
 
                 let o1 = (slot + 1) * 32;
                 root[o1] = 0xC0; // Stream Extension
+                root[o1 + 1] = 0x01; // GeneralSecondaryFlags: AllocationPossible
                 root[o1 + 3] = utf16.len() as u8;
+                let nhash = exfat_name_hash(&utf16);
+                root[o1 + 4..o1 + 6].copy_from_slice(&nhash.to_le_bytes());
                 root[o1 + 8..o1 + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
                 root[o1 + 20..o1 + 24].copy_from_slice(&chain[0].to_le_bytes());
                 root[o1 + 24..o1 + 32].copy_from_slice(&(data.len() as u64).to_le_bytes());
@@ -292,6 +306,9 @@ impl ExFatFs {
                         root[on + 2 + ci * 2..on + 4 + ci * 2].copy_from_slice(&u.to_le_bytes());
                     }
                 }
+                let set_end = (slot + total_slots) * 32;
+                let csum = exfat_entry_set_checksum(&root[o0..set_end]);
+                root[o0 + 2..o0 + 4].copy_from_slice(&csum.to_le_bytes());
                 dev.write_block(BLK_ROOT_DIR, &root)?;
                 self.sync_tables(dev)?;
                 return Ok(());
@@ -303,6 +320,82 @@ impl ExFatFs {
             self.free_cluster(c);
         }
         Err(Errno::NoSpace)
+    }
+
+    /// Creates an empty subdirectory entry (`0x0010` Directory attribute) in the root directory.
+    pub fn mkdir<D: BlockDevice>(&mut self, dev: &mut D, name: &str) -> Result<(), Errno> {
+        let fname = name.trim_start_matches('/');
+        let utf16: Vec<u16> = fname.encode_utf16().collect();
+        if utf16.is_empty() || utf16.len() > 45 || fname.contains('/') {
+            return Err(Errno::Inval);
+        }
+        let mut root = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        dev.read_block(BLK_ROOT_DIR, &mut root)?;
+        if Self::find_root_entry_slot(&root, fname).is_some() {
+            return Err(Errno::Exist);
+        }
+        let dir_cluster = self.alloc_cluster()?;
+        let empty = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        if let Err(e) = dev.write_block(dir_cluster as u64, &empty) {
+            self.free_cluster(dir_cluster);
+            return Err(e);
+        }
+        let name_entries = utf16.len().div_ceil(15);
+        let total_slots = 2 + name_entries;
+        let mut slot = 0usize;
+        while slot + total_slots <= 128 {
+            if (0..total_slots).all(|k| (root[(slot + k) * 32] & 0x80) == 0) {
+                for k in 0..total_slots {
+                    let s_off = (slot + k) * 32;
+                    root[s_off..s_off + 32].fill(0);
+                }
+                let o0 = slot * 32;
+                root[o0] = 0x85;
+                root[o0 + 1] = (1 + name_entries) as u8;
+                root[o0 + 4..o0 + 6].copy_from_slice(&0x0010u16.to_le_bytes()); // Directory attr
+
+                let o1 = (slot + 1) * 32;
+                root[o1] = 0xC0;
+                root[o1 + 1] = 0x01;
+                root[o1 + 3] = utf16.len() as u8;
+                root[o1 + 4..o1 + 6].copy_from_slice(&exfat_name_hash(&utf16).to_le_bytes());
+                root[o1 + 8..o1 + 16].copy_from_slice(&(AQFS3_BLOCK_SIZE as u64).to_le_bytes());
+                root[o1 + 20..o1 + 24].copy_from_slice(&dir_cluster.to_le_bytes());
+                root[o1 + 24..o1 + 32].copy_from_slice(&(AQFS3_BLOCK_SIZE as u64).to_le_bytes());
+
+                for (ni, chunk) in utf16.chunks(15).enumerate() {
+                    let on = (slot + 2 + ni) * 32;
+                    root[on] = 0xC1;
+                    for (ci, &u) in chunk.iter().enumerate() {
+                        root[on + 2 + ci * 2..on + 4 + ci * 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                }
+                let csum = exfat_entry_set_checksum(&root[o0..(slot + total_slots) * 32]);
+                root[o0 + 2..o0 + 4].copy_from_slice(&csum.to_le_bytes());
+                dev.write_block(BLK_ROOT_DIR, &root)?;
+                self.sync_tables(dev)?;
+                return Ok(());
+            }
+            slot += 1;
+        }
+        self.free_cluster(dir_cluster);
+        Err(Errno::NoSpace)
+    }
+
+    /// Marks an entry set deleted (`0x85->0x05`, `0xC0->0x40`, `0xC1->0x41`) and frees its FAT chain.
+    pub fn unlink<D: BlockDevice>(&mut self, dev: &mut D, name: &str) -> Result<(), Errno> {
+        let want = name.trim_start_matches('/');
+        let mut root = Box::new([0u8; AQFS3_BLOCK_SIZE]);
+        dev.read_block(BLK_ROOT_DIR, &mut root)?;
+        let (slot, first_cluster) = Self::find_root_entry_slot(&root, want).ok_or(Errno::NoEnt)?;
+        let sec_cnt = root[slot * 32 + 1] as usize;
+        let total = (1 + sec_cnt).min(128 - slot);
+        for k in 0..total {
+            root[(slot + k) * 32] &= 0x7F; // Clear InUse bit (0x85 -> 0x05, 0xC0 -> 0x40, 0xC1 -> 0x41)
+        }
+        dev.write_block(BLK_ROOT_DIR, &root)?;
+        self.free_chain(first_cluster);
+        self.sync_tables(dev)
     }
 
     pub fn list_root<D: BlockDevice>(&self, dev: &mut D) -> Result<Vec<ExFatEntryInfo>, Errno> {
@@ -381,8 +474,40 @@ impl ExFatFs {
             }
             cur = next;
         }
+        if out.len() < total {
+            return Err(Errno::Io); // Premature FAT chain termination / short-chain corruption
+        }
         Ok(out)
     }
+}
+
+/// Computes the standard Microsoft exFAT 16-bit Directory Entry Set Checksum
+/// over the primary `0x85` entry and all secondary entries (skipping bytes 2..4 of `0x85`).
+pub fn exfat_entry_set_checksum(set_bytes: &[u8]) -> u16 {
+    let mut sum: u16 = 0;
+    for (i, &b) in set_bytes.iter().enumerate() {
+        if i == 2 || i == 3 {
+            continue;
+        }
+        sum = sum.rotate_right(1).wrapping_add(b as u16);
+    }
+    sum
+}
+
+/// Computes the standard exFAT 16-bit case-folded UTF-16LE `NameHash`.
+pub fn exfat_name_hash(utf16: &[u16]) -> u16 {
+    let mut hash: u16 = 0;
+    for &ch in utf16 {
+        let up = if (b'a' as u16..=b'z' as u16).contains(&ch) {
+            ch - 32
+        } else {
+            ch
+        };
+        for b in up.to_le_bytes() {
+            hash = hash.rotate_right(1).wrapping_add(b as u16);
+        }
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -424,5 +549,43 @@ mod tests {
         vbr[92..96].copy_from_slice(&2048u32.to_le_bytes());
         dev.write_block(BLK_VBR, &vbr).unwrap();
         assert_eq!(ExFatFs::mount(&mut dev).err(), Some(Errno::Inval));
+    }
+
+    #[test]
+    fn exfat_checksum_short_chain_error_unlink_slot_reuse_and_mkdir() {
+        let mut dev = MemBlockDevice::new(64);
+        let mut fs = ExFatFs::format(&mut dev).unwrap();
+        fs.write_file(&mut dev, "/report.txt", &vec![0x42u8; 9000]).unwrap();
+        fs.mkdir(&mut dev, "/Photos").unwrap();
+
+        // Verify valid 16-bit exFAT entry-set checksum on disk for /report.txt!
+        let mut root = [0u8; AQFS3_BLOCK_SIZE];
+        dev.read_block(BLK_ROOT_DIR, &mut root).unwrap();
+        let (slot, first_cluster) = ExFatFs::find_root_entry_slot(&root, "report.txt").unwrap();
+        let sec_cnt = root[slot * 32 + 1] as usize;
+        let stored_csum = u16::from_le_bytes([root[slot * 32 + 2], root[slot * 32 + 3]]);
+        let calc_csum = exfat_entry_set_checksum(&root[slot * 32..(slot + 1 + sec_cnt) * 32]);
+        assert_eq!(stored_csum, calc_csum);
+        assert_ne!(stored_csum, 0);
+
+        // Truncate FAT chain prematurely -> read_file MUST return Err(Errno::Io), not silent short read!
+        let saved_next = fs.fat[first_cluster as usize];
+        fs.fat[first_cluster as usize] = EXFAT_EOC;
+        assert_eq!(fs.read_file(&mut dev, "/report.txt"), Err(Errno::Io));
+        fs.fat[first_cluster as usize] = saved_next;
+        assert_eq!(fs.read_file(&mut dev, "/report.txt").unwrap().len(), 9000);
+
+        // Unlink marks slots deleted (0x05) & frees chain; new write reuses the deleted slot!
+        fs.unlink(&mut dev, "/report.txt").unwrap();
+        assert_eq!(fs.read_file(&mut dev, "/report.txt"), Err(Errno::NoEnt));
+        dev.read_block(BLK_ROOT_DIR, &mut root).unwrap();
+        assert_eq!(root[slot * 32], 0x05);
+
+        fs.write_file(&mut dev, "/reused.txt", b"slot-reused").unwrap();
+        dev.read_block(BLK_ROOT_DIR, &mut root).unwrap();
+        let (new_slot, _) = ExFatFs::find_root_entry_slot(&root, "reused.txt").unwrap();
+        assert_eq!(new_slot, slot);
+        assert_eq!(fs.read_file(&mut dev, "/reused.txt").unwrap(), b"slot-reused");
+        assert!(fs.list_root(&mut dev).unwrap().iter().any(|e| e.name == "Photos" && e.is_dir));
     }
 }

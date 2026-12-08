@@ -160,13 +160,23 @@ pub struct Aqfs3Snapshot {
     pub file_count: u32,
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut n = max_bytes;
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
 fn encode_dir_block(entries: &[Aqfs3DirEntry]) -> [u8; AQFS3_BLOCK_SIZE] {
     let mut buf = [0u8; AQFS3_BLOCK_SIZE];
     for (i, e) in entries.iter().take(MAX_DIR_ENTRIES).enumerate() {
         let off = i * 128;
-        let pb = e.path.as_bytes();
-        let n = pb.len().min(95);
-        buf[off..off + n].copy_from_slice(&pb[..n]);
+        let pb = truncate_utf8(&e.path, 95).as_bytes();
+        buf[off..off + pb.len()].copy_from_slice(pb);
         buf[off + 96..off + 100].copy_from_slice(&e.size.to_le_bytes());
         buf[off + 100..off + 108].copy_from_slice(&e.start_block.to_le_bytes());
         buf[off + 108..off + 112].copy_from_slice(&e.block_count.to_le_bytes());
@@ -218,9 +228,8 @@ fn encode_snap_block(snaps: &[Aqfs3Snapshot]) -> [u8; AQFS3_BLOCK_SIZE] {
     let mut buf = [0u8; AQFS3_BLOCK_SIZE];
     for (i, s) in snaps.iter().take(MAX_SNAP_ENTRIES).enumerate() {
         let off = i * 64;
-        let nb = s.name.as_bytes();
-        let n = nb.len().min(39);
-        buf[off..off + n].copy_from_slice(&nb[..n]);
+        let nb = truncate_utf8(&s.name, 39).as_bytes();
+        buf[off..off + nb.len()].copy_from_slice(nb);
         buf[off + 40..off + 48].copy_from_slice(&s.generation.to_le_bytes());
         buf[off + 48..off + 56].copy_from_slice(&s.root_dir_block.to_le_bytes());
         buf[off + 56..off + 60].copy_from_slice(&s.file_count.to_le_bytes());
@@ -268,6 +277,7 @@ pub struct AqfsDiskFs {
     pub entries: Vec<Aqfs3DirEntry>,
     pub snapshots: Vec<Aqfs3Snapshot>,
     pub recovered_from_backup: bool,
+    freelist: Vec<u64>,
 }
 
 impl AqfsDiskFs {
@@ -311,6 +321,7 @@ impl AqfsDiskFs {
             entries,
             snapshots,
             recovered_from_backup: recovered,
+            freelist: Vec::new(),
         })
     }
 
@@ -342,6 +353,7 @@ impl AqfsDiskFs {
             entries: Vec::new(),
             snapshots: Vec::new(),
             recovered_from_backup: false,
+            freelist: Vec::new(),
         })
     }
 
@@ -354,20 +366,122 @@ impl AqfsDiskFs {
         }
     }
 
-    fn alloc_blocks(&mut self, count: u64) -> Result<u64, Errno> {
+    /// Scans live directory entries, persistent snapshots, and the backup superblock to
+    /// safely reclaim all unreferenced CoW blocks into the freelist without violating
+    /// Copy-on-Write crash consistency or snapshot immutability!
+    pub fn reclaim_unreferenced_blocks<D: BlockDevice>(&mut self, dev: &mut D) -> Result<usize, Errno> {
+        let total = (self.sb.total_blocks as usize).min(dev.block_count() as usize);
+        let mut used = alloc::vec![false; total];
+        let mark_range = |used: &mut [bool], start: u64, count: u64| {
+            let len = used.len();
+            let s = (start as usize).min(len);
+            let e = start.saturating_add(count).min(len as u64) as usize;
+            for slot in &mut used[s..e] {
+                *slot = true;
+            }
+        };
+        // Superblocks 0 & 1 and active root/snap blocks
+        mark_range(&mut used, 0, 2);
+        mark_range(&mut used, self.sb.root_dir_block, 1);
+        mark_range(&mut used, self.sb.snap_table_block, 1);
+        for e in &self.entries {
+            if !e.is_dir && e.block_count > 0 {
+                mark_range(&mut used, e.start_block, e.block_count as u64);
+            }
+        }
+        // Preserve every snapshot's root directory block and all extents referenced by it
+        let mut tmp_buf = [0u8; AQFS3_BLOCK_SIZE];
+        for s in &self.snapshots {
+            mark_range(&mut used, s.root_dir_block, 1);
+            if s.root_dir_block < total as u64 && dev.read_block(s.root_dir_block, &mut tmp_buf).is_ok() {
+                for se in decode_dir_block(&tmp_buf) {
+                    if !se.is_dir && se.block_count > 0 {
+                        mark_range(&mut used, se.start_block, se.block_count as u64);
+                    }
+                }
+            }
+        }
+        // Preserve backup superblock's referenced blocks so A/B torn-write recovery stays 100% intact
+        let backup_slot = if self.active_sb_slot == 0 { 1 } else { 0 };
+        if dev.read_block(backup_slot, &mut tmp_buf).is_ok()
+            && let Some(bsb) = Aqfs3Superblock::decode(&tmp_buf)
+        {
+            mark_range(&mut used, bsb.root_dir_block, 1);
+            mark_range(&mut used, bsb.snap_table_block, 1);
+            if bsb.root_dir_block < total as u64 && dev.read_block(bsb.root_dir_block, &mut tmp_buf).is_ok() {
+                for be in decode_dir_block(&tmp_buf) {
+                    if !be.is_dir && be.block_count > 0 {
+                        mark_range(&mut used, be.start_block, be.block_count as u64);
+                    }
+                }
+            }
+        }
+
+        // Trim tail bump pointer down to the highest live block + 1
+        let mut highest_live = 2usize;
+        for (idx, &is_used) in used.iter().enumerate() {
+            if is_used {
+                highest_live = idx + 1;
+            }
+        }
+        self.sb.next_free_block = (highest_live as u64).min(self.sb.total_blocks);
+        self.freelist.clear();
+        for (idx, &is_used) in used.iter().enumerate().take(highest_live).skip(2) {
+            if !is_used {
+                self.freelist.push(idx as u64);
+            }
+        }
+        let reclaimed_tail = (total as u64).saturating_sub(self.sb.next_free_block) as usize;
+        Ok(self.freelist.len() + reclaimed_tail)
+    }
+
+    fn take_from_freelist(&mut self, count: u64) -> Option<u64> {
+        let need = count as usize;
+        if need == 0 || self.freelist.len() < need {
+            return None;
+        }
+        for i in 0..=self.freelist.len() - need {
+            let start = self.freelist[i];
+            if (1..need).all(|k| self.freelist[i + k] == start + k as u64) {
+                self.freelist.drain(i..i + need);
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    fn alloc_blocks<D: BlockDevice>(&mut self, dev: &mut D, count: u64) -> Result<u64, Errno> {
+        if count == 0 {
+            return Err(Errno::Inval);
+        }
+        if let Some(reused) = self.take_from_freelist(count) {
+            return Ok(reused);
+        }
         let start = self.sb.next_free_block;
-        let end = start.checked_add(count).ok_or(Errno::NoSpace)?;
-        if end > self.sb.total_blocks {
+        if let Some(end) = start.checked_add(count)
+            && end <= self.sb.total_blocks
+        {
+            self.sb.next_free_block = end;
+            return Ok(start);
+        }
+        // Disk bump pointer reached end -> reclaim unreferenced CoW blocks and retry once!
+        let _ = self.reclaim_unreferenced_blocks(dev)?;
+        if let Some(reused) = self.take_from_freelist(count) {
+            return Ok(reused);
+        }
+        let start2 = self.sb.next_free_block;
+        let end2 = start2.checked_add(count).ok_or(Errno::NoSpace)?;
+        if end2 > self.sb.total_blocks {
             return Err(Errno::NoSpace);
         }
-        self.sb.next_free_block = end;
-        Ok(start)
+        self.sb.next_free_block = end2;
+        Ok(start2)
     }
 
     /// Atomic Copy-on-Write commit: writes new directory + snapshot blocks first, then flips A/B superblock!
     fn commit_cow<D: BlockDevice>(&mut self, dev: &mut D) -> Result<(), Errno> {
-        let new_dir_blk = self.alloc_blocks(1)?;
-        let new_snap_blk = self.alloc_blocks(1)?;
+        let new_dir_blk = self.alloc_blocks(dev, 1)?;
+        let new_snap_blk = self.alloc_blocks(dev, 1)?;
         let dir_raw = encode_dir_block(&self.entries);
         let snap_raw = encode_snap_block(&self.snapshots);
         dev.write_block(new_dir_blk, &dir_raw)?;
@@ -396,9 +510,16 @@ impl AqfsDiskFs {
         data: &[u8],
         mtime_secs: u64,
     ) -> Result<(), Errno> {
+        if data.len() > u32::MAX as usize {
+            return Err(Errno::Inval);
+        }
         let norm = normalize_aqfs_path(path);
+        let is_existing = self.entries.iter().any(|e| e.path == norm);
+        if !is_existing && self.entries.len() >= MAX_DIR_ENTRIES {
+            return Err(Errno::NoSpace);
+        }
         let blocks_needed = data.len().div_ceil(AQFS3_BLOCK_SIZE).max(1) as u64;
-        let start_blk = self.alloc_blocks(blocks_needed)?;
+        let start_blk = self.alloc_blocks(dev, blocks_needed)?;
         for bi in 0..blocks_needed {
             let mut page = [0u8; AQFS3_BLOCK_SIZE];
             let s = (bi as usize) * AQFS3_BLOCK_SIZE;
@@ -416,9 +537,6 @@ impl AqfsDiskFs {
             existing.is_dir = false;
             existing.mtime_secs = mtime_secs;
         } else {
-            if self.entries.len() >= MAX_DIR_ENTRIES {
-                return Err(Errno::NoSpace);
-            }
             self.entries.push(Aqfs3DirEntry {
                 path: norm,
                 size: data.len() as u32,
@@ -457,6 +575,18 @@ impl AqfsDiskFs {
             .iter()
             .find(|e| e.path == norm && !e.is_dir)
             .ok_or(Errno::NoEnt)?;
+        let end_blk = entry
+            .start_block
+            .checked_add(entry.block_count as u64)
+            .ok_or(Errno::Inval)?;
+        let max_by_extents = (entry.block_count as u64).saturating_mul(AQFS3_BLOCK_SIZE as u64);
+        let max_by_disk = self.sb.total_blocks.saturating_mul(AQFS3_BLOCK_SIZE as u64);
+        if end_blk > self.sb.total_blocks
+            || (entry.size as u64) > max_by_extents
+            || (entry.size as u64) > max_by_disk
+        {
+            return Err(Errno::Inval);
+        }
         let total = entry.size as usize;
         let mut out = Vec::with_capacity(total);
         let mut page = [0u8; AQFS3_BLOCK_SIZE];
@@ -668,5 +798,41 @@ mod tests {
         assert_eq!(cqes.len(), 2);
         let read_back = cqes[1].status.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(&read_back[0..10], b"AQRING-BLK");
+    }
+
+    #[test]
+    fn aqfs3_utf8_truncation_oom_cap_dir_limit_and_cow_gc_reuse() {
+        // 1. UTF-8 multi-byte boundary-safe truncation (never produces invalid UTF-8!)
+        let long_utf8 = alloc::format!("/{}", "ş".repeat(60)); // 1 + 120 bytes
+        let encoded = encode_dir_block(&[Aqfs3DirEntry {
+            path: long_utf8,
+            size: 4,
+            start_block: 4,
+            block_count: 1,
+            is_dir: false,
+            mtime_secs: 1,
+        }]);
+        let decoded = decode_dir_block(&encoded);
+        assert_eq!(decoded.len(), 1);
+        assert!(decoded[0].path.len() <= 95);
+        assert!(decoded[0].path.starts_with("/ş"));
+
+        // 2. Tiny 24-block disk: CoW GC reclaims overwritten blocks cleanly while preserving snapshots!
+        let mut disk = MemBlockDev::new(24);
+        let mut fs = AqfsDiskFs::format(&mut disk).unwrap();
+        fs.write_file(&mut disk, "/snap.txt", b"snap-v1", 10).unwrap();
+        fs.create_snapshot(&mut disk, "s1").unwrap();
+        for i in 0u8..30 {
+            let payload = [i; 4096];
+            fs.write_file(&mut disk, "/hot.bin", &payload, 20 + i as u64).unwrap();
+        }
+        assert_eq!(fs.read_file(&mut disk, "/hot.bin").unwrap()[0], 29);
+        // Snapshot s1 remained 100% intact across 30 GC cycles!
+        fs.rollback_snapshot(&mut disk, "s1").unwrap();
+        assert_eq!(fs.read_file(&mut disk, "/snap.txt").unwrap(), b"snap-v1");
+
+        // 3. Corrupt on-disk entry size (u32::MAX) must fail cleanly with Err(Inval), never OOM!
+        fs.entries[0].size = u32::MAX;
+        assert_eq!(fs.read_file(&mut disk, "/snap.txt"), Err(Errno::Inval));
     }
 }
