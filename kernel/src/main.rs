@@ -179,7 +179,7 @@ fn kernel_main(boot: &'static BootInfo) -> ! {
         LogLevel::Info,
         "BOOT",
         format_args!(
-            "Ammqr OS v11.0.0-asteria (ABI v{}) starting on {:?}",
+            "Ammqr OS v1.0.0 (ABI v{}) starting on {:?}",
             ABI_VERSION, boot.arch
         ),
     );

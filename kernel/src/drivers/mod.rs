@@ -457,7 +457,7 @@ pub fn init_and_verify_m2(boot: &BootInfo) -> DriversSummary {
     let _ac97_inf = ammqr_hal::ac97::init();
     let _ = audio_hda::write_pcm_samples(&mixer.dma_ring);
 
-    // v11.0 Project Asteria: Bind live UEFI GOP framebuffer to SimpleDRM `/dev/dri/card0`,
+    // Ammqr OS v1.0.0: Bind live UEFI GOP framebuffer to SimpleDRM `/dev/dri/card0`,
     // register `evdev` `/dev/input/event0..1`, and populate `/sys` SysTree uevent device graph.
     let drm_w = (gpu_w as u32).max(1280);
     let drm_h = (gpu_h as u32).max(720);

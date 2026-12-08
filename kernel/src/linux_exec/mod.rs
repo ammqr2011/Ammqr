@@ -315,7 +315,7 @@ enum FdBacking {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThreadWait {
     Runnable,
-    Futex { uaddr: u64, bitset: u32, deadline_ns: u64, has_timeout: bool },
+    Futex { uaddr: u64, bitset: u32, deadline_ns: u64, real_deadline_ns: u64 },
     Sleep { deadline_ns: u64 },
     Poll { deadline_ns: u64 },
     VforkParent { child_tid: u32 },
@@ -3014,7 +3014,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     } else {
                         let now_mono = time::monotonic_ns();
                         let mut already_expired = false;
-                        let deadline = if timeout_ptr != 0 {
+                        let (deadline, real_deadline) = if timeout_ptr != 0 {
                             let mut ts = [0u8; 16];
                             if copy_from_user_in(proc.aspace, timeout_ptr, &mut ts) {
                                 let sec = u64::from_le_bytes(ts[0..8].try_into().unwrap());
@@ -3030,19 +3030,20 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                                     };
                                     if target_mono <= now_mono {
                                         already_expired = true;
-                                        now_mono
+                                        (now_mono, now_mono)
                                     } else {
-                                        target_mono.min(now_mono.saturating_add(50_000_000))
+                                        (target_mono.min(now_mono.saturating_add(50_000_000)), target_mono)
                                     }
                                 } else {
                                     // FUTEX_WAIT: RELATIVE timeout!
-                                    now_mono.saturating_add(t_ns.min(50_000_000))
+                                    let real = now_mono.saturating_add(t_ns);
+                                    (now_mono.saturating_add(t_ns.min(50_000_000)), real)
                                 }
                             } else {
-                                now_mono.saturating_add(25_000_000)
+                                (now_mono.saturating_add(25_000_000), u64::MAX)
                             }
                         } else {
-                            now_mono.saturating_add(40_000_000)
+                            (now_mono.saturating_add(40_000_000), u64::MAX)
                         };
                         if already_expired {
                             -110 // -ETIMEDOUT immediately (zero CPU spin!)
@@ -3051,7 +3052,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                                 uaddr: futex_key,
                                 bitset,
                                 deadline_ns: deadline,
-                                has_timeout: timeout_ptr != 0,
+                                real_deadline_ns: real_deadline,
                             };
                             0
                         }
@@ -3089,14 +3090,14 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         let mut woke = 0u32;
                         let mut req = 0u32;
                         for t in &mut proc.threads {
-                            if let ThreadWait::Futex { uaddr: w, bitset: wb, deadline_ns, has_timeout } = t.wait
+                            if let ThreadWait::Futex { uaddr: w, bitset: wb, deadline_ns, real_deadline_ns } = t.wait
                                 && (w == futex_key || w == uaddr)
                             {
                                 if woke < wake_max {
                                     t.wait = ThreadWait::Runnable;
                                     woke += 1;
                                 } else if req < requeue_max {
-                                    t.wait = ThreadWait::Futex { uaddr: futex_key2, bitset: wb, deadline_ns, has_timeout };
+                                    t.wait = ThreadWait::Futex { uaddr: futex_key2, bitset: wb, deadline_ns, real_deadline_ns };
                                     req += 1;
                                 }
                             }
@@ -3783,8 +3784,8 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
             };
             put(&mut u, 0, "Linux");
             put(&mut u, 65, "ammqr-sovereign");
-            put(&mut u, 130, "6.12.0-ammqr-v11.0.0");
-            put(&mut u, 195, "#1 SMP PREEMPT Ammqr OS v11.0.0 Project Asteria");
+            put(&mut u, 130, "6.12.0-ammqr-v1.0.0");
+            put(&mut u, 195, "#1 SMP PREEMPT Ammqr OS v1.0.0");
             put(
                 &mut u,
                 260,
@@ -4816,8 +4817,8 @@ pub fn run_real_linux_binary(
         let now = time::monotonic_ns();
         for t in &mut proc.threads {
             match t.wait {
-                ThreadWait::Futex { deadline_ns, has_timeout, .. } if now >= deadline_ns => {
-                    if has_timeout {
+                ThreadWait::Futex { deadline_ns, real_deadline_ns, .. } if now >= deadline_ns => {
+                    if now >= real_deadline_ns {
                         t.regs.set_syscall_ret(-110); // -ETIMEDOUT
                     }
                     t.wait = ThreadWait::Runnable;
@@ -6931,9 +6932,13 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
     );
     diag::assert::kassert(proc.deliver_signal(0, 11, 0xDEAD_0000), "P40: deliver SIGSEGV");
     let handler_rsp = proc.threads[0].regs.sp();
+    let sigframe_aligned = match boot.arch {
+        ArchId::X86_64 => (handler_rsp.wrapping_sub(8)) & 0xF == 0,
+        ArchId::AArch64 => (handler_rsp & 0xF) == 0,
+    };
     diag::assert::kassert(
-        (handler_rsp.wrapping_sub(8)) & 0xF == 0,
-        "P40: rt_sigframe violates (RSP - 8) % 16 == 0 SysV SSE alignment!",
+        sigframe_aligned,
+        "P40: rt_sigframe violates ABI 16-byte stack alignment (SysV x86_64 RSP%16==8 / AAPCS64 SP%16==0)!",
     );
 
     // Trap #2: Futex absolute (FUTEX_WAIT_BITSET=9 with past deadline -> -ETIMEDOUT = -110 immediately!)
@@ -8016,7 +8021,7 @@ pub fn verify_phase46_devstack_jvm_go_24g_wsopt_desktop(boot: &BootInfo) {
         push_w(&mut rec_code, 0xD400_0001); // svc #0
         code_page[0x100..0x100 + rec_code.len()].copy_from_slice(&rec_code);
 
-        // Handler (0x200): store (sig, si_code, si_addr, sp), patch uctx->pc (+200) = recovery_va, ret
+        // Handler (0x200): store (sig, si_code, si_addr, sp), patch uctx->pc (+256) = recovery_va, ret
         let mut h_code = Vec::new();
         emit_u64(&mut h_code, 9, result_va);
         push_w(&mut h_code, 0xF900_0120); // str x0, [x9, #0]
@@ -8027,7 +8032,7 @@ pub fn verify_phase46_devstack_jvm_go_24g_wsopt_desktop(boot: &BootInfo) {
         push_w(&mut h_code, 0x9100_03EA); // mov x10, sp
         push_w(&mut h_code, 0xF900_0D2A); // str x10, [x9, #24]
         emit_u64(&mut h_code, 10, recovery_va);
-        push_w(&mut h_code, 0xF900_644A); // str x10, [x2, #200] (ucontext->pc)
+        push_w(&mut h_code, 0xF900_804A); // str x10, [x2, #256] (ucontext->pc after x0..x30 + sp)
         push_w(&mut h_code, 0xD65F_03C0); // ret -> jumps to x30 = restorer_va
         code_page[0x200..0x200 + h_code.len()].copy_from_slice(&h_code);
 
@@ -8963,7 +8968,7 @@ pub fn verify_phase53_smp_ap_work_scheme_aqring() {
     let disk_info = storage::scheme_read("disk:nvme0", CAP_ALL).expect("P53: disk:nvme0");
     let denied = storage::scheme_read("disk:nvme0", CAP_FILE);
     diag::assert::kassert(
-        core::str::from_utf8(&ver).unwrap_or("").contains("v11.0.0")
+        core::str::from_utf8(&ver).unwrap_or("").contains("v1.0.0")
             && core::str::from_utf8(&health).unwrap_or("").contains("SYSTEM HEALTH")
             && core::str::from_utf8(&cpuinfo).unwrap_or("").contains("online_cpus=")
             && core::str::from_utf8(&disk_info).unwrap_or("").contains("NVMe")
@@ -9023,10 +9028,10 @@ pub fn verify_phase54_baremetal_desktop_apps(_boot: &BootInfo) {
     let out_ls = apps.exec_shell_cmd("ls");
 
     diag::assert::kassert(
-        out_uname.contains("v11.0.0")
+        out_uname.contains("1.0.0")
             && out_pci.contains("PCIe(")
             && out_cpu.contains("ap_completed=")
-            && out_scheme.contains("Ammqr OS v11.0.0")
+            && out_scheme.contains("Ammqr OS v1.0.0")
             && out_theme.contains("Theme ->")
             && !out_ls.is_empty()
             && !apps.atlas_render.paint_ops.is_empty(),

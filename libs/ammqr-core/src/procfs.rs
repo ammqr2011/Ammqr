@@ -250,7 +250,7 @@ impl KernelTelemetrySnapshot {
             "/proc/sys/fs/nr_open" => Some(b"1048576\n".to_vec()),
             "/proc/version" => Some(
                 format!(
-                    "Linux version 6.12.0-ammqr-v11.0.0 (ammqr@asteria) (rustc 1.102) #1 SMP PREEMPT {}\n",
+                    "Linux version 6.12.0-ammqr-v1.0.0 (ammqr@ammqr-os) (rustc 1.102) #1 SMP PREEMPT {}\n",
                     self.arch_name
                 )
                 .into_bytes(),
@@ -258,7 +258,7 @@ impl KernelTelemetrySnapshot {
             "/etc/passwd" => Some(Self::format_etc_passwd().into_bytes()),
             "/etc/group" => Some(Self::format_etc_group().into_bytes()),
             "/etc/os-release" => Some(
-                b"NAME=\"Ammqr OS\"\nVERSION=\"11.0.0 (Project Asteria)\"\nID=ammqr\nID_LIKE=linux\nPRETTY_NAME=\"Ammqr OS 11.0.0 Project Asteria\"\n".to_vec(),
+                b"NAME=\"Ammqr OS\"\nVERSION=\"1.0.0\"\nID=ammqr\nID_LIKE=linux\nPRETTY_NAME=\"Ammqr OS 1.0.0\"\n".to_vec(),
             ),
             "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq" => {
                 Some(format!("{}\n", self.cpu_mhz.saturating_mul(1000)).into_bytes())

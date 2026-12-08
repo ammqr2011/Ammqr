@@ -1,82 +1,80 @@
-# X (Twitter) Launch Thread — Ammqr OS v1.0 "Hyper-Native"
+# X (Twitter) Launch Thread — Ammqr OS v1.0.0
 
 ---
 
 ### Tweet 1 (Attach: `ammqr-v1-trailer.mp4` — 1080p 60 FPS)
-Introducing **Ammqr OS v1.0 "Hyper-Native"** 🚀
+Introducing **Ammqr OS v1.0.0** 🚀
 
-A complete operating system written from scratch in Rust — for x86_64 AND ARM64.
-- 0 bytes telemetry
-- ~48 MiB idle RAM, <2% idle CPU
-- 60 FPS Dual-Kawase Frosted Glass + Prism3D
-- 200 µs disk search
-- Ed25519 Atomic OTA & Capability Gate
+A sovereign operating system written from scratch in Rust — for BOTH `x86_64` and `ARM64`.
+- `0 unsafe` across all 29 files in `kernel/src/` (`ADR-0001`)
+- `391 ms` cold UEFI desktop boot · `5 MiB` kernel RAM
+- `72/72` Dual-Arch QEMU hardware gates PASS
+- `0 Bytes` mandatory telemetry
 
-Try it LIVE in your browser right now (0 install):
+Try it LIVE in your browser (zero install):
 👉 https://ammqr.org/try
+Source: https://github.com/ammqr2011/Ammqr
 
 🧵👇
 
 ---
 
 ### Tweet 2 (Attach: `demo.gif` or `/try` screenshot)
-No ISO download needed to feel it.
+No ISO download needed to test it.
 
-We compiled our real Rust `ammqr-prism` compositor + `ammqr-aqc` compiler to WebAssembly + WebGL2 with a pre-warmed `ammqr-state.bin` snapshot.
+We compiled the real Rust desktop, Atlas v3 browser engine, and native `aqc` compiler to WebAssembly.
 
-Click -> boot in milliseconds -> drag windows, snap to edges, switch 4 Spaces, hit F1 for Pulse, compile native ELF64 code live in ShellX:
+Boot instantly in your browser -> drag windows, test `aqc`, `calc`, `>` redirection, and WineBridge v2 Bottles:
 https://ammqr.org/try
 
 ---
 
 ### Tweet 3
-Why build an OS from zero in 2026?
+Why build an OS from scratch?
 
-Mainstream OSes burn 4–8 GB of RAM at idle spying on you, corrupt disks on power loss, and sit on 40M+ lines of unsafe C.
+Mainstream OSes burn 4–8 GiB of idle RAM streaming telemetry and expose millions of lines of memory-unsafe C in Ring 0.
 
-Ammqr uses a Rust **Framekernel** (`#![deny(unsafe_code)]` across FS, GUI, network, apps & crypto) + Copy-on-Write **AQFS** with 32 automatic Time Machine snapshots (`Chronos`) & 200 µs `Spot` search.
+Ammqr OS isolates 100% of `unsafe` hardware code inside `hal/`. All 29 kernel files enforce `#![forbid(unsafe_code)]`, verified on every build via `xtask`.
 
 ---
 
 ### Tweet 4
-Unbreakable security, built into the kernel:
-
-🔐 `#![no_std]` **Ed25519** cryptographic signatures verify EVERY `.aqp` app and OTA update.
-🔄 **Atomic CoW OTA** (`sys update` / Update Manager): stages updates into a new AQFS generation & auto-rolls back if boot fails.
-🛡️ **Capability Gate**: macOS-style Frosted Glass permission modal for Network, UserFiles, Audio & Screen — live-editable in `SysTune`.
+Real systems engineering under the hood:
+- Hardware MMU Copy-on-Write `fork()` PTE cloning
+- Ring-3 (`x86_64`) & EL0 (`ARM64`) zero-syscall `vDSO` (`clock_syscalls == 0`)
+- 13 pluggable filesystems: 2-reboot NVMe AQFS v3, R/W Ext2, exFAT, OverlayFS, FUSE, CPIO
+- Hierarchical Cgroups v2 & 6 Linux Namespaces
 
 ---
 
 ### Tweet 5
-AI without the bloat: **Cortex** 🧠
-
-Instead of a 6 GB local LLM frying your laptop fan, Cortex is a <256 KiB Markov-chain micro-engine inside the kernel.
-
-It only runs when CPU is `idle` — pre-loading your favorite `.aqp` apps & AQFS blocks for 0 ms launch and RLE32-compressing sleeping windows.
+Built-in zero-unsafe security & networking:
+- Pure-Rust RFC 8446 TLS 1.3 + X.509 Root CA chain verification (ECDSA P-256, RSA-PSS, Ed25519)
+- Detached Ed25519 Atomic A/B OTA updates (`/api/v1/ota/manifest`)
+- 41-bit POSIX Capabilities, Yama LSM, TSM attestation & WineBridge `Z:\` jail
 
 ---
 
 ### Tweet 6
-Real apps on Day 1: **Ammqr Orb Store** 🌌
-
-10 official `@ammqr`-verified, Ed25519-signed apps compiled natively for BOTH x86_64 & ARM64 — synced directly between https://ammqr.org/store and the OS `Orb` app:
-HyperCube3D · PixelForge · WaveDeck · NetPulse · ArcPack · DocView · GitLite · SysTune · DataGrid · ChronoTask.
+Real Linux, Windows & native developer tooling on Day 1:
+- 279 `x86_64` / 243 `ARM64` Linux syscalls (runs unmodified Debian `curl` & `btop++`)
+- Native `aqc` dual-arch `.aq` → ELF64 compiler + `Prism3D` fixed-point engine + `sdk/libammqr`
+- `orb-alchemy` pure-Rust `.deb`/`.rpm` → `.aqp` v2 converter + `inspect`/`verify`/`extract`
 
 ---
 
 ### Tweet 7
-Build & ship your first Ammqr app in 5 minutes (no Rust toolchain required):
+Reproduce all 72/72 dual-arch QEMU gates from source:
 
 ```sh
-curl -fsSL https://ammqr.org/install-sdk.sh | sh
-aqc init hello && cd hello
-aqc main.aq --arch x86_64 -o hello-x86_64.aqp
-aqc main.aq --arch arm64  -o hello-arm64.aqp
+git lfs install && git clone https://github.com/ammqr2011/Ammqr.git
+cd Ammqr && cargo run -p xtask -- clippy && cargo run -p xtask -- test
 ```
 
 🌐 Live Demo: https://ammqr.org/try
-📚 Docs & Benchmarks: https://ammqr.org/docs
+📋 Release Notes: https://ammqr.org/releases
+📚 Docs: https://ammqr.org/docs
 💿 UEFI ISOs: https://ammqr.org/download
-🛒 Orb Store: https://ammqr.org/store
+💻 GitHub: https://github.com/ammqr2011/Ammqr
 
-GPL-3.0 open source. Take back your hardware. ⚡
+GPL-3.0-only open source by `ammqr2011`. Fast by physics. Yours by design. ⚡

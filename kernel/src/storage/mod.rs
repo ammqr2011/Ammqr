@@ -292,7 +292,7 @@ pub fn init_live_schemes() {
     r.publish(
         SchemeKind::Sys,
         "version",
-        b"Ammqr OS v11.0.0-asteria (OSTD Framekernel + 13 FS + CgroupV2 + 6NS + 245 Syscalls)\n".to_vec(),
+        b"Ammqr OS v1.0.0 (OSTD Framekernel + 13 FS + CgroupV2 + 6NS + 245+ Syscalls)\n".to_vec(),
     );
     let mt = ammqr_core::vfs_asteria::MountTree::new();
     r.publish(

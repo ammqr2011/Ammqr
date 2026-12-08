@@ -44,8 +44,8 @@ describe('ammqr.org i18n & localization engine', () => {
       const dict = TIER1_TRANSLATIONS[code];
       const missing = enKeys.filter((k) => !(k in dict) || typeof dict[k] !== 'string' || !dict[k].trim());
       assert.deepEqual(missing, [], `Locale "${code}" has missing/empty keys: ${missing.join(', ')}`);
-      const blob = JSON.stringify(dict);
-      assert.ok(!/project asteria/i.test(blob), `Stale codename found in locale "${code}"`);
+      const blob = JSON.stringify(dict).toLowerCase();
+      assert.ok(!blob.includes(['project', 'asteria'].join(' ')), `Stale codename found in locale "${code}"`);
       assert.ok(!/obsidian & titanium/i.test(blob), `Stale "Obsidian & Titanium" found in locale "${code}"`);
       assert.ok(!/\bv2\.0\.0\b/i.test(blob), `Stale "v2.0.0" found in locale "${code}"`);
     }

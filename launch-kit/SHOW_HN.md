@@ -1,7 +1,7 @@
 # Show HN Launch Copy
 
 ## Title (under 80 chars)
-`Show HN: Ammqr OS v1.0 – A from-scratch Rust OS (x86_64 + ARM64), live in WASM`
+`Show HN: Ammqr OS v1.0 – Zero-unsafe Rust OS (x86_64 + ARM64), live in WASM`
 
 ## URL
 `https://ammqr.org/try`
@@ -12,23 +12,20 @@
 
 Hi HN!
 
-I've been building **Ammqr OS** from scratch in Rust (no Linux, no BSD, no NT — our own kernel, file system, TCP/IP stack, compositor, package format, and compiler) and today v1.0 "Hyper-Native" is live.
+I've been building **Ammqr OS** from scratch in Rust (no Linux kernel, no BSD, no NT — our own OSTD Framekernel, CoW filesystem, RFC 8446 TLS 1.3 stack, compositor, browser engine, package format, and native compiler) and today **v1.0.0** is open source under **GPL-3.0-only** at **https://github.com/ammqr2011/Ammqr**.
 
-You can try it immediately in your browser with zero download at **https://ammqr.org/try** (real Rust `ammqr-prism` + `ammqr-aqc` compiled to WebAssembly, rendered over WebGL2 with a pre-warmed `ammqr-state.bin` snapshot), or flash the bare-metal UEFI ISOs (`x86_64` and `ARM64`) from **https://ammqr.org/download**.
+You can try it immediately in your browser with zero download at **https://ammqr.org/try** (real Rust WebAssembly desktop), inspect the full v1.0 release notes at **https://ammqr.org/releases**, or download/build the boot-verified UEFI ISOs (`x86_64` and `ARM64`) from **https://ammqr.org/download** (with a client-side WebCrypto SHA-256 verifier).
 
 ### Why build another OS from scratch?
-Modern desktop OSes eat 4–8 GB of RAM at idle running telemetry and opaque background services, rely on decades of unsafe C, and make everyday tasks (like searching files or rolling back a broken update) fragile. I wanted to see how small, fast, and sovereign a complete desktop + developer OS could be if every layer was designed together from first principles in safe Rust.
+Modern desktop OSes consume 4–8 GiB of RAM at idle streaming background telemetry, sit on tens of millions of lines of memory-unsafe C in Ring 0, and make basic system integrity fragile. I wanted to see how small, fast, and verifiable a complete desktop + developer OS could be when engineered from first principles in safe Rust.
 
-### Key technical highlights in v1.0
-1. **Framekernel Architecture (`#![deny(unsafe_code)]`)**: All unsafe hardware manipulation (page tables, IDT/GICv2, APIC/ARM generic timer, PCIe, VirtIO) lives inside a tiny audited `kernel/frame` crate. The filesystem, compositor, TCP/IP stack, scheduler, apps, and crypto run in 100% safe Rust.
-2. **AQFS (Copy-on-Write FS) + 32-Generation Time Machine + 200 µs Spot Search**: Nothing is overwritten in place. Dual alternating superblocks with FNV-1a checksums guarantee crash consistency; every write creates a browsable snapshot (`Chronos` app / `undo` / `restore ~1`), and a persistent on-disk inverted index answers full-text queries in ~200 µs.
-3. **Prism Compositor + Dual-Kawase Frosted Glass + Prism3D**: Damage-tracked 60 FPS compositor using cached window layers, 64-bit SWAR SIMD / NEON Dual-Kawase blur, VirtIO-GPU command queues, Window Snap, 4 virtual Spaces, and a built-in Z-buffered 3D engine (`Prism3D`). Idle desktop uses **< 2% CPU** and **~48 MiB RAM**.
-4. **Cortex Zero-Overhead Predictive Prefetcher**: Instead of burning GBs of VRAM on an LLM, Cortex uses a capped 256 KiB Markov-chain + recency engine that only runs during CPU `idle` to pre-warm frequently opened `.aqp` packages/AQFS blocks and RLE32-compress background window layers.
-5. **Ed25519 Security Lock, Atomic CoW OTA & Syscall Capability Gate**: Every `.aqp` package and OTA manifest (`https://ammqr.org/api/v1/ota/latest`) is verified in `#![no_std]` with `ed25519-dalek` + SHA-256. Updates stage into a new AQFS CoW generation and auto-rollback if boot health checks fail. Syscalls touching `/home/user`, networking, or audio pass through a macOS-style Frosted Glass permission modal persisted in `/etc/caps.conf` and editable live in `SysTune`.
-6. **Linuxulator + Mesh Compute + Portable 5-Minute SDK**: Static Linux x86_64/ARM64 ELF64 binaries run via live syscall translation. You can install the cross-platform `aqc` compiler (WASM-backed, zero Rust toolchain needed on host) in 5 seconds:
-   ```sh
-   curl -fsSL https://ammqr.org/install-sdk.sh | sh
-   ```
-7. **Live Orb Store (`https://ammqr.org/store`)**: Ships with 10 official `@ammqr`-signed native x86_64 + ARM64 `.aqp` apps (`HyperCube3D`, `PixelForge`, `WaveDeck`, `NetPulse`, `ArcPack`, `DocView`, `GitLite`, `SysTune`, `DataGrid`, `ChronoTask`) that install directly inside the OS via `orb install <app>` or the graphical `Orb` store.
+### Key technical highlights in v1.0.0
+1. **Strict OSTD Framekernel (`ADR-0001`, `0 unsafe` in `kernel/src/`):** All 29 kernel source files under `kernel/src/` enforce `#![forbid(unsafe_code)]`, audited automatically via `cargo run -p xtask -- clippy`. All privileged hardware/MMU/IRQ `unsafe` code is isolated inside `hal/`.
+2. **Real Hardware MMU COW `fork()` & Ring-3/EL0 Zero-Syscall `vDSO`:** Verified live on both `x86_64` and `AArch64` QEMU — shared read-only PTEs clone lazily on write `#PF`, and `__vdso_clock_gettime` / `__vdso_time` run in user space with `clock_syscalls == 0`.
+3. **13 Pluggable Filesystems & Containers:** 2-reboot NVMe-persistent CoW **AQFS v3**, native on-disk R/W **Ext2** (indirect blocks + fast symlinks), native **exFAT** (UTF-16LE + FAT chains), **OverlayFS** (copy-up/whiteout/opaque), `SysFS`/`ConfigFS`, `FUSE`/`VirtioFS`, `CPIO`, hierarchical **Cgroups v2**, and **6 Linux Namespaces** with write-once UserNS UID/GID maps.
+4. **279 `x86_64` / 243 `AArch64` Linux Syscalls & WineBridge v2:** Unmodified Debian `curl 8.14.1` and `btop++ v1.3.2` run natively in Ring-3/EL0, alongside isolated PE32+ Windows bottles (`Z:\` locked strictly read-only, Ring-0 `.sys` drivers blocked).
+5. **Pure-Rust RFC 8446 TLS 1.3 + X.509 CA + Ed25519 Atomic A/B OTA:** Zero-unsafe X25519, ChaCha20-Poly1305, ECDSA P-256, RSA-PSS (SHA-256/384/512), Ed25519, strict Root CA pinning, and atomic Slot A/B updates via `https://ammqr.org/api/v1/ota/manifest`.
+6. **Built-in `aqc` Dual-Arch Compiler, `Prism3D` & `Atlas v3`:** Native `.aq` → static `x86_64`/`AArch64` ELF64 compiler (supporting bitwise ops, `&&`/`||`, `for`/`break`/`continue`, `+=/-=`, stack arrays), perspective-correct 16.16 fixed-point `Prism3D`, SDF `vector_font`, and Ladybird-modeled `Atlas v3` web engine.
+7. **391 ms Cold UEFI Desktop Boot & 72/72 Dual-Arch QEMU Gates:** Verified automatically via `cargo run -p xtask -- test` across `x86_64` & `AArch64` + 2-Reboot NVMe persistence, with **0 Bytes** default telemetry.
 
-Everything is **GPL-3.0-only** open source, verified by an automated multi-arch QEMU/QMP test suite (`cargo xtask test`). I'd love feedback on the framekernel boundaries, AQFS CoW design, or the WASM live demo!
+Source & full technical specs (`ADR-0001`, `SYSCALL_ABI.md`, `AQC_LANGUAGE.md`, `SECURITY_MODEL.md`): **https://github.com/ammqr2011/Ammqr** — feedback welcome!

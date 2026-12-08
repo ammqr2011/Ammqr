@@ -10,11 +10,11 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ammqr-abi"
-version = "2.0.0-alpha.1"
+version = "1.0.0"
 
 [[package]]
 name = "ammqr-core"
-version = "2.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "ammqr-abi",
  "atlas-web",

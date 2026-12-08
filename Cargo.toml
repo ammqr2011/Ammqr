@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Host workspace for Ammqr OS v1.0 (Project Asteria) build tooling, shared ABI, and host/Miri tests.
+# Host workspace for Ammqr OS v1.0.0 build tooling, shared ABI, and host/Miri tests.
 # Bare-metal kernel/HAL crates (hal/, kernel/) build with -Zbuild-std for
 # x86_64-unknown-none and aarch64-unknown-none via their own workspace.
 

@@ -13,13 +13,13 @@ use ammqr_abi::LogLevel;
 use ammqr_hal::sync::IrqLock;
 
 const DMESG_CAP: usize = 128;
-const LINE_MAX: usize = 160;
+const LINE_MAX: usize = 256;
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct LogEntry {
-    len: u8,
+    len: u16,
     text: [u8; LINE_MAX],
 }
 
@@ -49,7 +49,7 @@ impl DmesgRing {
 
     fn push(&mut self, bytes: &[u8]) {
         let mut entry = LogEntry {
-            len: bytes.len().min(LINE_MAX) as u8,
+            len: bytes.len().min(LINE_MAX) as u16,
             text: [0; LINE_MAX],
         };
         entry.text[..entry.len as usize].copy_from_slice(&bytes[..entry.len as usize]);
@@ -113,8 +113,14 @@ pub fn log(level: LogLevel, subsys: &str, args: fmt::Arguments<'_>) {
     if let Some(mut ring) = DMESG_RING.try_lock() {
         ring.push(line.as_bytes());
     }
-    let rendered = core::str::from_utf8(line.as_bytes()).unwrap_or("");
-    ammqr_hal::serial_print(format_args!("{}\n", rendered));
+    ammqr_hal::serial_print(format_args!(
+        "[{:04}][{}][{:<6}][ts={:#012x}] {}\n",
+        seq,
+        level.tag(),
+        subsys,
+        ts & 0xFFFF_FFFF_FFFF,
+        args
+    ));
 }
 
 pub fn count() -> u64 {

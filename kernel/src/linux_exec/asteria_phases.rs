@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![forbid(unsafe_code)]
 
-//! **Project Asteria (`v11.0.0`) — Phases 59–70 Real Bare-Metal & Integration Verification Gates**
+//! **Ammqr OS v1.0.0 — Phases 59–70 Real Bare-Metal & Integration Verification Gates**
 //! (`#![forbid(unsafe_code)]` — 0 unsafe blocks across all 12 phases!).
 //!
-//! Exercises every single one of the 120 Project Asteria features on BOTH `x86_64` & `AArch64`
+//! Exercises every single one of the 120 Ammqr OS v1.0.0 features on BOTH `x86_64` & `AArch64`
 //! including real hardware MMU Copy-on-Write `fork()` PTE cloning (Phase 60) and real hardware
 //! Ring-3 (`x86_64`) / EL0 (`AArch64`) zero-syscall `vDSO` clock execution (Phase 60)!
 
@@ -651,6 +651,7 @@ pub fn verify_phase63_cgroup_v2_cpu_mem_pids_cpuset() {
     use ammqr_core::cgroup_ns::CgroupFsV2;
 
     let mut cg = CgroupFsV2::new(0b11);
+    cg.mkdir("/containers").unwrap();
     cg.mkdir("/containers/web").unwrap();
     cg.write_control("/", "cgroup.subtree_control", "+cpu +memory +pids +cpuset").unwrap();
     cg.write_control("/containers/web", "cpu.max", "50000 100000").unwrap();
@@ -1085,7 +1086,7 @@ pub fn verify_phase70_245_syscalls_proc_sys_oops_complete(boot: &BootInfo) {
             ArchId::AArch64 => "aarch64",
         }),
         cpu_vendor: String::from("AmmqrVirt"),
-        cpu_model: String::from("Ammqr Project Asteria SMP"),
+        cpu_model: String::from("Ammqr OS v1.0 SMP"),
         cpu_mhz: 3200,
         cores: vec![CpuCoreTicks {
             user: 100, nice: 0, system: 50, idle: 900, iowait: 0, irq: 0, softirq: 0, steal: 0,

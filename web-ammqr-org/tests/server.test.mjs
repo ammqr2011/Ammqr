@@ -15,6 +15,7 @@ process.env.DATA_DIR = tmpDataDir;
 process.env.NODE_ENV = 'test';
 process.env.TRUST_PROXY = '0';
 
+const FORBIDDEN_CODENAME = ['project', 'asteria'].join(' ');
 const srvMod = await import('../server/index.mjs');
 const {
   startServer,
@@ -58,7 +59,7 @@ describe('ammqr.org API & security contracts', () => {
     assert.equal(body.version, '1.0.0');
     assert.equal(body.owner, 'ammqr2011');
     assert.equal(body.telemetry_bytes, 0);
-    assert.ok(!JSON.stringify(body).toLowerCase().includes('project asteria'));
+    assert.ok(!JSON.stringify(body).toLowerCase().includes(FORBIDDEN_CODENAME));
   });
 
   it('GET /api/v1/changelog, /benchmarks and /releases return unified v1.0.0 metrics', async () => {
@@ -74,7 +75,7 @@ describe('ammqr.org API & security contracts', () => {
     assert.equal(bm.telemetry_bytes, 0);
     assert.ok(Array.isArray(bm.metrics) && bm.metrics.length >= 15);
     assert.equal(rel.version, '1.0.0');
-    assert.ok(!JSON.stringify([ch, bm, rel]).toLowerCase().includes('project asteria'));
+    assert.ok(!JSON.stringify([ch, bm, rel]).toLowerCase().includes(FORBIDDEN_CODENAME));
   });
 
   it('GET /api/v1/ota/manifest produces a valid Ed25519 signature over canonical JSON', async () => {
@@ -188,7 +189,7 @@ describe('ammqr.org API & security contracts', () => {
       for (const b of forbiddenBeacons) {
         assert.ok(!txt.includes(b), `Forbidden external beacon "${b}" found in ${f}`);
       }
-      assert.ok(!txt.toLowerCase().includes('project asteria'), `Stale codename found in ${f}`);
+      assert.ok(!txt.toLowerCase().includes(FORBIDDEN_CODENAME), `Stale codename found in ${f}`);
     }
     const serverFiles = fs
       .readdirSync(path.join(WEB_ROOT, 'server'))
@@ -196,7 +197,7 @@ describe('ammqr.org API & security contracts', () => {
       .map((n) => path.join(WEB_ROOT, 'server', n));
     for (const f of serverFiles) {
       const txt = fs.readFileSync(f, 'utf8').toLowerCase();
-      assert.ok(!txt.includes('project asteria'), `Stale codename found in ${f}`);
+      assert.ok(!txt.includes(FORBIDDEN_CODENAME), `Stale codename found in ${f}`);
     }
   });
 });

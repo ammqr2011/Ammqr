@@ -1,41 +1,37 @@
 # r/osdev & r/rust Deep-Dive Launch Post
 
 ## Title
-`Ammqr OS v1.0 "Hyper-Native": From-scratch Rust Framekernel OS (x86_64 + ARM64) with CoW FS, 60 FPS Dual-Kawase Compositor, Prism3D, Ed25519 Atomic OTA, Capability Gate & Live WASM Demo`
+`Ammqr OS v1.0.0: Zero-unsafe Rust OSTD Framekernel OS (x86_64 & ARM64) — Hardware COW fork(), 0-syscall vDSO, 13 FSes, 279/243 Linux syscalls, aqc compiler & 72/72 QEMU gates`
 
 ---
 
 ## Body
 
-After months of bare-metal debugging (including hunting down lost PIT interrupts under WHPX and migrating to a PIT-calibrated 1000 Hz Local APIC timer!), **Ammqr OS v1.0 "Hyper-Native"** is ready for the community to poke at, break, and build on.
+**Ammqr OS v1.0.0** is now open source (`GPL-3.0-only`, maintained by `ammqr2011`) and passes **72/72 Dual-Arch Bare-Metal QEMU Gates** on both `x86_64` (Q35 + OVMF + NVMe) and `AArch64` (virt + EDK2 + NVMe).
 
-- **Try it live in your browser (Rust -> WASM + WebGL2):** https://ammqr.org/try
-- **Interactive Docs, Syscall ABI & Benchmarks:** https://ammqr.org/docs
-- **Official Orb Store (10 dual-arch `.aqp` apps):** https://ammqr.org/store
-- **Bare-Metal UEFI ISOs (`x86_64` & `ARM64`):** https://ammqr.org/download
+- **GitHub Source (Git LFS + CI):** https://github.com/ammqr2011/Ammqr
+- **Try Live in Browser (Rust → WASM):** https://ammqr.org/try
+- **Release Notes & Serial Proofs:** https://ammqr.org/releases
+- **Docs & Reference Specs (Books I–V):** https://ammqr.org/docs
+- **UEFI ISOs + Local WebCrypto SHA-256 Verifier:** https://ammqr.org/download
 
 ### Architecture Highlights (Why Rust Shines Here)
 
-We adopted a **Framekernel** split:
-- `kernel/frame` holds the minimal `unsafe` hardware abstraction layer (4-level paging + W^X, GDT/TSS/IDT, AArch64 EL1 vectors & GICv2, SMP startup, PCIe/VirtIO DMA, `SYSCALL`/`SYSRET` & `SVC #0`).
-- `kernel/src`, `aqfs/`, `prism/`, `apps/`, and `sdk-aqc/` enforce **`#![deny(unsafe_code)]`**.
+We enforce a strict **OSTD Hybrid Framekernel** split (`docs/ADR-0001-hybrid-framekernel.md`):
+- `hal/` confines 100% of `unsafe` hardware access (`x86_64` 4-level paging with `PWT|PCD` MMIO + SMP TLB shootdown, `AArch64` Break-Before-Make + GICv2/v3 + DTB discovery + PSCI/ACPI S5, NVMe 1.4 4Kn, AHCI, xHCI USB 3.0, VirtIO-GPU/Blk/Net/Input, Intel e1000, HDA & AC'97).
+- All **29 files under `kernel/src/`** plus `libs/ammqr-core/`, `libs/ammqr-abi/`, `libs/atlas-web/`, and `atlas/crates/*` enforce **`#![forbid(unsafe_code)]`**, verified by a token-aware audit in `cargo run -p xtask -- clippy`.
 
-### What's Actually Working & Tested (`cargo xtask test`)
+### Verified Working Today (`cargo run -p xtask -- test`)
 
-1. **AQFS (Copy-on-Write File System):** Dual alternating atomic superblocks, FNV-1a block verification, 32 on-disk snapshots browsable in `Chronos`, and a persistent inverted index (`Spot`) answering disk-wide searches in **~200 µs**.
-2. **Prism Compositor + Prism3D:** Damage-rect dirty tracking, write-combining framebuffer + `rep movsq` blits, VirtIO-GPU command queues, 64-bit SWAR SIMD / NEON 2-pass **Dual-Kawase frosted glass**, Window Snap, 4 virtual Spaces, and a Z-buffered perspective 3D engine (`Prism3D`). Idle desktop sits at **< 2% CPU** and **~48 MiB RAM**.
-3. **Cortex Micro-Intelligence (< 256 KiB):** Pure Markov-chain + frequency prefetcher that runs strictly in CPU `idle` to pre-load hot `.aqp` packages & AQFS blocks and RLE32-compress sleeping window layers.
-4. **Cryptographic Trust & Sandboxing (`#![no_std]` `ed25519-dalek`):**
-   - All `.aqp` packages and `https://ammqr.org/api/v1/ota/latest` manifests are verified against our embedded Ed25519 release root key + SHA-256.
-   - **`sys update` / `Update Manager`**: Downloads and stages kernel updates into a new AQFS CoW generation, increments a boot attempt counter, and automatically rolls back to the last healthy generation on boot failure.
-   - **Syscall Capability Gate**: Enforces `Network`, `UserFiles` (`/home/user`), `Audio`, and `Screen` permissions with a Frosted Glass modal (`Allow (Y)` / `Deny (N)`), persisted in `/etc/caps.conf` and toggleable live in `SysTune`.
-5. **Linuxulator & Mesh Compute:** Translates static Linux x86_64/ARM64 syscalls (`read`, `write`, `openat`, `mmap`, `brk`, `ioctl`, `futex`, `uname`, `clock_gettime`, `exit_group`) natively, plus distributes compute workloads across peers on the local network (`mesh compute`).
-6. **Zero-Friction 5-Minute SDK:** Because `ammqr-aqc` compiles cleanly to `wasm32-unknown-unknown`, anyone on Linux or macOS can install the cross-compiler in one line without installing a nightly Rust toolchain:
-   ```sh
-   curl -fsSL https://ammqr.org/install-sdk.sh | sh
-   aqc init myapp && cd myapp
-   aqc main.aq --arch x86_64 -o myapp-x86_64.aqp
-   aqc main.aq --arch arm64  -o myapp-arm64.aqp
-   ```
+1. **Real Hardware COW `fork()` & Zero-Syscall Ring-3/EL0 `vDSO`:** Genuine page-table RO sharing cloned lazily on `#PF`, plus 2-page ELF64 `vDSO` executing `__vdso_clock_gettime` & `__vdso_time` with `clock_syscalls == 0`.
+2. **13 Pluggable Filesystems + Containers:** 2-reboot NVMe-persistent CoW **AQFS v3**, on-disk R/W **Ext2** (indirect blocks + fast symlinks), on-disk R/W **exFAT** (UTF-16LE + FAT chains), **OverlayFS**, `SysFS`/`ConfigFS`, `FUSE`, `CPIO`, hierarchical **Cgroups v2**, and **6 Linux Namespaces** with write-once UserNS UID/GID maps.
+3. **279 `x86_64` / 243 `AArch64` Syscalls & Real Upstream Binaries:** `epoll_wait`/`epoll_pwait2`, `readv`/`writev`/`preadv`/`pwritev`, `futex` (`-ETIMEDOUT`), `mremap`, `kill`/`tgkill`, `openat2`/`faccessat2`, `AF_UNIX` (`SCM_RIGHTS` + `SO_PEERCRED`), `AF_NETLINK`, `AF_VSOCK` — running unmodified Debian `curl 8.14.1` and `btop++ v1.3.2` in QEMU.
+4. **Pure-Rust Crypto & Security (`#![forbid(unsafe_code)]`):** RFC 8446 TLS 1.3 + X.509 CA verifier (ECDSA P-256, RSA-PSS SHA-256/384/512, Ed25519), 41-bit POSIX Capabilities, Yama LSM (`ptrace_scope 0..3`), TSM Attestation (`RTMR0..3`), non-fatal `OopsRecord` isolation, and WineBridge `Z:\` isolation.
+5. **Native `aqc` Compiler, `Prism3D` & `sdk/libammqr`:** Compiles `.aq` (bitwise, `&&`/`||`, `for`/`break`/`continue`, `+=/-=`, stack arrays) directly to standalone `x86_64`/`AArch64` ELF64 + `.aqp`, alongside perspective-correct fixed-point `Prism3D`, SDF `vector_font`, and `orb-alchemy inspect|verify|extract`.
 
-Happy to answer deep questions about the scheduler, VirtIO-GPU, WHPX APIC calibration, CoW superblock recovery, or `#![no_std]` Ed25519 verification!
+Reproduce everything from source in two commands:
+```bash
+git lfs install && git clone https://github.com/ammqr2011/Ammqr.git && cd Ammqr
+cargo run -p xtask -- clippy && cargo run -p xtask -- test
+```
+Happy to dive deep into the OSTD framekernel boundary, AArch64 Break-Before-Make paging, NVMe 2-reboot persistence, or pure-Rust TLS 1.3!
