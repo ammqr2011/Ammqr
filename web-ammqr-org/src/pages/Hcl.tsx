@@ -38,7 +38,7 @@ const HCL_MATRIX: HclRow[] = [
     boot: 'UEFI ISO (Disable Secure Boot or enroll MOK)',
     storage: 'VirtIO-Blk / NVMe 1.4 passthrough',
     network: 'VirtIO-Net / Intel e1000',
-    notes: 'Uses identical Q35/OVMF/NVMe/VirtIO profile verified in Ammqr OS v1.0.0 (Project Asteria).',
+    notes: 'Uses identical Q35/OVMF/NVMe/VirtIO profile verified in Ammqr OS v1.0.0.',
   },
   {
     platform: 'UTM / QEMU on Apple Silicon',

@@ -41,16 +41,49 @@ export const DownloadPage: React.FC = () => {
   const [releases, setReleases] = useState<ReleaseItem[]>([]);
   const [ota, setOta] = useState<OtaManifest | null>(null);
   const [copiedArch, setCopiedArch] = useState<string | null>(null);
-  const qemuSnippet = `# Boot x86_64 UEFI ISO (Ammqr OS v1.0 · Project Asteria)
+  const [verifyFileName, setVerifyFileName] = useState('');
+  const [verifyExpected, setVerifyExpected] = useState('');
+  const [verifyDigest, setVerifyDigest] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
+  const qemuSnippet = `# Boot x86_64 UEFI ISO (Ammqr OS v1.0.0)
 qemu-system-x86_64 -M q35 -m 512M -smp 2 \\
   -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \\
   -cdrom ammqr-v11-x86_64.iso -serial stdio
 
-# Boot ARM64 (AArch64) UEFI ISO (Ammqr OS v1.0 · Project Asteria)
+# Boot ARM64 (AArch64) UEFI ISO (Ammqr OS v1.0.0)
 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
   -bios QEMU_EFI.fd -device virtio-scsi-pci,id=s0 \\
   -drive if=none,id=cd0,media=cdrom,file=ammqr-v11-arm64.iso \\
   -device scsi-cd,bus=s0.0,drive=cd0 -serial stdio`;
+
+  const handleVerifyIsoFile = async (file: File | null) => {
+    if (!file) return;
+    setVerifyFileName(file.name);
+    setVerifyDigest('');
+    setVerifyError('');
+    setVerifyBusy(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+      const hex = Array.from(new Uint8Array(hashBuf))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      setVerifyDigest(hex);
+    } catch (err) {
+      setVerifyError(String((err as Error)?.message || err));
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const matchedRelease = verifyDigest
+    ? releases.find((r) => r.sha256.toLowerCase() === verifyDigest.toLowerCase()) || null
+    : null;
+  const expectedMatch =
+    Boolean(verifyDigest) &&
+    verifyExpected.trim().length === 64 &&
+    verifyExpected.trim().toLowerCase() === verifyDigest.toLowerCase();
 
   useEffect(() => {
     fetch('/api/v1/releases')
@@ -108,7 +141,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
           <div style={{ padding: 26 }}>
             <div className="field-label" style={{ marginBlockEnd: 8 }}>SOURCE BUILD &amp; GITHUB RELEASES</div>
             <h2 className="display" style={{ margin: '0 0 8px', fontSize: '1.3rem', fontWeight: 700 }}>
-              Ammqr OS 1.0 (Project Asteria) — x86_64 &amp; ARM64 UEFI
+              Ammqr OS 1.0 — x86_64 &amp; ARM64 UEFI
             </h2>
             <p style={{ margin: '0 0 14px', color: 'var(--muted)', fontSize: '0.9rem' }}>
               Download signed UEFI release images from GitHub Releases or compile reproducibly from source with Git LFS.
@@ -210,6 +243,71 @@ Kernel  : ${ota.manifest.filename} (${fmtSize(ota.manifest.size)})
 SHA-256 : ${ota.manifest.sha256.slice(0, 32)}…
 PubKey  : ${ota.public_key_hex.slice(0, 32)}…
 Ed25519 : ${ota.signature_hex.slice(0, 32)}…`}</pre>
+          )}
+        </div>
+      </section>
+
+      <section className="section">
+        <div className="card">
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBlockEnd: 12 }}>
+            <div className="field-label" style={{ margin: 0 }}>
+              CLIENT-SIDE ISO SHA-256 VERIFIER (WEBCRYPTO · 0 BYTES UPLOADED)
+            </div>
+            <span className="pill-badge emerald">
+              <ShieldCheck size={12} /> Runs 100% Locally in Browser
+            </span>
+          </div>
+          <p style={{ color: 'var(--muted)', fontSize: '0.88rem', margin: '0 0 14px' }}>
+            Select any downloaded <code>.iso</code> or <code>.aqp</code> file to compute its SHA-256 digest locally via WebCrypto and cross-check it against official release checksums.
+          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, alignItems: 'end' }}>
+            <label style={{ display: 'block' }}>
+              <span className="field-label" style={{ display: 'block', marginBlockEnd: 6 }}>LOCAL FILE (.ISO / .AQP)</span>
+              <input
+                type="file"
+                className="input"
+                onChange={(e) => handleVerifyIsoFile(e.target.files?.[0] || null)}
+              />
+            </label>
+            <label style={{ display: 'block' }}>
+              <span className="field-label" style={{ display: 'block', marginBlockEnd: 6 }}>EXPECTED SHA-256 (OPTIONAL)</span>
+              <input
+                type="text"
+                className="input mono"
+                placeholder="64-character hex digest…"
+                value={verifyExpected}
+                onChange={(e) => setVerifyExpected(e.target.value)}
+              />
+            </label>
+          </div>
+          {verifyBusy && (
+            <p className="mono" style={{ marginBlockStart: 12, fontSize: '0.8rem', color: 'var(--gold)' }}>
+              Hashing {verifyFileName} locally via SubtleCrypto…
+            </p>
+          )}
+          {verifyError && (
+            <p className="mono" style={{ marginBlockStart: 12, fontSize: '0.8rem', color: 'var(--crimson)' }}>
+              Verification error: {verifyError}
+            </p>
+          )}
+          {verifyDigest && (
+            <div style={{ marginBlockStart: 14 }}>
+              <pre className="code-box" style={{ fontSize: '0.74rem', wordBreak: 'break-all', whiteSpace: 'pre-wrap' }}>
+                {`File   : ${verifyFileName}\nSHA-256: ${verifyDigest}`}
+              </pre>
+              <div style={{ marginBlockStart: 10, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {matchedRelease && (
+                  <span className="pill-badge emerald">
+                    <Check size={12} /> Verified Official Release: {matchedRelease.filename} ({matchedRelease.arch})
+                  </span>
+                )}
+                {verifyExpected.trim().length === 64 && (
+                  <span className={`pill-badge ${expectedMatch ? 'emerald' : 'amber'}`}>
+                    {expectedMatch ? 'MATCHES EXPECTED SHA-256' : 'DIGEST MISMATCH — DO NOT FLASH'}
+                  </span>
+                )}
+              </div>
+            </div>
           )}
         </div>
       </section>

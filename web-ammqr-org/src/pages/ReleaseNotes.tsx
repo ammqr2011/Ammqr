@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
@@ -144,8 +146,8 @@ const HIGHLIGHTS: ReleaseHighlight[] = [
 
 const MILESTONE_ARCHIVE = [
   {
-    ver: 'v1.0.0 GA — Project Asteria (Phases 59–72)',
-    date: '2026-12-05',
+    ver: 'v1.0.0 GA — Public Open-Source Release (Phases 59–72)',
+    date: '2026-12-08',
     summary:
       'Public open-source launch: OSTD HAL, real hardware COW fork(), Ring-3/EL0 zero-syscall vDSO, 13 filesystems (Ext2/exFAT/OverlayFS/SysFS/ConfigFS/FUSE/CPIO), Cgroups v2, 6 Namespaces, AF_UNIX/Netlink/VSOCK, 4-Class Scheduler, Yama LSM, DRM/KMS, 279/243 syscalls, aqc, Prism3D, vector_font, AC’97, AmmqrMesh, Cortex & 72/72 Dual-Arch QEMU PASS.',
   },
@@ -173,6 +175,8 @@ export const ReleaseNotesPage: React.FC = () => {
   const { navigate, pathFor, lang } = useI18n();
   const isTr = lang === 'tr';
   const [activeCat, setActiveCat] = useState<CategoryId>('all');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [copiedSerial, setCopiedSerial] = useState(false);
   const [showArchive, setShowArchive] = useState(true);
 
   const categories: { id: CategoryId; label: string }[] = [
@@ -185,16 +189,24 @@ export const ReleaseNotesPage: React.FC = () => {
     { id: 'web', label: 'Atlas v3 & Web' },
   ];
 
-  const visible = useMemo(
-    () => (activeCat === 'all' ? HIGHLIGHTS : HIGHLIGHTS.filter((h) => h.category === activeCat)),
-    [activeCat],
-  );
+  const visible = useMemo(() => {
+    const byCat = activeCat === 'all' ? HIGHLIGHTS : HIGHLIGHTS.filter((h) => h.category === activeCat);
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return byCat;
+    return byCat.filter(
+      (h) =>
+        h.title.toLowerCase().includes(q) ||
+        h.titleTr.toLowerCase().includes(q) ||
+        h.summary.toLowerCase().includes(q) ||
+        h.items.some((it) => it.toLowerCase().includes(q)),
+    );
+  }, [activeCat, searchTerm]);
 
   return (
     <div className="container page-pad">
       <div className="section-header">
         <div className="kicker-dot" style={{ marginBlockEnd: 12 }}>
-          RELEASE NOTES · VERSION 1.0.0 PROJECT ASTERIA · BUILD v11.0.0-asteria
+          RELEASE NOTES · AMMQR OS VERSION 1.0.0 GA · DUAL-ARCH X86_64 &amp; ARM64
         </div>
         <h1 className="editorial-h2">
           {isTr ? (
@@ -287,20 +299,30 @@ export const ReleaseNotesPage: React.FC = () => {
         </div>
       </div>
 
-      {/* CATEGORY FILTER PILLS */}
-      <div className="release-filter-bar" role="tablist" aria-label="Release note categories">
-        {categories.map((cat) => (
-          <button
-            key={cat.id}
-            type="button"
-            role="tab"
-            aria-selected={activeCat === cat.id}
-            className={`release-filter-pill ${activeCat === cat.id ? 'active' : ''}`}
-            onClick={() => setActiveCat(cat.id)}
-          >
-            {cat.label}
-          </button>
-        ))}
+      {/* CATEGORY FILTER PILLS + KEYWORD SEARCH */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, justifyContent: 'space-between', alignItems: 'center', marginBlockEnd: 18 }}>
+        <div className="release-filter-bar" role="tablist" aria-label="Release note categories" style={{ margin: 0 }}>
+          {categories.map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              role="tab"
+              aria-selected={activeCat === cat.id}
+              className={`release-filter-pill ${activeCat === cat.id ? 'active' : ''}`}
+              onClick={() => setActiveCat(cat.id)}
+            >
+              {cat.label}
+            </button>
+          ))}
+        </div>
+        <input
+          type="search"
+          className="input"
+          placeholder={isTr ? 'Özelliklerde ara (örn. vDSO, aqc, Ext2)…' : 'Filter highlights (e.g. vDSO, aqc, Ext2)…'}
+          value={searchTerm}
+          onChange={(e) => setSearchTerm(e.target.value)}
+          style={{ maxWidth: 280 }}
+        />
       </div>
 
       {/* HIGHLIGHT CARDS */}
@@ -342,15 +364,32 @@ export const ReleaseNotesPage: React.FC = () => {
                 VERIFIED BARE-METAL QEMU SERIAL TELEMETRY (x86_64 &amp; AArch64)
               </div>
             </div>
-            <a
-              href={GITHUB_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-ghost"
-              style={{ padding: '4px 10px', minHeight: 28, fontSize: '0.74rem' }}
-            >
-              Inspect Source on GitHub <ExternalLink size={12} />
-            </a>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: '4px 10px', minHeight: 28, fontSize: '0.74rem' }}
+                onClick={() => {
+                  navigator.clipboard?.writeText(
+                    'xtask ADR-0001: 0 unsafe / 29 kernel files · Dual-Arch QEMU 72/72 PASS · RealHwCowFork + RealRing3Vdso(clock_syscalls=0) · 279 x86_64 / 243 ARM64 syscalls',
+                  );
+                  setCopiedSerial(true);
+                  setTimeout(() => setCopiedSerial(false), 1600);
+                }}
+              >
+                {copiedSerial ? <Check size={12} /> : <Copy size={12} />}
+                {copiedSerial ? 'Copied Proof' : 'Copy Proof'}
+              </button>
+              <a
+                href={GITHUB_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-ghost"
+                style={{ padding: '4px 10px', minHeight: 28, fontSize: '0.74rem' }}
+              >
+                Inspect Source on GitHub <ExternalLink size={12} />
+              </a>
+            </div>
           </div>
           <pre className="code-box" style={{ fontSize: '0.74rem', lineHeight: 1.65 }}>{`[xtask] ADR-0001 audit OK (29 safe kernel source files, 0 unsafe)
 [ASTER-59] OSTD(Frames+USegment+DMA+IoMem+IoPort+CpuLocal[cpu=0]+VmRW_ExTable+KVirtArea=OK) XArray+Sync+AtomicGuard=OK
