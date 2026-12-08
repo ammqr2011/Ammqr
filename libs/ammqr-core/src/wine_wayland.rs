@@ -997,6 +997,13 @@ impl WineWaylandRuntime {
             format!("[winebridge] Loaded {} ({}, {} B)", parsed.filename, parsed.arch.label(), parsed.file_size),
             format!("[winebridge] Flavor: {} · Entry RVA: {:#x} · Base: {:#x}", parsed.flavor.label(), parsed.entry_rva, parsed.preferred_base),
             format!("[winebridge] Bottle: ~/.amwin/bottles/{bottle_slug} · NTSync=ON · DPIv2={}", parsed.dpi_aware_v2),
+            format!(
+                "[amwin-nt11] API-Sets={} · .pdata SEH={} · RT_ACCELERATOR={} · Forwarders={}",
+                parsed.api_set_mappings.len(),
+                parsed.seh_functions.len(),
+                parsed.accelerators.len(),
+                parsed.export_forwarders.len()
+            ),
             format!("[winebridge] Security: {}", parsed.security.summary),
             format!("[winebridge] Bound {} DLLs: {}", dlls.len(), dlls.join(", ")),
         ];

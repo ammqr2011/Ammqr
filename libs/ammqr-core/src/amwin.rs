@@ -235,14 +235,17 @@ pub fn resolve_win32_imports(imports: &[(&str, &str)]) -> Result<Vec<BoundImport
         if low.ends_with(".sys") || FORBIDDEN_RING0.contains(&low.as_str()) {
             return Err(Errno::Perm);
         }
-        let provider = match low.as_str() {
+        let resolved_host = crate::win32_subsystem::ApiSetSchema::resolve(&low).unwrap_or(low.as_str());
+        let provider = match resolved_host {
             "kernel32.dll" | "kernelbase.dll" => "libamwin_kernel32.so",
             "ntdll.dll" => "libamwin_ntdll.so",
-            "user32.dll" | "gdi32.dll" | "comctl32.dll" | "dwmapi.dll" | "shcore.dll" => {
+            "user32.dll" | "gdi32.dll" | "comctl32.dll" | "dwmapi.dll" | "shcore.dll" | "uxtheme.dll" => {
                 "libamwin_prism_user32.so"
             }
             "comdlg32.dll" => "libamwin_files_dialog.so",
-            "advapi32.dll" | "setupapi.dll" | "version.dll" => "libamwin_registry_advapi32.so",
+            "advapi32.dll" | "sechost.dll" | "setupapi.dll" | "version.dll" => {
+                "libamwin_registry_advapi32.so"
+            }
             "bcrypt.dll" | "ncrypt.dll" => "libamwin_csprng_bcrypt.so",
             "ws2_32.dll" | "dnsapi.dll" | "iphlpapi.dll" => "libamwin_netd_winsock.so",
             "winhttp.dll" | "wininet.dll" | "crypt32.dll" => "libamwin_tls13_winhttp.so",

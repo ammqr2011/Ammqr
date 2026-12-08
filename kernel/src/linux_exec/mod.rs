@@ -310,6 +310,15 @@ enum FdBacking {
     InetUdp { handle: u32, nonblock: bool, peer: Option<([u8; 4], u16)> },
     InetTcp { handle: u32, nonblock: bool },
     VirtualSerial { modem_bits: u32 },
+    NtSyncInstance(usize),
+    NtSyncObj { inst: usize, id: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NtSyncObjectState {
+    Sem { count: u32, max: u32 },
+    Mutex { owner: u32, count: u32, abandoned: bool },
+    Event { manual: bool, signaled: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +339,9 @@ struct LinuxThread {
     sigalt_size: u64,
     sig_mask: u64,
     sig_stack: Vec<(u64, u64)>,
+    sud_enabled: bool,
+    sud_off: u64,
+    sud_len: u64,
     sud_selector_ptr: u64,
     wait: ThreadWait,
 }
@@ -347,6 +359,9 @@ struct LiveLinuxProcess<'a> {
     memfds: BTreeMap<usize, MemFdObj>,
     next_memfd_id: usize,
     epolls: Vec<EpollState>,
+    ntsync_instances: Vec<BTreeMap<u32, NtSyncObjectState>>,
+    next_ntsync_obj_id: u32,
+    range_locks: BTreeMap<String, ammqr_core::vfs_asteria::RangeLockTable>,
     sig_actions: BTreeMap<u32, SigAction>,
     fds: BTreeMap<i32, FdBacking>,
     cloexec_fds: BTreeSet<i32>,
@@ -377,9 +392,9 @@ struct LiveLinuxProcess<'a> {
 }
 
 /// Per-process kernel resource quotas preventing fork-bombs, FD exhaustion, and RAM DoS.
-const MAX_PROCESS_FDS: usize = 256;
+const MAX_PROCESS_FDS: usize = 1024;
 const MAX_PROCESS_THREADS: usize = 64;
-const MAX_PROCESS_RSS_PAGES: u64 = 16_384; // 64 MiB hard RSS ceiling per sandboxed process
+const MAX_PROCESS_RSS_PAGES: u64 = 32_768; // 128 MiB hard RSS ceiling per sandboxed process
 
 impl<'a> LiveLinuxProcess<'a> {
     fn alloc_fd(&mut self, backing: FdBacking) -> i32 {
@@ -1009,6 +1024,11 @@ impl<'a> LiveLinuxProcess<'a> {
                 self.alloc_fd(FdBacking::VirtualSerial {
                     modem_bits: 0x06, // TIOCM_DTR | TIOCM_RTS
                 }) as i64
+            }
+            "/dev/ntsync" => {
+                let inst = self.ntsync_instances.len();
+                self.ntsync_instances.push(BTreeMap::new());
+                self.alloc_fd(FdBacking::NtSyncInstance(inst)) as i64
             }
             "/proc/self/maps" => {
                 let data = self.format_proc_maps();
@@ -1930,10 +1950,290 @@ fn fd_write_from_user(proc: &mut LiveLinuxProcess<'_>, fd: i32, uaddr: u64, raw_
     }
 }
 
+fn handle_ntsync_ioctl(proc: &mut LiveLinuxProcess<'_>, fd: i32, req: u64, arg_ptr: u64) -> i64 {
+    // Linux 6.14+ <uapi/linux/ntsync.h> exact ioctl command codes (magic 'N' = 0x4E)
+    const NTSYNC_IOC_CREATE_SEM: u64 = 0x4008_4E80;
+    const NTSYNC_IOC_SEM_RELEASE: u64 = 0xC004_4E81;
+    const NTSYNC_IOC_WAIT_ANY: u64 = 0xC028_4E82;
+    const NTSYNC_IOC_WAIT_ALL: u64 = 0xC028_4E83;
+    const NTSYNC_IOC_CREATE_MUTEX: u64 = 0x4008_4E84;
+    const NTSYNC_IOC_MUTEX_UNLOCK: u64 = 0xC008_4E85;
+    const NTSYNC_IOC_MUTEX_KILL: u64 = 0x4004_4E86;
+    const NTSYNC_IOC_CREATE_EVENT: u64 = 0x4008_4E87;
+    const NTSYNC_IOC_EVENT_SET: u64 = 0x8004_4E88;
+    const NTSYNC_IOC_EVENT_RESET: u64 = 0x8004_4E89;
+    const NTSYNC_IOC_EVENT_PULSE: u64 = 0x8004_4E8A;
+    const NTSYNC_IOC_SEM_READ: u64 = 0x8008_4E8B;
+    const NTSYNC_IOC_MUTEX_READ: u64 = 0x8008_4E8C;
+    const NTSYNC_IOC_EVENT_READ: u64 = 0x8008_4E8D;
+
+    let Some(backing) = proc.fds.get(&fd).cloned() else {
+        return -9; // -EBADF
+    };
+
+    match backing {
+        FdBacking::NtSyncInstance(inst) => match req {
+            NTSYNC_IOC_CREATE_SEM => {
+                let mut raw = [0u8; 8];
+                if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                    return -14;
+                }
+                let count = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let max = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                if max == 0 || count > max {
+                    return -22; // -EINVAL
+                }
+                let id = proc.next_ntsync_obj_id;
+                proc.next_ntsync_obj_id = proc.next_ntsync_obj_id.wrapping_add(1).max(1);
+                if let Some(tbl) = proc.ntsync_instances.get_mut(inst) {
+                    tbl.insert(id, NtSyncObjectState::Sem { count, max });
+                    proc.alloc_fd(FdBacking::NtSyncObj { inst, id }) as i64
+                } else {
+                    -22
+                }
+            }
+            NTSYNC_IOC_CREATE_MUTEX => {
+                let mut raw = [0u8; 8];
+                if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                    return -14;
+                }
+                let owner = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let count = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                if (owner == 0) != (count == 0) {
+                    return -22; // -EINVAL
+                }
+                let id = proc.next_ntsync_obj_id;
+                proc.next_ntsync_obj_id = proc.next_ntsync_obj_id.wrapping_add(1).max(1);
+                if let Some(tbl) = proc.ntsync_instances.get_mut(inst) {
+                    tbl.insert(id, NtSyncObjectState::Mutex { owner, count, abandoned: false });
+                    proc.alloc_fd(FdBacking::NtSyncObj { inst, id }) as i64
+                } else {
+                    -22
+                }
+            }
+            NTSYNC_IOC_CREATE_EVENT => {
+                let mut raw = [0u8; 8];
+                if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                    return -14;
+                }
+                let manual = u32::from_le_bytes(raw[0..4].try_into().unwrap()) != 0;
+                let signaled = u32::from_le_bytes(raw[4..8].try_into().unwrap()) != 0;
+                let id = proc.next_ntsync_obj_id;
+                proc.next_ntsync_obj_id = proc.next_ntsync_obj_id.wrapping_add(1).max(1);
+                if let Some(tbl) = proc.ntsync_instances.get_mut(inst) {
+                    tbl.insert(id, NtSyncObjectState::Event { manual, signaled });
+                    proc.alloc_fd(FdBacking::NtSyncObj { inst, id }) as i64
+                } else {
+                    -22
+                }
+            }
+            NTSYNC_IOC_WAIT_ANY | NTSYNC_IOC_WAIT_ALL => {
+                let mut raw = [0u8; 40];
+                if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                    return -14;
+                }
+                let objs_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                let count = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+                let owner = u32::from_le_bytes(raw[28..32].try_into().unwrap());
+                if count == 0 || count > 64 {
+                    return -22; // -EINVAL (NTSYNC_MAX_WAIT_COUNT = 64)
+                }
+                let mut fd_bytes = vec![0u8; count * 4];
+                if !copy_from_user_in(proc.aspace, objs_ptr, &mut fd_bytes) {
+                    return -14;
+                }
+                let mut obj_ids = Vec::with_capacity(count);
+                for chunk in fd_bytes.as_chunks::<4>().0 {
+                    let ofd = i32::from_le_bytes(*chunk);
+                    match proc.fds.get(&ofd) {
+                        Some(FdBacking::NtSyncObj { inst: oi, id }) if *oi == inst => obj_ids.push(*id),
+                        _ => return -22,
+                    }
+                }
+                let Some(tbl) = proc.ntsync_instances.get_mut(inst) else {
+                    return -22;
+                };
+                let is_signaled = |st: &NtSyncObjectState| -> bool {
+                    match *st {
+                        NtSyncObjectState::Sem { count: c, .. } => c > 0,
+                        NtSyncObjectState::Mutex { owner: mo, count: mc, .. } => {
+                            mo == 0 || (owner != 0 && mo == owner && mc < u32::MAX)
+                        }
+                        NtSyncObjectState::Event { signaled, .. } => signaled,
+                    }
+                };
+                let consume = |st: &mut NtSyncObjectState| -> bool {
+                    match st {
+                        NtSyncObjectState::Sem { count: c, .. } => {
+                            *c = c.saturating_sub(1);
+                            false
+                        }
+                        NtSyncObjectState::Mutex { owner: mo, count: mc, abandoned } => {
+                            let was_abandoned = *abandoned;
+                            *abandoned = false;
+                            *mo = owner.max(1);
+                            *mc = mc.saturating_add(1);
+                            was_abandoned
+                        }
+                        NtSyncObjectState::Event { manual, signaled } => {
+                            if !*manual {
+                                *signaled = false;
+                            }
+                            false
+                        }
+                    }
+                };
+
+                if req == NTSYNC_IOC_WAIT_ANY {
+                    for (idx, &oid) in obj_ids.iter().enumerate() {
+                        if let Some(st) = tbl.get_mut(&oid)
+                            && is_signaled(st)
+                        {
+                            let abandoned = consume(st);
+                            raw[20..24].copy_from_slice(&(idx as u32).to_le_bytes());
+                            let _ = copy_to_user_in(proc.aspace, arg_ptr, &raw);
+                            return if abandoned { -130 } else { 0 };
+                        }
+                    }
+                    -110 // -ETIMEDOUT
+                } else {
+                    let all_ready = obj_ids.iter().all(|oid| tbl.get(oid).is_some_and(is_signaled));
+                    if !all_ready {
+                        return -110; // -ETIMEDOUT
+                    }
+                    let mut any_abandoned = false;
+                    for &oid in &obj_ids {
+                        if let Some(st) = tbl.get_mut(&oid)
+                            && consume(st)
+                        {
+                            any_abandoned = true;
+                        }
+                    }
+                    raw[20..24].copy_from_slice(&0u32.to_le_bytes());
+                    let _ = copy_to_user_in(proc.aspace, arg_ptr, &raw);
+                    if any_abandoned { -130 } else { 0 }
+                }
+            }
+            _ => -25,
+        },
+        FdBacking::NtSyncObj { inst, id } => {
+            let Some(st) = proc.ntsync_instances.get_mut(inst).and_then(|t| t.get_mut(&id)) else {
+                return -22;
+            };
+            match (req, st) {
+                (NTSYNC_IOC_SEM_RELEASE, NtSyncObjectState::Sem { count, max }) => {
+                    let mut raw = [0u8; 4];
+                    if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                        return -14;
+                    }
+                    let add = u32::from_le_bytes(raw);
+                    let prev = *count;
+                    if prev.checked_add(add).is_none_or(|n| n > *max) {
+                        return -75; // -EOVERFLOW
+                    }
+                    *count = prev + add;
+                    if copy_to_user_in(proc.aspace, arg_ptr, &prev.to_le_bytes()) { 0 } else { -14 }
+                }
+                (NTSYNC_IOC_SEM_READ, NtSyncObjectState::Sem { count, max }) => {
+                    let mut out = [0u8; 8];
+                    out[0..4].copy_from_slice(&count.to_le_bytes());
+                    out[4..8].copy_from_slice(&max.to_le_bytes());
+                    if copy_to_user_in(proc.aspace, arg_ptr, &out) { 0 } else { -14 }
+                }
+                (NTSYNC_IOC_MUTEX_UNLOCK, NtSyncObjectState::Mutex { owner, count, .. }) => {
+                    let mut raw = [0u8; 8];
+                    if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                        return -14;
+                    }
+                    let req_owner = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                    if req_owner == 0 || *owner != req_owner {
+                        return -1; // -EPERM
+                    }
+                    let prev = *count;
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        *owner = 0;
+                    }
+                    raw[4..8].copy_from_slice(&prev.to_le_bytes());
+                    if copy_to_user_in(proc.aspace, arg_ptr, &raw) { 0 } else { -14 }
+                }
+                (NTSYNC_IOC_MUTEX_KILL, NtSyncObjectState::Mutex { owner, count, abandoned }) => {
+                    let mut raw = [0u8; 4];
+                    if !copy_from_user_in(proc.aspace, arg_ptr, &mut raw) {
+                        return -14;
+                    }
+                    let dead_owner = u32::from_le_bytes(raw);
+                    if dead_owner == 0 {
+                        return -22;
+                    }
+                    if *owner == dead_owner {
+                        *owner = 0;
+                        *count = 0;
+                        *abandoned = true;
+                        0
+                    } else {
+                        -1 // -EPERM
+                    }
+                }
+                (NTSYNC_IOC_MUTEX_READ, NtSyncObjectState::Mutex { owner, count, abandoned }) => {
+                    let mut out = [0u8; 8];
+                    out[0..4].copy_from_slice(&owner.to_le_bytes());
+                    out[4..8].copy_from_slice(&count.to_le_bytes());
+                    if !copy_to_user_in(proc.aspace, arg_ptr, &out) {
+                        return -14;
+                    }
+                    if *abandoned { -130 } else { 0 }
+                }
+                (NTSYNC_IOC_EVENT_SET, NtSyncObjectState::Event { signaled, .. }) => {
+                    let prev = u32::from(*signaled);
+                    *signaled = true;
+                    if copy_to_user_in(proc.aspace, arg_ptr, &prev.to_le_bytes()) { 0 } else { -14 }
+                }
+                (NTSYNC_IOC_EVENT_RESET, NtSyncObjectState::Event { signaled, .. }) => {
+                    let prev = u32::from(*signaled);
+                    *signaled = false;
+                    if copy_to_user_in(proc.aspace, arg_ptr, &prev.to_le_bytes()) { 0 } else { -14 }
+                }
+                (NTSYNC_IOC_EVENT_PULSE, NtSyncObjectState::Event { signaled, .. }) => {
+                    let prev = u32::from(*signaled);
+                    *signaled = false;
+                    if copy_to_user_in(proc.aspace, arg_ptr, &prev.to_le_bytes()) { 0 } else { -14 }
+                }
+                (NTSYNC_IOC_EVENT_READ, NtSyncObjectState::Event { manual, signaled }) => {
+                    let mut out = [0u8; 8];
+                    out[0..4].copy_from_slice(&u32::from(*manual).to_le_bytes());
+                    out[4..8].copy_from_slice(&u32::from(*signaled).to_le_bytes());
+                    if copy_to_user_in(proc.aspace, arg_ptr, &out) { 0 } else { -14 }
+                }
+                _ => -22,
+            }
+        }
+        _ => -25,
+    }
+}
+
 fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
     proc.syscalls_handled = proc.syscalls_handled.saturating_add(1);
     let num = proc.threads[tid_idx].regs.syscall_num();
     let [a0, a1, a2, a3, a4, a5] = proc.threads[tid_idx].regs.syscall_args();
+
+    // Real Linux `PR_SET_SYSCALL_USER_DISPATCH` (Wine 10.x Windows syscall interception):
+    // When enabled and IP lies outside `[sud_off .. sud_off + sud_len)`, inspect `*sud_selector_ptr`.
+    // If selector == 1 (`SYSCALL_DISPATCH_FILTER_BLOCK`), bounce via SIGSYS (`si_code = 2`).
+    if proc.threads[tid_idx].sud_enabled {
+        let ip = proc.threads[tid_idx].regs.ip();
+        let off = proc.threads[tid_idx].sud_off;
+        let end = off.saturating_add(proc.threads[tid_idx].sud_len);
+        let sel_ptr = proc.threads[tid_idx].sud_selector_ptr;
+        if (ip < off || ip >= end) && sel_ptr != 0 {
+            let mut sel = [0u8; 1];
+            if copy_from_user_in(proc.aspace, sel_ptr, &mut sel) && sel[0] == 1 {
+                let _ = proc.deliver_signal_with_code(tid_idx, 31, ip, 2); // SIGSYS, SYS_USER_DISPATCH
+                return;
+            }
+        }
+    }
+
     let sys = decode_sys(proc.arch, num);
 
     let ret: i64 = match sys {
@@ -2836,9 +3136,25 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         }
         Sys::Prctl => {
             if a0 == 59 {
-                proc.threads[tid_idx].sud_selector_ptr = a4;
+                // PR_SET_SYSCALL_USER_DISPATCH(op=a1, off=a2, len=a3, selector=a4)
+                if a1 == 0 {
+                    proc.threads[tid_idx].sud_enabled = false;
+                    proc.threads[tid_idx].sud_off = 0;
+                    proc.threads[tid_idx].sud_len = 0;
+                    proc.threads[tid_idx].sud_selector_ptr = 0;
+                    0
+                } else if a1 == 1 {
+                    proc.threads[tid_idx].sud_enabled = true;
+                    proc.threads[tid_idx].sud_off = a2;
+                    proc.threads[tid_idx].sud_len = a3;
+                    proc.threads[tid_idx].sud_selector_ptr = a4;
+                    0
+                } else {
+                    -22
+                }
+            } else {
+                0
             }
-            0
         }
         Sys::Rseq => -38,
         Sys::Clone3 => {
@@ -2879,7 +3195,10 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     sigalt_size: 0,
                     sig_mask: proc.threads[tid_idx].sig_mask,
                     sig_stack: Vec::new(),
-                    sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
+                    sud_enabled: proc.threads[tid_idx].sud_enabled,
+                sud_off: proc.threads[tid_idx].sud_off,
+                sud_len: proc.threads[tid_idx].sud_len,
+                sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
                     wait: ThreadWait::Runnable,
                 });
                 if (flags & 0x4000) != 0 {
@@ -2928,6 +3247,9 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 sigalt_size: 0,
                 sig_mask: proc.threads[tid_idx].sig_mask,
                 sig_stack: Vec::new(),
+                sud_enabled: proc.threads[tid_idx].sud_enabled,
+                sud_off: proc.threads[tid_idx].sud_off,
+                sud_len: proc.threads[tid_idx].sud_len,
                 sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
                 wait: ThreadWait::Runnable,
             });
@@ -2953,7 +3275,10 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     sigalt_size: 0,
                     sig_mask: proc.threads[tid_idx].sig_mask,
                     sig_stack: Vec::new(),
-                    sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
+                    sud_enabled: proc.threads[tid_idx].sud_enabled,
+                sud_off: proc.threads[tid_idx].sud_off,
+                sud_len: proc.threads[tid_idx].sud_len,
+                sud_selector_ptr: proc.threads[tid_idx].sud_selector_ptr,
                     wait: ThreadWait::Runnable,
                 });
                 proc.threads[tid_idx].wait = ThreadWait::VforkParent { child_tid: new_tid };
@@ -3123,6 +3448,11 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                     }
                 }
                 0
+            } else if matches!(
+                proc.fds.get(&fd),
+                Some(FdBacking::NtSyncInstance(_) | FdBacking::NtSyncObj { .. })
+            ) {
+                handle_ntsync_ioctl(proc, fd, req, a2)
             } else if matches!(proc.fds.get(&fd), Some(FdBacking::VirtualSerial { .. })) {
                 match req {
                     0x5401 => {
@@ -3277,6 +3607,78 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         _ => {}
                     }
                     0
+                }
+                5 | 6 | 7 | 36 | 37 | 38 => {
+                    // Real POSIX & OFD byte-range locking (F_GETLK/F_SETLK/F_SETLKW & F_OFD_*)
+                    // required by `wineserver` prefix locks & Win32 `LockFileEx`!
+                    let path_key = match proc.fds.get(&fd) {
+                        Some(FdBacking::RegularFile { path, .. }) => Some(path.clone()),
+                        Some(FdBacking::AqfsFile { entry, .. }) => Some(entry.path.clone()),
+                        Some(_) => Some(format!("fd:{fd}")),
+                        None => None,
+                    };
+                    if let Some(path_key) = path_key {
+                        let mut flk = [0u8; 32];
+                        if !copy_from_user_in(proc.aspace, a2, &mut flk) {
+                            -14
+                        } else {
+                            let l_type = i16::from_le_bytes([flk[0], flk[1]]);
+                            let l_start = i64::from_le_bytes(flk[8..16].try_into().unwrap()).max(0) as u64;
+                            let l_len = i64::from_le_bytes(flk[16..24].try_into().unwrap());
+                            let l_end = if l_len <= 0 {
+                                u64::MAX
+                            } else {
+                                l_start.saturating_add(l_len as u64)
+                            };
+                            let owner = if a1 >= 36 {
+                                (fd as u64).saturating_add(0x1_0000)
+                            } else {
+                                proc.pid as u64
+                            };
+                            let tbl = proc.range_locks.entry(path_key).or_default();
+                            match a1 {
+                                5 | 36 => {
+                                    let kind = if l_type == 0 {
+                                        ammqr_core::vfs_asteria::RangeLockKind::Read
+                                    } else {
+                                        ammqr_core::vfs_asteria::RangeLockKind::Write
+                                    };
+                                    if let Some(conf) = tbl.find_conflict(owner, kind, l_start, l_end) {
+                                        let ct: i16 = if conf.kind == ammqr_core::vfs_asteria::RangeLockKind::Read {
+                                            0
+                                        } else {
+                                            1
+                                        };
+                                        flk[0..2].copy_from_slice(&ct.to_le_bytes());
+                                        flk[8..16].copy_from_slice(&(conf.start as i64).to_le_bytes());
+                                        let clen = conf.end.saturating_sub(conf.start) as i64;
+                                        flk[16..24].copy_from_slice(&clen.to_le_bytes());
+                                        flk[24..28].copy_from_slice(&(conf.owner_id as i32).to_le_bytes());
+                                    } else {
+                                        flk[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK
+                                    }
+                                    if copy_to_user_in(proc.aspace, a2, &flk) { 0 } else { -14 }
+                                }
+                                _ => match l_type {
+                                    0 => match tbl.lock(owner, ammqr_core::vfs_asteria::RangeLockKind::Read, l_start, l_end) {
+                                        Ok(()) => 0,
+                                        Err(_) => -11, // -EAGAIN
+                                    },
+                                    1 => match tbl.lock(owner, ammqr_core::vfs_asteria::RangeLockKind::Write, l_start, l_end) {
+                                        Ok(()) => 0,
+                                        Err(_) => -11, // -EAGAIN
+                                    },
+                                    2 => {
+                                        tbl.unlock(owner, l_start, l_end);
+                                        0
+                                    }
+                                    _ => -22,
+                                },
+                            }
+                        }
+                    } else {
+                        -9
+                    }
                 }
                 _ => 0,
             }
@@ -4610,6 +5012,9 @@ pub fn run_real_linux_binary(
         memfds: BTreeMap::new(),
         next_memfd_id: 1,
         epolls: Vec::new(),
+        ntsync_instances: Vec::new(),
+        next_ntsync_obj_id: 1,
+        range_locks: BTreeMap::new(),
         sig_actions: BTreeMap::new(),
         fds,
         cloexec_fds: BTreeSet::new(),
@@ -4754,6 +5159,9 @@ pub fn run_real_linux_binary(
         sigalt_size: 0,
         sig_mask: 0,
         sig_stack: Vec::new(),
+        sud_enabled: false,
+        sud_off: 0,
+        sud_len: 0,
         sud_selector_ptr: 0,
         wait: ThreadWait::Runnable,
     });
@@ -5272,6 +5680,9 @@ pub fn verify_phase29_lazy_vma_ipc_and_signals(boot: &BootInfo) {
         memfds: BTreeMap::new(),
         next_memfd_id: 1,
         epolls: Vec::new(),
+        ntsync_instances: Vec::new(),
+        next_ntsync_obj_id: 1,
+        range_locks: BTreeMap::new(),
         sig_actions: BTreeMap::new(),
         fds: BTreeMap::new(),
         cloexec_fds: BTreeSet::new(),
@@ -5288,7 +5699,10 @@ pub fn verify_phase29_lazy_vma_ipc_and_signals(boot: &BootInfo) {
             sigalt_size: 0,
             sig_mask: 0,
             sig_stack: Vec::new(),
-            sud_selector_ptr: 0,
+            sud_enabled: false,
+        sud_off: 0,
+        sud_len: 0,
+        sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
         reaped_children: BTreeMap::new(),
@@ -6862,6 +7276,9 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
         memfds: BTreeMap::new(),
         next_memfd_id: 1,
         epolls: Vec::new(),
+        ntsync_instances: Vec::new(),
+        next_ntsync_obj_id: 1,
+        range_locks: BTreeMap::new(),
         sig_actions: BTreeMap::new(),
         fds: BTreeMap::new(),
         cloexec_fds: BTreeSet::new(),
@@ -6878,7 +7295,10 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
             sigalt_size: 0,
             sig_mask: 0,
             sig_stack: Vec::new(),
-            sud_selector_ptr: 0,
+            sud_enabled: false,
+        sud_off: 0,
+        sud_len: 0,
+        sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
         reaped_children: BTreeMap::new(),
@@ -6986,6 +7406,37 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
             && rnd_bytes.iter().any(|&b| b != 0)
             && prctl_sud_rc == 0,
         "P40: futex absolute -ETIMEDOUT, getrandom(318), or PR_SET_SYSCALL_USER_DISPATCH failed",
+    );
+
+    // Trap #2b: Real Linux 6.14+ `/dev/ntsync` kernel driver (CREATE_SEM/MUTEX/EVENT, WAIT_ANY/WAIT_ALL, RELEASE/UNLOCK)
+    let ntsync_fd = proc.open_path("/dev/ntsync", 0o2);
+    diag::assert::kassert(ntsync_fd >= 0, "P40: open(/dev/ntsync) failed");
+    let sem_args_va = va_browser + 700;
+    let mut sem_args = [0u8; 8];
+    sem_args[0..4].copy_from_slice(&1u32.to_le_bytes()); // count=1
+    sem_args[4..8].copy_from_slice(&4u32.to_le_bytes()); // max=4
+    let _ = copy_to_user_in(aspace_a, sem_args_va, &sem_args);
+    let sem_fd = invoke(&mut proc, 16, 29, [ntsync_fd as u64, 0x4008_4E80, sem_args_va, 0, 0, 0]);
+    let mut ev_args = [0u8; 8];
+    ev_args[0..4].copy_from_slice(&1u32.to_le_bytes()); // manual=true
+    ev_args[4..8].copy_from_slice(&0u32.to_le_bytes()); // signaled=false
+    let _ = copy_to_user_in(aspace_a, sem_args_va + 16, &ev_args);
+    let ev_fd = invoke(&mut proc, 16, 29, [ntsync_fd as u64, 0x4008_4E87, sem_args_va + 16, 0, 0, 0]);
+    let _ = invoke(&mut proc, 16, 29, [ev_fd as u64, 0x8004_4E88, sem_args_va + 32, 0, 0, 0]); // EVENT_SET
+    let objs_va = sem_args_va + 64;
+    let mut obj_fds = [0u8; 8];
+    obj_fds[0..4].copy_from_slice(&(sem_fd as i32).to_le_bytes());
+    obj_fds[4..8].copy_from_slice(&(ev_fd as i32).to_le_bytes());
+    let _ = copy_to_user_in(aspace_a, objs_va, &obj_fds);
+    let mut wait_args = [0u8; 40];
+    wait_args[8..16].copy_from_slice(&objs_va.to_le_bytes());
+    wait_args[16..20].copy_from_slice(&2u32.to_le_bytes()); // count=2
+    let _ = copy_to_user_in(aspace_a, sem_args_va + 96, &wait_args);
+    let wait_all_ok = invoke(&mut proc, 16, 29, [ntsync_fd as u64, 0xC028_4E83, sem_args_va + 96, 0, 0, 0]);
+    let wait_all_again = invoke(&mut proc, 16, 29, [ntsync_fd as u64, 0xC028_4E83, sem_args_va + 96, 0, 0, 0]);
+    diag::assert::kassert(
+        sem_fd >= 0 && ev_fd >= 0 && wait_all_ok == 0 && wait_all_again == -110,
+        "P40: /dev/ntsync CREATE_SEM/EVENT + EVENT_SET + WAIT_ALL ioctls failed",
     );
 
     // Trap #5 & #6: `lo` (`127.0.0.1`) Loopback TCP & UDP + 8 GiB Sparse Disk 64 KiB Read-Ahead + Case-Insensitive drive_c + OFD Locks
@@ -7242,6 +7693,9 @@ pub fn verify_phase42_redteam_kernel_memory_sandbox_exploits(boot: &BootInfo) {
         memfds: BTreeMap::new(),
         next_memfd_id: 1,
         epolls: Vec::new(),
+        ntsync_instances: Vec::new(),
+        next_ntsync_obj_id: 1,
+        range_locks: BTreeMap::new(),
         sig_actions: BTreeMap::new(),
         fds: BTreeMap::new(),
         cloexec_fds: BTreeSet::new(),
@@ -7258,7 +7712,10 @@ pub fn verify_phase42_redteam_kernel_memory_sandbox_exploits(boot: &BootInfo) {
             sigalt_size: 0,
             sig_mask: 0,
             sig_stack: Vec::new(),
-            sud_selector_ptr: 0,
+            sud_enabled: false,
+        sud_off: 0,
+        sud_len: 0,
+        sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
         reaped_children: BTreeMap::new(),
@@ -7850,6 +8307,9 @@ pub fn verify_phase46_devstack_jvm_go_24g_wsopt_desktop(boot: &BootInfo) {
         memfds: BTreeMap::new(),
         next_memfd_id: 1,
         epolls: Vec::new(),
+        ntsync_instances: Vec::new(),
+        next_ntsync_obj_id: 1,
+        range_locks: BTreeMap::new(),
         sig_actions: BTreeMap::new(),
         fds: BTreeMap::new(),
         cloexec_fds: BTreeSet::new(),
@@ -7866,7 +8326,10 @@ pub fn verify_phase46_devstack_jvm_go_24g_wsopt_desktop(boot: &BootInfo) {
             sigalt_size: 0,
             sig_mask: 0,
             sig_stack: Vec::new(),
-            sud_selector_ptr: 0,
+            sud_enabled: false,
+        sud_off: 0,
+        sud_len: 0,
+        sud_selector_ptr: 0,
             wait: ThreadWait::Runnable,
         }],
         reaped_children: BTreeMap::new(),
@@ -9311,12 +9774,32 @@ pub fn verify_phase57_persistent_vfs_execve_ring3_pe32(boot: &BootInfo) {
         "P57: Real hardware Ring-3/EL0 Windows PE32+ .exe execution failed",
     );
 
+    // 4. Execute REAL Hardware Ring-3/EL0 Multi-DLL AmWin-NT 11 GUI `.exe` (TEB/PEB + API-Sets +
+    //    CreateWindowEx + EDIT + Ctrl+Z Undo + Ctrl+Y Redo + Ctrl+C/V Clipboard + gdi32 Paint + Registry)!
+    let w32_rep = compat_runtime::run_real_ring3_win32_pe_app(boot);
+    diag::assert::kassert(
+        w32_rep.exit_code == 0
+            && w32_rep.stdout == "Win32:Ammqr OS"
+            && w32_rep.clipboard_text == "Ammqr OS"
+            && w32_rep.registry_value == "Win32:Ammqr OS"
+            && w32_rep.painted_pixels > 5000
+            && w32_rep.peb_verified
+            && w32_rep.api_sets_resolved == 4,
+        "P57: Real hardware Ring-3/EL0 AmWin-NT 11 Win32 GUI/EDIT/Ctrl+Z/GDI/Registry .exe failed",
+    );
+
     diag::logger::log(
         LogLevel::Info,
         "IRON-57",
         format_args!(
-            "PersistentVFS(reboot_survived={}) LinuxABI(listen+accept+fork+execve=OK) RealRing3PE32(exit={:#x},syscalls={},out=OK)",
-            reboot_survived, pe_exit, pe_syscalls
+            "PersistentVFS(reboot_survived={}) LinuxABI(listen+accept+fork+execve=OK) RealRing3PE32(exit={:#x},syscalls={},out=OK) AmWinNT11(syscalls={},ctrlZ_undo_redo=OK,clip=OK,reg=OK,gdi_px={},peb={},apisets={})",
+            reboot_survived,
+            pe_exit,
+            pe_syscalls,
+            w32_rep.syscalls,
+            w32_rep.painted_pixels,
+            w32_rep.peb_verified,
+            w32_rep.api_sets_resolved
         ),
     );
     diag::logger::log(

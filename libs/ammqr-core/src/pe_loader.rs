@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use ammqr_abi::Errno;
 
 use crate::crypto::Sha256;
+use crate::win32_subsystem::{AccelEntry, ApiSetSchema, RuntimeFunction, parse_pdata_table, parse_rt_accelerator};
 
 pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
@@ -49,6 +50,7 @@ const DIR_CLR_RUNTIME: usize = 14;
 
 // Win32 Resource Type IDs
 const RT_ICON: u32 = 3;
+const RT_ACCELERATOR: u32 = 9;
 const RT_GROUP_ICON: u32 = 14;
 const RT_VERSION: u32 = 16;
 const RT_MANIFEST: u32 = 24;
@@ -171,6 +173,10 @@ pub struct ParsedPeExecutable {
     pub imports: Vec<(String, String)>,
     pub delay_imports: Vec<(String, String)>,
     pub exports: Vec<(String, u32)>,
+    pub export_forwarders: Vec<(String, String)>,
+    pub api_set_mappings: Vec<(String, String)>,
+    pub seh_functions: Vec<RuntimeFunction>,
+    pub accelerators: Vec<AccelEntry>,
     pub has_seh_pdata: bool,
     pub has_tls_callbacks: bool,
     pub has_authenticode: bool,
@@ -336,7 +342,7 @@ fn parse_import_directory(
     let Some(mut desc_off) = rva_to_offset(sections, dir.rva) else {
         return out;
     };
-    for _ in 0..64 {
+    for _ in 0..256 {
         if desc_off + 20 > bytes.len() {
             break;
         }
@@ -355,7 +361,7 @@ fn parse_import_directory(
             if let Some(mut toff) = rva_to_offset(sections, thunk_rva) {
                 let mut found_any = false;
                 let step = if is_pe32_plus { 8 } else { 4 };
-                for _ in 0..128 {
+                for _ in 0..2048 {
                     if toff + step > bytes.len() {
                         break;
                     }
@@ -430,23 +436,26 @@ fn parse_delay_import_directory(
     out
 }
 
-/// Parses real PE `EXPORT` directory (`IMAGE_EXPORT_DIRECTORY`).
+type ParsedExportTable = (Vec<(String, u32)>, Vec<(String, String)>);
+
+/// Parses real PE `EXPORT` directory (`IMAGE_EXPORT_DIRECTORY`), including DLL export forwarders.
 fn parse_export_directory(
     bytes: &[u8],
     sections: &[PeSectionInfo],
     dir: DataDirEntry,
-) -> Vec<(String, u32)> {
+) -> ParsedExportTable {
     let mut out = Vec::new();
+    let mut forwarders = Vec::new();
     if dir.rva == 0 || dir.size < 40 {
-        return out;
+        return (out, forwarders);
     }
     let Some(off) = rva_to_offset(sections, dir.rva) else {
-        return out;
+        return (out, forwarders);
     };
     if off + 40 > bytes.len() {
-        return out;
+        return (out, forwarders);
     }
-    let num_names = read_u32_le(bytes, off + 24).unwrap_or(0).min(128) as usize;
+    let num_names = read_u32_le(bytes, off + 24).unwrap_or(0).min(4096) as usize;
     let funcs_rva = read_u32_le(bytes, off + 28).unwrap_or(0);
     let names_rva = read_u32_le(bytes, off + 32).unwrap_or(0);
     let ords_rva = read_u32_le(bytes, off + 36).unwrap_or(0);
@@ -455,8 +464,9 @@ fn parse_export_directory(
         rva_to_offset(sections, names_rva),
         rva_to_offset(sections, ords_rva),
     ) else {
-        return out;
+        return (out, forwarders);
     };
+    let dir_end = dir.rva.saturating_add(dir.size);
     for i in 0..num_names {
         let Some(nrva) = read_u32_le(bytes, no + i * 4) else {
             break;
@@ -468,10 +478,17 @@ fn parse_export_directory(
         if let Some(str_off) = rva_to_offset(sections, nrva)
             && let Some(name) = read_cstr(bytes, str_off, 128)
         {
+            if fn_rva >= dir.rva
+                && fn_rva < dir_end
+                && let Some(fwd_off) = rva_to_offset(sections, fn_rva)
+                && let Some(fwd_str) = read_cstr(bytes, fwd_off, 128)
+            {
+                forwarders.push((name.clone(), fwd_str));
+            }
             out.push((name, fn_rva));
         }
     }
-    out
+    (out, forwarders)
 }
 
 #[derive(Default)]
@@ -482,6 +499,7 @@ struct ExtractedResources {
     requires_admin_manifest: bool,
     dpi_aware_v2: bool,
     icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    accelerators: Vec<AccelEntry>,
 }
 
 /// Decodes a 32-bpp BGRA Windows DIB (`BITMAPINFOHEADER`, height = 2 * w) from an `RT_ICON` resource.
@@ -575,6 +593,11 @@ fn parse_resource_directory(
                     && let Some(img) = decode_dib_icon_rgba(payload)
                 {
                     res.icon_rgba = Some(img);
+                }
+            }
+            RT_ACCELERATOR => {
+                if res.accelerators.is_empty() {
+                    res.accelerators = parse_rt_accelerator(payload);
                 }
             }
             RT_GROUP_ICON => {
@@ -715,6 +738,10 @@ pub fn parse_any_pe_or_msi(
             imports: vec![(String::from("msi.dll"), String::from("MsiInstallProductW"))],
             delay_imports: Vec::new(),
             exports: Vec::new(),
+            export_forwarders: Vec::new(),
+            api_set_mappings: Vec::new(),
+            seh_functions: Vec::new(),
+            accelerators: Vec::new(),
             has_seh_pdata: false,
             has_tls_callbacks: false,
             has_authenticode: contains_ascii_pattern(bytes, b"DigitalSignature"),
@@ -829,8 +856,27 @@ pub fn parse_any_pe_or_msi(
 
     let imports = parse_import_directory(bytes, &sections, data_dirs[DIR_IMPORT], is_pe32_plus);
     let delay_imports = parse_delay_import_directory(bytes, &sections, data_dirs[DIR_DELAY_IMPORT]);
-    let exports = parse_export_directory(bytes, &sections, data_dirs[DIR_EXPORT]);
+    let (exports, export_forwarders) = parse_export_directory(bytes, &sections, data_dirs[DIR_EXPORT]);
     let rsrc = parse_resource_directory(bytes, &sections, data_dirs[DIR_RESOURCE]);
+
+    let mut api_set_mappings: Vec<(String, String)> = Vec::new();
+    for (dll, _) in imports.iter().chain(delay_imports.iter()) {
+        if let Some(host) = ApiSetSchema::resolve(dll)
+            && !api_set_mappings.iter().any(|(k, _)| k == dll)
+        {
+            api_set_mappings.push((dll.clone(), host.to_string()));
+        }
+    }
+    let seh_functions = if data_dirs[DIR_EXCEPTION].rva != 0 && data_dirs[DIR_EXCEPTION].size >= 12 {
+        rva_to_offset(&sections, data_dirs[DIR_EXCEPTION].rva)
+            .map(|off| {
+                let end = off.saturating_add(data_dirs[DIR_EXCEPTION].size as usize).min(bytes.len());
+                parse_pdata_table(&bytes[off..end])
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // Check forbidden Ring-0 kernel imports
     let ring0_import = imports.iter().chain(delay_imports.iter()).any(|(dll, _)| {
@@ -915,6 +961,10 @@ pub fn parse_any_pe_or_msi(
         imports,
         delay_imports,
         exports,
+        export_forwarders,
+        api_set_mappings,
+        seh_functions,
+        accelerators: rsrc.accelerators,
         has_seh_pdata,
         has_tls_callbacks,
         has_authenticode,

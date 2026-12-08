@@ -106,6 +106,7 @@ pub mod vm_hypervisor;
 pub mod vm_vmar;
 pub mod vt100;
 pub mod wayland;
+pub mod win32_subsystem;
 pub mod win_installer;
 pub mod wine_wayland;
 pub mod x509_verify;

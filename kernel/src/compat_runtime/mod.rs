@@ -469,3 +469,545 @@ pub fn run_real_ring3_pe32_exe(boot: &BootInfo) -> (alloc::string::String, i32, 
     let _ = scrub_user_pages_in(aspace, &[TEXT_VA, RDATA_VA, IDATA_VA, THUNK_VA, STACK_VA]);
     (stdout, exit_code, syscalls)
 }
+
+/// Summary of real hardware Ring-3 (`x86_64`) / EL0 (`AArch64`) multi-DLL Win32 GUI `.exe` execution.
+#[derive(Clone, Debug)]
+pub struct Win32Ring3Report {
+    pub stdout: alloc::string::String,
+    pub exit_code: i32,
+    pub syscalls: u32,
+    pub painted_pixels: usize,
+    pub clipboard_text: alloc::string::String,
+    pub registry_value: alloc::string::String,
+    pub peb_verified: bool,
+    pub api_sets_resolved: usize,
+}
+
+/// Real Hardware Ring-3 (`x86_64`) / EL0 (`AArch64`) Multi-DLL AmWin-NT 11 Win32 GUI `.exe` Runner (`0 unsafe`):
+///
+/// Maps isolated `.text`, `.rdata`, `.idata`, `.data`, `TEB`, `PEB`, `THUNK`, and `STACK` pages
+/// with strict `W^X`, wires hardware `GS_BASE = TEB_VA` (`x86_64`), resolves Windows 11 API-Set
+/// contracts, patches 10 live Win32 IAT slots (`user32`, `gdi32`, `advapi32`, `kernel32` /
+/// `api-ms-win-core-file-l1-2-0`), and executes real Ring-3/EL0 machine code driving:
+/// `CreateWindowEx` + `EDIT` control + typing + **`Ctrl+Z` (Undo)** + **`Ctrl+Y` (Redo)** +
+/// **`Ctrl+A`/`Ctrl+C`/`Ctrl+V` Clipboard** + **`gdi32` `PaintWindow`** + **Persistent Registry**
+/// + `WriteFile` + `ExitProcess(0)`.
+pub fn run_real_ring3_win32_pe_app(boot: &BootInfo) -> Win32Ring3Report {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use ammqr_core::win32_subsystem::{
+        ApiSetSchema, HKEY_CURRENT_USER, RegValueData, Win32Subsystem, default_editor_accelerators,
+    };
+    use ammqr_hal::mm::{
+        alloc_dma_page, copy_from_user_in, copy_to_user_in, create_user_address_space,
+        current_address_space, flush_icache_range, map_user_4k_in, protect_user_4k_in,
+        read_user_cstr_in, scrub_user_pages_in, switch_user_address_space,
+    };
+    use ammqr_hal::usermode::{UserRegs, UserTrapReason, init_user_mode, run_user_once};
+
+    const IMAGE_BASE: u64 = 0x0040_0000;
+    const TEXT_VA: u64 = 0x0040_1000;
+    const RDATA_VA: u64 = 0x0040_2000;
+    const IDATA_VA: u64 = 0x0040_3000;
+    const THUNK_VA: u64 = 0x0040_4000;
+    const DATA_VA: u64 = 0x0040_5000;
+    const TEB_VA: u64 = 0x0040_6000;
+    const PEB_VA: u64 = 0x0040_7000;
+    const STACK_VA: u64 = 0x0040_8000;
+
+    // IAT Slot syscall base (`0x5710..=0x5719`)
+    const SYS_BASE: u64 = 0x5710;
+    const SYS_CREATE_WINDOW: u64 = SYS_BASE;
+    const SYS_SEND_MSG: u64 = SYS_BASE + 1;
+    const SYS_EDIT_REPLACE_SEL: u64 = SYS_BASE + 3;
+    const SYS_GET_WIN_TEXT: u64 = SYS_BASE + 4;
+    const SYS_INJECT_ACCEL: u64 = SYS_BASE + 5;
+    const SYS_GDI_PAINT: u64 = SYS_BASE + 6;
+    const SYS_REG_SET_SZ: u64 = SYS_BASE + 7;
+    const SYS_WRITE_FILE: u64 = SYS_BASE + 8;
+    const SYS_EXIT_PROC: u64 = SYS_BASE + 9;
+
+    // Verify Windows 11 API-Set contract resolution for the imported DLLs
+    let api_sets_resolved = [
+        "api-ms-win-core-file-l1-2-0.dll",
+        "api-ms-win-core-processthreads-l1-1-1.dll",
+        "api-ms-win-core-registry-l1-1-0.dll",
+        "ext-ms-win-ntuser-window-l1-1-0.dll",
+    ]
+    .iter()
+    .filter(|&&d| ApiSetSchema::resolve(d).is_some())
+    .count();
+
+    init_user_mode();
+    let kernel_aspace = current_address_space();
+    let aspace = create_user_address_space().expect("AmWin-NT11: create Ring-3 aspace");
+
+    let all_pages = [
+        TEXT_VA, RDATA_VA, IDATA_VA, THUNK_VA, DATA_VA, TEB_VA, PEB_VA, STACK_VA,
+    ];
+    for va in all_pages {
+        let (phys, _) = alloc_dma_page().expect("AmWin-NT11: alloc page");
+        assert!(map_user_4k_in(aspace, va, phys, true, false), "AmWin-NT11: map page");
+    }
+
+    // Populate real guest TEB (`gs:[0x30]` = Self, `gs:[0x60]` = PEB) & PEB (`+0x10` = ImageBase, `+0x118` = 10, `+0x120` = 26100)
+    let mut teb = [0u8; 128];
+    teb[0x30..0x38].copy_from_slice(&TEB_VA.to_le_bytes());
+    teb[0x60..0x68].copy_from_slice(&PEB_VA.to_le_bytes());
+    assert!(copy_to_user_in(aspace, TEB_VA, &teb));
+
+    let mut peb = [0u8; 320];
+    peb[0x10..0x18].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+    peb[0x118..0x11C].copy_from_slice(&10u32.to_le_bytes());
+    peb[0x120..0x124].copy_from_slice(&26100u32.to_le_bytes());
+    assert!(copy_to_user_in(aspace, PEB_VA, &peb));
+
+    // Populate `.rdata` NUL-terminated string literals at fixed offsets
+    const OFF_APP_CLS: u64 = 0x00;
+    const OFF_APP_TITLE: u64 = 0x20;
+    const OFF_EDIT_CLS: u64 = 0x40;
+    const OFF_EMPTY: u64 = 0x50;
+    const OFF_TEXT1: u64 = 0x60;
+    const OFF_TEXT2: u64 = 0x80;
+    const OFF_PREFIX: u64 = 0xA0;
+    const OFF_REG_KEY: u64 = 0xC0;
+    const OFF_REG_VAL: u64 = 0xF0;
+
+    let mut rdata = [0u8; 288];
+    let put_str = |buf: &mut [u8], off: u64, s: &[u8]| {
+        let o = off as usize;
+        buf[o..o + s.len()].copy_from_slice(s);
+        buf[o + s.len()] = 0;
+    };
+    put_str(&mut rdata, OFF_APP_CLS, b"AmmqrPadClass");
+    put_str(&mut rdata, OFF_APP_TITLE, b"AmmqrPad Win32");
+    put_str(&mut rdata, OFF_EDIT_CLS, b"EDIT");
+    put_str(&mut rdata, OFF_EMPTY, b"");
+    put_str(&mut rdata, OFF_TEXT1, b"Ammqr OS");
+    put_str(&mut rdata, OFF_TEXT2, b" BUG");
+    put_str(&mut rdata, OFF_PREFIX, b"Win32:");
+    put_str(&mut rdata, OFF_REG_KEY, b"Software\\AmmqrPad");
+    put_str(&mut rdata, OFF_REG_VAL, b"LastText");
+    assert!(copy_to_user_in(aspace, RDATA_VA, &rdata));
+
+    // Patch 10 IAT slots in `.idata` -> dynamically generated Win32 thunks in `THUNK_VA`
+    let mut iat = [0u8; 80];
+    let mut thunks = [0u8; 320];
+    for slot in 0..10usize {
+        let thunk_addr = THUNK_VA + (slot as u64) * 32;
+        iat[slot * 8..(slot + 1) * 8].copy_from_slice(&thunk_addr.to_le_bytes());
+        let nr = (SYS_BASE + slot as u64) as u32;
+        match boot.arch {
+            ArchId::X86_64 => {
+                // Win64 (rcx, rdx, r8, r9) -> Ammqr syscall (rdi, rsi, rdx, r10), eax = nr
+                let mut stub = [0u8; 20];
+                stub[0..3].copy_from_slice(&[0x4D, 0x89, 0xCA]); // mov r10, r9
+                stub[3..6].copy_from_slice(&[0x48, 0x89, 0xCF]); // mov rdi, rcx
+                stub[6..9].copy_from_slice(&[0x48, 0x89, 0xD6]); // mov rsi, rdx
+                stub[9..12].copy_from_slice(&[0x4C, 0x89, 0xC2]); // mov rdx, r8
+                stub[12] = 0xB8;
+                stub[13..17].copy_from_slice(&nr.to_le_bytes());
+                stub[17..19].copy_from_slice(&[0x0F, 0x05]); // syscall
+                stub[19] = 0xC3; // ret
+                thunks[slot * 32..slot * 32 + 20].copy_from_slice(&stub);
+            }
+            ArchId::AArch64 => {
+                // ARM64: movz x8, #nr; svc #0; ret
+                let w0 = 0xD280_0008u32 | ((nr & 0xFFFF) << 5);
+                let w1 = 0xD400_0001u32;
+                let w2 = 0xD65F_03C0u32;
+                let base = slot * 32;
+                thunks[base..base + 4].copy_from_slice(&w0.to_le_bytes());
+                thunks[base + 4..base + 8].copy_from_slice(&w1.to_le_bytes());
+                thunks[base + 8..base + 12].copy_from_slice(&w2.to_le_bytes());
+            }
+        }
+    }
+    assert!(copy_to_user_in(aspace, IDATA_VA, &iat));
+    assert!(copy_to_user_in(aspace, THUNK_VA, &thunks));
+
+    // Emit real Ring-3 / EL0 PE32+ `.text` machine code exercising all Win32 subsystems!
+    match boot.arch {
+        ArchId::X86_64 => {
+            let mut c = Vec::<u8>::with_capacity(512);
+            let mov_rcx_u32 = |v: &mut Vec<u8>, imm: u32| {
+                v.push(0xB9);
+                v.extend_from_slice(&imm.to_le_bytes());
+            };
+            let mov_rdx_u32 = |v: &mut Vec<u8>, imm: u32| {
+                v.push(0xBA);
+                v.extend_from_slice(&imm.to_le_bytes());
+            };
+            let mov_r8_u32 = |v: &mut Vec<u8>, imm: u32| {
+                v.extend_from_slice(&[0x41, 0xB8]);
+                v.extend_from_slice(&imm.to_le_bytes());
+            };
+            let mov_r9_u32 = |v: &mut Vec<u8>, imm: u32| {
+                v.extend_from_slice(&[0x41, 0xB9]);
+                v.extend_from_slice(&imm.to_le_bytes());
+            };
+            let call_iat = |v: &mut Vec<u8>, slot: u8| {
+                // call qword ptr [r12 + slot*8]
+                v.extend_from_slice(&[0x41, 0xFF, 0x54, 0x24, slot * 8]);
+            };
+
+            c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28
+            // r12 = IDATA_VA, r15 = DATA_VA
+            c.extend_from_slice(&[0x41, 0xBC]);
+            c.extend_from_slice(&(IDATA_VA as u32).to_le_bytes());
+            c.extend_from_slice(&[0x41, 0xBF]);
+            c.extend_from_slice(&(DATA_VA as u32).to_le_bytes());
+
+            // Read real hardware PEB pointer via `mov rax, gs:[0x60]` and store to [DATA_VA + 0x100]
+            c.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00]);
+            c.extend_from_slice(&[0x49, 0x89, 0x87, 0x00, 0x01, 0x00, 0x00]); // mov [r15+0x100], rax
+
+            // 1. r13 = CreateWindowExA("AmmqrPadClass", "AmmqrPad Win32", 0, 0)
+            mov_rcx_u32(&mut c, (RDATA_VA + OFF_APP_CLS) as u32);
+            mov_rdx_u32(&mut c, (RDATA_VA + OFF_APP_TITLE) as u32);
+            mov_r8_u32(&mut c, 0);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 0);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+            // 2. r14 = CreateWindowExA("EDIT", "", r13, 101)
+            mov_rcx_u32(&mut c, (RDATA_VA + OFF_EDIT_CLS) as u32);
+            mov_rdx_u32(&mut c, (RDATA_VA + OFF_EMPTY) as u32);
+            c.extend_from_slice(&[0x4D, 0x89, 0xE8]); // mov r8, r13
+            mov_r9_u32(&mut c, 101);
+            call_iat(&mut c, 0);
+            c.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax
+
+            // 3. EditReplaceSel(edit, "Ammqr OS", 1) then EditReplaceSel(edit, " BUG", 1)
+            c.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+            mov_rdx_u32(&mut c, (RDATA_VA + OFF_TEXT1) as u32);
+            mov_r8_u32(&mut c, 1);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 3);
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xF1]);
+            mov_rdx_u32(&mut c, (RDATA_VA + OFF_TEXT2) as u32);
+            mov_r8_u32(&mut c, 1);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 3);
+
+            // 4. Ctrl+Z (Undo -> "Ammqr OS"), Ctrl+Y (Redo -> "Ammqr OS BUG"), Ctrl+Z (Undo -> "Ammqr OS")
+            for vk in [b'Z' as u32, b'Y' as u32, b'Z' as u32, b'A' as u32, b'C' as u32] {
+                c.extend_from_slice(&[0x4C, 0x89, 0xE9]); // mov rcx, r13 (main_hwnd)
+                mov_rdx_u32(&mut c, vk);
+                mov_r8_u32(&mut c, 1); // ctrl=1
+                mov_r9_u32(&mut c, 0);
+                call_iat(&mut c, 5);
+            }
+
+            // 5. Replace selection with "Win32:" then Ctrl+V (Paste "Ammqr OS" -> "Win32:Ammqr OS")
+            c.extend_from_slice(&[0x4C, 0x89, 0xF1]);
+            mov_rdx_u32(&mut c, (RDATA_VA + OFF_PREFIX) as u32);
+            mov_r8_u32(&mut c, 1);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 3);
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xE9]);
+            mov_rdx_u32(&mut c, b'V' as u32);
+            mov_r8_u32(&mut c, 1);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 5);
+
+            // 6. GDI PaintWindow(main_hwnd)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE9]);
+            mov_rdx_u32(&mut c, 0);
+            mov_r8_u32(&mut c, 0);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 6);
+
+            // 7. GetWindowTextA(edit_hwnd, DATA_VA, 128) -> rax = len
+            c.extend_from_slice(&[0x4C, 0x89, 0xF1]);
+            c.extend_from_slice(&[0x4C, 0x89, 0xFA]); // mov rdx, r15 (DATA_VA)
+            mov_r8_u32(&mut c, 128);
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 4);
+            c.extend_from_slice(&[0x48, 0x89, 0xC3]); // mov rbx, rax (save len)
+
+            // 8. RegSetSzA("Software\\AmmqrPad", "LastText", DATA_VA)
+            mov_rcx_u32(&mut c, (RDATA_VA + OFF_REG_KEY) as u32);
+            mov_rdx_u32(&mut c, (RDATA_VA + OFF_REG_VAL) as u32);
+            c.extend_from_slice(&[0x4D, 0x89, 0xF8]); // mov r8, r15
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 7);
+
+            // 9. WriteFile(-11, DATA_VA, rbx)
+            c.extend_from_slice(&[0x48, 0xC7, 0xC1, 0xF5, 0xFF, 0xFF, 0xFF]); // mov rcx, -11
+            c.extend_from_slice(&[0x4C, 0x89, 0xFA]); // mov rdx, r15
+            c.extend_from_slice(&[0x49, 0x89, 0xD8]); // mov r8, rbx
+            mov_r9_u32(&mut c, 0);
+            call_iat(&mut c, 8);
+
+            // 10. ExitProcess(0)
+            mov_rcx_u32(&mut c, 0);
+            call_iat(&mut c, 9);
+            c.extend_from_slice(&[0xEB, 0xFE]);
+            assert!(copy_to_user_in(aspace, TEXT_VA, &c));
+        }
+        ArchId::AArch64 => {
+            let mut w = Vec::<u32>::with_capacity(128);
+            let emit_u32 = |out: &mut Vec<u32>, rd: u32, val: u32| {
+                out.push(0xD280_0000 | ((val & 0xFFFF) << 5) | (rd & 31));
+                let hi = (val >> 16) & 0xFFFF;
+                if hi != 0 {
+                    out.push(0xF2A0_0000 | (hi << 5) | (rd & 31));
+                }
+            };
+            let mov_reg = |out: &mut Vec<u32>, rd: u32, rm: u32| {
+                out.push(0xAA00_03E0 | ((rm & 31) << 16) | (rd & 31));
+            };
+            let call_iat = |out: &mut Vec<u32>, slot: u32| {
+                // ldr x10, [x19, #(slot*8)]; blr x10
+                out.push(0xF940_026A | (slot << 10));
+                out.push(0xD63F_0140);
+            };
+
+            emit_u32(&mut w, 19, IDATA_VA as u32); // x19 = IDATA_VA
+            emit_u32(&mut w, 22, DATA_VA as u32);  // x22 = DATA_VA
+            // Read PEB_VA from TEB_VA + 0x60 and store into [DATA_VA + 0x100]
+            emit_u32(&mut w, 9, TEB_VA as u32);
+            w.push(0xF940_312A); // ldr x10, [x9, #0x60]
+            w.push(0xF900_82CA); // str x10, [x22, #0x100]
+
+            // 1. x20 = CreateWindowExA("AmmqrPadClass", "AmmqrPad Win32", 0, 0)
+            emit_u32(&mut w, 0, (RDATA_VA + OFF_APP_CLS) as u32);
+            emit_u32(&mut w, 1, (RDATA_VA + OFF_APP_TITLE) as u32);
+            emit_u32(&mut w, 2, 0);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 0);
+            mov_reg(&mut w, 20, 0);
+
+            // 2. x21 = CreateWindowExA("EDIT", "", x20, 101)
+            emit_u32(&mut w, 0, (RDATA_VA + OFF_EDIT_CLS) as u32);
+            emit_u32(&mut w, 1, (RDATA_VA + OFF_EMPTY) as u32);
+            mov_reg(&mut w, 2, 20);
+            emit_u32(&mut w, 3, 101);
+            call_iat(&mut w, 0);
+            mov_reg(&mut w, 21, 0);
+
+            // 3. EditReplaceSel("Ammqr OS"), EditReplaceSel(" BUG")
+            mov_reg(&mut w, 0, 21);
+            emit_u32(&mut w, 1, (RDATA_VA + OFF_TEXT1) as u32);
+            emit_u32(&mut w, 2, 1);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 3);
+
+            mov_reg(&mut w, 0, 21);
+            emit_u32(&mut w, 1, (RDATA_VA + OFF_TEXT2) as u32);
+            emit_u32(&mut w, 2, 1);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 3);
+
+            // 4. Ctrl+Z, Ctrl+Y, Ctrl+Z, Ctrl+A, Ctrl+C
+            for vk in [b'Z' as u32, b'Y' as u32, b'Z' as u32, b'A' as u32, b'C' as u32] {
+                mov_reg(&mut w, 0, 20);
+                emit_u32(&mut w, 1, vk);
+                emit_u32(&mut w, 2, 1);
+                emit_u32(&mut w, 3, 0);
+                call_iat(&mut w, 5);
+            }
+
+            // 5. Replace selection with "Win32:", then Ctrl+V
+            mov_reg(&mut w, 0, 21);
+            emit_u32(&mut w, 1, (RDATA_VA + OFF_PREFIX) as u32);
+            emit_u32(&mut w, 2, 1);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 3);
+
+            mov_reg(&mut w, 0, 20);
+            emit_u32(&mut w, 1, b'V' as u32);
+            emit_u32(&mut w, 2, 1);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 5);
+
+            // 6. GDI PaintWindow(main_hwnd)
+            mov_reg(&mut w, 0, 20);
+            emit_u32(&mut w, 1, 0);
+            emit_u32(&mut w, 2, 0);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 6);
+
+            // 7. GetWindowTextA(edit_hwnd, DATA_VA, 128) -> x23 = len
+            mov_reg(&mut w, 0, 21);
+            mov_reg(&mut w, 1, 22);
+            emit_u32(&mut w, 2, 128);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 4);
+            mov_reg(&mut w, 23, 0);
+
+            // 8. RegSetSzA("Software\\AmmqrPad", "LastText", DATA_VA)
+            emit_u32(&mut w, 0, (RDATA_VA + OFF_REG_KEY) as u32);
+            emit_u32(&mut w, 1, (RDATA_VA + OFF_REG_VAL) as u32);
+            mov_reg(&mut w, 2, 22);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 7);
+
+            // 9. WriteFile(-11, DATA_VA, x23)
+            w.push(0x9280_0140); // movn x0, #10 (-11)
+            mov_reg(&mut w, 1, 22);
+            mov_reg(&mut w, 2, 23);
+            emit_u32(&mut w, 3, 0);
+            call_iat(&mut w, 8);
+
+            // 10. ExitProcess(0)
+            emit_u32(&mut w, 0, 0);
+            call_iat(&mut w, 9);
+
+            let mut code = Vec::with_capacity(w.len() * 4);
+            for insn in w {
+                code.extend_from_slice(&insn.to_le_bytes());
+            }
+            assert!(copy_to_user_in(aspace, TEXT_VA, &code));
+        }
+    }
+
+    // Strict hardware W^X: `.text` and `THUNK_VA` are RX, `.rdata` and `.idata` are RO!
+    assert!(protect_user_4k_in(aspace, TEXT_VA, false, true));
+    assert!(protect_user_4k_in(aspace, THUNK_VA, false, true));
+    assert!(protect_user_4k_in(aspace, RDATA_VA, false, false));
+    assert!(protect_user_4k_in(aspace, IDATA_VA, false, false));
+
+    let mut regs = UserRegs::new();
+    regs.set_ip(TEXT_VA);
+    regs.set_sp(STACK_VA + 0xFF0);
+    regs.set_gs(TEB_VA);
+
+    let mut w32 = Win32Subsystem::new();
+    w32.register_class("AmmqrPadClass", TEXT_VA, 0xF8FAFC);
+    let haccel = w32.create_accelerator_table(default_editor_accelerators());
+
+    let mut stdout = String::new();
+    let mut exit_code = -1i32;
+    let mut syscalls = 0u32;
+    let mut painted_pixels = 0usize;
+
+    switch_user_address_space(aspace);
+    flush_icache_range(TEXT_VA, 512);
+    flush_icache_range(THUNK_VA, 320);
+
+    let read_user_str = |addr: u64, cap: usize| -> String {
+        let mut buf = alloc::vec![0u8; cap];
+        let n = read_user_cstr_in(aspace, addr, &mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+
+    for _ in 0..64 {
+        match run_user_once(&mut regs) {
+            UserTrapReason::Syscall => {
+                syscalls += 1;
+                let nr = regs.syscall_num();
+                let args = regs.syscall_args();
+                match nr {
+                    SYS_CREATE_WINDOW => {
+                        let cls = read_user_str(args[0], 64);
+                        let title = read_user_str(args[1], 128);
+                        let parent = args[2];
+                        let cid = args[3] as u16;
+                        let hwnd = w32.create_window_ex(
+                            &cls,
+                            &title,
+                            0x5000_0000,
+                            if parent == 0 { 0 } else { 12 },
+                            if parent == 0 { 0 } else { 12 },
+                            if parent == 0 { 320 } else { 296 },
+                            if parent == 0 { 200 } else { 160 },
+                            parent,
+                            cid,
+                        );
+                        regs.set_syscall_ret(hwnd as i64);
+                    }
+                    SYS_SEND_MSG => {
+                        let res = w32.send_message(args[0], args[1] as u32, args[2], args[3] as i64);
+                        regs.set_syscall_ret(res);
+                    }
+                    SYS_EDIT_REPLACE_SEL => {
+                        let txt = read_user_str(args[1], 256);
+                        let ok = w32.edit_replace_sel(args[0], &txt, args[2] != 0);
+                        regs.set_syscall_ret(i64::from(ok));
+                    }
+                    SYS_GET_WIN_TEXT => {
+                        let txt = w32.get_window_text(args[0]);
+                        let max_n = (args[2] as usize).min(255);
+                        let mut out = txt.as_bytes()[..txt.len().min(max_n)].to_vec();
+                        let len = out.len();
+                        out.push(0);
+                        let _ = copy_to_user_in(aspace, args[1], &out);
+                        regs.set_syscall_ret(len as i64);
+                    }
+                    SYS_INJECT_ACCEL => {
+                        w32.inject_key(args[0], Some(haccel), args[1] as u16, args[2] != 0, args[3] != 0, false);
+                        regs.set_syscall_ret(1);
+                    }
+                    SYS_GDI_PAINT => {
+                        painted_pixels = w32.paint_window_tree(args[0]);
+                        regs.set_syscall_ret(painted_pixels as i64);
+                    }
+                    SYS_REG_SET_SZ => {
+                        let subkey = read_user_str(args[0], 128);
+                        let val_name = read_user_str(args[1], 64);
+                        let val_str = read_user_str(args[2], 256);
+                        let ok = if let Ok(hk) = w32.registry.reg_create_key_ex(HKEY_CURRENT_USER, &subkey, 0) {
+                            let rc = w32.registry.reg_set_value_ex(hk, &val_name, RegValueData::Sz(val_str));
+                            let _ = w32.registry.reg_close_key(hk);
+                            rc == 0
+                        } else {
+                            false
+                        };
+                        regs.set_syscall_ret(i64::from(ok));
+                    }
+                    SYS_WRITE_FILE => {
+                        let len = (args[2] as usize).min(256);
+                        let mut buf = alloc::vec![0u8; len];
+                        if copy_from_user_in(aspace, args[1], &mut buf) {
+                            stdout.push_str(&String::from_utf8_lossy(&buf));
+                            regs.set_syscall_ret(1);
+                        } else {
+                            regs.set_syscall_ret(0);
+                        }
+                    }
+                    SYS_EXIT_PROC => {
+                        exit_code = args[0] as i32;
+                        break;
+                    }
+                    _ => {
+                        regs.set_syscall_ret(-38);
+                        break;
+                    }
+                }
+            }
+            UserTrapReason::TimerIrq => continue,
+            _ => break,
+        }
+    }
+
+    let mut peb_slot = [0u8; 8];
+    let peb_verified = copy_from_user_in(aspace, DATA_VA + 0x100, &mut peb_slot)
+        && u64::from_le_bytes(peb_slot) == PEB_VA;
+
+    switch_user_address_space(kernel_aspace);
+    let _ = scrub_user_pages_in(aspace, &all_pages);
+
+    let clipboard_text = w32.clipboard.get_unicode_text().unwrap_or_default();
+    let registry_value = match w32
+        .registry
+        .get_path_value("HKEY_CURRENT_USER\\Software\\AmmqrPad", "LastText")
+    {
+        Some(RegValueData::Sz(s)) => s.clone(),
+        _ => String::new(),
+    };
+
+    Win32Ring3Report {
+        stdout,
+        exit_code,
+        syscalls,
+        painted_pixels,
+        clipboard_text,
+        registry_value,
+        peb_verified,
+        api_sets_resolved,
+    }
+}

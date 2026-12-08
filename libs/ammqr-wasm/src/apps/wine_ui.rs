@@ -11,6 +11,9 @@
 use ammqr_core::atlas_engine::LayoutKind;
 use ammqr_core::pe_loader::build_real_pe32_i386_sample;
 use ammqr_core::win_installer::{BottleRuntimeComponent, InstalledWinApp};
+use ammqr_core::win32_subsystem::{
+    EM_CANREDO, EM_CANUNDO, VK_BACK, VK_RETURN, Win32Subsystem, default_editor_accelerators,
+};
 use ammqr_core::wine_wayland::WineWaylandRuntime;
 
 use crate::gfx::{
@@ -40,6 +43,11 @@ pub struct WineUiAction {
 
 pub struct WinePrismUiState {
     pub rt: WineWaylandRuntime,
+    pub win32_sub: Win32Subsystem,
+    pub win32_top_hwnd: u64,
+    pub win32_edit_hwnd: u64,
+    pub win32_haccel: u64,
+    pub win32_edit_focused: bool,
     pub winrar_rect: (i32, i32, i32, i32),
     pub chrome_rect: (i32, i32, i32, i32),
     pub dynamic_rect: (i32, i32, i32, i32),
@@ -55,8 +63,41 @@ impl Default for WinePrismUiState {
 
 impl WinePrismUiState {
     pub fn new() -> Self {
+        let mut win32_sub = Win32Subsystem::new();
+        let win32_top_hwnd = win32_sub.create_window_ex(
+            "AmmqrWin32App",
+            "AmWin-NT 11 Surface",
+            0,
+            0,
+            0,
+            736,
+            98,
+            0,
+            0,
+        );
+        let win32_edit_hwnd = win32_sub.create_window_ex(
+            "EDIT",
+            "",
+            0,
+            8,
+            8,
+            720,
+            82,
+            win32_top_hwnd,
+            101,
+        );
+        let win32_haccel = win32_sub.create_accelerator_table(default_editor_accelerators());
+        win32_sub.set_focus(win32_edit_hwnd);
+        win32_sub.inject_text("AmWin-NT 11 Live Win32 EDIT (type here, Ctrl+Z Undo / Ctrl+Y Redo)");
+        let _ = win32_sub.paint_window_tree(win32_top_hwnd);
+
         Self {
             rt: WineWaylandRuntime::new(),
+            win32_sub,
+            win32_top_hwnd,
+            win32_edit_hwnd,
+            win32_haccel,
+            win32_edit_focused: false,
             winrar_rect: (295, 86, 690, 474),
             chrome_rect: (204, 42, 872, 574),
             dynamic_rect: (252, 68, 776, 514),
@@ -91,6 +132,9 @@ impl WinePrismUiState {
     pub fn open_any_exe_bytes(&mut self, filename: &str, bytes: &[u8]) -> Result<u32, &'static str> {
         let pid = self.rt.launch_any_pe_bytes(filename, bytes)?;
         self.focused_app = Some(2);
+        self.win32_edit_focused = true;
+        self.win32_sub.set_focus(self.win32_edit_hwnd);
+        let _ = self.win32_sub.paint_window_tree(self.win32_top_hwnd);
         Ok(pid)
     }
 
@@ -181,6 +225,31 @@ impl WinePrismUiState {
         }
     }
 
+    fn blit_rgb_canvas(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, src_w: i32, src_h: i32, px: &[u32]) {
+        if src_w <= 0 || src_h <= 0 || px.len() < (src_w as usize * src_h as usize) {
+            return;
+        }
+        for dy in 0..src_h {
+            let py = dst_y + dy;
+            if py < 0 || py >= HEIGHT as i32 {
+                continue;
+            }
+            let row = (dy as usize) * (src_w as usize);
+            for dx in 0..src_w {
+                let pxx = dst_x + dx;
+                if pxx < 0 || pxx >= WIDTH as i32 {
+                    continue;
+                }
+                let rgb = px[row + dx as usize];
+                let di = ((py as usize) * WIDTH + (pxx as usize)) * 4;
+                fb[di] = ((rgb >> 16) & 0xFF) as u8;
+                fb[di + 1] = ((rgb >> 8) & 0xFF) as u8;
+                fb[di + 2] = (rgb & 0xFF) as u8;
+                fb[di + 3] = 255;
+            }
+        }
+    }
+
     fn draw_dynamic_exe_window(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, acc: u32) {
         let Some(ref win) = self.rt.dynamic_app else {
             return;
@@ -245,19 +314,67 @@ impl WinePrismUiState {
             px += dw + 8;
         }
 
-        // Live WineBridge / Wayland Surface Output Console
-        let cy = py + 34;
-        let ch = (wy + wh - 66 - cy).max(96);
-        draw_glass_panel_specular(fb, hx, cy, hw, ch, 12.0, 0x070E1C, 0x0A1426, 246, CYAN, 90);
-        for (i, line) in win.console_lines.iter().take(8).enumerate() {
+        // Live WineBridge / Wayland Surface Output Console + Live AmWin-NT 11 GDI32 / EDIT Surface
+        let cy = py + 30;
+        let console_h = 74;
+        draw_glass_panel_specular(fb, hx, cy, hw, console_h, 10.0, 0x070E1C, 0x0A1426, 246, CYAN, 90);
+        for (i, line) in win.console_lines.iter().take(3).enumerate() {
             let col = if line.starts_with("[installer]") {
                 GREEN
-            } else if line.starts_with("[win32]") {
+            } else if line.starts_with("[win32]") || line.starts_with("[amwin-nt11]") {
                 NEON
             } else {
                 SUB
             };
-            text.draw_clipped(fb, FontKind::MonoRegular, 11, hx + 14, cy + 12 + (i as i32) * 20, hx + hw - 14, line, col, 242);
+            text.draw_clipped(fb, FontKind::MonoRegular, 10, hx + 12, cy + 9 + (i as i32) * 20, hx + hw - 12, line, col, 242);
+        }
+
+        // Interactive Win32 GDI32 + EDIT Control Surface (Real Ctrl+Z Undo / Ctrl+Y Redo!)
+        let gy = cy + console_h + 10;
+        let can_undo = self
+            .win32_sub
+            .windows
+            .get(&self.win32_edit_hwnd)
+            .and_then(|w| w.edit.as_ref())
+            .is_some_and(|e| e.can_undo());
+        let can_redo = self
+            .win32_sub
+            .windows
+            .get(&self.win32_edit_hwnd)
+            .and_then(|w| w.edit.as_ref())
+            .is_some_and(|e| e.can_redo());
+        text.draw(
+            fb,
+            FontKind::SansSemiBold,
+            10,
+            hx + 2,
+            gy + 2,
+            "LIVE WIN32 GDI32 + EDIT CONTROL (CLICK TO TYPE · CTRL+Z UNDO · CTRL+Y REDO)",
+            if self.win32_edit_focused { NEON } else { MUTED },
+            235,
+        );
+        // Toolbar Undo / Redo buttons
+        let ux = hx + hw - 144;
+        fill_rounded_rect(fb, ux, gy - 2, 68, 20, 6.0, if can_undo { 0x1E3A5F } else { 0x111C2F }, 240);
+        draw_rounded_border(fb, ux, gy - 2, 68, 20, 6.0, if can_undo { NEON } else { 0x334155 }, 120);
+        text.draw(fb, FontKind::MonoRegular, 10, ux + 10, gy + 3, "Undo ^Z", if can_undo { INK } else { MUTED }, 240);
+        let rx_btn = hx + hw - 70;
+        fill_rounded_rect(fb, rx_btn, gy - 2, 70, 20, 6.0, if can_redo { 0x1E3A5F } else { 0x111C2F }, 240);
+        draw_rounded_border(fb, rx_btn, gy - 2, 70, 20, 6.0, if can_redo { AQUA } else { 0x334155 }, 120);
+        text.draw(fb, FontKind::MonoRegular, 10, rx_btn + 10, gy + 3, "Redo ^Y", if can_redo { INK } else { MUTED }, 240);
+
+        if let Some(top_win) = self.win32_sub.windows.get(&self.win32_top_hwnd) {
+            Self::blit_rgb_canvas(fb, hx, gy + 22, top_win.surface.w, top_win.surface.h, &top_win.surface.px);
+            draw_rounded_border(
+                fb,
+                hx,
+                gy + 22,
+                top_win.surface.w,
+                top_win.surface.h,
+                6.0,
+                if self.win32_edit_focused { NEON } else { CYAN },
+                150,
+            );
         }
 
         // Bottom Action Bar (`Open Bottles Studio` + Primary `Install into Bottle` / `Installed OK`)
@@ -637,6 +754,38 @@ impl WinePrismUiState {
                                 ..Default::default()
                             };
                         }
+                        // Toolbar Undo (`Ctrl+Z`) / Redo (`Ctrl+Y`) buttons on Live Win32 GDI Surface
+                        let gy = 340;
+                        if (gy - 4..=gy + 20).contains(&ly) {
+                            let ux = ww - 20 - 144;
+                            let rx_btn = ww - 20 - 70;
+                            if (ux..=ux + 68).contains(&lx) {
+                                let can = self.win32_sub.send_message(self.win32_edit_hwnd, EM_CANUNDO, 0, 0) != 0;
+                                self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Z' as u16, true, false, false);
+                                let _ = self.win32_sub.paint_window_tree(self.win32_top_hwnd);
+                                return WineUiAction {
+                                    consumed: true,
+                                    toast: Some(String::from(if can { "Win32 EDIT Undo (Ctrl+Z)" } else { "Win32 Undo stack empty" })),
+                                    ..Default::default()
+                                };
+                            }
+                            if (rx_btn..=rx_btn + 70).contains(&lx) {
+                                let can = self.win32_sub.send_message(self.win32_edit_hwnd, EM_CANREDO, 0, 0) != 0;
+                                self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Y' as u16, true, false, false);
+                                let _ = self.win32_sub.paint_window_tree(self.win32_top_hwnd);
+                                return WineUiAction {
+                                    consumed: true,
+                                    toast: Some(String::from(if can { "Win32 EDIT Redo (Ctrl+Y)" } else { "Win32 Redo stack empty" })),
+                                    ..Default::default()
+                                };
+                            }
+                        }
+                        if (gy + 20..=gy + 122).contains(&ly) && (20..=ww - 20).contains(&lx) {
+                            self.win32_edit_focused = true;
+                            self.win32_sub.set_focus(self.win32_edit_hwnd);
+                            let _ = self.win32_sub.paint_window_tree(self.win32_top_hwnd);
+                            return WineUiAction { consumed: true, ..Default::default() };
+                        }
                         // Bottom-left `Open Bottles Studio`
                         if (20..=194).contains(&lx) && (wh - 52..=wh - 14).contains(&ly) {
                             self.open_bottles_studio();
@@ -819,6 +968,37 @@ impl WinePrismUiState {
     }
 
     pub fn on_key_char(&mut self, ch: u32) -> bool {
+        if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open)
+            && self.focused_app == Some(2)
+            && self.win32_edit_focused
+        {
+            match ch {
+                27 => self.win32_edit_focused = false,
+                0xE017 => {
+                    // Ctrl+Z -> Win32 TranslateAcceleratorW -> EM_UNDO
+                    self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Z' as u16, true, false, false);
+                }
+                0xE018 => {
+                    // Ctrl+Shift+Z / Ctrl+Y -> Win32 TranslateAcceleratorW -> EM_REDO
+                    self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Y' as u16, true, false, false);
+                }
+                8 => {
+                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_BACK, false, false, false);
+                }
+                13 => {
+                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_RETURN, false, false, false);
+                }
+                c if (0x20..=0x7E).contains(&c) || c >= 0xA0 => {
+                    if let Some(ch_u) = char::from_u32(c) {
+                        let mut buf = [0u8; 4];
+                        self.win32_sub.inject_text(ch_u.encode_utf8(&mut buf));
+                    }
+                }
+                _ => return false,
+            }
+            let _ = self.win32_sub.paint_window_tree(self.win32_top_hwnd);
+            return true;
+        }
         if self.rt.chrome.open && self.rt.chrome.url_bar_focused {
             if ch == 27 {
                 self.rt.chrome.url_bar_focused = false;
