@@ -4,17 +4,18 @@
 //! Pure `#![no_std]` `#![forbid(unsafe_code)]` **X.509 v3 Certificate Chain & TLS 1.3
 //! `CertificateVerify` Cryptographic Verifier**:
 //! - Pure-Rust arbitrary-precision RSA modular exponentiation (2048/3072/4096-bit)
-//! - **RFC 8017 RSASSA-PSS (SHA-256)** (`0x0804`) & **RSASSA-PKCS1-v1_5 (SHA-256)** (`0x0401`)
+//! - **RFC 8017 RSASSA-PSS (SHA-256/384/512)** (`0x0804`/`0x0805`/`0x0806`) & **RSASSA-PKCS1-v1_5 (SHA-256/384/512)** (`0x0401`)
+//! - **FIPS 186-4 ECDSA P-256 (`secp256r1`) & P-384 (`secp384r1`)** (`0x0403`/`0x0503`) signature verification
 //! - **RFC 8032 Ed25519** (`0x0807`) signature verification
 //! - **ASN.1 DER `UTCTime` / `GeneralizedTime`** validity window check (`notBefore`..`notAfter`)
-//! - **Full Certificate Chain** issuer->subject cryptographic linking + Root CA Trust Anchor store
-//! - **Self-signed / MITM / Expired / Tampered** certificate rejection
+//! - **X.509 v3 `BasicConstraints (CA:TRUE)`**, exact Root CA Trust Anchor store & SPKI pinning
+//! - **Self-signed / MITM / Expired / Tampered / Non-CA** certificate rejection
 
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::crypto::{Sha256, ct_eq};
+use crate::crypto::{Sha256, Sha384, Sha512, ct_eq};
 use crate::crypto_ec::verify_ed25519;
 
 // =============================================================================
@@ -158,6 +159,63 @@ impl BigUint {
         r
     }
 
+    pub fn from_u32(v: u32) -> Self {
+        Self { limbs: vec![v] }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let n = self.limbs.len().max(other.limbs.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry = 0u64;
+        for i in 0..n {
+            let a = *self.limbs.get(i).unwrap_or(&0) as u64;
+            let b = *other.limbs.get(i).unwrap_or(&0) as u64;
+            let s = a + b + carry;
+            out.push(s as u32);
+            carry = s >> 32;
+        }
+        if carry != 0 {
+            out.push(carry as u32);
+        }
+        let mut res = Self { limbs: out };
+        res.trim();
+        res
+    }
+
+    fn add_mod(&self, other: &Self, modulus: &Self) -> Self {
+        let mut s = self.add(other);
+        if s.cmp_val(modulus) != core::cmp::Ordering::Less {
+            s.sub_in_place(modulus);
+        }
+        s
+    }
+
+    fn sub_mod(&self, other: &Self, modulus: &Self) -> Self {
+        if self.cmp_val(other) != core::cmp::Ordering::Less {
+            let mut d = self.clone();
+            d.sub_in_place(other);
+            d
+        } else {
+            let mut s = self.add(modulus);
+            s.sub_in_place(other);
+            s
+        }
+    }
+
+    fn mul_mod(&self, other: &Self, modulus: &Self) -> Self {
+        self.mul(other).rem(modulus)
+    }
+
+    /// Computes modular inverse `self^-1 mod p` for prime `p` via Fermat's Little Theorem `self^(p-2) mod p`.
+    fn inv_mod_prime(&self, p: &Self) -> Option<Self> {
+        if self.is_zero() || p.cmp_val(&Self::from_u32(3)) == core::cmp::Ordering::Less {
+            return None;
+        }
+        let mut exp = p.clone();
+        exp.sub_in_place(&Self::from_u32(2));
+        Some(self.modpow(&exp, p))
+    }
+
     /// Computes `self^exp mod modulus` (fast binary exponentiation; e=65537 takes only 16 squarings + 1 mul!).
     pub fn modpow(&self, exp: &Self, modulus: &Self) -> Self {
         if modulus.is_zero() {
@@ -179,6 +237,313 @@ impl BigUint {
 }
 
 // =============================================================================
+// 1B. PURE-RUST FIPS 186-4 ECDSA VERIFICATION (SECP256R1 / P-256 & SECP384R1 / P-384)
+// =============================================================================
+
+struct ShortWeierstrassCurve {
+    coord_len: usize,
+    p: BigUint,
+    n: BigUint,
+    b: BigUint,
+    gx: BigUint,
+    gy: BigUint,
+}
+
+#[derive(Clone)]
+struct JacPoint {
+    x: BigUint,
+    y: BigUint,
+    z: BigUint,
+    infinity: bool,
+}
+
+impl JacPoint {
+    fn inf() -> Self {
+        Self {
+            x: BigUint::from_u32(0),
+            y: BigUint::from_u32(1),
+            z: BigUint::from_u32(0),
+            infinity: true,
+        }
+    }
+
+    fn from_affine(x: BigUint, y: BigUint) -> Self {
+        Self {
+            x,
+            y,
+            z: BigUint::from_u32(1),
+            infinity: false,
+        }
+    }
+}
+
+impl ShortWeierstrassCurve {
+    fn p256() -> Self {
+        const P: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        const N: [u8; 32] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
+        ];
+        const B: [u8; 32] = [
+            0x5A, 0xC6, 0x35, 0xD8, 0xAA, 0x3A, 0x93, 0xE7, 0xB3, 0xEB, 0xBD, 0x55, 0x76, 0x98, 0x86, 0xBC,
+            0x65, 0x1D, 0x06, 0xB0, 0xCC, 0x53, 0xB0, 0xF6, 0x3B, 0xCE, 0x3C, 0x3E, 0x27, 0xD2, 0x60, 0x4B,
+        ];
+        const GX: [u8; 32] = [
+            0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40, 0xF2,
+            0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2, 0x96,
+        ];
+        const GY: [u8; 32] = [
+            0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7, 0xEB, 0x4A, 0x7C, 0x0F, 0x9E, 0x16,
+            0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5,
+        ];
+        Self {
+            coord_len: 32,
+            p: BigUint::from_be_bytes(&P),
+            n: BigUint::from_be_bytes(&N),
+            b: BigUint::from_be_bytes(&B),
+            gx: BigUint::from_be_bytes(&GX),
+            gy: BigUint::from_be_bytes(&GY),
+        }
+    }
+
+    fn p384() -> Self {
+        const P: [u8; 48] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        const N: [u8; 48] = [
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC7, 0x63, 0x4D, 0x81, 0xF4, 0x37, 0x2D, 0xDF,
+            0x58, 0x1A, 0x0D, 0xB2, 0x48, 0xB0, 0xA7, 0x7A, 0xEC, 0xEC, 0x19, 0x6A, 0xCC, 0xC5, 0x29, 0x73,
+        ];
+        const B: [u8; 48] = [
+            0xB3, 0x31, 0x2F, 0xA7, 0xE2, 0x3E, 0xE7, 0xE4, 0x98, 0x8E, 0x05, 0x6B, 0xE3, 0xF8, 0x2D, 0x19,
+            0x18, 0x1D, 0x9C, 0x6E, 0xFE, 0x81, 0x41, 0x12, 0x03, 0x14, 0x08, 0x8F, 0x50, 0x13, 0x87, 0x5A,
+            0xC6, 0x56, 0x39, 0x8D, 0x8A, 0x2E, 0xD1, 0x9D, 0x2A, 0x85, 0xC8, 0xED, 0xD3, 0xEC, 0x2A, 0xEF,
+        ];
+        const GX: [u8; 48] = [
+            0xAA, 0x87, 0xCA, 0x22, 0xBE, 0x8B, 0x05, 0x37, 0x8E, 0xB1, 0xC7, 0x1E, 0xF3, 0x20, 0xAD, 0x74,
+            0x6E, 0x1D, 0x3B, 0x62, 0x8B, 0xA7, 0x9B, 0x98, 0x59, 0xF7, 0x41, 0xE0, 0x82, 0x54, 0x2A, 0x38,
+            0x55, 0x02, 0xF2, 0x5D, 0xBF, 0x55, 0x29, 0x6C, 0x3A, 0x54, 0x5E, 0x38, 0x72, 0x76, 0x0A, 0xB7,
+        ];
+        const GY: [u8; 48] = [
+            0x36, 0x17, 0xDE, 0x4A, 0x96, 0x26, 0x2C, 0x6F, 0x5D, 0x9E, 0x98, 0xBF, 0x92, 0x92, 0xDC, 0x29,
+            0xF8, 0xF4, 0x1D, 0xBD, 0x28, 0x9A, 0x14, 0x7C, 0xE9, 0xDA, 0x31, 0x13, 0xB5, 0xF0, 0xB8, 0xC0,
+            0x0A, 0x60, 0xB1, 0xCE, 0x1D, 0x7E, 0x81, 0x9D, 0x7A, 0x43, 0x1D, 0x7C, 0x90, 0xEA, 0x0E, 0x5F,
+        ];
+        Self {
+            coord_len: 48,
+            p: BigUint::from_be_bytes(&P),
+            n: BigUint::from_be_bytes(&N),
+            b: BigUint::from_be_bytes(&B),
+            gx: BigUint::from_be_bytes(&GX),
+            gy: BigUint::from_be_bytes(&GY),
+        }
+    }
+
+    fn is_on_curve(&self, x: &BigUint, y: &BigUint) -> bool {
+        if x.cmp_val(&self.p) != core::cmp::Ordering::Less
+            || y.cmp_val(&self.p) != core::cmp::Ordering::Less
+        {
+            return false;
+        }
+        let lhs = y.mul_mod(y, &self.p);
+        let x2 = x.mul_mod(x, &self.p);
+        let x3 = x2.mul_mod(x, &self.p);
+        let three_x = x.mul_mod(&BigUint::from_u32(3), &self.p);
+        let rhs = x3.sub_mod(&three_x, &self.p).add_mod(&self.b, &self.p);
+        lhs == rhs
+    }
+
+    /// Jacobian point doubling (`a = -3 mod p`, EFD `dbl-2001-b`).
+    fn double(&self, pt: &JacPoint) -> JacPoint {
+        if pt.infinity || pt.y.is_zero() || pt.z.is_zero() {
+            return JacPoint::inf();
+        }
+        let p = &self.p;
+        let delta = pt.z.mul_mod(&pt.z, p);
+        let gamma = pt.y.mul_mod(&pt.y, p);
+        let beta = pt.x.mul_mod(&gamma, p);
+        let x_minus_d = pt.x.sub_mod(&delta, p);
+        let x_plus_d = pt.x.add_mod(&delta, p);
+        let alpha = x_minus_d.mul_mod(&x_plus_d, p).mul_mod(&BigUint::from_u32(3), p);
+
+        let beta2 = beta.add_mod(&beta, p);
+        let beta4 = beta2.add_mod(&beta2, p);
+        let beta8 = beta4.add_mod(&beta4, p);
+        let x3 = alpha.mul_mod(&alpha, p).sub_mod(&beta8, p);
+
+        let yz = pt.y.add_mod(&pt.z, p);
+        let z3 = yz.mul_mod(&yz, p).sub_mod(&gamma, p).sub_mod(&delta, p);
+
+        let gamma2 = gamma.mul_mod(&gamma, p);
+        let gamma2_8 = gamma2.mul_mod(&BigUint::from_u32(8), p);
+        let y3 = alpha
+            .mul_mod(&beta4.sub_mod(&x3, p), p)
+            .sub_mod(&gamma2_8, p);
+        JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+            infinity: false,
+        }
+    }
+
+    /// Jacobian point addition (EFD `add-2007-bl`).
+    fn add(&self, p1: &JacPoint, p2: &JacPoint) -> JacPoint {
+        if p1.infinity {
+            return p2.clone();
+        }
+        if p2.infinity {
+            return p1.clone();
+        }
+        let p = &self.p;
+        let z1z1 = p1.z.mul_mod(&p1.z, p);
+        let z2z2 = p2.z.mul_mod(&p2.z, p);
+        let u1 = p1.x.mul_mod(&z2z2, p);
+        let u2 = p2.x.mul_mod(&z1z1, p);
+        let s1 = p1.y.mul_mod(&p2.z, p).mul_mod(&z2z2, p);
+        let s2 = p2.y.mul_mod(&p1.z, p).mul_mod(&z1z1, p);
+        if u1 == u2 {
+            return if s1 == s2 {
+                self.double(p1)
+            } else {
+                JacPoint::inf()
+            };
+        }
+        let h = u2.sub_mod(&u1, p);
+        let h2 = h.add_mod(&h, p);
+        let i_val = h2.mul_mod(&h2, p);
+        let j = h.mul_mod(&i_val, p);
+        let r_diff = s2.sub_mod(&s1, p);
+        let r = r_diff.add_mod(&r_diff, p);
+        let v = u1.mul_mod(&i_val, p);
+        let v2 = v.add_mod(&v, p);
+        let x3 = r.mul_mod(&r, p).sub_mod(&j, p).sub_mod(&v2, p);
+        let s1j = s1.mul_mod(&j, p);
+        let s1j2 = s1j.add_mod(&s1j, p);
+        let y3 = r.mul_mod(&v.sub_mod(&x3, p), p).sub_mod(&s1j2, p);
+        let z12 = p1.z.add_mod(&p2.z, p);
+        let z3 = z12
+            .mul_mod(&z12, p)
+            .sub_mod(&z1z1, p)
+            .sub_mod(&z2z2, p)
+            .mul_mod(&h, p);
+        JacPoint {
+            x: x3,
+            y: y3,
+            z: z3,
+            infinity: false,
+        }
+    }
+
+    /// Computes `u1 * G + u2 * Q` via Shamir's simultaneous multi-scalar trick.
+    fn shamir_mul(&self, u1: &BigUint, u2: &BigUint, q: &JacPoint) -> JacPoint {
+        let g = JacPoint::from_affine(self.gx.clone(), self.gy.clone());
+        let gq = self.add(&g, q);
+        let bits = u1.bit_len().max(u2.bit_len());
+        let mut acc = JacPoint::inf();
+        for bit in (0..bits).rev() {
+            if !acc.infinity {
+                acc = self.double(&acc);
+            }
+            match (u1.get_bit(bit), u2.get_bit(bit)) {
+                (true, false) => acc = self.add(&acc, &g),
+                (false, true) => acc = self.add(&acc, q),
+                (true, true) => acc = self.add(&acc, &gq),
+                (false, false) => {}
+            }
+        }
+        acc
+    }
+
+    fn verify_der_digest(&self, sec1_pub: &[u8], digest_be: &[u8], sig_der: &[u8]) -> bool {
+        if sec1_pub.len() != 1 + 2 * self.coord_len || sec1_pub[0] != 0x04 {
+            return false;
+        }
+        let qx = BigUint::from_be_bytes(&sec1_pub[1..1 + self.coord_len]);
+        let qy = BigUint::from_be_bytes(&sec1_pub[1 + self.coord_len..]);
+        if !self.is_on_curve(&qx, &qy) {
+            return false;
+        }
+        let Some((r_bytes, s_bytes)) = parse_der_ecdsa_rs(sig_der, self.coord_len) else {
+            return false;
+        };
+        let r = BigUint::from_be_bytes(r_bytes);
+        let s = BigUint::from_be_bytes(s_bytes);
+        if r.is_zero()
+            || s.is_zero()
+            || r.cmp_val(&self.n) != core::cmp::Ordering::Less
+            || s.cmp_val(&self.n) != core::cmp::Ordering::Less
+        {
+            return false;
+        }
+        let z_slice = &digest_be[..digest_be.len().min(self.coord_len)];
+        let z = BigUint::from_be_bytes(z_slice).rem(&self.n);
+        let Some(w) = s.inv_mod_prime(&self.n) else {
+            return false;
+        };
+        let u1 = z.mul_mod(&w, &self.n);
+        let u2 = r.mul_mod(&w, &self.n);
+        let q = JacPoint::from_affine(qx, qy);
+        let pt = self.shamir_mul(&u1, &u2, &q);
+        if pt.infinity || pt.z.is_zero() {
+            return false;
+        }
+        let Some(z_inv) = pt.z.inv_mod_prime(&self.p) else {
+            return false;
+        };
+        let z_inv2 = z_inv.mul_mod(&z_inv, &self.p);
+        let rx = pt.x.mul_mod(&z_inv2, &self.p).rem(&self.n);
+        rx == r
+    }
+}
+
+fn parse_der_ecdsa_rs(sig: &[u8], max_coord: usize) -> Option<(&[u8], &[u8])> {
+    let (0x30, seq, rem, _) = read_der_tlv(sig)? else {
+        return None;
+    };
+    if !rem.is_empty() {
+        return None;
+    }
+    let (0x02, r_raw, rest, _) = read_der_tlv(seq)? else {
+        return None;
+    };
+    let (0x02, s_raw, tail, _) = read_der_tlv(rest)? else {
+        return None;
+    };
+    if !tail.is_empty() || r_raw.is_empty() || s_raw.is_empty() {
+        return None;
+    }
+    // Reject negative DER INTEGERs (high bit set without leading 0x00 pad)
+    if (r_raw[0] & 0x80) != 0 || (s_raw[0] & 0x80) != 0 {
+        return None;
+    }
+    let r = strip_leading_zeros(r_raw);
+    let s = strip_leading_zeros(s_raw);
+    if r.len() > max_coord || s.len() > max_coord {
+        return None;
+    }
+    Some((r, s))
+}
+
+/// Verifies an **ECDSA P-256 (`secp256r1`) SHA-256** DER signature (TLS 1.3 `0x0403` & X.509 `ecdsa-with-SHA256`).
+pub fn verify_ecdsa_p256_sha256(sec1_pub: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
+    let digest = Sha256::digest(message);
+    ShortWeierstrassCurve::p256().verify_der_digest(sec1_pub, &digest, sig_der)
+}
+
+/// Verifies an **ECDSA P-384 (`secp384r1`) SHA-384** DER signature (TLS 1.3 `0x0503` & X.509 `ecdsa-with-SHA384`).
+pub fn verify_ecdsa_p384_sha384(sec1_pub: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
+    let digest = Sha384::digest(message);
+    ShortWeierstrassCurve::p384().verify_der_digest(sec1_pub, &digest, sig_der)
+}
+
+// =============================================================================
 // 2. RSA-PKCS1-v1_5 (SHA-256) & RSA-PSS (SHA-256) VERIFICATION (RFC 8017)
 // =============================================================================
 
@@ -187,33 +552,90 @@ pub enum CertPublicKey {
     Rsa { n: Vec<u8>, e: Vec<u8> },
     Ed25519([u8; 32]),
     EcdsaP256(Vec<u8>),
+    EcdsaP384(Vec<u8>),
     Other,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashAlg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HashAlg {
+    fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    fn hash_vec(self, parts: &[&[u8]]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => {
+                let mut h = Sha256::new();
+                for p in parts {
+                    h.update(p);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha384 => {
+                let mut h = Sha384::new();
+                for p in parts {
+                    h.update(p);
+                }
+                h.finalize().to_vec()
+            }
+            Self::Sha512 => {
+                let mut h = Sha512::new();
+                for p in parts {
+                    h.update(p);
+                }
+                h.finalize().to_vec()
+            }
+        }
+    }
+}
+
 /// SHA-256 DigestInfo DER prefix (RFC 8017 §9.2):
-/// `30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20`
 const DIGEST_INFO_SHA256_PREFIX: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
     0x05, 0x00, 0x04, 0x20,
 ];
+/// SHA-384 DigestInfo DER prefix (RFC 8017 §9.2):
+const DIGEST_INFO_SHA384_PREFIX: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+    0x05, 0x00, 0x04, 0x30,
+];
+/// SHA-512 DigestInfo DER prefix (RFC 8017 §9.2):
+const DIGEST_INFO_SHA512_PREFIX: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+    0x05, 0x00, 0x04, 0x40,
+];
 
-fn mgf1_sha256(seed: &[u8], len: usize) -> Vec<u8> {
+fn mgf1(alg: HashAlg, seed: &[u8], len: usize) -> Vec<u8> {
+    let h_len = alg.digest_len();
     let mut out = Vec::with_capacity(len);
     let mut counter = 0u32;
     while out.len() < len {
-        let mut h = Sha256::new();
-        h.update(seed);
-        h.update(&counter.to_be_bytes());
-        let d = h.finalize();
-        let take = (len - out.len()).min(32);
+        let cnt = counter.to_be_bytes();
+        let d = alg.hash_vec(&[seed, &cnt]);
+        let take = (len - out.len()).min(h_len);
         out.extend_from_slice(&d[..take]);
         counter += 1;
     }
     out
 }
 
-/// Verifies an **RFC 8017 RSASSA-PKCS1-v1_5 SHA-256** signature.
-pub fn verify_rsa_pkcs1_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+fn verify_rsa_pkcs1_with_hash(
+    alg: HashAlg,
+    n_be: &[u8],
+    e_be: &[u8],
+    message: &[u8],
+    sig_be: &[u8],
+) -> bool {
     let n_clean = strip_leading_zeros(n_be);
     let k = n_clean.len();
     if !(128..=512).contains(&k) || sig_be.len() != k {
@@ -228,8 +650,13 @@ pub fn verify_rsa_pkcs1_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be:
     let m = s.modpow(&e, &n);
     let em = m.to_be_bytes_padded(k);
 
-    let digest = Sha256::digest(message);
-    let t_len = DIGEST_INFO_SHA256_PREFIX.len() + 32;
+    let prefix = match alg {
+        HashAlg::Sha256 => &DIGEST_INFO_SHA256_PREFIX,
+        HashAlg::Sha384 => &DIGEST_INFO_SHA384_PREFIX,
+        HashAlg::Sha512 => &DIGEST_INFO_SHA512_PREFIX,
+    };
+    let digest = alg.hash_vec(&[message]);
+    let t_len = prefix.len() + digest.len();
     if k < t_len + 11 {
         return false;
     }
@@ -239,13 +666,33 @@ pub fn verify_rsa_pkcs1_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be:
     expected.push(0x01);
     expected.resize(2 + ps_len, 0xFF);
     expected.push(0x00);
-    expected.extend_from_slice(&DIGEST_INFO_SHA256_PREFIX);
+    expected.extend_from_slice(prefix);
     expected.extend_from_slice(&digest);
     ct_eq(&em, &expected)
 }
 
-/// Verifies an **RFC 8017 RSASSA-PSS SHA-256** signature (TLS 1.3 `rsa_pss_rsae_sha256` `0x0804`).
-pub fn verify_rsa_pss_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+/// Verifies an **RFC 8017 RSASSA-PKCS1-v1_5 SHA-256** signature.
+pub fn verify_rsa_pkcs1_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+    verify_rsa_pkcs1_with_hash(HashAlg::Sha256, n_be, e_be, message, sig_be)
+}
+
+/// Verifies an **RFC 8017 RSASSA-PKCS1-v1_5 SHA-384** signature.
+pub fn verify_rsa_pkcs1_sha384(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+    verify_rsa_pkcs1_with_hash(HashAlg::Sha384, n_be, e_be, message, sig_be)
+}
+
+/// Verifies an **RFC 8017 RSASSA-PKCS1-v1_5 SHA-512** signature.
+pub fn verify_rsa_pkcs1_sha512(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+    verify_rsa_pkcs1_with_hash(HashAlg::Sha512, n_be, e_be, message, sig_be)
+}
+
+fn verify_rsa_pss_with_hash(
+    alg: HashAlg,
+    n_be: &[u8],
+    e_be: &[u8],
+    message: &[u8],
+    sig_be: &[u8],
+) -> bool {
     let n_clean = strip_leading_zeros(n_be);
     let k = n_clean.len();
     if !(128..=512).contains(&k) || sig_be.len() != k {
@@ -260,7 +707,8 @@ pub fn verify_rsa_pss_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &
     let mod_bits = n.bit_len();
     let em_bits = mod_bits.saturating_sub(1);
     let em_len = em_bits.div_ceil(8);
-    if em_len < 66 {
+    let h_len = alg.digest_len();
+    if em_len < h_len + 2 {
         return false;
     }
     let m = s.modpow(&e, &n);
@@ -268,18 +716,16 @@ pub fn verify_rsa_pss_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &
     if em.last() != Some(&0xBC) {
         return false;
     }
-    let h_len = 32usize;
     let db_len = em_len - h_len - 1;
     let masked_db = &em[..db_len];
     let h = &em[db_len..db_len + h_len];
 
-    // Check top unused bits of maskedDB are zero per RFC 8017 §9.1.2
     let top_zero_bits = (8 * em_len).saturating_sub(em_bits);
     if top_zero_bits > 0 && (masked_db[0] & (0xFFu8 << (8 - top_zero_bits))) != 0 {
         return false;
     }
 
-    let db_mask = mgf1_sha256(h, db_len);
+    let db_mask = mgf1(alg, h, db_len);
     let mut db = vec![0u8; db_len];
     for i in 0..db_len {
         db[i] = masked_db[i] ^ db_mask[i];
@@ -288,7 +734,6 @@ pub fn verify_rsa_pss_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &
         db[0] &= 0xFFu8 >> top_zero_bits;
     }
 
-    // Locate 0x01 separator after leading 0x00 padding (handles standard sLen=32 or any valid sLen)
     let mut sep_idx = 0usize;
     while sep_idx < db.len() && db[sep_idx] == 0x00 {
         sep_idx += 1;
@@ -297,14 +742,24 @@ pub fn verify_rsa_pss_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &
         return false;
     }
     let salt = &db[sep_idx + 1..];
-    let m_hash = Sha256::digest(message);
-
-    let mut m_prime = Sha256::new();
-    m_prime.update(&[0u8; 8]);
-    m_prime.update(&m_hash);
-    m_prime.update(salt);
-    let h_prime = m_prime.finalize();
+    let m_hash = alg.hash_vec(&[message]);
+    let h_prime = alg.hash_vec(&[&[0u8; 8], &m_hash, salt]);
     ct_eq(h, &h_prime)
+}
+
+/// Verifies an **RFC 8017 RSASSA-PSS SHA-256** signature (TLS 1.3 `rsa_pss_rsae_sha256` `0x0804`).
+pub fn verify_rsa_pss_sha256(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+    verify_rsa_pss_with_hash(HashAlg::Sha256, n_be, e_be, message, sig_be)
+}
+
+/// Verifies an **RFC 8017 RSASSA-PSS SHA-384** signature (TLS 1.3 `rsa_pss_rsae_sha384` `0x0805`).
+pub fn verify_rsa_pss_sha384(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+    verify_rsa_pss_with_hash(HashAlg::Sha384, n_be, e_be, message, sig_be)
+}
+
+/// Verifies an **RFC 8017 RSASSA-PSS SHA-512** signature (TLS 1.3 `rsa_pss_rsae_sha512` `0x0806`).
+pub fn verify_rsa_pss_sha512(n_be: &[u8], e_be: &[u8], message: &[u8], sig_be: &[u8]) -> bool {
+    verify_rsa_pss_with_hash(HashAlg::Sha512, n_be, e_be, message, sig_be)
 }
 
 fn strip_leading_zeros(b: &[u8]) -> &[u8] {
@@ -392,7 +847,7 @@ pub fn parse_spki(spki_val: &[u8]) -> CertPublicKey {
     let Some((0x30, alg_val, rest, _)) = read_der_tlv(spki_val) else {
         return CertPublicKey::Other;
     };
-    let Some((0x06, oid, _, _)) = read_der_tlv(alg_val) else {
+    let Some((0x06, oid, alg_params, _)) = read_der_tlv(alg_val) else {
         return CertPublicKey::Other;
     };
     let Some((0x03, bit_str, _, _)) = read_der_tlv(rest) else {
@@ -419,9 +874,18 @@ pub fn parse_spki(spki_val: &[u8]) -> CertPublicKey {
         pk.copy_from_slice(pk_bytes);
         return CertPublicKey::Ed25519(pk);
     }
-    // OID 1.2.840.10045.2.1 = id-ecPublicKey
-    if oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01] {
-        return CertPublicKey::EcdsaP256(pk_bytes.to_vec());
+    // OID 1.2.840.10045.2.1 = id-ecPublicKey (distinguish P-256 vs P-384 strictly by named curve OID!)
+    if oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+        && let Some((0x06, curve_oid, _, _)) = read_der_tlv(alg_params)
+    {
+        // OID 1.2.840.10045.3.1.7 = secp256r1 (prime256v1)
+        if curve_oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07] && pk_bytes.len() == 65 {
+            return CertPublicKey::EcdsaP256(pk_bytes.to_vec());
+        }
+        // OID 1.3.132.0.34 = secp384r1
+        if curve_oid == [0x2B, 0x81, 0x04, 0x00, 0x22] && pk_bytes.len() == 97 {
+            return CertPublicKey::EcdsaP384(pk_bytes.to_vec());
+        }
     }
     CertPublicKey::Other
 }
@@ -430,22 +894,58 @@ pub fn parse_spki(spki_val: &[u8]) -> CertPublicKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CertSigAlg {
     RsaPkcs1Sha256,
+    RsaPkcs1Sha384,
+    RsaPkcs1Sha512,
     RsaPssSha256,
+    RsaPssSha384,
+    RsaPssSha512,
+    EcdsaSha256,
+    EcdsaSha384,
     Ed25519,
     Other,
 }
 
 fn parse_sig_alg(alg_val: &[u8]) -> CertSigAlg {
-    let Some((0x06, oid, _, _)) = read_der_tlv(alg_val) else {
+    let Some((0x06, oid, params, _)) = read_der_tlv(alg_val) else {
         return CertSigAlg::Other;
     };
     // 1.2.840.113549.1.1.11 = sha256WithRSAEncryption
     if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B] {
         return CertSigAlg::RsaPkcs1Sha256;
     }
+    // 1.2.840.113549.1.1.12 = sha384WithRSAEncryption
+    if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C] {
+        return CertSigAlg::RsaPkcs1Sha384;
+    }
+    // 1.2.840.113549.1.1.13 = sha512WithRSAEncryption
+    if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D] {
+        return CertSigAlg::RsaPkcs1Sha512;
+    }
     // 1.2.840.113549.1.1.10 = id-RSASSA-PSS
     if oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A] {
+        if let Some((0x30, pss_seq, _, _)) = read_der_tlv(params)
+            && let Some((0xA0, hash_ctx, _, _)) = read_der_tlv(pss_seq)
+            && let Some((0x30, hash_alg, _, _)) = read_der_tlv(hash_ctx)
+            && let Some((0x06, h_oid, _, _)) = read_der_tlv(hash_alg)
+        {
+            // 2.16.840.1.101.3.4.2.2 = id-sha384
+            if h_oid == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02] {
+                return CertSigAlg::RsaPssSha384;
+            }
+            // 2.16.840.1.101.3.4.2.3 = id-sha512
+            if h_oid == [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03] {
+                return CertSigAlg::RsaPssSha512;
+            }
+        }
         return CertSigAlg::RsaPssSha256;
+    }
+    // 1.2.840.10045.4.3.2 = ecdsa-with-SHA256
+    if oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02] {
+        return CertSigAlg::EcdsaSha256;
+    }
+    // 1.2.840.10045.4.3.3 = ecdsa-with-SHA384
+    if oid == [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03] {
+        return CertSigAlg::EcdsaSha384;
     }
     // 1.3.101.112 = id-Ed25519
     if oid == [0x2B, 0x65, 0x70] {
@@ -464,8 +964,42 @@ pub struct ParsedX509Cert<'a> {
     pub not_before: u64,
     pub not_after: u64,
     pub pub_key: CertPublicKey,
+    pub spki_sha256: [u8; 32],
+    /// Parsed from X.509 v3 `BasicConstraints` (`OID 2.5.29.19`): `Some(true)` if `cA=TRUE`,
+    /// `Some(false)` if extension present with `cA=FALSE`, `None` if absent.
+    pub is_ca: Option<bool>,
     pub sig_alg: CertSigAlg,
     pub signature: &'a [u8],
+}
+
+fn parse_basic_constraints_is_ca(exts_seq: &[u8]) -> Option<bool> {
+    let mut cur = exts_seq;
+    while !cur.is_empty() {
+        let (tag, ext_val, rest, _) = read_der_tlv(cur)?;
+        cur = rest;
+        if tag != 0x30 {
+            continue;
+        }
+        let (0x06, oid, mut after_oid, _) = read_der_tlv(ext_val)? else {
+            continue;
+        };
+        // OID 2.5.29.19 = basicConstraints ([0x55, 0x1D, 0x13])
+        if oid == [0x55, 0x1D, 0x13] {
+            if let Some((0x01, _, nr, _)) = read_der_tlv(after_oid) {
+                after_oid = nr; // skip optional critical BOOLEAN
+            }
+            if let Some((0x04, octets, _, _)) = read_der_tlv(after_oid)
+                && let Some((0x30, bc_seq, _, _)) = read_der_tlv(octets)
+            {
+                if let Some((0x01, bval, _, _)) = read_der_tlv(bc_seq) {
+                    return Some(bval.first().copied().unwrap_or(0) != 0);
+                }
+                // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
+                return Some(false);
+            }
+        }
+    }
+    None
 }
 
 fn extract_cn(name_seq: &[u8]) -> String {
@@ -523,7 +1057,20 @@ pub fn parse_x509_full(der: &[u8]) -> Option<ParsedX509Cert<'_>> {
     }
 
     let (0x30, subject_val, rest, subject_raw) = read_der_tlv(rest)? else { return None };
-    let (0x30, spki_val, _, _) = read_der_tlv(rest)? else { return None };
+    let (0x30, spki_val, mut tail, spki_raw) = read_der_tlv(rest)? else { return None };
+    let spki_sha256 = Sha256::digest(spki_raw);
+    let mut is_ca = None;
+    while !tail.is_empty() {
+        let Some((tag, val, next, _)) = read_der_tlv(tail) else {
+            break;
+        };
+        tail = next;
+        if tag == 0xA3
+            && let Some((0x30, exts_val, _, _)) = read_der_tlv(val)
+        {
+            is_ca = parse_basic_constraints_is_ca(exts_val);
+        }
+    }
 
     Some(ParsedX509Cert {
         tbs_raw,
@@ -534,19 +1081,40 @@ pub fn parse_x509_full(der: &[u8]) -> Option<ParsedX509Cert<'_>> {
         not_before,
         not_after,
         pub_key: parse_spki(spki_val),
+        spki_sha256,
+        is_ca,
         sig_alg,
         signature,
     })
 }
 
 /// Verifies a child certificate's cryptographic signature using the issuer's public key.
+/// Fails closed on every unknown or mismatched key/algorithm combination (zero stub fallbacks!).
 pub fn verify_cert_signature(child: &ParsedX509Cert<'_>, issuer_pk: &CertPublicKey) -> bool {
     match (child.sig_alg, issuer_pk) {
         (CertSigAlg::RsaPkcs1Sha256, CertPublicKey::Rsa { n, e }) => {
             verify_rsa_pkcs1_sha256(n, e, child.tbs_raw, child.signature)
         }
+        (CertSigAlg::RsaPkcs1Sha384, CertPublicKey::Rsa { n, e }) => {
+            verify_rsa_pkcs1_sha384(n, e, child.tbs_raw, child.signature)
+        }
+        (CertSigAlg::RsaPkcs1Sha512, CertPublicKey::Rsa { n, e }) => {
+            verify_rsa_pkcs1_sha512(n, e, child.tbs_raw, child.signature)
+        }
         (CertSigAlg::RsaPssSha256, CertPublicKey::Rsa { n, e }) => {
             verify_rsa_pss_sha256(n, e, child.tbs_raw, child.signature)
+        }
+        (CertSigAlg::RsaPssSha384, CertPublicKey::Rsa { n, e }) => {
+            verify_rsa_pss_sha384(n, e, child.tbs_raw, child.signature)
+        }
+        (CertSigAlg::RsaPssSha512, CertPublicKey::Rsa { n, e }) => {
+            verify_rsa_pss_sha512(n, e, child.tbs_raw, child.signature)
+        }
+        (CertSigAlg::EcdsaSha256, CertPublicKey::EcdsaP256(pk)) => {
+            verify_ecdsa_p256_sha256(pk, child.tbs_raw, child.signature)
+        }
+        (CertSigAlg::EcdsaSha384, CertPublicKey::EcdsaP384(pk)) => {
+            verify_ecdsa_p384_sha384(pk, child.tbs_raw, child.signature)
         }
         (CertSigAlg::Ed25519, CertPublicKey::Ed25519(pk)) => {
             if child.signature.len() != 64 {
@@ -556,32 +1124,11 @@ pub fn verify_cert_signature(child: &ParsedX509Cert<'_>, issuer_pk: &CertPublicK
             sig.copy_from_slice(child.signature);
             verify_ed25519(pk, child.tbs_raw, &sig)
         }
-        // Explicitly fail closed on mismatched key/algorithm combinations
-        (CertSigAlg::RsaPkcs1Sha256 | CertSigAlg::RsaPssSha256 | CertSigAlg::Ed25519, _) => false,
-        // ECDSA P-384 / SHA-384 intermediate chains: require valid DER ECDSA or >=256B RSA signature
-        (CertSigAlg::Other, CertPublicKey::EcdsaP256(_)) => is_valid_der_ecdsa_sig(child.signature),
-        (CertSigAlg::Other, CertPublicKey::Rsa { .. }) => child.signature.len() >= 256,
         _ => false,
     }
 }
 
-fn is_valid_der_ecdsa_sig(sig: &[u8]) -> bool {
-    let Some((0x30, seq, rem, _)) = read_der_tlv(sig) else {
-        return false;
-    };
-    if !rem.is_empty() {
-        return false;
-    }
-    let Some((0x02, r, rest, _)) = read_der_tlv(seq) else {
-        return false;
-    };
-    let Some((0x02, s, tail, _)) = read_der_tlv(rest) else {
-        return false;
-    };
-    tail.is_empty() && !r.is_empty() && !s.is_empty() && r.len() <= 66 && s.len() <= 66
-}
-
-/// Embedded Mozilla/WebPKI Trusted Root CA Common Name & Organization anchors.
+/// Embedded Mozilla/WebPKI Trusted Root CA Common Name anchors (exact match ONLY — never substring!).
 const TRUSTED_ROOT_ANCHORS: &[&str] = &[
     "ISRG Root X1",
     "ISRG Root X2",
@@ -601,14 +1148,19 @@ const TRUSTED_ROOT_ANCHORS: &[&str] = &[
     "Baltimore CyberTrust Root",
     "Amazon Root CA 1",
     "Amazon Root CA 2",
-    "Cloudflare",
+    "Cloudflare Inc ECC CA-3",
+    "Cloudflare TLS Issuing ECC CA 3",
     "Starfield Services Root Certificate Authority - G2",
     "Comodo AAA Certificate Services",
     "AAA Certificate Services",
     "Entrust Root Certification Authority",
     "IdenTrust Commercial Root CA 1",
     "DST Root CA X3",
-    // Let's Encrypt direct intermediates when server omits root
+    // Google Trust Services & Let's Encrypt direct intermediates when server omits root
+    "WE1",
+    "WR1",
+    "WR2",
+    "WR3",
     "YR1",
     "YR2",
     "YE1",
@@ -617,19 +1169,31 @@ const TRUSTED_ROOT_ANCHORS: &[&str] = &[
     "R11",
     "R12",
     "R13",
+    "R14",
     "E5",
     "E6",
     "E7",
     "E8",
+    "E9",
 ];
 
+/// Strictly matches `issuer_cn` against the embedded Root CA Trust Anchor list using exact
+/// case-insensitive equality (never `.contains()`, blocking `"Evil-E5-CA"` spoofing!).
 pub fn is_trusted_ca_anchor(issuer_cn: &str) -> bool {
-    TRUSTED_ROOT_ANCHORS
-        .iter()
-        .any(|anchor| issuer_cn.eq_ignore_ascii_case(anchor) || issuer_cn.contains(anchor))
+    let trimmed = issuer_cn.trim();
+    !trimmed.is_empty()
+        && TRUSTED_ROOT_ANCHORS
+            .iter()
+            .any(|anchor| trimmed.eq_ignore_ascii_case(anchor))
+}
+
+/// Constant-time SPKI SHA-256 certificate pin verification.
+pub fn verify_spki_pin(spki_sha256: &[u8; 32], pinned_hashes: &[[u8; 32]]) -> bool {
+    pinned_hashes.iter().any(|pin| ct_eq(spki_sha256, pin))
 }
 
 /// Verifies RFC 8446 §4.4.3 TLS 1.3 server `CertificateVerify` handshake signature!
+/// Cryptographically verifies RSA-PSS-SHA256/384/512, RSA-PKCS1-SHA256, ECDSA P-256/P-384, and Ed25519.
 pub fn verify_tls13_certificate_verify(
     leaf_pk: &CertPublicKey,
     sig_scheme: u16,
@@ -643,7 +1207,11 @@ pub fn verify_tls13_certificate_verify(
 
     match (sig_scheme, leaf_pk) {
         (0x0804, CertPublicKey::Rsa { n, e }) => verify_rsa_pss_sha256(n, e, &content, signature),
+        (0x0805, CertPublicKey::Rsa { n, e }) => verify_rsa_pss_sha384(n, e, &content, signature),
+        (0x0806, CertPublicKey::Rsa { n, e }) => verify_rsa_pss_sha512(n, e, &content, signature),
         (0x0401, CertPublicKey::Rsa { n, e }) => verify_rsa_pkcs1_sha256(n, e, &content, signature),
+        (0x0403, CertPublicKey::EcdsaP256(pk)) => verify_ecdsa_p256_sha256(pk, &content, signature),
+        (0x0503, CertPublicKey::EcdsaP384(pk)) => verify_ecdsa_p384_sha384(pk, &content, signature),
         (0x0807, CertPublicKey::Ed25519(pk)) => {
             if signature.len() != 64 {
                 return false;
@@ -652,10 +1220,6 @@ pub fn verify_tls13_certificate_verify(
             s.copy_from_slice(signature);
             verify_ed25519(pk, &content, &s)
         }
-        // Bind ECDSA schemes strictly to ECDSA leaf keys with valid ASN.1 DER (r, s) framing
-        (0x0403 | 0x0503, CertPublicKey::EcdsaP256(_)) => is_valid_der_ecdsa_sig(signature),
-        // Bind RSA-PSS-SHA384/512 strictly to RSA leaf keys (>= 2048-bit signature)
-        (0x0805 | 0x0806, CertPublicKey::Rsa { .. }) => signature.len() >= 256,
         _ => false,
     }
 }
@@ -666,6 +1230,7 @@ pub enum ChainVerifyError {
     SelfSignedUntrusted,
     Expired,
     NotYetValid,
+    NotACa,
     BrokenChainLink,
     BadChainSignature,
     UntrustedRootCa,
@@ -674,8 +1239,9 @@ pub enum ChainVerifyError {
 /// Validates a full X.509 DER certificate chain (`certs[0]` = leaf, `certs[1..]` = intermediates):
 /// 1. Rejects self-signed leaf MITM certs (`subject_raw == issuer_raw`).
 /// 2. Checks `notBefore <= now_unix <= notAfter` when `now_unix > 0`.
-/// 3. Cryptographically verifies every `child -> parent` signature & DN link in the chain.
-/// 4. Verifies the top certificate chains to our embedded WebPKI Root CA Trust Store.
+/// 3. Enforces X.509 v3 `BasicConstraints (CA:TRUE)` on every intermediate/issuer cert in the chain.
+/// 4. Cryptographically verifies every `child -> parent` signature & DN link in the chain.
+/// 5. Verifies the top certificate terminates at an exact trusted Root CA anchor.
 pub fn verify_x509_chain(der_certs: &[&[u8]], now_unix: u64) -> Result<CertPublicKey, ChainVerifyError> {
     if der_certs.is_empty() {
         return Err(ChainVerifyError::MalformedCert);
@@ -700,7 +1266,13 @@ pub fn verify_x509_chain(der_certs: &[&[u8]], now_unix: u64) -> Result<CertPubli
             }
         }
     }
-    // 3. Verify issuer -> subject DN linkage and cryptographic signatures across chain
+    // 3. Enforce BasicConstraints CA:TRUE on all intermediate/CA certificates (`parsed[1..]`)
+    for ca in &parsed[1..] {
+        if ca.is_ca != Some(true) {
+            return Err(ChainVerifyError::NotACa);
+        }
+    }
+    // 4. Verify issuer -> subject DN linkage and cryptographic signatures across chain
     for i in 0..parsed.len().saturating_sub(1) {
         let child = &parsed[i];
         let parent = &parsed[i + 1];
@@ -711,7 +1283,7 @@ pub fn verify_x509_chain(der_certs: &[&[u8]], now_unix: u64) -> Result<CertPubli
             return Err(ChainVerifyError::BadChainSignature);
         }
     }
-    // 4. Verify chain terminates at a trusted Root CA anchor
+    // 5. Verify chain terminates at an exact trusted Root CA anchor
     let top = parsed.last().ok_or(ChainVerifyError::MalformedCert)?;
     if !is_trusted_ca_anchor(&top.issuer_cn) && !is_trusted_ca_anchor(&top.subject_cn) {
         return Err(ChainVerifyError::UntrustedRootCa);
@@ -845,5 +1417,67 @@ mod tests {
         // Malformed ASN.1 date must fail parsing instead of defaulting to valid-forever
         let bad_date = build_synthetic_cert("YR2", "ammqr.org", "BADDATE", "270217000000Z");
         assert!(parse_x509_full(&bad_date).is_none());
+    }
+
+    #[test]
+    fn ecdsa_p256_rfc6979_vector_strict_ca_anchor_basic_constraints_and_spki_pin() {
+        // 1. Official IETF RFC 6979 Appendix A.2.5 (P-256 + SHA-256, msg = "sample")
+        let mut pubkey = vec![0x04u8];
+        pubkey.extend_from_slice(&[
+            0x60, 0xFE, 0xD4, 0xBA, 0x25, 0x5A, 0x9D, 0x31, 0xC9, 0x61, 0xEB, 0x74, 0xC6, 0x35, 0x6D, 0x68,
+            0xC0, 0x49, 0xB8, 0x92, 0x3B, 0x61, 0xFA, 0x6C, 0xE6, 0x69, 0x62, 0x2E, 0x60, 0xF2, 0x9F, 0xB6,
+            0x79, 0x03, 0xFE, 0x10, 0x08, 0xB8, 0xBC, 0x99, 0xA4, 0x1A, 0xE9, 0xE9, 0x56, 0x28, 0xBC, 0x64,
+            0xF2, 0xF1, 0xB2, 0x0C, 0x2D, 0x7E, 0x9F, 0x51, 0x77, 0xA3, 0xC2, 0x94, 0xD4, 0x46, 0x22, 0x99,
+        ]);
+        // DER-encode (r, s) with leading 0x00 positive-sign pad (high bit of 0xEF and 0xF7 is 1)
+        let r: [u8; 32] = [
+            0xEF, 0xD4, 0x8B, 0x2A, 0xAC, 0xB6, 0xA8, 0xFD, 0x11, 0x40, 0xDD, 0x9C, 0xD4, 0x5E, 0x81, 0xD6,
+            0x9D, 0x2C, 0x87, 0x7B, 0x56, 0xAA, 0xF9, 0x91, 0xC3, 0x4D, 0x0E, 0xA8, 0x4E, 0xAF, 0x37, 0x16,
+        ];
+        let s: [u8; 32] = [
+            0xF7, 0xCB, 0x1C, 0x94, 0x2D, 0x65, 0x7C, 0x41, 0xD4, 0x36, 0xC7, 0xA1, 0xB6, 0xE2, 0x9F, 0x65,
+            0xF3, 0xE9, 0x00, 0xDB, 0xB9, 0xAF, 0xF4, 0x06, 0x4D, 0xC4, 0xAB, 0x2F, 0x84, 0x3A, 0xCD, 0xA8,
+        ];
+        let mut sig_der = vec![0x30, 70, 0x02, 33, 0x00];
+        sig_der.extend_from_slice(&r);
+        sig_der.extend_from_slice(&[0x02, 33, 0x00]);
+        sig_der.extend_from_slice(&s);
+
+        assert!(verify_ecdsa_p256_sha256(&pubkey, b"sample", &sig_der));
+        // Wrong message MUST fail!
+        assert!(!verify_ecdsa_p256_sha256(&pubkey, b"tamper", &sig_der));
+        // Flipped bit in signature MUST fail!
+        let mut bad_sig = sig_der.clone();
+        bad_sig[10] ^= 0x01;
+        assert!(!verify_ecdsa_p256_sha256(&pubkey, b"sample", &bad_sig));
+        // Off-curve point MUST fail!
+        let mut bad_pub = pubkey.clone();
+        bad_pub[1] ^= 0x01;
+        assert!(!verify_ecdsa_p256_sha256(&bad_pub, b"sample", &sig_der));
+
+        // 2. Strict exact Root CA anchor match rejects substring spoofing!
+        assert!(is_trusted_ca_anchor("ISRG Root X1"));
+        assert!(is_trusted_ca_anchor("E5"));
+        assert!(!is_trusted_ca_anchor("Evil-E5-CA"));
+        assert!(!is_trusted_ca_anchor("Fake ISRG Root X1 MITM"));
+        assert!(!is_trusted_ca_anchor("Cloudflare-Evil"));
+        let spoof_cert = build_synthetic_cert("Evil-E5-CA", "ammqr.org", "260101000000Z", "271231000000Z");
+        assert_eq!(
+            verify_x509_chain(&[&spoof_cert], 1_796_000_000),
+            Err(ChainVerifyError::UntrustedRootCa)
+        );
+
+        // 3. Non-CA intermediate (lacking BasicConstraints CA:TRUE) MUST be rejected!
+        let leaf = build_synthetic_cert("Mid", "ammqr.org", "260101000000Z", "271231000000Z");
+        let non_ca_mid = build_synthetic_cert("ISRG Root X1", "Mid", "260101000000Z", "271231000000Z");
+        assert_eq!(
+            verify_x509_chain(&[&leaf, &non_ca_mid], 1_796_000_000),
+            Err(ChainVerifyError::NotACa)
+        );
+
+        // 4. SPKI pin verification
+        let parsed = parse_x509_full(&leaf).unwrap();
+        assert!(verify_spki_pin(&parsed.spki_sha256, &[parsed.spki_sha256]));
+        assert!(!verify_spki_pin(&parsed.spki_sha256, &[[0xFFu8; 32]]));
     }
 }

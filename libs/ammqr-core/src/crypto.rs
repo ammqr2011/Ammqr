@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Pure `#![no_std]` `#![forbid(unsafe_code)]` FIPS 180-4 SHA-256 / SHA-512,
+//! Pure `#![no_std]` `#![forbid(unsafe_code)]` FIPS 180-4 SHA-256 / SHA-384 / SHA-512,
 //! RFC 2104 HMAC-SHA256, RFC 5869 HKDF-SHA256, RFC 8446 HKDF-Expand-Label, and
 //! Verified / Measured Boot PCR Trust Chain (`Firmware -> Bootloader -> Kernel -> Initrd -> Config`).
 
@@ -475,6 +475,57 @@ impl Sha512 {
     }
 }
 
+/// FIPS 180-4 SHA-384 (reuses SHA-512 compression function with distinct IV and 48-byte output).
+#[derive(Clone)]
+pub struct Sha384 {
+    inner: Sha512,
+}
+
+impl Default for Sha384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha384 {
+    pub const fn new() -> Self {
+        Self {
+            inner: Sha512 {
+                h: [
+                    0xcbbb9d5dc1059ed8,
+                    0x629a292a367cd507,
+                    0x9159015a3070dd17,
+                    0x152fecd8f70e5939,
+                    0x67332667ffc00b31,
+                    0x8eb44a8768581511,
+                    0xdb0c2e0d64f98fa7,
+                    0x47b5481dbefa4fa4,
+                ],
+                buf: [0; 128],
+                buf_len: 0,
+                total_len: 0,
+            },
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finalize(self) -> [u8; 48] {
+        let full = self.inner.finalize();
+        let mut out = [0u8; 48];
+        out.copy_from_slice(&full[..48]);
+        out
+    }
+
+    pub fn digest(data: &[u8]) -> [u8; 48] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +549,11 @@ mod tests {
 
     #[test]
     fn sha512_hmac_and_hkdf_rfc5869_vectors() {
+        // FIPS 180-4 SHA-384("abc") = cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+        let d384 = Sha384::digest(b"abc");
+        assert_eq!(&d384[0..4], &[0xcb, 0x00, 0x75, 0x3f]);
+        assert_eq!(&d384[44..48], &[0x34, 0xc8, 0x25, 0xa7]);
+
         // FIPS 180-4 SHA-512("abc") = ddaf35a1...a54ca49f
         let d512 = Sha512::digest(b"abc");
         assert_eq!(&d512[0..4], &[0xdd, 0xaf, 0x35, 0xa1]);

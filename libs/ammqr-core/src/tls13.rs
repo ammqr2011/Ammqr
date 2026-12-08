@@ -72,6 +72,16 @@ pub enum TlsState {
     Closed,
 }
 
+/// Strict RFC 8446 §2 encrypted server handshake message ordering state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerHsStage {
+    ExpectEncryptedExtensions,
+    ExpectCertificate,
+    ExpectCertificateVerify,
+    ExpectFinished,
+    Done,
+}
+
 struct TrafficKeys {
     key: [u8; 32],
     iv: [u8; 12],
@@ -102,6 +112,7 @@ pub struct Tls13Client {
     hostname: String,
     client_priv: [u8; 32],
     state: TlsState,
+    hs_stage: ServerHsStage,
     transcript: Sha256,
     handshake_secret: [u8; 32],
     c_hs_secret: [u8; 32],
@@ -141,6 +152,7 @@ impl Tls13Client {
             hostname: String::from(hostname),
             client_priv: ephemeral_priv,
             state: TlsState::Init,
+            hs_stage: ServerHsStage::ExpectEncryptedExtensions,
             transcript: Sha256::new(),
             handshake_secret: [0; 32],
             c_hs_secret: [0; 32],
@@ -379,8 +391,8 @@ impl Tls13Client {
         }
         let msg = &hs[..4 + body_len];
         let body = &msg[4..];
-        if body.len() < 38 {
-            return Err(TlsError::MalformedHandshake("short ServerHello body"));
+        if body.len() < 38 || body[0..2] != [0x03, 0x03] {
+            return Err(TlsError::MalformedHandshake("invalid ServerHello legacy_version"));
         }
         if body[2..34] == HELLO_RETRY_RANDOM {
             return Err(TlsError::HelloRetryUnsupported);
@@ -389,6 +401,9 @@ impl Tls13Client {
         let off = 35 + sid_len;
         if off + 5 > body.len() {
             return Err(TlsError::MalformedHandshake("ServerHello session_id overflow"));
+        }
+        if body[off + 2] != 0 {
+            return Err(TlsError::MalformedHandshake("non-null legacy_compression_method"));
         }
         let cipher = u16::from_be_bytes([body[off], body[off + 1]]);
         if cipher != TLS_CIPHER_CHACHA20_POLY1305_SHA256 {
@@ -443,6 +458,7 @@ impl Tls13Client {
 
         self.c_hs_keys = Some(TrafficKeys::from_secret(&self.c_hs_secret));
         self.s_hs_keys = Some(TrafficKeys::from_secret(&self.s_hs_secret));
+        self.hs_stage = ServerHsStage::ExpectEncryptedExtensions;
         self.state = TlsState::AwaitServerFinished;
         Ok(())
     }
@@ -460,20 +476,26 @@ impl Tls13Client {
             self.hs_reasm.drain(0..4 + hlen);
             let body = &full_msg[4..];
 
-            match htype {
-                8 => {
-                    // EncryptedExtensions
+            match (self.hs_stage, htype) {
+                (ServerHsStage::ExpectEncryptedExtensions, 8) => {
+                    // EncryptedExtensions (RFC 8446 §4.3.1 — MUST be first encrypted handshake msg)
+                    self.transcript.update(&full_msg);
+                    self.hs_stage = ServerHsStage::ExpectCertificate;
+                }
+                (ServerHsStage::ExpectCertificate, 13) => {
+                    // Optional CertificateRequest before server Certificate
                     self.transcript.update(&full_msg);
                 }
-                11 => {
-                    // Certificate: parse full chain, verify Root CA + expiry + chain signatures + SAN
+                (ServerHsStage::ExpectCertificate, 11) => {
+                    // Certificate: parse full chain, verify Root CA + BasicConstraints + expiry + signatures + SAN
                     let (leaf_info, leaf_pk) =
                         parse_and_verify_tls13_certificate_message(body, &self.hostname, self.now_unix)?;
                     self.peer_cert = Some(leaf_info);
                     self.peer_leaf_pk = Some(leaf_pk);
                     self.transcript.update(&full_msg);
+                    self.hs_stage = ServerHsStage::ExpectCertificateVerify;
                 }
-                15 => {
+                (ServerHsStage::ExpectCertificateVerify, 15) => {
                     // CertificateVerify (RFC 8446 §4.4.3): cryptographically verify server signature!
                     if body.len() < 4 {
                         return Err(TlsError::MalformedHandshake("short CertificateVerify"));
@@ -492,8 +514,9 @@ impl Tls13Client {
                     self.cert_verify_alg = alg;
                     self.cert_verify_ok = true;
                     self.transcript.update(&full_msg);
+                    self.hs_stage = ServerHsStage::ExpectFinished;
                 }
-                20 => {
+                (ServerHsStage::ExpectFinished, 20) => {
                     // Server Finished: verify HMAC-SHA256 over transcript BEFORE Server Finished!
                     if body.len() != 32 {
                         return Err(TlsError::BadFinishedMac);
@@ -505,7 +528,6 @@ impl Tls13Client {
                     if !ct_eq(&expected, body) {
                         return Err(TlsError::BadFinishedMac);
                     }
-                    // Require peer certificate AND CertificateVerify validated before establishing
                     if self.peer_cert.is_none() || !self.cert_verify_ok {
                         return Err(TlsError::BadCertificateVerify);
                     }
@@ -546,11 +568,14 @@ impl Tls13Client {
                     let c_hs = self.c_hs_keys.as_mut().ok_or(TlsError::DecryptFailed)?;
                     let rec = seal_tls13_record(c_hs, &c_fin_inner);
                     self.tx_pending.extend_from_slice(&rec);
+                    self.hs_stage = ServerHsStage::Done;
                     self.state = TlsState::Established;
                     break;
                 }
                 _ => {
-                    self.transcript.update(&full_msg);
+                    return Err(TlsError::MalformedHandshake(
+                        "unexpected or out-of-order TLS 1.3 handshake message",
+                    ));
                 }
             }
         }
@@ -833,7 +858,7 @@ fn parse_and_verify_tls13_certificate_message(
         ChainVerifyError::SelfSignedUntrusted => TlsError::SelfSignedUntrusted,
         ChainVerifyError::Expired => TlsError::CertificateExpired,
         ChainVerifyError::NotYetValid => TlsError::CertificateNotYetValid,
-        ChainVerifyError::BrokenChainLink | ChainVerifyError::BadChainSignature => {
+        ChainVerifyError::NotACa | ChainVerifyError::BrokenChainLink | ChainVerifyError::BadChainSignature => {
             TlsError::BadChainSignature
         }
         ChainVerifyError::UntrustedRootCa => TlsError::UntrustedIssuer,
@@ -900,6 +925,30 @@ mod tests {
         assert_eq!(ch[0], TLS_CONTENT_HANDSHAKE);
         assert_eq!(ch[5], 0x01); // ClientHello
         assert!(ch.windows(9).any(|w| w == b"ammqr.org"));
+    }
+
+    #[test]
+    fn tls13_strict_handshake_fsm_rejects_out_of_order_and_duplicate_messages() {
+        let mut cli = Tls13Client::new("ammqr.org", [0x11; 32], [0x22; 32]);
+        cli.state = TlsState::AwaitServerFinished;
+        cli.hs_stage = ServerHsStage::ExpectEncryptedExtensions;
+
+        // Receiving Certificate (11) BEFORE EncryptedExtensions (8) MUST fail!
+        cli.hs_reasm.extend_from_slice(&[11, 0, 0, 4, 0, 0, 0, 0]);
+        assert!(matches!(
+            cli.drain_encrypted_handshake(),
+            Err(TlsError::MalformedHandshake(_))
+        ));
+
+        // Receiving duplicate EncryptedExtensions (8, then 8 again) MUST fail!
+        cli.hs_reasm.clear();
+        cli.hs_stage = ServerHsStage::ExpectEncryptedExtensions;
+        cli.hs_reasm.extend_from_slice(&[8, 0, 0, 2, 0, 0]);
+        cli.hs_reasm.extend_from_slice(&[8, 0, 0, 2, 0, 0]);
+        assert!(matches!(
+            cli.drain_encrypted_handshake(),
+            Err(TlsError::MalformedHandshake(_))
+        ));
     }
 
     #[test]
