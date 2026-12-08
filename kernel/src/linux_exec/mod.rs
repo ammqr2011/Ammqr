@@ -4478,6 +4478,12 @@ pub fn run_real_linux_binary(
                     // 3. Real SIGSEGV delivery via rt_sigaction + siginfo_t.si_addr (CR2/FAR_EL1) + ucontext_t!
                     proc.page_faults_handled += 1;
                 } else {
+                    let _ = crate::diag::oops::record_user_oops(
+                        proc.pid,
+                        "USER_PF_UNHANDLED",
+                        proc.threads[idx].regs.ip(),
+                        addr,
+                    );
                     fault_info = Some(format!(
                         "PF addr={:#x} err={:#x} ip={:#x} sp={:#x} tls={:#x} last={:?} unimpl={:?}",
                         addr,
@@ -4511,6 +4517,12 @@ pub fn run_real_linux_binary(
                 if proc.deliver_signal_with_code(idx, sig, addr, 1) {
                     proc.page_faults_handled += 1;
                 } else {
+                    let _ = crate::diag::oops::record_user_oops(
+                        proc.pid,
+                        "USER_EXC_UNHANDLED",
+                        addr,
+                        err,
+                    );
                     fault_info = Some(format!(
                         "EXC vec={} err={:#x} ip={:#x} sp={:#x} last={:?} unimpl={:?}",
                         vector,
