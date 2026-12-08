@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import jwt from 'jsonwebtoken';
@@ -2145,6 +2146,32 @@ app.use((err, req, res, next) => {
   return res.status(500).send('Internal Server Error');
 });
 
-app.listen(CONFIG.port, CONFIG.host, () => {
-  console.log(`[ammqr.org v1.0] Server running at http://${CONFIG.host}:${CONFIG.port}`);
-});
+export {
+  app,
+  db,
+  getClientIp,
+  enforceRateLimit,
+  isPrivateOrLoopbackIp,
+  assertPublicAtlasUrl,
+  ATLAS_ASSET_ALLOWED_MIME,
+};
+
+export function createApp() {
+  return { app, db };
+}
+
+export function startServer(port = CONFIG.port, host = CONFIG.host) {
+  return new Promise((resolve) => {
+    const server = app.listen(port, host, () => resolve(server));
+  });
+}
+
+const isMainEntry =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainEntry) {
+  app.listen(CONFIG.port, CONFIG.host, () => {
+    console.log(`[ammqr.org v1.0] Server running at http://${CONFIG.host}:${CONFIG.port}`);
+  });
+}
