@@ -168,7 +168,8 @@ npm start
 
 - **Project Owner & Maintainer:** [**`ammqr2011`**](https://github.com/ammqr2011)
 - **Repository:** [`https://github.com/ammqr2011/Ammqr`](https://github.com/ammqr2011/Ammqr)
-- **Security Disclosures:** See [`SECURITY.md`](SECURITY.md) (`security@ammqr.org`)
+- **Security Disclosures:** See [`SECURITY.md`](SECURITY.md) (`security@ammqr.org`) & [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md)
+- **Technical Reference Specs:** [`docs/ADR-0001-hybrid-framekernel.md`](docs/ADR-0001-hybrid-framekernel.md) · [`docs/SYSCALL_ABI.md`](docs/SYSCALL_ABI.md) · [`docs/AQC_LANGUAGE.md`](docs/AQC_LANGUAGE.md) · [`docs/HCL.md`](docs/HCL.md)
 - **Contributing:** See [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - **Trademarks:** See [`TRADEMARKS.md`](TRADEMARKS.md)
 - **License:** [`GPL-3.0-only`](LICENSE)
