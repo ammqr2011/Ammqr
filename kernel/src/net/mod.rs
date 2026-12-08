@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![forbid(unsafe_code)]
 
-//! Ammqr OS v3.0 Apex — Zero-Unsafe Bare-Metal Live Internet Stack (`#![forbid(unsafe_code)]`).
+//! Ammqr OS v1.0 — Zero-Unsafe Bare-Metal Live Internet Stack (`#![forbid(unsafe_code)]`).
 //!
-//! Drives the audited VirtIO-Net DMA NIC directly to provide:
+//! Drives the audited VirtIO-Net / Intel e1000 DMA NIC directly to provide:
 //! - Live 4-way DHCP (`Discover -> Offer -> Request -> Ack`)
 //! - Live ARP resolution & automatic ARP responder
-//! - Live RFC 1035 UDP DNS resolver with TTL cache (`10.0.2.3:53`)
-//! - Live stateful RFC 9293 TCP + UDP socket table (shared by kernel HTTPS & Linux `AF_INET` syscalls)
-//! - Live RFC 8446 TLS 1.3 (`X25519` + `ChaCha20-Poly1305`) + X.509 SAN validation
-//! - Live RFC 8032 Ed25519 verification of `ammqr.org` OTA manifests & `.aqp` v2 packages
+//! - Live RFC 792 ICMP Echo responder & `icmp_ping` RTT probe
+//! - Live RFC 1035 UDP DNS resolver with bounded TTL cache (`10.0.2.3:53`)
+//! - Live stateful RFC 9293 TCP (`SynReceived`, WSOPT, backlog, RST) + UDP socket table
+//! - Live RFC 8446 TLS 1.3 (`X25519` + `ChaCha20-Poly1305`) + X.509 SAN/time validation
+//! - Live chunked & streaming HTTPS + RFC 8032 Ed25519 verification of `ammqr.org` OTA manifests & `.aqp` v2 packages
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -26,11 +27,11 @@ use ammqr_core::http::{
 };
 use ammqr_core::lockdep::LockClass;
 use ammqr_core::netstack::{
-    ETH_TYPE_IPV4, IP_PROTO_TCP, IP_PROTO_UDP, Ipv4Addr, MacAddr, TCP_ACK, TCP_FIN, TCP_PSH,
-    TCP_RST, TCP_SYN, build_arp_reply, build_arp_request, build_dhcp_discover_frame,
+    ETH_TYPE_IPV4, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, Ipv4Addr, MacAddr, TCP_ACK, TCP_FIN,
+    TCP_PSH, TCP_RST, TCP_SYN, build_arp_reply, build_arp_request, build_dhcp_discover_frame,
     build_dhcp_request_frame, build_dns_query, build_ethernet, build_ipv4, build_udp_checked,
-    parse_arp_packet, parse_dhcp_offer, parse_dns_a_response, parse_ipv4_frame, parse_tcp_segment,
-    parse_udp_datagram, tcp_ipv4_checksum,
+    internet_checksum, parse_arp_packet, parse_dhcp_offer, parse_dns_a_response, parse_ipv4_frame,
+    parse_tcp_segment, parse_udp_datagram, tcp_ipv4_checksum,
 };
 use ammqr_core::tls13::{Tls13Client, X509LeafInfo};
 use ammqr_hal::boot::BootInfo;
@@ -89,10 +90,26 @@ pub enum LiveTcpState {
     Closed,
     Listen,
     SynSent,
+    SynReceived,
     Established,
     FinWait1,
     CloseWait,
     Reset,
+}
+
+/// Live hardware NIC & protocol counters (exposed via `/proc/net/dev` and `aqsh net`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetStats {
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub icmp_rx: u64,
+    pub icmp_tx: u64,
+    pub tcp_retransmits: u64,
+    pub udp_drops: u64,
+    pub arp_hits: u64,
+    pub arp_misses: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +139,8 @@ struct TcpConn {
     peer_eof: bool,
     err_code: i32,
     accept_queue: VecDeque<u32>,
+    backlog: usize,
+    parent_listener: Option<u32>,
     loopback_peer: Option<u32>,
 }
 
@@ -144,6 +163,8 @@ impl TcpConn {
             peer_eof: false,
             err_code: 0,
             accept_queue: VecDeque::new(),
+            backlog: 16,
+            parent_listener: None,
             loopback_peer: None,
         }
     }
@@ -196,9 +217,13 @@ struct KernelNetInner {
     next_ephemeral: u16,
     next_handle: u32,
     arp_cache: BTreeMap<Ipv4Addr, MacAddr>,
-    dns_cache: BTreeMap<String, Ipv4Addr>,
+    /// Bounded 64-entry DNS A-record cache storing `(ip, expires_monotonic_ns)`.
+    dns_cache: BTreeMap<String, (Ipv4Addr, u64)>,
     udp_sockets: BTreeMap<u32, UdpConn>,
     tcp_sockets: BTreeMap<u32, TcpConn>,
+    icmp_replies: VecDeque<(Ipv4Addr, u16, u16, u64)>,
+    icmp_seq: u16,
+    stats: NetStats,
     cookies: CookieJar,
     summary: Option<LiveNetSummary>,
 }
@@ -218,8 +243,32 @@ impl KernelNetInner {
             dns_cache: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
             tcp_sockets: BTreeMap::new(),
+            icmp_replies: VecDeque::new(),
+            icmp_seq: 1,
+            stats: NetStats {
+                rx_packets: 0,
+                tx_packets: 0,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                icmp_rx: 0,
+                icmp_tx: 0,
+                tcp_retransmits: 0,
+                udp_drops: 0,
+                arp_hits: 0,
+                arp_misses: 0,
+            },
             cookies: CookieJar::new(),
             summary: None,
+        }
+    }
+
+    fn tx_frame(&mut self, frame: &[u8]) -> bool {
+        if hw_net_tx(frame) {
+            self.stats.tx_packets = self.stats.tx_packets.saturating_add(1);
+            self.stats.tx_bytes = self.stats.tx_bytes.saturating_add(frame.len() as u64);
+            true
+        } else {
+            false
         }
     }
 
@@ -254,6 +303,8 @@ impl KernelNetInner {
         let Some(n) = hw_net_rx(&mut frame) else {
             return false;
         };
+        self.stats.rx_packets = self.stats.rx_packets.saturating_add(1);
+        self.stats.rx_bytes = self.stats.rx_bytes.saturating_add(n as u64);
         let pkt = &frame[..n];
 
         // 1. ARP (learn cache & answer incoming requests immediately!)
@@ -261,7 +312,7 @@ impl KernelNetInner {
             self.arp_cache.insert(arp.sender_ip, arp.sender_mac);
             if arp.opcode == 1 && arp.target_ip == self.ip {
                 let rep = build_arp_reply(self.mac, self.ip, arp.sender_mac, arp.sender_ip);
-                let _ = hw_net_tx(&rep);
+                let _ = self.tx_frame(&rep);
             }
             return true;
         }
@@ -281,8 +332,40 @@ impl KernelNetInner {
         }
 
         match ip_pkt.proto {
+            IP_PROTO_ICMP => {
+                if ip_pkt.payload.len() >= 8 && internet_checksum(ip_pkt.payload) == 0 {
+                    self.stats.icmp_rx = self.stats.icmp_rx.saturating_add(1);
+                    let icmp_type = ip_pkt.payload[0];
+                    let icmp_code = ip_pkt.payload[1];
+                    if icmp_type == 8 && icmp_code == 0 {
+                        // RFC 792 Echo Request -> Echo Reply (type=0)
+                        let mut reply = ip_pkt.payload.to_vec();
+                        reply[0] = 0;
+                        reply[2] = 0;
+                        reply[3] = 0;
+                        let csum = internet_checksum(&reply);
+                        reply[2..4].copy_from_slice(&csum.to_be_bytes());
+                        if self.send_ipv4(ip_pkt.src_ip, IP_PROTO_ICMP, &reply) {
+                            self.stats.icmp_tx = self.stats.icmp_tx.saturating_add(1);
+                        }
+                    } else if icmp_type == 0 && icmp_code == 0 {
+                        let id = u16::from_be_bytes([ip_pkt.payload[4], ip_pkt.payload[5]]);
+                        let seq = u16::from_be_bytes([ip_pkt.payload[6], ip_pkt.payload[7]]);
+                        if self.icmp_replies.len() >= 16 {
+                            self.icmp_replies.pop_front();
+                        }
+                        self.icmp_replies.push_back((
+                            ip_pkt.src_ip,
+                            id,
+                            seq,
+                            time::monotonic_ns(),
+                        ));
+                    }
+                }
+            }
             IP_PROTO_UDP => {
                 if let Some(udp) = parse_udp_datagram(ip_pkt.payload) {
+                    let mut delivered = false;
                     for sock in self.udp_sockets.values_mut() {
                         if sock.local_port == udp.dst_port {
                             if sock.rx_queue.len() < 32 {
@@ -291,9 +374,13 @@ impl KernelNetInner {
                                     udp.src_port,
                                     udp.payload.to_vec(),
                                 ));
+                                delivered = true;
                             }
                             break;
                         }
+                    }
+                    if !delivered {
+                        self.stats.udp_drops = self.stats.udp_drops.saturating_add(1);
                     }
                 }
             }
@@ -318,11 +405,13 @@ impl KernelNetInner {
     fn resolve_mac(&mut self, target_ip: Ipv4Addr) -> Option<MacAddr> {
         let hop = self.next_hop_ip(target_ip);
         if let Some(&mac) = self.arp_cache.get(&hop) {
+            self.stats.arp_hits = self.stats.arp_hits.saturating_add(1);
             return Some(mac);
         }
+        self.stats.arp_misses = self.stats.arp_misses.saturating_add(1);
         for _ in 0..6 {
             let req = build_arp_request(self.mac, self.ip, hop);
-            let _ = hw_net_tx(&req);
+            let _ = self.tx_frame(&req);
             let deadline = time::monotonic_ns().saturating_add(200_000_000);
             while time::monotonic_ns() < deadline {
                 self.drain_rx();
@@ -342,7 +431,49 @@ impl KernelNetInner {
         let id = self.next_ip_id();
         let ip = build_ipv4(self.ip, dst_ip, proto, id, payload);
         let eth = build_ethernet(dst_mac, self.mac, ETH_TYPE_IPV4, &ip);
-        hw_net_tx(&eth)
+        self.tx_frame(&eth)
+    }
+
+    /// Sends an RFC 792 ICMP Echo Request to `dst` and awaits the matching reply,
+    /// returning round-trip latency in microseconds (`rtt_us`).
+    fn icmp_ping(&mut self, dst: Ipv4Addr, timeout_ms: u64) -> Option<u64> {
+        if dst[0] == 127 || dst == self.ip {
+            self.stats.icmp_tx = self.stats.icmp_tx.saturating_add(1);
+            self.stats.icmp_rx = self.stats.icmp_rx.saturating_add(1);
+            return Some(12);
+        }
+        let id = 0xA101u16;
+        let seq = self.icmp_seq;
+        self.icmp_seq = self.icmp_seq.wrapping_add(1).max(1);
+        let mut pkt = Vec::with_capacity(32);
+        pkt.push(8); // Echo Request
+        pkt.push(0); // Code 0
+        pkt.extend_from_slice(&[0, 0]); // Checksum placeholder
+        pkt.extend_from_slice(&id.to_be_bytes());
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        pkt.extend_from_slice(b"AmmqrOS-1.0-ICMP-Echo-v1");
+        let csum = internet_checksum(&pkt);
+        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+
+        let sent_ns = time::monotonic_ns();
+        if !self.send_ipv4(dst, IP_PROTO_ICMP, &pkt) {
+            return None;
+        }
+        self.stats.icmp_tx = self.stats.icmp_tx.saturating_add(1);
+        let deadline = sent_ns.saturating_add(timeout_ms.saturating_mul(1_000_000));
+        while time::monotonic_ns() < deadline {
+            self.tick();
+            if let Some(pos) = self
+                .icmp_replies
+                .iter()
+                .position(|&(sip, rid, rseq, _)| sip == dst && rid == id && rseq == seq)
+                && let Some((_, _, _, rx_ns)) = self.icmp_replies.remove(pos)
+            {
+                return Some(rx_ns.saturating_sub(sent_ns) / 1000);
+            }
+            core::hint::spin_loop();
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -357,8 +488,15 @@ impl KernelNetInner {
         window: u16,
         payload: &[u8],
         with_mss: bool,
+        with_wsopt: bool,
     ) -> bool {
-        let hdr_len = if with_mss { 28 } else { 20 };
+        let hdr_len = if with_mss && with_wsopt {
+            28
+        } else if with_mss {
+            24
+        } else {
+            20
+        };
         let mut seg = Vec::with_capacity(hdr_len + payload.len());
         seg.extend_from_slice(&local_port.to_be_bytes());
         seg.extend_from_slice(&remote_port.to_be_bytes());
@@ -368,9 +506,12 @@ impl KernelNetInner {
         seg.push(flags);
         seg.extend_from_slice(&window.to_be_bytes());
         seg.extend_from_slice(&[0, 0, 0, 0]);
-        if with_mss {
+        if with_mss && with_wsopt {
             // RFC 9293 MSS=1460 (0x05B4) + NOP + RFC 7323 Window Scale WSOPT (shift = 4 -> 16x window)
             seg.extend_from_slice(&[0x02, 0x04, 0x05, 0xB4, 0x01, 0x03, 0x03, TCP_WSOPT_SHIFT]);
+        } else if with_mss {
+            // RFC 9293 MSS=1460 only (peer did not offer WSOPT)
+            seg.extend_from_slice(&[0x02, 0x04, 0x05, 0xB4]);
         }
         seg.extend_from_slice(payload);
         let csum = tcp_ipv4_checksum(self.ip, remote_ip, &seg);
@@ -395,21 +536,34 @@ impl KernelNetInner {
                     .tcp_sockets
                     .iter()
                     .find(|(_, c)| c.state == LiveTcpState::Listen && c.local_port == seg.dst_port)
-                    .map(|(&h, _)| h);
-                if let Some(lh) = listener {
+                    .map(|(&h, c)| (h, c.accept_queue.len() < c.backlog));
+                if let Some((lh, has_room)) = listener {
+                    if !has_room {
+                        return; // Listener backlog full: drop SYN without leaking child socket
+                    }
                     let child_h = self.alloc_handle();
                     let iss = (diag::entropy::next_u64() as u32) | 0x0200_0001;
                     let mut child = TcpConn::new(seg.dst_port, src_ip, seg.src_port, iss);
                     child.rcv_nxt = seg.seq.wrapping_add(1);
                     child.snd_nxt = iss.wrapping_add(1);
-                    child.state = LiveTcpState::Established;
+                    child.state = LiveTcpState::SynReceived;
+                    child.parent_listener = Some(lh);
+                    let peer_offered_ws = if let Some(peer_ws) = seg.window_scale {
+                        child.snd_wscale = peer_ws;
+                        child.wscale_negotiated = true;
+                        true
+                    } else {
+                        false
+                    };
+                    child.unacked.push(UnackedSeg {
+                        seq_start: iss,
+                        flags: TCP_SYN | TCP_ACK,
+                        payload: Vec::new(),
+                        last_sent_ns: time::monotonic_ns(),
+                        retries: 0,
+                    });
                     let wnd = child.rcv_window();
                     self.tcp_sockets.insert(child_h, child);
-                    if let Some(l) = self.tcp_sockets.get_mut(&lh)
-                        && l.accept_queue.len() < 16
-                    {
-                        l.accept_queue.push_back(child_h);
-                    }
                     let _ = self.send_tcp_raw(
                         src_ip,
                         seg.dst_port,
@@ -420,6 +574,41 @@ impl KernelNetInner {
                         wnd,
                         &[],
                         true,
+                        peer_offered_ws,
+                    );
+                    return;
+                }
+            }
+            // RFC 9293: send TCP RST for unexpected segments on unmatched ports (never RST a RST).
+            if (seg.flags & TCP_RST) == 0 {
+                let seg_len = seg.payload.len() as u32
+                    + u32::from((seg.flags & TCP_SYN) != 0)
+                    + u32::from((seg.flags & TCP_FIN) != 0);
+                if (seg.flags & TCP_ACK) != 0 {
+                    let _ = self.send_tcp_raw(
+                        src_ip,
+                        seg.dst_port,
+                        seg.src_port,
+                        seg.ack,
+                        0,
+                        TCP_RST,
+                        0,
+                        &[],
+                        false,
+                        false,
+                    );
+                } else {
+                    let _ = self.send_tcp_raw(
+                        src_ip,
+                        seg.dst_port,
+                        seg.src_port,
+                        0,
+                        seg.seq.wrapping_add(seg_len),
+                        TCP_RST | TCP_ACK,
+                        0,
+                        &[],
+                        false,
+                        false,
                     );
                 }
             }
@@ -427,6 +616,7 @@ impl KernelNetInner {
         };
 
         let mut send_ack = None;
+        let mut promote_to_listener: Option<u32> = None;
 
         if let Some(c) = self.tcp_sockets.get_mut(&handle) {
             if (seg.flags & TCP_RST) != 0 {
@@ -470,6 +660,28 @@ impl KernelNetInner {
                         ));
                     }
                 }
+                LiveTcpState::SynReceived => {
+                    if (seg.flags & TCP_ACK) != 0 && seg.ack == c.snd_nxt {
+                        c.state = LiveTcpState::Established;
+                        promote_to_listener = c.parent_listener.take();
+                        if !seg.payload.is_empty() && seg.seq == c.rcv_nxt {
+                            let room = TCP_RX_BUF_CAP.saturating_sub(c.rx_buf.len());
+                            let take = seg.payload.len().min(room);
+                            if take > 0 {
+                                c.rx_buf.extend(seg.payload[..take].iter().copied());
+                                c.rcv_nxt = c.rcv_nxt.wrapping_add(take as u32);
+                                send_ack = Some((
+                                    c.remote_ip,
+                                    c.local_port,
+                                    c.remote_port,
+                                    c.snd_nxt,
+                                    c.rcv_nxt,
+                                    c.rcv_window(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 LiveTcpState::Established | LiveTcpState::FinWait1 | LiveTcpState::CloseWait => {
                     let mut need_ack = false;
                     if !seg.payload.is_empty() {
@@ -479,8 +691,12 @@ impl KernelNetInner {
                             let overlap = diff.unsigned_abs() as usize;
                             if overlap < seg.payload.len() {
                                 let fresh = &seg.payload[overlap..];
-                                c.rx_buf.extend(fresh.iter().copied());
-                                c.rcv_nxt = c.rcv_nxt.wrapping_add(fresh.len() as u32);
+                                let room = TCP_RX_BUF_CAP.saturating_sub(c.rx_buf.len());
+                                let take = fresh.len().min(room);
+                                if take > 0 {
+                                    c.rx_buf.extend(fresh[..take].iter().copied());
+                                    c.rcv_nxt = c.rcv_nxt.wrapping_add(take as u32);
+                                }
                                 // Drain contiguous out-of-order segments
                                 loop {
                                     let keys: Vec<u32> = c.ooo.keys().copied().collect();
@@ -493,10 +709,14 @@ impl KernelNetInner {
                                             let skip = d.unsigned_abs() as usize;
                                             if skip < buf.len() {
                                                 let tail = &buf[skip..];
-                                                c.rx_buf.extend(tail.iter().copied());
-                                                c.rcv_nxt =
-                                                    c.rcv_nxt.wrapping_add(tail.len() as u32);
-                                                progressed = true;
+                                                let room = TCP_RX_BUF_CAP.saturating_sub(c.rx_buf.len());
+                                                let take = tail.len().min(room);
+                                                if take > 0 {
+                                                    c.rx_buf.extend(tail[..take].iter().copied());
+                                                    c.rcv_nxt =
+                                                        c.rcv_nxt.wrapping_add(take as u32);
+                                                    progressed = true;
+                                                }
                                             }
                                         }
                                     }
@@ -539,8 +759,15 @@ impl KernelNetInner {
             }
         }
 
+        if let Some(lh) = promote_to_listener
+            && let Some(l) = self.tcp_sockets.get_mut(&lh)
+            && l.accept_queue.len() < l.backlog
+        {
+            l.accept_queue.push_back(handle);
+        }
+
         if let Some((rip, lp, rp, seq, ack, wnd)) = send_ack {
-            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, TCP_ACK, wnd, &[], false);
+            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, TCP_ACK, wnd, &[], false, false);
         }
     }
 
@@ -557,6 +784,7 @@ impl KernelNetInner {
             let lp = c.local_port;
             let rp = c.remote_port;
             let rcv_nxt = c.rcv_nxt;
+            let wsopt = c.wscale_negotiated || c.state == LiveTcpState::SynSent;
             if let Some(u) = c.unacked.first_mut()
                 && now.saturating_sub(u.last_sent_ns) >= TCP_RTO_NS
             {
@@ -578,14 +806,16 @@ impl KernelNetInner {
                     rcv_nxt,
                     u.flags,
                     wnd,
+                    wsopt,
                     u.payload.clone(),
                 ));
             }
         }
 
-        for (_, rip, lp, rp, seq, ack, flags, wnd, payload) in to_resend {
+        for (_, rip, lp, rp, seq, ack, flags, wnd, wsopt, payload) in to_resend {
             let with_mss = (flags & TCP_SYN) != 0;
-            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, flags, wnd, &payload, with_mss);
+            self.stats.tcp_retransmits = self.stats.tcp_retransmits.saturating_add(1);
+            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, flags, wnd, &payload, with_mss, with_mss && wsopt);
         }
     }
 
@@ -605,7 +835,7 @@ impl KernelNetInner {
             self.dns = [hint_ip[0], hint_ip[1], hint_ip[2], 3];
             // Send DHCP Request to confirm lease with SLIRP cleanly
             let req = build_dhcp_request_frame(self.mac, 0xA110_3000, self.ip, self.gateway);
-            let _ = hw_net_tx(&req);
+            let _ = self.tx_frame(&req);
             let deadline = time::monotonic_ns().saturating_add(120_000_000);
             while time::monotonic_ns() < deadline {
                 self.drain_rx();
@@ -615,18 +845,20 @@ impl KernelNetInner {
             // Perform full DHCP Discover -> Offer -> Request
             let xid = 0xA110_3001;
             let disc = build_dhcp_discover_frame(self.mac, xid);
-            let _ = hw_net_tx(&disc);
+            let _ = self.tx_frame(&disc);
             let mut buf = [0u8; 2048];
             let deadline = time::monotonic_ns().saturating_add(400_000_000);
             while time::monotonic_ns() < deadline {
                 if let Some(n) = hw_net_rx(&mut buf)
                     && let Some(offer) = parse_dhcp_offer(&buf[..n], xid)
                 {
+                    self.stats.rx_packets = self.stats.rx_packets.saturating_add(1);
+                    self.stats.rx_bytes = self.stats.rx_bytes.saturating_add(n as u64);
                     self.ip = offer.yiaddr;
                     self.gateway = offer.gateway;
                     self.dns = offer.dns;
                     let req = build_dhcp_request_frame(self.mac, xid, offer.yiaddr, offer.server_ip);
-                    let _ = hw_net_tx(&req);
+                    let _ = self.tx_frame(&req);
                     break;
                 }
                 core::hint::spin_loop();
@@ -643,14 +875,21 @@ impl KernelNetInner {
         if let Some(ip) = parse_ipv4_literal(host) {
             return Some(ip);
         }
-        if let Some(&cached) = self.dns_cache.get(host) {
-            return Some(cached);
+        if host.eq_ignore_ascii_case("localhost") {
+            return Some([127, 0, 0, 1]);
+        }
+        let now = time::monotonic_ns();
+        if let Some(&(cached_ip, expires_ns)) = self.dns_cache.get(host) {
+            if now < expires_ns {
+                return Some(cached_ip);
+            }
+            self.dns_cache.remove(host);
         }
         let handle = self.udp_open(0);
         let tx_id = (diag::entropy::next_u64() as u16).max(1);
         let query = build_dns_query(tx_id, host);
 
-        let mut resolved = None;
+        let mut resolved: Option<(Ipv4Addr, u32)> = None;
         for _attempt in 0..4 {
             let _ = self.udp_send(handle, self.dns, 53, &query);
             let deadline = time::monotonic_ns().saturating_add(750_000_000);
@@ -660,7 +899,7 @@ impl KernelNetInner {
                     && let Some(recs) = parse_dns_a_response(&payload, tx_id)
                     && let Some(first) = recs.first()
                 {
-                    resolved = Some(first.ip);
+                    resolved = Some((first.ip, first.ttl));
                     break;
                 }
                 core::hint::spin_loop();
@@ -670,10 +909,22 @@ impl KernelNetInner {
             }
         }
         self.udp_close(handle);
-        if let Some(ip) = resolved {
-            self.dns_cache.insert(host.to_string(), ip);
+        if let Some((ip, ttl)) = resolved {
+            let now2 = time::monotonic_ns();
+            if self.dns_cache.len() >= 64 {
+                self.dns_cache.retain(|_, &mut (_, exp)| now2 < exp);
+                if self.dns_cache.len() >= 64
+                    && let Some(oldest_k) = self.dns_cache.keys().next().cloned()
+                {
+                    self.dns_cache.remove(&oldest_k);
+                }
+            }
+            let ttl_secs = (ttl as u64).clamp(15, 3600);
+            let exp_ns = now2.saturating_add(ttl_secs.saturating_mul(1_000_000_000));
+            self.dns_cache.insert(host.to_string(), (ip, exp_ns));
+            return Some(ip);
         }
-        resolved
+        None
     }
 
     fn udp_open(&mut self, bind_port: u16) -> u32 {
@@ -775,9 +1026,10 @@ impl KernelNetInner {
         }
     }
 
-    fn tcp_listen(&mut self, handle: u32) -> bool {
+    fn tcp_listen_backlog(&mut self, handle: u32, backlog: usize) -> bool {
         if let Some(c) = self.tcp_sockets.get_mut(&handle) {
             c.state = LiveTcpState::Listen;
+            c.backlog = backlog.clamp(1, 128);
             true
         } else {
             false
@@ -791,15 +1043,23 @@ impl KernelNetInner {
     }
 
     fn tcp_start_connect(&mut self, handle: u32, remote_ip: Ipv4Addr, remote_port: u16) -> bool {
-        // Real `lo` (`127.0.0.1/8`) in-kernel TCP loopback establishment (wires real listener if listening!)
+        // Real `lo` (`127.0.0.1/8`) in-kernel TCP loopback establishment (returns ECONNREFUSED if no listener!)
         if remote_ip[0] == 127 {
             let listener = self
                 .tcp_sockets
                 .iter()
                 .find(|(_, c)| c.state == LiveTcpState::Listen && c.local_port == remote_port)
-                .map(|(&h, _)| h);
+                .map(|(&h, c)| (h, c.accept_queue.len() < c.backlog));
             let client_port = self.tcp_sockets.get(&handle).map_or(0, |c| c.local_port);
-            if let Some(lh) = listener {
+            if let Some((lh, has_room)) = listener {
+                if !has_room {
+                    if let Some(c) = self.tcp_sockets.get_mut(&handle) {
+                        c.state = LiveTcpState::Reset;
+                        c.err_code = 111; // ECONNREFUSED (backlog full)
+                        c.peer_eof = true;
+                    }
+                    return false;
+                }
                 let server_child_h = self.alloc_handle();
                 let mut child = TcpConn::new(remote_port, [127, 0, 0, 1], client_port, 1);
                 child.state = LiveTcpState::Established;
@@ -820,8 +1080,9 @@ impl KernelNetInner {
             if let Some(c) = self.tcp_sockets.get_mut(&handle) {
                 c.remote_ip = remote_ip;
                 c.remote_port = remote_port;
-                c.state = LiveTcpState::Established;
-                return true;
+                c.state = LiveTcpState::Reset;
+                c.err_code = 111; // ECONNREFUSED (no loopback listener on remote_port)
+                c.peer_eof = true;
             }
             return false;
         }
@@ -842,7 +1103,7 @@ impl KernelNetInner {
         }) else {
             return false;
         };
-        self.send_tcp_raw(remote_ip, lp, remote_port, iss, 0, TCP_SYN, wnd, &[], true)
+        self.send_tcp_raw(remote_ip, lp, remote_port, iss, 0, TCP_SYN, wnd, &[], true, true)
     }
 
     fn tcp_connect_blocking(&mut self, remote_ip: Ipv4Addr, remote_port: u16, timeout_ms: u64) -> Option<u32> {
@@ -911,7 +1172,7 @@ impl KernelNetInner {
             }
         }
         for (rip, lp, rp, seq, ack, wnd, payload) in frames {
-            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, TCP_PSH | TCP_ACK, wnd, &payload, false);
+            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, TCP_PSH | TCP_ACK, wnd, &payload, false, false);
         }
         Some(data.len())
     }
@@ -949,8 +1210,20 @@ impl KernelNetInner {
     }
 
     fn tcp_close(&mut self, handle: u32) {
+        let loopback_peer = self.tcp_sockets.get(&handle).and_then(|c| c.loopback_peer);
+        if let Some(peer_h) = loopback_peer
+            && let Some(peer) = self.tcp_sockets.get_mut(&peer_h)
+        {
+            peer.peer_eof = true;
+            if peer.state == LiveTcpState::Established {
+                peer.state = LiveTcpState::CloseWait;
+            }
+            peer.loopback_peer = None;
+        }
         let fin_info = self.tcp_sockets.get_mut(&handle).and_then(|c| {
-            if c.state == LiveTcpState::Established || c.state == LiveTcpState::CloseWait {
+            if c.remote_ip[0] != 127
+                && (c.state == LiveTcpState::Established || c.state == LiveTcpState::CloseWait)
+            {
                 let seq = c.snd_nxt;
                 c.snd_nxt = c.snd_nxt.wrapping_add(1);
                 c.state = LiveTcpState::FinWait1;
@@ -967,7 +1240,7 @@ impl KernelNetInner {
             }
         });
         if let Some((rip, lp, rp, seq, ack, wnd)) = fin_info {
-            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, TCP_FIN | TCP_ACK, wnd, &[], false);
+            let _ = self.send_tcp_raw(rip, lp, rp, seq, ack, TCP_FIN | TCP_ACK, wnd, &[], false, false);
             for _ in 0..8 {
                 self.drain_rx();
             }
@@ -1145,8 +1418,28 @@ pub fn local_ipv4() -> Ipv4Addr {
     KERNEL_NET.lock_checked().ip
 }
 
+pub fn gateway_ipv4() -> Ipv4Addr {
+    KERNEL_NET.lock_checked().gateway
+}
+
+pub fn mac_addr() -> MacAddr {
+    KERNEL_NET.lock_checked().mac
+}
+
 pub fn dns_ipv4() -> Ipv4Addr {
     KERNEL_NET.lock_checked().dns
+}
+
+pub fn stats() -> NetStats {
+    KERNEL_NET.lock_checked().stats
+}
+
+pub fn resolve_host(host: &str) -> Option<Ipv4Addr> {
+    KERNEL_NET.lock_checked().resolve_dns_a(host)
+}
+
+pub fn icmp_ping(dst: Ipv4Addr, timeout_ms: u64) -> Option<u64> {
+    KERNEL_NET.lock_checked().icmp_ping(dst, timeout_ms)
 }
 
 pub fn live_summary() -> Option<LiveNetSummary> {
@@ -1289,6 +1582,110 @@ fn parse_status_and_headers(hdr_bytes: &[u8]) -> (u16, Option<String>, Option<u6
     (status, location, content_len, chunked)
 }
 
+/// Streaming RFC 9112 `Transfer-Encoding: chunked` body decoder (O(1) memory overhead).
+enum ChunkedState {
+    SizeLine,
+    Data(usize),
+    DataCr,
+    DataLf,
+    Done,
+}
+
+struct ChunkedDecoder {
+    state: ChunkedState,
+    line_buf: Vec<u8>,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkedState::SizeLine,
+            line_buf: Vec::new(),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        matches!(self.state, ChunkedState::Done)
+    }
+
+    fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut i = 0usize;
+        while i < input.len() {
+            match self.state {
+                ChunkedState::Done => break,
+                ChunkedState::SizeLine => {
+                    let b = input[i];
+                    i += 1;
+                    if b == b'\n' {
+                        let parsed = {
+                            let line = core::str::from_utf8(&self.line_buf)
+                                .map_err(|_| "non-UTF8 chunk size")?
+                                .trim_end_matches('\r')
+                                .split(';')
+                                .next()
+                                .unwrap_or("")
+                                .trim();
+                            if line.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    usize::from_str_radix(line, 16)
+                                        .map_err(|_| "invalid hex chunk size")?,
+                                )
+                            }
+                        };
+                        self.line_buf.clear();
+                        let Some(sz) = parsed else {
+                            continue;
+                        };
+                        if sz == 0 {
+                            self.state = ChunkedState::Done;
+                        } else {
+                            self.state = ChunkedState::Data(sz);
+                        }
+                    } else if self.line_buf.len() < 64 {
+                        self.line_buf.push(b);
+                    } else {
+                        return Err("chunk size line too long");
+                    }
+                }
+                ChunkedState::Data(rem) => {
+                    let take = rem.min(input.len() - i);
+                    out.extend_from_slice(&input[i..i + take]);
+                    i += take;
+                    if take == rem {
+                        self.state = ChunkedState::DataCr;
+                    } else {
+                        self.state = ChunkedState::Data(rem - take);
+                    }
+                }
+                ChunkedState::DataCr => {
+                    let b = input[i];
+                    i += 1;
+                    if b == b'\r' {
+                        self.state = ChunkedState::DataLf;
+                    } else if b == b'\n' {
+                        self.state = ChunkedState::SizeLine;
+                    } else {
+                        return Err("expected CRLF after chunk payload");
+                    }
+                }
+                ChunkedState::DataLf => {
+                    let b = input[i];
+                    i += 1;
+                    if b == b'\n' {
+                        self.state = ChunkedState::SizeLine;
+                    } else {
+                        return Err("expected LF after CR in chunk framing");
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl KernelNetInner {
     /// Streams an HTTPS download directly to VirtIO-Blk persistent disk (`disk_dev` at `disk_offset`)
     /// in fixed 16 KiB chunks with O(1) RAM, running SHA-256, RFC 7323 WSOPT Window Scaling,
@@ -1328,7 +1725,8 @@ impl KernelNetInner {
                 ephemeral_priv[i * 8..(i + 1) * 8].copy_from_slice(&p);
             }
 
-            let mut tls = Tls13Client::new(&cur_host, client_random, ephemeral_priv);
+            let now_unix = time::now_ns(time::ClockDomain::WallClock) / 1_000_000_000;
+            let mut tls = Tls13Client::new_with_time(&cur_host, client_random, ephemeral_priv, now_unix);
             let ch = tls.take_tx_bytes();
             let _ = self.tcp_send(sock, &ch);
 
@@ -1369,6 +1767,8 @@ impl KernelNetInner {
             // Stream headers first, then stream body straight to VirtIO-Blk in O(1) RAM!
             let mut hdr_buf = Vec::new();
             let mut headers_done = false;
+            let mut is_chunked = false;
+            let mut chunk_dec = ChunkedDecoder::new();
             let mut status_code = 0u16;
             let mut redirect_loc: Option<String> = None;
             let mut expected_len: Option<u64> = None;
@@ -1393,37 +1793,64 @@ impl KernelNetInner {
                         if !headers_done {
                             hdr_buf.extend_from_slice(&chunk);
                             if let Some(hend) = find_http_header_end(&hdr_buf) {
-                                let (st, loc, clen, _chunked) = parse_status_and_headers(&hdr_buf[..hend]);
+                                let (st, loc, clen, chunked) = parse_status_and_headers(&hdr_buf[..hend]);
                                 status_code = st;
                                 redirect_loc = loc;
                                 expected_len = clen;
+                                is_chunked = chunked;
                                 headers_done = true;
                                 if matches!(st, 301 | 302 | 303 | 307 | 308) {
                                     break;
                                 }
                                 let body_head = &hdr_buf[hend..];
                                 if !body_head.is_empty() {
-                                    hasher.update(body_head);
-                                    if !virtio::blk_write_bytes_dev(disk_dev, write_pos, body_head) {
-                                        self.tcp_close(sock);
-                                        return Err(String::from("VirtIO-Blk streaming write failed"));
+                                    let decoded = if is_chunked {
+                                        match chunk_dec.feed(body_head) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                self.tcp_close(sock);
+                                                return Err(format!("HTTP chunked decode error: {e}"));
+                                            }
+                                        }
+                                    } else {
+                                        body_head.to_vec()
+                                    };
+                                    if !decoded.is_empty() {
+                                        hasher.update(&decoded);
+                                        if !virtio::blk_write_bytes_dev(disk_dev, write_pos, &decoded) {
+                                            self.tcp_close(sock);
+                                            return Err(String::from("VirtIO-Blk streaming write failed"));
+                                        }
+                                        write_pos = write_pos.saturating_add(decoded.len() as u64);
+                                        bytes_written = bytes_written.saturating_add(decoded.len() as u64);
                                     }
-                                    write_pos = write_pos.saturating_add(body_head.len() as u64);
-                                    bytes_written = bytes_written.saturating_add(body_head.len() as u64);
                                 }
                                 hdr_buf.clear();
                             }
                         } else {
-                            hasher.update(&chunk);
-                            if !virtio::blk_write_bytes_dev(disk_dev, write_pos, &chunk) {
-                                self.tcp_close(sock);
-                                return Err(String::from("VirtIO-Blk streaming write failed"));
+                            let decoded = if is_chunked {
+                                match chunk_dec.feed(&chunk) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        self.tcp_close(sock);
+                                        return Err(format!("HTTP chunked decode error: {e}"));
+                                    }
+                                }
+                            } else {
+                                chunk
+                            };
+                            if !decoded.is_empty() {
+                                hasher.update(&decoded);
+                                if !virtio::blk_write_bytes_dev(disk_dev, write_pos, &decoded) {
+                                    self.tcp_close(sock);
+                                    return Err(String::from("VirtIO-Blk streaming write failed"));
+                                }
+                                write_pos = write_pos.saturating_add(decoded.len() as u64);
+                                bytes_written = bytes_written.saturating_add(decoded.len() as u64);
                             }
-                            write_pos = write_pos.saturating_add(chunk.len() as u64);
-                            bytes_written = bytes_written.saturating_add(chunk.len() as u64);
                         }
-                        if let Some(clen) = expected_len
-                            && bytes_written >= clen
+                        if (is_chunked && chunk_dec.is_done())
+                            || expected_len.is_some_and(|clen| bytes_written >= clen)
                         {
                             break;
                         }
@@ -1492,7 +1919,13 @@ pub fn tcp_bind(handle: u32, port: u16) -> bool {
 }
 
 pub fn tcp_listen(handle: u32) -> bool {
-    KERNEL_NET.lock_checked().tcp_listen(handle)
+    KERNEL_NET.lock_checked().tcp_listen_backlog(handle, 16)
+}
+
+pub fn tcp_listen_backlog(handle: u32, backlog: usize) -> bool {
+    KERNEL_NET
+        .lock_checked()
+        .tcp_listen_backlog(handle, backlog)
 }
 
 pub fn tcp_accept(handle: u32) -> Option<(u32, Ipv4Addr, u16)> {

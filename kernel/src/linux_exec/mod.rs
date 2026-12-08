@@ -828,6 +828,7 @@ impl<'a> LiveLinuxProcess<'a> {
             .next()
             .unwrap_or("app")
             .to_string();
+        let net_stats = net::stats();
         KernelTelemetrySnapshot {
             arch_name: match self.arch {
                 ArchId::X86_64 => String::from("x86_64"),
@@ -874,10 +875,10 @@ impl<'a> LiveLinuxProcess<'a> {
             disk_sectors_read: 4096 + self.disk.reads_done * 8,
             disk_writes: 18,
             disk_sectors_written: 256,
-            net_rx_bytes: 96_400 + uptime_ms * 12,
-            net_rx_packets: 180 + ticks / 4,
-            net_tx_bytes: 34_200 + uptime_ms * 5,
-            net_tx_packets: 85 + ticks / 8,
+            net_rx_bytes: net_stats.rx_bytes,
+            net_rx_packets: net_stats.rx_packets,
+            net_tx_bytes: net_stats.tx_bytes,
+            net_tx_packets: net_stats.tx_packets,
             processes: vec![
                 ProcProcessSnap {
                     pid: 1,
@@ -3483,7 +3484,7 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                         Some(FdBacking::InetTcp { handle, .. }) => {
                             let (st, rx_len, peer_eof, err_code) = net::tcp_status(*handle);
                             match st {
-                                LiveTcpState::SynSent => {}
+                                LiveTcpState::SynSent | LiveTcpState::SynReceived => {}
                                 LiveTcpState::Listen => {
                                     if (events & 1) != 0 && rx_len > 0 {
                                         revents |= 1; // Pending incoming connection ready for accept()
@@ -3950,9 +3951,10 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
         }
         Sys::Listen => {
             let fd = a0 as i32;
+            let backlog = (a1 as usize).clamp(1, 128);
             match proc.fds.get(&fd).cloned() {
                 Some(FdBacking::InetTcp { handle, .. }) => {
-                    if net::tcp_listen(handle) { 0 } else { -95 }
+                    if net::tcp_listen_backlog(handle, backlog) { 0 } else { -95 }
                 }
                 _ => -88,
             }
@@ -4034,7 +4036,8 @@ fn handle_syscall(proc: &mut LiveLinuxProcess<'_>, tid_idx: usize) {
                 Some(FdBacking::InetTcp { handle, nonblock }) => {
                     if let Some((2, ip, port)) = read_sockaddr_in(proc.aspace, a1, a2) {
                         if !net::tcp_start_connect(handle, ip, port) {
-                            -101 // ENETUNREACH
+                            let (_, _, _, err) = net::tcp_status(handle);
+                            if err != 0 { -(err as i64) } else { -101 } // ECONNREFUSED or ENETUNREACH
                         } else if nonblock {
                             -115 // EINPROGRESS
                         } else {
@@ -6981,13 +6984,27 @@ pub fn verify_phase40_kernel_traps_fork_shm_wayland(boot: &BootInfo) {
     );
 
     // Trap #5 & #6: `lo` (`127.0.0.1`) Loopback TCP & UDP + 8 GiB Sparse Disk 64 KiB Read-Ahead + Case-Insensitive drive_c + OFD Locks
+    let lo_refused = net::tcp_open();
+    diag::assert::kassert(
+        !net::tcp_start_connect(lo_refused, [127, 0, 0, 1], 9223),
+        "P40: unbound loopback connect should return ECONNREFUSED",
+    );
+    net::tcp_close(lo_refused);
+    let lo_srv = net::tcp_open();
+    diag::assert::kassert(
+        net::tcp_bind(lo_srv, 9222) && net::tcp_listen(lo_srv),
+        "P40: lo TCP listen",
+    );
     let lo_tcp = net::tcp_open();
     diag::assert::kassert(net::tcp_start_connect(lo_tcp, [127, 0, 0, 1], 9222), "P40: lo TCP connect");
+    let (lo_acc, _, _) = net::tcp_accept(lo_srv).expect("P40: lo TCP accept");
     let lo_msg = b"AMMQR-LO-127-IPC";
     diag::assert::kassert(net::tcp_send(lo_tcp, lo_msg) == Some(lo_msg.len()), "P40: lo TCP send");
     let mut lo_rx = [0u8; 32];
-    let (lo_n, _, _) = net::tcp_recv(lo_tcp, &mut lo_rx);
+    let (lo_n, _, _) = net::tcp_recv(lo_acc, &mut lo_rx);
+    net::tcp_close(lo_acc);
     net::tcp_close(lo_tcp);
+    net::tcp_close(lo_srv);
     diag::assert::kassert(lo_n == lo_msg.len() && &lo_rx[..lo_n] == lo_msg, "P40: lo TCP recv mismatch");
 
     let mut sparse = SparseDiskVolume::new_default_layout();
