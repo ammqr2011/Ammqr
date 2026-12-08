@@ -1,6 +1,6 @@
 # Contributing to Ammqr OS
 
-Thank you for your interest in **Ammqr OS** (maintained by [**`ammqr2011`**](https://github.com/ammqr2011) at [`https://github.com/ammqr2011/Ammqr`](https://github.com/ammqr2011/Ammqr)). Please read [README.md](README.md) and [docs/adr/0001-kernel-architecture.md](docs/adr/0001-kernel-architecture.md) first: they explain the OSTD Framekernel architecture and invariants every change must uphold.
+Thank you for your interest in **Ammqr OS** (maintained by [**`ammqr2011`**](https://github.com/ammqr2011) at [`https://github.com/ammqr2011/Ammqr`](https://github.com/ammqr2011/Ammqr)). Please read [README.md](README.md) and [docs/ADR-0001-hybrid-framekernel.md](docs/ADR-0001-hybrid-framekernel.md) first: they explain the OSTD Framekernel architecture and invariants every change must uphold.
 
 ## Git LFS Setup
 
@@ -18,7 +18,7 @@ Ammqr OS is licensed under **GPL-3.0-only**. Before an external pull request can
 ## Rules for Every Change
 
 - **English only** for code, comments, documentation, and commit messages.
-- **`unsafe` only inside `hal/`**, with an explicit `// SAFETY:` invariant explaining why the block is sound. Every file under `kernel/src/` must keep `#![forbid(unsafe_code)]` (see [ADR 0001](docs/adr/0001-kernel-architecture.md)).
+- **`unsafe` only inside `hal/`**, with an explicit `// SAFETY:` invariant explaining why the block is sound. Every file under `kernel/src/` must keep `#![forbid(unsafe_code)]` (see [ADR-0001](docs/ADR-0001-hybrid-framekernel.md)).
 - **Both architectures:** kernel and HAL changes must compile and pass on both **`x86_64`** and **`ARM64 (AArch64)`**.
 - **Always bootable & zero warnings:** before opening a Pull Request, verify:
 

@@ -1,15 +1,15 @@
 # ADR-0001: Hybrid Framekernel Architecture (`Mechanism ≠ Policy`)
 
-- **Status:** Accepted (2026-11-29)
-- **Applies to:** `hal/`, `kernel/`, `userland/`
+- **Status:** Accepted & Enforced (`Ammqr OS v1.0.0`, 2026-12-08)
+- **Applies to:** `hal/`, `kernel/`, `libs/ammqr-core/`, `libs/ammqr-abi/`, `libs/atlas-web/`
 
 ## Decision
-Ammqr OS v2 uses a **Hybrid Framekernel** architecture across both `x86_64` and `ARM64 (AArch64)`:
-1. All `unsafe` Rust and inline assembly live strictly inside the thin `hal/` crate. Every `unsafe` block must carry an explicit `// SAFETY:` contract stating its thread-safety, interrupt-safety, and ownership invariants.
-2. `kernel/` enforces `#![forbid(unsafe_code)]` crate-wide (verified at compile time and CI). It hosts performance-critical mechanisms: Concurrency/Lockdep, Timekeeping, AMA Memory Engine, Object/Handle/Capability Manager, IPC/Event Bus, Adaptive QoS Scheduler, Device/DMA/IOMMU Manager, VFS/CoW AQFS, and core block storage drivers.
-3. Policy engines, user-facing daemons, and high-fault-risk drivers (`initd`, `configd`, `permd`, `compositor`, `netd`, `audiod`, `devhostd`, `nexd`, `updated`, `continuityd`, and on-demand compatibility runtimes) run in isolated Ring-3/EL0 processes as self-healing **Failure Domains**.
+Ammqr OS 1.0 uses a strict **OSTD Hybrid Framekernel** architecture across both `x86_64` and `ARM64 (AArch64)`:
+1. All `unsafe` Rust and inline assembly live strictly inside the small, audited `hal/` crate. Every `unsafe` block carries an explicit `// SAFETY:` invariant covering thread-safety, interrupt-safety, and MMIO/DMA ownership.
+2. All **29 safe kernel source files** under `kernel/src/` — plus `libs/ammqr-core/`, `libs/ammqr-abi/`, `libs/atlas-web/`, and `atlas/crates/*` — enforce `#![forbid(unsafe_code)]`, audited automatically on every build via token-aware AST scanning in `cargo run -p xtask -- clippy`.
+3. Policy engines, user-facing daemons, and high-fault-risk subsystems (`initd`, `configd`, `permd`, `compositor`, `netd`, `audiod`, `devhostd`, `updated`, and on-demand Linux/Windows compatibility runtimes) run in isolated Ring-3/EL0 failure domains.
 
 ## Consequences
-- Memory-safety bugs can only originate inside the small, auditable `hal/` crate.
-- Crashing `compositor`, `netd`, `audiod`, `devhostd`, or `configd` never panics the kernel; `healthd` + `initd` recover the domain with backoff and fallback protection.
-- Zero IPC overhead on hot kernel paths (page faults, CoW, scheduling, VFS/AQFS page cache), while maintaining strong hardware isolation for external-facing subsystems.
+- Memory-safety bugs can only originate inside the audited `hal/` boundary.
+- User-space faults and non-fatal Ring-3 exceptions are isolated cleanly via structured `OopsRecord` recovery without taking down the kernel.
+- Zero IPC overhead on hot kernel paths (page faults, hardware COW `fork()`, Ring-3/EL0 zero-syscall `vDSO`, EEVDF + 4-class scheduling, VFS/AQFS v3 page cache), while retaining strong hardware isolation.

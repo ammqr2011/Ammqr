@@ -2,12 +2,12 @@
 
 <img src="web-ammqr-org/public/brand/ammqr-mark.svg" width="84" height="84" alt="Ammqr OS" />
 
-# Ammqr OS — Version 1.0 (`Project Asteria`)
+# Ammqr OS — Version 1.0
 
 **A sovereign, zero-unsafe Rust Framekernel operating system for `x86_64` & `ARM64` — fast by physics, yours by design.**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0%20Project%20Asteria-38bdf8?style=flat-square)](https://github.com/ammqr2011/Ammqr/releases)
-[![Safe Kernel](https://img.shields.io/badge/kernel%2Fsrc-0%20unsafe%20(29%20files)-10b981?style=flat-square)](docs/adr/0001-kernel-architecture.md)
+[![Release](https://img.shields.io/badge/release-v1.0.0%20GA-38bdf8?style=flat-square)](https://github.com/ammqr2011/Ammqr/releases)
+[![Safe Kernel](https://img.shields.io/badge/kernel%2Fsrc-0%20unsafe%20(29%20files)-10b981?style=flat-square)](docs/ADR-0001-hybrid-framekernel.md)
 [![Dual-Arch QEMU](https://img.shields.io/badge/QEMU%20x86__64%20%26%20ARM64-72%2F72%20PASS-22c55e?style=flat-square)](.github/workflows/ci.yml)
 [![Boot Time](https://img.shields.io/badge/UEFI%20Desktop%20Boot-391%20ms-f59e0b?style=flat-square)](https://ammqr.org/benchmarks)
 [![Telemetry](https://img.shields.io/badge/Default%20Telemetry-0%20Bytes-6366f1?style=flat-square)](SECURITY.md)
@@ -25,7 +25,7 @@
 
 Modern desktop operating systems routinely burn **4+ GiB of idle RAM**, take **25–40 seconds** to boot, stream background telemetry by default, and expose millions of lines of memory-unsafe C directly in Ring 0.
 
-**Ammqr OS 1.0 (`Project Asteria`)** is engineered from scratch in Rust around a strict **OSTD Framekernel Architecture (`ADR-0001`)**:
+**Ammqr OS 1.0** is engineered from scratch in Rust around a strict **OSTD Framekernel Architecture (`ADR-0001`)**:
 
 - **100% Safe Kernel Core:** Every single file under `kernel/src/` (**29 files**) enforces `#![forbid(unsafe_code)]`, verified on every build by `xtask` and CI. All privileged hardware/MMU/IRQ code is isolated inside the audited `hal/` crate.
 - **True Dual-Arch Bare Metal:** First-class UEFI support for both **`x86_64`** (`Q35` + `OVMF` + `LAPIC`/`MSI-X` + `SYSCALL`/`SYSRET`) and **`ARM64 / AArch64`** (`virt` + `EDK2` + `GICv2` + `SVC #0` + `TTBR0`/`TTBR1`).
@@ -78,7 +78,7 @@ Every pull request and release is automatically verified across **host**, **`x86
 | **Bare-Metal Fast UEFI Desktop Boot** | **`391 ms` (`0.39 s`)** (`ammqr.mode=desktop`) | QEMU Q35 + OVMF serial timestamp |
 | **Kernel Essential RAM / Desktop Ceiling** | **`5 MiB` kernel / `68 MiB` desktop** | AMA 3-Bucket telemetry |
 | **Live RFC 8446 TLS 1.3 + X.509 CA Wire Test** | **PASS (`https://ammqr.org:443`)** | RSA-PSS / Ed25519 / Root CA chain |
-| **Automated Rust Host & WASM Tests** | **`144/144 PASS`** (`129` workspace + `15` WASM visual QA) | `cargo test --workspace` & `ammqr-wasm` |
+| **Automated Rust & Web Tests** | **`180+ PASS`** (`ammqr-core`, `atlas-web`, `atlas/`, `orb-alchemy`, `web-ammqr-org`) | `cargo test --workspace` & `npm test` |
 | **Mandatory Cloud Telemetry** | **`0 Bytes`** | Local-first PBKDF2 + zero beacons |
 
 ---
@@ -157,6 +157,7 @@ cargo run -p xtask -- release
 ```bash
 cd web-ammqr-org
 npm ci
+npm test
 npm run build
 npm start
 ```
