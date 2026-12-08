@@ -806,7 +806,7 @@ export const TryLivePage: React.FC = () => {
   ];
 
   return (
-    <div className="container page-pad">
+    <div className="container container-wide-stage page-pad">
       <div
         style={{
           display: 'flex',
@@ -921,7 +921,7 @@ export const TryLivePage: React.FC = () => {
           </div>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Lock size={11} />
-            <span>AMMQR OS 1.0 (ASTERIA) WASM32 · 0 B TELEMETRY</span>
+            <span>AMMQR OS 1.0 WASM32 · 0 B TELEMETRY</span>
           </div>
         </div>
 

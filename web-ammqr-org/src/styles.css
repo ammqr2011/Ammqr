@@ -1261,6 +1261,10 @@ tr:last-child td {
   color: var(--muted);
 }
 
+.container-wide-stage {
+  max-width: 1328px;
+}
+
 .wasm-stage {
   background: #030712;
   position: relative;
@@ -1269,6 +1273,8 @@ tr:last-child td {
 .wasm-canvas {
   display: block;
   width: 100%;
+  max-width: 1280px;
+  margin-inline: auto;
   height: auto;
   aspect-ratio: 16 / 9;
   cursor: default;

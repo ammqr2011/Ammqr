@@ -73,9 +73,56 @@ impl BareMetalApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BareMetalThemeMode {
+    Day = 0,
+    Night = 1,
+    Midnight = 2,
+}
+
+impl BareMetalThemeMode {
+    pub const ALL: [Self; 3] = [Self::Day, Self::Night, Self::Midnight];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Night => "Night",
+            Self::Midnight => "Midnight",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Day => Self::Night,
+            Self::Night => Self::Midnight,
+            Self::Midnight => Self::Day,
+        }
+    }
+
+    pub fn conf_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Night => "night",
+            Self::Midnight => "midnight",
+        }
+    }
+}
+
+/// 6 Harmonious System Accents `(name, light_rgb, dark_rgb)` shared with the WASM Design System.
+pub const BAREMETAL_ACCENTS: [(&str, u32, u32); 6] = [
+    ("Slate Blue", 0x2563EB, 0x3B82F6),
+    ("Glacier Sky", 0x0284C7, 0x38BDF8),
+    ("Forest Lime", 0x4D7C0F, 0xBBFF00),
+    ("Lavender", 0x7C3AED, 0xB8A5FF),
+    ("Mint", 0x059669, 0x34D399),
+    ("Canvas Coral", 0xEA580C, 0xFB923C),
+];
+
 pub struct BareMetalDesktopApps {
     pub active_app: BareMetalApp,
     pub light_theme: bool,
+    pub theme_mode: BareMetalThemeMode,
+    pub accent_idx: usize,
     pub turkish_q: bool,
     pub hostname: String,
     // Draggable active window geometry
@@ -128,10 +175,12 @@ impl BareMetalDesktopApps {
         let mut app = Self {
             active_app: BareMetalApp::Terminal,
             light_theme: false,
+            theme_mode: BareMetalThemeMode::Night,
+            accent_idx: 1, // Glacier Sky default
             turkish_q: false,
             hostname: String::from("ammqr-os"),
             win_x: 36,
-            win_y: 42,
+            win_y: 48,
             dragging: false,
             drag_off_x: 0,
             drag_off_y: 0,
@@ -170,14 +219,26 @@ impl BareMetalDesktopApps {
         app
     }
 
-    /// Loads persisted theme, keyboard layout (`EN`/`TR-Q`), and hostname from `/etc/system.conf`.
+    /// Loads persisted Tri-Mode theme (`day`/`night`/`midnight`), accent index, keyboard layout (`EN`/`TR-Q`), and hostname from `/etc/system.conf`.
     pub fn load_persistent_system_config(&mut self) {
         if let Ok(bytes) = storage::persistent_read(SYS_CONF_PATH) {
             let text = String::from_utf8_lossy(&bytes);
             for line in text.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k.trim() {
-                        "theme" => self.light_theme = v.trim() == "light",
+                        "theme" => {
+                            self.theme_mode = match v.trim() {
+                                "light" | "day" => BareMetalThemeMode::Day,
+                                "midnight" | "oled" => BareMetalThemeMode::Midnight,
+                                _ => BareMetalThemeMode::Night,
+                            };
+                            self.light_theme = self.theme_mode == BareMetalThemeMode::Day;
+                        }
+                        "accent" => {
+                            if let Ok(idx) = v.trim().parse::<usize>() {
+                                self.accent_idx = idx % BAREMETAL_ACCENTS.len();
+                            }
+                        }
                         "keymap" => self.turkish_q = v.trim().eq_ignore_ascii_case("tr-q"),
                         "hostname" if !v.trim().is_empty() => self.hostname = v.trim().to_string(),
                         _ => {}
@@ -190,12 +251,24 @@ impl BareMetalDesktopApps {
     /// Commits current system configuration atomically to NVMe `/etc/system.conf`.
     pub fn save_persistent_system_config(&self) -> bool {
         let content = format!(
-            "theme={}\nkeymap={}\nhostname={}\n",
-            if self.light_theme { "light" } else { "dark" },
+            "theme={}\naccent={}\nkeymap={}\nhostname={}\n",
+            self.theme_mode.conf_str(),
+            self.accent_idx,
             if self.turkish_q { "tr-q" } else { "en-us" },
             self.hostname
         );
         storage::persistent_write(SYS_CONF_PATH, content.as_bytes()).is_ok()
+    }
+
+    pub fn set_theme_mode(&mut self, mode: BareMetalThemeMode) {
+        self.theme_mode = mode;
+        self.light_theme = mode == BareMetalThemeMode::Day;
+    }
+
+    pub fn cycle_theme_mode(&mut self) -> BareMetalThemeMode {
+        let next = self.theme_mode.next();
+        self.set_theme_mode(next);
+        next
     }
 
     /// Seals and persists a PBKDF2-HMAC-SHA256 password/PIN vault entry into NVMe `/etc/shadow.aq`
@@ -267,8 +340,37 @@ impl BareMetalDesktopApps {
         let verb = parts.next().unwrap_or("");
         let out = match verb {
             "help" => String::from(
-                "ls | cat | write | cp | mv | rm | sha256 | snap | rollback | calc | aqc [src.aq] | orb install <pkg> | passwd | uptime | free | dmesg | oops | lspci | net | ping <host> | hostname | sysctl | uname [-a|-r|-m] | date | layout | theme | cpu | scheme | curl | > / >> | reboot | poweroff",
+                "ls | cat | write | cp | mv | rm | sha256 | snap | rollback | calc | aqc [src.aq] | amwin [test] | orb install <pkg> | passwd | uptime | free | dmesg | oops | lspci | net | ping <host> | hostname | sysctl | uname [-a|-r|-m] | date | layout | theme | cpu | scheme | curl | > / >> | reboot | poweroff",
             ),
+            "amwin" => {
+                use ammqr_core::win32_subsystem::{
+                    ApiSetSchema, HKEY_CURRENT_USER, RegValueData, Win32Subsystem,
+                    default_editor_accelerators,
+                };
+                let mut ws = Win32Subsystem::new();
+                let top = ws.create_window_ex("AmmqrWin32App", "AmWin-NT 11 Pad", 0, 0, 0, 480, 240, 0, 0);
+                let ed = ws.create_window_ex("EDIT", "", 0, 12, 12, 456, 180, top, 101);
+                let acc = ws.create_accelerator_table(default_editor_accelerators());
+                ws.set_focus(ed);
+                ws.inject_text("Ammqr OS");
+                ws.inject_text(" TYPO");
+                ws.inject_key(top, Some(acc), b'Z' as u16, true, false, false);
+                let after_undo = ws.get_window_text(ed);
+                ws.inject_key(top, Some(acc), b'Y' as u16, true, false, false);
+                let after_redo = ws.get_window_text(ed);
+                ws.inject_key(top, Some(acc), b'Z' as u16, true, false, false);
+                let final_txt = ws.get_window_text(ed);
+                let lit = ws.paint_window_tree(top);
+                if let Ok(hk) = ws.registry.reg_create_key_ex(HKEY_CURRENT_USER, "Software\\AmmqrPad", 0) {
+                    let _ = ws.registry.reg_set_value_ex(hk, "Doc", RegValueData::Sz(final_txt.clone()));
+                }
+                let api_target = ApiSetSchema::resolve("api-ms-win-core-heap-l1-2-0.dll")
+                    .unwrap_or("kernelbase.dll");
+                format!(
+                    "AmWin-NT 11: /dev/ntsync + SUD + API-Set(heap->{api_target}) | EDIT Ctrl+Z='{after_undo}' Ctrl+Y='{after_redo}' Final='{final_txt}' | GDI={lit}px | RegKeys={}",
+                    ws.registry.key_count()
+                )
+            }
             "uname" => {
                 #[cfg(target_arch = "x86_64")]
                 let arch = "x86_64";
@@ -515,12 +617,9 @@ impl BareMetalDesktopApps {
                 return String::from("cleared");
             }
             "theme" => {
-                self.light_theme = !self.light_theme;
+                let next = self.cycle_theme_mode();
                 let saved = self.save_persistent_system_config();
-                format!(
-                    "Theme -> {} (saved={saved})",
-                    if self.light_theme { "Glacier Light" } else { "Obsidian Dark" }
-                )
+                format!("Theme -> {} (saved={saved})", next.label())
             }
             "layout" => {
                 self.turkish_q = !self.turkish_q;
@@ -889,7 +988,7 @@ impl BareMetalDesktopApps {
                 true
             }
             't' | 'T' => {
-                self.light_theme = !self.light_theme;
+                self.cycle_theme_mode();
                 let _ = self.save_persistent_system_config();
                 true
             }
@@ -927,10 +1026,10 @@ impl BareMetalDesktopApps {
     }
 
     pub fn on_click(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        // 1. Floating Bottom Dock (6 apps)
-        let dock_w = 580usize.min(w.saturating_sub(40));
+        // 1. Floating Bottom Slate Pill Dock (6 apps with Fluent 48x48 icons)
+        let dock_w = 576usize.min(w.saturating_sub(40));
         let dock_x = (w.saturating_sub(dock_w)) / 2;
-        let dock_y = h.saturating_sub(58);
+        let dock_y = h.saturating_sub(62);
         if y >= dock_y && x >= dock_x && x < dock_x + dock_w {
             let idx = ((x - dock_x) * 6) / dock_w.max(1);
             if let Some(&app) = BareMetalApp::ALL.get(idx) {
@@ -939,19 +1038,19 @@ impl BareMetalDesktopApps {
             }
             return;
         }
-        // 2. Top-right theme pill
-        if y < 30 && x + 95 >= w {
-            self.light_theme = !self.light_theme;
+        // 2. Top-right detached Floating Capsule (1-click Tri-Mode Day -> Night -> Midnight)
+        if y < 40 && x + 230 >= w {
+            self.cycle_theme_mode();
             let _ = self.save_persistent_system_config();
             return;
         }
 
         let ww = w.saturating_sub(72);
         let wx = self.win_x.min(w.saturating_sub(ww.min(w)));
-        let wy = self.win_y.min(h.saturating_sub(140).max(32));
-        let cx = wx + 16;
-        let cy = wy + 44;
-        let cw = ww.saturating_sub(32);
+        let wy = self.win_y.min(h.saturating_sub(140).max(46));
+        let cx = wx + 20;
+        let cy = wy + 52;
+        let cw = ww.saturating_sub(40);
 
         match self.active_app {
             BareMetalApp::Files => {
@@ -995,10 +1094,24 @@ impl BareMetalDesktopApps {
                 }
             }
             BareMetalApp::Settings => {
-                if y >= cy + 32 && y <= cy + 62 {
-                    self.light_theme = !self.light_theme;
+                // Card 1: Appearance -> Tri-Mode (`Day` / `Night` / `Midnight`) segmented control at `cy + 58..cy + 94`
+                let card_w = cw.min(580);
+                if y >= cy + 56 && y <= cy + 96 && x >= cx + 16 && x < cx + card_w - 16 {
+                    let seg_w = (card_w.saturating_sub(32)) / 3;
+                    let mi = ((x - (cx + 16)) / seg_w.max(1)).min(2);
+                    self.set_theme_mode(BareMetalThemeMode::ALL[mi]);
                     let _ = self.save_persistent_system_config();
-                } else if y >= cy + 72 && y <= cy + 102 {
+                    return;
+                }
+                // Card 1: 6 Accent color dots at `cy + 114..cy + 146`
+                if y >= cy + 110 && y <= cy + 148 && x >= cx + 16 && x < cx + 16 + 6 * 40 {
+                    let ai = ((x - (cx + 16)) / 40).min(BAREMETAL_ACCENTS.len() - 1);
+                    self.accent_idx = ai;
+                    let _ = self.save_persistent_system_config();
+                    return;
+                }
+                // Card 2: Keyboard Layout toggle (`cy + 196..cy + 234`)
+                if y >= cy + 192 && y <= cy + 238 && x >= cx && x < cx + card_w {
                     self.turkish_q = !self.turkish_q;
                     let _ = self.save_persistent_system_config();
                 }
@@ -1043,87 +1156,144 @@ impl BareMetalDesktopApps {
     pub fn render(&self, gop: &mut DirectGopCanvas, tx: &mut KernelTextEngine, cursor_x: usize, cursor_y: usize) {
         let w = gop.width;
         let h = gop.height;
-        let (bg, panel, bar, border, ink, sub, accent) = if self.light_theme {
-            (0xE6EEF8u32, 0xFFFFFFu32, 0xF1F5F9u32, 0xCBD5E1u32, 0x0F172Au32, 0x475569u32, 0x0284C7u32)
-        } else {
-            (0x09111Fu32, 0x111A2Bu32, 0x0D1524u32, 0x26344Au32, 0xF1F5F9u32, 0x94A3B8u32, 0x38BDF8u32)
-        };
+        let (_, acc_light, acc_dark) = BAREMETAL_ACCENTS[self.accent_idx % BAREMETAL_ACCENTS.len()];
+        let (panel, card, bar, border, border_a, ink, sub, accent, ink_on_acc, wp_preset) =
+            match self.theme_mode {
+                BareMetalThemeMode::Day => (
+                    0xF5F8FCu32,
+                    0xFFFFFFu32,
+                    0xEEF3F9u32,
+                    0xCBD5E1u32,
+                    195u8,
+                    0x0F172Au32,
+                    0x475569u32,
+                    acc_light,
+                    0xFFFFFFu32,
+                    1u8,
+                ),
+                BareMetalThemeMode::Night => (
+                    0x161B24u32,
+                    0x1E2532u32,
+                    0x121720u32,
+                    0xCBD5E1u32,
+                    48u8,
+                    0xF8FAFCu32,
+                    0x94A3B8u32,
+                    acc_dark,
+                    0x071320u32,
+                    0u8,
+                ),
+                BareMetalThemeMode::Midnight => (
+                    0x06070Au32,
+                    0x0E1016u32,
+                    0x090A0Fu32,
+                    acc_dark,
+                    92u8,
+                    0xFFFFFFu32,
+                    0x94A3B8u32,
+                    acc_dark,
+                    0x071320u32,
+                    2u8,
+                ),
+            };
 
-        gop.fill_rect(0, 0, w, h, bg);
-        // Top Status Bar (28px) with live hardware RTC clock & keyboard layout!
-        gop.fill_rect(0, 0, w, 28, bar);
-        gop.fill_rect(0, 28, w, 1, border);
+        // Smooth ambient silk wallpaper backdrop (zero flat solid boxes!)
+        ammqr_hal::fb_fill_silk_wallpaper(0, 0, w as u32, h as u32, 0, wp_preset);
+        if self.theme_mode == BareMetalThemeMode::Day {
+            gop.fill_rounded(0, 0, w, h, 0, 0xE6EEF8, 175);
+        } else if self.theme_mode == BareMetalThemeMode::Midnight {
+            gop.fill_rounded(0, 0, w, h, 0, 0x030408, 185);
+        }
+
+        // Detached Forest OS × Canvas OS Floating Top Capsules (`r=14`)
         let kbd_lbl = if self.turkish_q { "TR-Q" } else { "EN" };
         let top_l = format!(
-            "Ammqr OS v1.0.0  ·  {}  ·  SMP {}/{}  ·  {}  ·  {}",
+            "Ammqr OS  ·  {}  ·  SMP {}/{}  ·  {}",
             self.active_app.title(),
             smp::online_cpus(),
             smp::total_cpus(),
-            kbd_lbl,
-            time::format_utc_datetime()
+            kbd_lbl
         );
-        tx.draw(AaFontKind::SansSemiBold, 12, 14, 7, &top_l, ink, 250);
-        let theme_lbl = if self.light_theme { "Light [T]" } else { "Dark [T]" };
-        tx.draw(AaFontKind::SansSemiBold, 11, (w as i32) - 82, 8, theme_lbl, accent, 250);
+        let lp_w = (top_l.len() * 7 + 36).clamp(240, w.saturating_sub(280));
+        gop.fill_rounded(12, 8, lp_w, 28, 14, bar, 232);
+        gop.draw_rounded_border(12, 8, lp_w, 28, 14, border, border_a);
+        tx.draw(AaFontKind::SansSemiBold, 12, 26, 15, &top_l, ink, 252);
 
-        // Draggable App Window
+        // Right floating capsule: Tri-Mode pill (`Day`/`Night`/`Midnight [T]`) + Hardware UTC RTC
+        let mode_lbl = format!("{} [T]", self.theme_mode.label());
+        let dt_str = time::format_utc_datetime();
+        let rp_w = 248usize.min(w.saturating_sub(24));
+        let rp_x = w.saturating_sub(rp_w + 12);
+        gop.fill_rounded(rp_x, 8, rp_w, 28, 14, bar, 232);
+        gop.draw_rounded_border(rp_x, 8, rp_w, 28, 14, border, border_a);
+        gop.fill_rounded(rp_x + 6, 12, 76, 20, 10, accent, 238);
+        tx.draw(AaFontKind::SansSemiBold, 10, (rp_x + 14) as i32, 16, &mode_lbl, ink_on_acc, 255);
+        tx.draw(AaFontKind::MonoRegular, 11, (rp_x + 90) as i32, 16, &dt_str, ink, 245);
+
+        // Rounded Spatial Frosted Window (`r=14`) with soft drop shadow & traffic lights
         let ww = w.saturating_sub(72);
-        let wh = h.saturating_sub(112);
+        let wh = h.saturating_sub(124);
         let wx = self.win_x.min(w.saturating_sub(ww.min(w)));
-        let wy = self.win_y.min(h.saturating_sub(wh.min(h)).max(32));
-        gop.fill_rect(wx, wy, ww, wh, panel);
-        gop.draw_rounded_border(wx, wy, ww, wh, 0, border, 255);
-        gop.fill_rect(wx + 1, wy + 1, ww.saturating_sub(2), 32, bar);
-        gop.fill_rect(wx + 1, wy + 33, ww.saturating_sub(2), 1, border);
-        tx.draw(AaFontKind::SansSemiBold, 13, (wx + 16) as i32, (wy + 9) as i32, self.active_app.title(), ink, 255);
+        let wy = self.win_y.min(h.saturating_sub(wh.min(h)).max(46));
+        gop.fill_rounded(wx + 3, wy + 6, ww, wh, 16, 0x020612, if self.light_theme { 44 } else { 115 });
+        gop.fill_rounded(wx, wy, ww, wh, 14, panel, 244);
+        gop.draw_rounded_border(wx, wy, ww, wh, 14, border, border_a);
+        // Clean title bar with macOS/Slate traffic lights
+        gop.fill_rounded(wx + 14, wy + 13, 12, 12, 6, 0xFF5F56, 255);
+        gop.fill_rounded(wx + 32, wy + 13, 12, 12, 6, 0xFFBD2E, 255);
+        gop.fill_rounded(wx + 50, wy + 13, 12, 12, 6, 0x27C93F, 255);
+        tx.draw(AaFontKind::SansSemiBold, 13, (wx + 74) as i32, (wy + 11) as i32, self.active_app.title(), ink, 255);
+        gop.fill_rounded(wx + 12, wy + 38, ww.saturating_sub(24), 1, 0, border, border_a);
 
-        let cx = wx + 16;
-        let cy = wy + 44;
-        let cw = ww.saturating_sub(32);
-        let ch = wh.saturating_sub(54);
+        let cx = wx + 20;
+        let cy = wy + 52;
+        let cw = ww.saturating_sub(40);
+        let ch = wh.saturating_sub(64);
 
         match self.active_app {
             BareMetalApp::Terminal => {
                 let mut ly = cy as i32;
-                let max_lines = (ch / 18).saturating_sub(2);
+                let max_lines = (ch / 19).saturating_sub(2);
                 let start = self.term_lines.len().saturating_sub(max_lines);
                 for line in &self.term_lines[start..] {
                     tx.draw(AaFontKind::MonoRegular, 12, cx as i32, ly, line, ink, 245);
-                    ly += 18;
+                    ly += 19;
                 }
                 let prompt = format!("ammar@{}:~$ {}_", self.hostname, self.term_input);
                 tx.draw(AaFontKind::MonoRegular, 12, cx as i32, (wy + wh - 28) as i32, &prompt, accent, 255);
             }
             BareMetalApp::Files => {
-                // Action toolbar
+                // Rounded action toolbar pills
                 for (bx, bw, lbl) in [(cx, 92, "+ New File"), (cx + 100, 96, "Snapshot"), (cx + 204, 96, "Rollback"), (cx + 308, 78, "Delete")] {
-                    gop.fill_rect(bx, cy, bw, 24, bar);
-                    gop.draw_rounded_border(bx, cy, bw, 24, 0, border, 255);
-                    tx.draw(AaFontKind::SansSemiBold, 11, (bx + 10) as i32, (cy + 6) as i32, lbl, accent, 250);
+                    gop.fill_rounded(bx, cy, bw, 26, 8, card, 250);
+                    gop.draw_rounded_border(bx, cy, bw, 26, 8, border, border_a);
+                    tx.draw(AaFontKind::SansSemiBold, 11, (bx + 10) as i32, (cy + 7) as i32, lbl, accent, 250);
                 }
                 let entries = storage::persistent_list();
                 let mut ly = (cy + 38) as i32;
                 for e in entries.iter().take(14) {
                     let is_sel = self.selected_file.as_deref() == Some(e.path.as_str());
                     if is_sel {
-                        gop.fill_rect(cx, ly as usize - 2, cw / 2, 20, bar);
+                        gop.fill_rounded(cx, ly as usize - 2, cw / 2, 22, 6, card, 250);
+                        gop.draw_rounded_border(cx, ly as usize - 2, cw / 2, 22, 6, accent, 160);
                     }
                     let row = format!("{} ({}B)", e.path, e.size);
-                    tx.draw(AaFontKind::MonoRegular, 12, (cx + 4) as i32, ly, &row, if is_sel { accent } else { ink }, 245);
+                    tx.draw(AaFontKind::MonoRegular, 12, (cx + 8) as i32, ly, &row, if is_sel { accent } else { ink }, 245);
                     ly += 22;
                 }
-                // Right split preview pane
+                // Right rounded preview card
                 let px = cx + cw / 2 + 12;
-                gop.fill_rect(px, cy + 36, cw / 2 - 12, ch.saturating_sub(42), bar);
-                tx.draw(AaFontKind::SansSemiBold, 12, (px + 10) as i32, (cy + 44) as i32, "Preview:", accent, 250);
-                tx.draw(AaFontKind::MonoRegular, 11, (px + 10) as i32, (cy + 68) as i32, &self.file_preview, ink, 240);
+                gop.fill_rounded(px, cy + 36, cw / 2 - 12, ch.saturating_sub(42), 10, card, 250);
+                gop.draw_rounded_border(px, cy + 36, cw / 2 - 12, ch.saturating_sub(42), 10, border, border_a);
+                tx.draw(AaFontKind::SansSemiBold, 12, (px + 12) as i32, (cy + 46) as i32, "Preview", accent, 250);
+                tx.draw(AaFontKind::MonoRegular, 11, (px + 12) as i32, (cy + 70) as i32, &self.file_preview, ink, 240);
             }
             BareMetalApp::Notes => {
-                gop.fill_rect(cx, cy, 108, 24, accent);
-                tx.draw(AaFontKind::SansSemiBold, 11, (cx + 12) as i32, (cy + 6) as i32, "Save [Ctrl+S]", 0xFFFFFF, 255);
+                gop.fill_rounded(cx, cy, 112, 26, 8, accent, 255);
+                tx.draw(AaFontKind::SansSemiBold, 11, (cx + 12) as i32, (cy + 7) as i32, "Save [Ctrl+S]", ink_on_acc, 255);
                 let hdr = format!("{}  ·  {}", self.notes_path, self.notes_status);
-                tx.draw(AaFontKind::MonoRegular, 11, (cx + 122) as i32, (cy + 6) as i32, &hdr, sub, 240);
-                let mut ly = (cy + 38) as i32;
+                tx.draw(AaFontKind::MonoRegular, 11, (cx + 126) as i32, (cy + 7) as i32, &hdr, sub, 240);
+                let mut ly = (cy + 40) as i32;
                 for line in self.notes_buf.lines().take(20) {
                     tx.draw(AaFontKind::MonoRegular, 12, cx as i32, ly, line, ink, 250);
                     ly += 19;
@@ -1131,15 +1301,17 @@ impl BareMetalDesktopApps {
                 tx.draw(AaFontKind::MonoRegular, 12, cx as i32, ly, "_", accent, 255);
             }
             BareMetalApp::Atlas => {
-                // Back / Forward + URL bar
-                gop.fill_rect(cx, cy, 24, 28, bar);
-                tx.draw(AaFontKind::SansSemiBold, 12, (cx + 7) as i32, (cy + 7) as i32, "<", ink, 250);
-                gop.fill_rect(cx + 28, cy, 24, 28, bar);
-                tx.draw(AaFontKind::SansSemiBold, 12, (cx + 35) as i32, (cy + 7) as i32, ">", ink, 250);
-                let ux = cx + 58;
-                let uw = cw.saturating_sub(58);
-                gop.fill_rect(ux, cy, uw, 28, bar);
-                gop.draw_rounded_border(ux, cy, uw, 28, 0, if self.atlas_url_editing { accent } else { border }, 255);
+                // Rounded Back / Forward + URL bar
+                gop.fill_rounded(cx, cy, 26, 28, 8, card, 250);
+                gop.draw_rounded_border(cx, cy, 26, 28, 8, border, border_a);
+                tx.draw(AaFontKind::SansSemiBold, 12, (cx + 8) as i32, (cy + 7) as i32, "<", ink, 250);
+                gop.fill_rounded(cx + 30, cy, 26, 28, 8, card, 250);
+                gop.draw_rounded_border(cx + 30, cy, 26, 28, 8, border, border_a);
+                tx.draw(AaFontKind::SansSemiBold, 12, (cx + 38) as i32, (cy + 7) as i32, ">", ink, 250);
+                let ux = cx + 62;
+                let uw = cw.saturating_sub(62);
+                gop.fill_rounded(ux, cy, uw, 28, 8, card, 250);
+                gop.draw_rounded_border(ux, cy, uw, 28, 8, if self.atlas_url_editing { accent } else { border }, if self.atlas_url_editing { 230 } else { border_a });
                 let udisp = if self.atlas_url_editing {
                     format!("https://{}|", self.atlas_url)
                 } else if self.atlas_find_open {
@@ -1150,16 +1322,21 @@ impl BareMetalDesktopApps {
                 tx.draw(AaFontKind::MonoRegular, 11, (ux + 10) as i32, (cy + 8) as i32, &udisp, ink, 250);
 
                 let vx = cx;
-                let vy = cy + 34;
-                let vh = ch.saturating_sub(36);
-                gop.fill_rect(vx, vy, cw, vh, self.atlas_render.page_bg.to_u32());
+                let vy = cy + 36;
+                let vh = ch.saturating_sub(38);
+                gop.fill_rounded(vx, vy, cw, vh, 10, self.atlas_render.page_bg.to_u32(), 255);
                 for op in &self.atlas_render.paint_ops {
                     match op {
-                        PaintOp::FillRect { x, y, w: rw, h: rh, color }
-                        | PaintOp::FillRoundedRect { x, y, w: rw, h: rh, color, .. } => {
+                        PaintOp::FillRect { x, y, w: rw, h: rh, color } => {
                             let sy = (vy as i32) + *y - self.atlas_scroll;
                             if sy >= vy as i32 && sy + *rh <= (vy + vh) as i32 && *rw > 0 && *rh > 0 {
                                 gop.fill_rect(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, color.to_u32());
+                            }
+                        }
+                        PaintOp::FillRoundedRect { x, y, w: rw, h: rh, radius, color } => {
+                            let sy = (vy as i32) + *y - self.atlas_scroll;
+                            if sy >= vy as i32 && sy + *rh <= (vy + vh) as i32 && *rw > 0 && *rh > 0 {
+                                gop.fill_rounded(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, (*radius).max(0) as usize, color.to_u32(), 255);
                             }
                         }
                         PaintOp::FillLinearGradient { x, y, w: rw, h: rh, from, .. } => {
@@ -1168,17 +1345,17 @@ impl BareMetalDesktopApps {
                                 gop.fill_rect(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, from.to_u32());
                             }
                         }
-                        PaintOp::StrokeRoundedBorder { x, y, w: rw, h: rh, color, .. } => {
+                        PaintOp::StrokeRoundedBorder { x, y, w: rw, h: rh, radius, color, .. } => {
                             let sy = (vy as i32) + *y - self.atlas_scroll;
                             if sy >= vy as i32 && sy + *rh <= (vy + vh) as i32 && *rw > 1 && *rh > 1 {
-                                gop.draw_rounded_border(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, 0, color.to_u32(), 255);
+                                gop.draw_rounded_border(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, (*radius).max(0) as usize, color.to_u32(), 255);
                             }
                         }
                         PaintOp::DrawInput { x, y, w: rw, h: rh, placeholder, bg, border: bcol, color, .. } => {
                             let sy = (vy as i32) + *y - self.atlas_scroll;
                             if sy >= vy as i32 && sy + *rh <= (vy + vh) as i32 && *rw > 4 && *rh > 4 {
-                                gop.fill_rect(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, bg.to_u32());
-                                gop.draw_rounded_border(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, 0, bcol.to_u32(), 255);
+                                gop.fill_rounded(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, 6, bg.to_u32(), 255);
+                                gop.draw_rounded_border(vx + (*x).max(0) as usize, sy as usize, (*rw as usize).min(cw), *rh as usize, 6, bcol.to_u32(), 255);
                                 tx.draw(AaFontKind::SansRegular, 11, (vx as i32) + *x + 8, sy + 7, placeholder, color.to_u32(), 220);
                             }
                         }
@@ -1194,17 +1371,48 @@ impl BareMetalDesktopApps {
                 }
             }
             BareMetalApp::Settings => {
-                tx.draw(AaFontKind::SansSemiBold, 14, cx as i32, cy as i32, "Persistent System Settings (/etc/system.conf on NVMe AQFS v3)", accent, 255);
-                let t_btn = format!("Appearance Theme:  {}   [Click to Toggle]", if self.light_theme { "Glacier Light" } else { "Obsidian Dark" });
+                // Grouped Slate × HitOS Bento Cards persisted to NVMe `/etc/system.conf`
+                let card_w = cw.min(580);
+                tx.draw(AaFontKind::SansSemiBold, 16, cx as i32, cy as i32, "Appearance & System Settings", ink, 255);
+                tx.draw(AaFontKind::SansRegular, 11, cx as i32, (cy + 20) as i32, "Saved atomically to /etc/system.conf on NVMe AQFS v3", sub, 235);
+
+                // Card 1: Appearance Mode (`Day` / `Night` / `Midnight`) + 6 Accent Swatches
+                gop.fill_rounded(cx, cy + 44, card_w, 116, 12, card, 250);
+                gop.draw_rounded_border(cx, cy + 44, card_w, 116, 12, border, border_a);
+                let seg_w = (card_w.saturating_sub(32)) / 3;
+                for (mi, m) in BareMetalThemeMode::ALL.iter().enumerate() {
+                    let sx = cx + 16 + mi * seg_w;
+                    let sel = self.theme_mode == *m;
+                    gop.fill_rounded(sx + 2, cy + 58, seg_w.saturating_sub(6), 34, 9, if sel { accent } else { bar }, 252);
+                    if !sel {
+                        gop.draw_rounded_border(sx + 2, cy + 58, seg_w.saturating_sub(6), 34, 9, border, border_a);
+                    }
+                    tx.draw(AaFontKind::SansSemiBold, 12, (sx + 16) as i32, (cy + 68) as i32, m.label(), if sel { ink_on_acc } else { ink }, 255);
+                }
+                for (ai, &(aname, al, ad)) in BAREMETAL_ACCENTS.iter().enumerate() {
+                    let ax = cx + 16 + ai * 40;
+                    let col = if self.light_theme { al } else { ad };
+                    let sel = self.accent_idx == ai;
+                    if sel {
+                        gop.draw_rounded_border(ax, cy + 112, 28, 28, 14, ink, 240);
+                    }
+                    gop.fill_rounded(ax + 4, cy + 116, 20, 20, 10, col, 255);
+                    if sel {
+                        let lbl = format!("Accent: {aname}");
+                        tx.draw(AaFontKind::SansRegular, 11, (cx + 16 + 6 * 40 + 12) as i32, (cy + 120) as i32, &lbl, sub, 240);
+                    }
+                }
+
+                // Card 2: Input, Identity & Security
+                gop.fill_rounded(cx, cy + 178, card_w, 134, 12, card, 250);
+                gop.draw_rounded_border(cx, cy + 178, card_w, 134, 12, border, border_a);
                 let k_btn = format!("Keyboard Layout:   {}   [Click to Toggle]", if self.turkish_q { "TR-Q (Turkish)" } else { "EN-US" });
-                let h_row = format!("Hostname:          {}", self.hostname);
+                gop.fill_rounded(cx + 14, cy + 194, card_w.saturating_sub(28), 32, 8, bar, 248);
+                tx.draw(AaFontKind::SansSemiBold, 12, (cx + 26) as i32, (cy + 203) as i32, &k_btn, ink, 250);
+                let h_row = format!("Hostname:          {}   |   Font: Plus Jakarta Sans + JetBrains Mono", self.hostname);
                 let s_row = format!("Shadow Auth Vault: {}", if storage::persistent_read(SHADOW_VAULT_PATH).is_ok() { "SEALED ON DISK (/etc/shadow.aq)" } else { "Not set (run 'passwd <pin>' in Terminal)" });
-                gop.fill_rect(cx, cy + 32, 420, 28, bar);
-                tx.draw(AaFontKind::MonoRegular, 12, (cx + 10) as i32, (cy + 39) as i32, &t_btn, ink, 250);
-                gop.fill_rect(cx, cy + 72, 420, 28, bar);
-                tx.draw(AaFontKind::MonoRegular, 12, (cx + 10) as i32, (cy + 79) as i32, &k_btn, ink, 250);
-                tx.draw(AaFontKind::MonoRegular, 12, cx as i32, (cy + 118) as i32, &h_row, sub, 245);
-                tx.draw(AaFontKind::MonoRegular, 12, cx as i32, (cy + 146) as i32, &s_row, sub, 245);
+                tx.draw(AaFontKind::MonoRegular, 11, (cx + 16) as i32, (cy + 242) as i32, &h_row, sub, 245);
+                tx.draw(AaFontKind::MonoRegular, 11, (cx + 16) as i32, (cy + 268) as i32, &s_row, sub, 245);
             }
             BareMetalApp::Hardware => {
                 let nv = nvme::info();
@@ -1233,39 +1441,46 @@ impl BareMetalDesktopApps {
             }
         }
 
-        // Floating Bottom Dock (6 Interactive Persistent Apps)
-        let dock_w = 580usize.min(w.saturating_sub(40));
+        // Slate Desktop One Floating Bottom Pill Dock with Embedded 48×48 Fluent App Icons!
+        let dock_w = 576usize.min(w.saturating_sub(40));
         let dock_x = (w.saturating_sub(dock_w)) / 2;
-        let dock_y = h.saturating_sub(54);
-        gop.fill_rect(dock_x, dock_y, dock_w, 42, bar);
-        gop.draw_rounded_border(dock_x, dock_y, dock_w, 42, 0, border, 255);
+        let dock_y = h.saturating_sub(62);
+        gop.fill_rounded(dock_x + 2, dock_y + 4, dock_w, 50, 18, 0x020612, if self.light_theme { 36 } else { 110 });
+        gop.fill_rounded(dock_x, dock_y, dock_w, 50, 18, bar, 236);
+        gop.draw_rounded_border(dock_x, dock_y, dock_w, 50, 18, border, border_a);
         let slot_w = dock_w / 6;
         for (i, app) in BareMetalApp::ALL.iter().enumerate() {
             let sx = dock_x + i * slot_w;
             let active = *app == self.active_app;
-            if active {
-                gop.fill_rect(sx + 4, dock_y + 4, slot_w.saturating_sub(8), 34, accent);
-            }
-            let lbl = match app {
-                BareMetalApp::Terminal => "Terminal",
-                BareMetalApp::Files => "Files",
-                BareMetalApp::Notes => "Notes",
-                BareMetalApp::Atlas => "Atlas",
-                BareMetalApp::Settings => "Settings",
-                BareMetalApp::Hardware => "Hardware",
+            let (icon_idx, lbl) = match app {
+                BareMetalApp::Terminal => (4usize, "Term"),
+                BareMetalApp::Files => (0, "Files"),
+                BareMetalApp::Notes => (2, "Notes"),
+                BareMetalApp::Atlas => (1, "Atlas"),
+                BareMetalApp::Settings => (6, "Prefs"),
+                BareMetalApp::Hardware => (7, "HW"),
             };
+            if active {
+                gop.fill_rounded(sx + 6, dock_y + 5, slot_w.saturating_sub(12), 40, 12, accent, if self.light_theme { 44 } else { 58 });
+                gop.draw_rounded_border(sx + 6, dock_y + 5, slot_w.saturating_sub(12), 40, 12, accent, 175);
+                gop.fill_rounded(sx + slot_w / 2 - 8, dock_y + 45, 16, 3, 2, accent, 255);
+            }
+            gop.blend_fluent_icon(icon_idx, sx + 10, dock_y + 11, 26);
             tx.draw(
                 AaFontKind::SansSemiBold,
                 11,
-                (sx + 10) as i32,
-                (dock_y + 15) as i32,
+                (sx + 40) as i32,
+                (dock_y + 18) as i32,
                 lbl,
-                if active { 0xFFFFFF } else { ink },
-                250,
+                if active { accent } else { ink },
+                252,
             );
         }
 
-        // Crisp Cursor Pointer
-        gop.fill_rect(cursor_x.min(w.saturating_sub(6)), cursor_y.min(h.saturating_sub(6)), 6, 6, accent);
+        // Crisp Anti-Aliased Cursor Pointer
+        let cx_p = cursor_x.min(w.saturating_sub(10));
+        let cy_p = cursor_y.min(h.saturating_sub(10));
+        gop.fill_rounded(cx_p, cy_p, 10, 10, 5, 0xFFFFFF, 255);
+        gop.draw_rounded_border(cx_p, cy_p, 10, 10, 5, accent, 255);
     }
 }

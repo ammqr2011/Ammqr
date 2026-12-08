@@ -14,11 +14,8 @@ use crate::gfx::{
     fill_vibrancy_glass,
 };
 use crate::text::{FontKind, TextEngine};
+use crate::theme::ThemePalette;
 
-const INK: u32 = 0xF8FAFC;
-const MUTED: u32 = 0x94A3B8;
-const CYAN: u32 = 0x38BDF8;
-const GLACIER: u32 = 0x0A84FF;
 const AQUA: u32 = 0x2DD4BF;
 const GREEN: u32 = 0x34D399;
 
@@ -310,31 +307,51 @@ impl SetupStudioState {
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
+        pal: &ThemePalette,
     ) {
         if !self.open {
             return;
         }
-        // Soft obsidian-sapphire cinema backdrop dim
-        let dim_a = (self.anim_open * 135.0) as u8;
-        fill_rect_alpha(fb, 0, 0, 1280, 720, 0x030814, dim_a);
+        let dim_col = if pal.is_light { 0x0F172A } else { 0x030712 };
+        let dim_a = (self.anim_open * if pal.is_light { 72.0 } else { 132.0 }) as u8;
+        fill_rect_alpha(fb, 0, 0, 1280, 720, dim_col, dim_a);
 
         let (wx, wy, ww, wh) = Self::bounds();
         let (_, _, acc, acc_hi, _) = ACCENT_ORBS[self.accent_idx.min(4)];
+        let ink = pal.ink_primary;
+        let muted = pal.ink_secondary;
+        let sub_ink = pal.ink_secondary;
+        let card_top = pal.card_bg;
+        let card_bot = pal.card_elevated;
+        let card_on_top = if pal.is_light { 0xEEF4FF } else { 0x162438 };
+        let card_on_bot = if pal.is_light { 0xE2EEFF } else { 0x1B2D46 };
 
-        // Outer ambient sapphire shadow + obsidian-sapphire glass frame with 1px diagonal specular rim!
-        draw_soft_shadow(fb, wx, wy, ww, wh, 18.0);
-        fill_vibrancy_glass(fb, blur, wx, wy, ww, wh, 18.0, 0x0B1220, 224, 0xFFFFFF, 78);
+        // Outer ambient shadow + semantic Day/Night/Midnight vibrancy glass frame
+        draw_soft_shadow(fb, wx, wy, ww, wh, pal.radius.max(16.0));
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            wx,
+            wy,
+            ww,
+            wh,
+            pal.radius.max(16.0),
+            pal.window_bg,
+            pal.window_alpha.max(226),
+            pal.border,
+            pal.border_alpha,
+        );
 
         // Top Window Bar: Traffic lights + "Ammqr OS Setup"
         fill_aa_circle(fb, (wx + 20) as f32, (wy + 20) as f32, 6.0, 0xFF5F56, 255);
         fill_aa_circle(fb, (wx + 40) as f32, (wy + 20) as f32, 6.0, 0xFFBD2E, 255);
         fill_aa_circle(fb, (wx + 60) as f32, (wy + 20) as f32, 6.0, 0x27C93F, 255);
-        text.draw(fb, FontKind::SansRegular, 12, wx + 84, wy + 13, "Ammqr OS Setup", 0xCBD5E1, 235);
-        fill_rect_alpha(fb, wx + 1, wy + 40, ww - 2, 1, 0x7DD3FC, 34);
+        text.draw(fb, FontKind::SansMedium, 12, wx + 84, wy + 13, "Ammqr OS Setup", muted, 240);
+        fill_rect_alpha(fb, wx + 1, wy + 40, ww - 2, 1, pal.divider, pal.divider_alpha);
 
         // If provisioning / verifying toolchains, draw the 3-step live glass verification stage!
         if !matches!(self.phase, ProvisionPhase::Configure) {
-            self.draw_provisioning_stage(fb, text, wx, wy, ww, wh, acc, acc_hi);
+            self.draw_provisioning_stage(fb, text, wx, wy, ww, wh, acc, acc_hi, pal);
             return;
         }
 
@@ -342,13 +359,12 @@ impl SetupStudioState {
         // LEFT COLUMN: Signature `Ammqr OS` + `Make It Yours` + 5 3D Orbs + Dual-Boot Slider
         // =====================================================================
         let lx = wx + 46;
-        // Flowing calligraphic Bezier vector `Ammqr OS` signature wordmark!
-        draw_signature_ammqr_os(fb, lx as f32, (wy + 62) as f32, 1.05, 0xE0F2FE);
-        text.draw(fb, FontKind::SansSemiBold, 32, lx, wy + 102, "Make It Yours", INK, 255);
+        draw_signature_ammqr_os(fb, lx as f32, (wy + 62) as f32, 1.05, if pal.is_light { pal.accent } else { 0xE0F2FE });
+        text.draw(fb, FontKind::SansSemiBold, 32, lx, wy + 102, "Make It Yours", ink, 255);
 
         // Personalization -> Accent Color (5 Glowing 3D Glass Spheres!)
-        text.draw(fb, FontKind::SansSemiBold, 14, lx, wy + 178, "Personalization", 0xE2E8F0, 248);
-        text.draw(fb, FontKind::SansRegular, 12, lx, wy + 202, "Accent Color", MUTED, 235);
+        text.draw(fb, FontKind::SansSemiBold, 14, lx, wy + 178, "Personalization", ink, 248);
+        text.draw(fb, FontKind::SansRegular, 12, lx, wy + 202, "Accent Color", muted, 235);
 
         let orb_y = (wy + 258) as f32;
         for (i, &(core, edge, _, _, _)) in ACCENT_ORBS.iter().enumerate() {
@@ -357,82 +373,83 @@ impl SetupStudioState {
         }
 
         // Setup -> Dual-Boot Storage Allocation Slider
-        text.draw(fb, FontKind::SansSemiBold, 14, lx, wy + 332, "Setup", 0xE2E8F0, 248);
-        text.draw(fb, FontKind::SansRegular, 12, lx, wy + 356, "Dual-Boot Storage Allocation", MUTED, 235);
+        text.draw(fb, FontKind::SansSemiBold, 14, lx, wy + 332, "Setup", ink, 248);
+        text.draw(fb, FontKind::SansRegular, 12, lx, wy + 356, "Dual-Boot Storage Allocation", muted, 235);
 
         let sl_y = wy + 392;
         let sl_w = 342;
         let frac = (self.ammqr_gb as f32 / self.total_gb.max(1) as f32).clamp(0.15, 0.85);
         let fill_w = ((sl_w as f32) * frac).round() as i32;
-        // Track + cyan glow fill + luminous circular thumb
-        fill_rounded_rect(fb, lx, sl_y, sl_w, 8, 4.0, 0x16243A, 250);
-        draw_rounded_border(fb, lx, sl_y, sl_w, 8, 4.0, 0x38BDF8, 72);
-        fill_rounded_rect(fb, lx, sl_y, fill_w, 8, 4.0, acc_hi, 245);
-        fill_rounded_rect(fb, lx, sl_y + 1, fill_w, 3, 1.5, 0xE0F2FE, 155);
-        draw_glass_orb_3d(fb, (lx + fill_w) as f32, (sl_y + 4) as f32, 11.5, 0xF0F9FF, acc, false);
+        fill_rounded_rect(fb, lx, sl_y, sl_w, 8, 4.0, pal.control_track, 250);
+        draw_rounded_border(fb, lx, sl_y, sl_w, 8, 4.0, pal.card_border, pal.card_border_alpha);
+        fill_rounded_rect(fb, lx, sl_y, fill_w, 8, 4.0, pal.accent, 248);
+        draw_glass_orb_3d(fb, (lx + fill_w) as f32, (sl_y + 4) as f32, 11.0, 0xFFFFFF, acc, false);
 
         let ext_gb = self.total_gb.saturating_sub(self.ammqr_gb);
         let left_lbl = format!("Ammqr OS ({} GB)", self.ammqr_gb);
         let right_lbl = format!("External ({ext_gb} GB)");
-        text.draw(fb, FontKind::SansRegular, 12, lx, sl_y + 20, &left_lbl, 0xBAE6FD, 240);
+        text.draw(fb, FontKind::SansMedium, 12, lx, sl_y + 20, &left_lbl, pal.accent, 245);
         let rw = text.measure(FontKind::SansRegular, 12, &right_lbl);
-        text.draw(fb, FontKind::SansRegular, 12, lx + sl_w - rw, sl_y + 20, &right_lbl, MUTED, 230);
+        text.draw(fb, FontKind::SansRegular, 12, lx + sl_w - rw, sl_y + 20, &right_lbl, muted, 235);
 
         // Live Generated Ed25519 SSH Fingerprint & One-Click Copy Card!
         if self.ssh_on
             && let Some(ref fp) = self.ssh_fingerprint
         {
             let cpy = wy + 458;
-            draw_glass_panel_specular(fb, lx, cpy, 342, 44, 10.0, 0x0E1B30, 0x122440, 238, acc_hi, 128);
-            text.draw(fb, FontKind::MonoRegular, 10, lx + 12, cpy + 9, "~/.ssh/id_ed25519 (Generated)", AQUA, 245);
+            fill_rounded_rect(fb, lx, cpy, 342, 44, 10.0, pal.card_bg, 248);
+            draw_rounded_border(fb, lx, cpy, 342, 44, 10.0, pal.card_border, pal.card_border_alpha);
+            text.draw(fb, FontKind::MonoMedium, 10, lx + 12, cpy + 9, "~/.ssh/id_ed25519 (Generated)", if pal.is_light { 0x059669 } else { AQUA }, 245);
             let short_fp = if fp.len() > 28 { &fp[..28] } else { fp.as_str() };
-            text.draw(fb, FontKind::MonoRegular, 10, lx + 12, cpy + 25, short_fp, 0xCBD5E1, 225);
+            text.draw(fb, FontKind::MonoRegular, 10, lx + 12, cpy + 25, short_fp, sub_ink, 235);
             let cp_lbl = if self.ssh_copied { "Copied!" } else { "Copy Key" };
-            fill_rounded_rect(fb, lx + 262, cpy + 10, 70, 24, 12.0, if self.ssh_copied { GREEN } else { acc }, 240);
+            fill_rounded_rect(fb, lx + 262, cpy + 10, 70, 24, 8.0, if self.ssh_copied { GREEN } else { pal.accent }, 248);
             let lw = text.measure(FontKind::SansSemiBold, 10, cp_lbl);
-            text.draw(fb, FontKind::SansSemiBold, 10, lx + 262 + (70 - lw) / 2, cpy + 16, cp_lbl, 0x07101E, 255);
+            text.draw(fb, FontKind::SansSemiBold, 10, lx + 262 + (70 - lw) / 2, cpy + 16, cp_lbl, pal.ink_on_accent, 255);
         }
 
         // =====================================================================
         // RIGHT COLUMN: Live Mini Desktop Preview + 4 Wallpapers + 2x2 Dev Toolchains
         // =====================================================================
         let rx = wx + 458;
-        text.draw(fb, FontKind::SansRegular, 13, rx, wy + 56, "Desktop Preview", 0xE2E8F0, 242);
+        text.draw(fb, FontKind::SansMedium, 13, rx, wy + 56, "Desktop Preview", ink, 242);
 
         // Live 16:9 Mini Desktop Preview Frame reflecting chosen wallpaper, accent & Fluent Dock!
         let (pv_x, pv_y, pv_w, pv_h) = (rx, wy + 80, 452, 184);
         draw_wallpaper_thumb(fb, pv_x, pv_y, pv_w, pv_h, self.wallpaper_idx, false);
-        draw_rounded_border(fb, pv_x, pv_y, pv_w, pv_h, 10.0, 0xBAE6FD, 165);
-        // Mini top bar
-        fill_rounded_rect(fb, pv_x + 2, pv_y + 2, pv_w - 4, 15, 6.0, 0x070E1A, 205);
-        text.draw(fb, FontKind::SansSemiBold, 8, pv_x + 10, pv_y + 5, "Ammqr OS 1.0  ·  68 MiB", 0xE0F2FE, 235);
+        draw_rounded_border(fb, pv_x, pv_y, pv_w, pv_h, 10.0, pal.card_border, 165);
+        // Mini detached top pills
+        fill_rounded_rect(fb, pv_x + 8, pv_y + 6, 128, 14, 7.0, pal.topbar_bg, 224);
+        text.draw(fb, FontKind::SansSemiBold, 8, pv_x + 15, pv_y + 8, "Ammqr OS 1.0  ·  68 MiB", pal.ink_primary, 240);
         // Centered live mini frosted desktop launcher glass card
         let mc_x = pv_x + (pv_w - 178) / 2;
         let mc_y = pv_y + 42;
-        draw_glass_panel_specular(fb, mc_x, mc_y, 178, 86, 10.0, 0x0C1A30, 0x132645, 226, acc_hi, 175);
+        fill_rounded_rect(fb, mc_x, mc_y, 178, 84, 10.0, pal.window_bg, 228);
+        draw_rounded_border(fb, mc_x, mc_y, 178, 84, 10.0, pal.border, pal.border_alpha);
         for mi in 0..4usize {
             let slot = [1, 12, 0, 2][mi];
             blit_squircle_icon(fb, mc_x + 14 + (mi as i32) * 40, mc_y + 24, 30, 7.0, atlas, slot, atlas_ready, 0xFFFFFF, 40);
         }
-        // Mini bottom frosted Fluent Dock + glowing live accent dot
+        // Mini bottom frosted Split Pill Dock + glowing live accent dot
         let md_w = 196;
         let md_x = pv_x + (pv_w - md_w) / 2;
         let md_y = pv_y + pv_h - 32;
-        draw_glass_panel_specular(fb, md_x, md_y, md_w, 26, 9.0, 0x0B1526, 0x10203A, 225, 0xBAE6FD, 118);
+        fill_rounded_rect(fb, md_x, md_y, md_w, 26, 9.0, pal.dock_bg, 232);
+        draw_rounded_border(fb, md_x, md_y, md_w, 26, 9.0, pal.dock_rim, pal.dock_rim_alpha);
         for mi in 0..6usize {
             let slot = [1, 12, 7, 13, 0, 2][mi];
             blit_squircle_icon(fb, md_x + 12 + (mi as i32) * 30, md_y + 3, 18, 4.0, atlas, slot, atlas_ready, 0xFFFFFF, 30);
         }
-        fill_rounded_rect(fb, md_x + 17, md_y + 22, 8, 2, 1.0, acc_hi, 255);
+        fill_rounded_rect(fb, md_x + 17, md_y + 22, 8, 2, 1.0, pal.accent, 255);
 
         // Theme / Wallpaper 4 Thumbnail Cards
-        text.draw(fb, FontKind::SansRegular, 13, rx, wy + 276, "Theme / Wallpaper", 0xE2E8F0, 242);
+        text.draw(fb, FontKind::SansMedium, 13, rx, wy + 276, "Theme / Wallpaper", ink, 242);
         for i in 0..4usize {
             draw_wallpaper_thumb(fb, rx + (i as i32) * 116, wy + 298, 104, 64, i, self.wallpaper_idx == i);
         }
 
         // Developer Toolchain Options (2x2 Real Toggle Pills!)
-        text.draw(fb, FontKind::SansRegular, 13, rx, wy + 382, "Developer Toolchain Options", 0xE2E8F0, 242);
+        text.draw(fb, FontKind::SansMedium, 13, rx, wy + 382, "Developer Toolchain Options", ink, 242);
         let tools = [
             ("C++", "Clang / CMake", self.cpp_on, 0x38BDF8),
             ("Python", "3.12 · pip/venv", self.python_on, 0xFACC15),
@@ -452,38 +469,35 @@ impl SetupStudioState {
                 py,
                 pill_w,
                 pill_h,
-                22.0,
-                if *on { 0x122642 } else { 0x0C1628 },
-                if *on { 0x173256 } else { 0x0F1C32 },
-                242,
-                if *on { acc_hi } else { 0x475569 },
-                if *on { 165 } else { 78 },
+                14.0,
+                if *on { card_on_top } else { card_top },
+                if *on { card_on_bot } else { card_bot },
+                248,
+                if *on { pal.accent } else { pal.card_border },
+                if *on { 165 } else { pal.card_border_alpha },
             );
-            // Language badge circle
             fill_aa_circle(fb, (px + 22) as f32, (py + 22) as f32, 11.0, *badge_col, 48);
             fill_aa_circle(fb, (px + 22) as f32, (py + 22) as f32, 4.5, *badge_col, 250);
-            text.draw(fb, FontKind::SansSemiBold, 12, px + 40, py + 9, title, INK, 252);
-            text.draw(fb, FontKind::MonoRegular, 9, px + 40, py + 26, sub, if *on { 0xBAE6FD } else { MUTED }, 225);
-            // Glowing Toggle Switch
+            text.draw(fb, FontKind::SansSemiBold, 12, px + 40, py + 9, title, ink, 252);
+            text.draw(fb, FontKind::MonoRegular, 9, px + 40, py + 26, sub, if *on { pal.accent } else { muted }, 230);
             let sx = px + pill_w - 48;
             let sy = py + 12;
-            fill_rounded_rect(fb, sx, sy, 36, 20, 10.0, if *on { acc } else { 0x28364A }, 255);
-            fill_aa_circle(fb, (if *on { sx + 26 } else { sx + 10 }) as f32, (sy + 10) as f32, 7.5, 0xF8FAFC, 255);
+            fill_rounded_rect(fb, sx, sy, 36, 20, 10.0, if *on { pal.accent } else { pal.control_track }, 255);
+            fill_aa_circle(fb, (if *on { sx + 26 } else { sx + 10 }) as f32, (sy + 10) as f32, 7.5, 0xFFFFFF, 255);
         }
 
-        // Bottom-Right Buttons: `[Cancel]` + glowing ice-blue `[Finish Setup]`
+        // Bottom-Right Buttons: `[Cancel]` + primary `[Finish Setup]`
         let btn_y = wy + wh - 54;
         let cancel_x = wx + ww - 274;
         let finish_x = wx + ww - 166;
-        draw_glass_panel_specular(fb, cancel_x, btn_y, 96, 36, 10.0, 0x0F1B2E, 0x14243D, 235, 0x94A3B8, 120);
-        let cw = text.measure(FontKind::SansRegular, 12, "Cancel");
-        text.draw(fb, FontKind::SansRegular, 12, cancel_x + (96 - cw) / 2, btn_y + 11, "Cancel", 0xE2E8F0, 240);
+        fill_rounded_rect(fb, cancel_x, btn_y, 96, 36, 10.0, pal.pill_bg, 250);
+        draw_rounded_border(fb, cancel_x, btn_y, 96, 36, 10.0, pal.card_border, pal.card_border_alpha);
+        let cw = text.measure(FontKind::SansMedium, 12, "Cancel");
+        text.draw(fb, FontKind::SansMedium, 12, cancel_x + (96 - cw) / 2, btn_y + 11, "Cancel", ink, 245);
 
-        // Luminous Ice-Blue `Finish Setup` CTA
-        fill_rounded_rect(fb, finish_x - 2, btn_y - 2, 136, 40, 12.0, acc_hi, 64);
-        draw_glass_panel_specular(fb, finish_x, btn_y, 132, 36, 10.0, acc_hi, acc, 255, 0xFFFFFF, 210);
+        fill_rounded_rect(fb, finish_x, btn_y, 132, 36, 10.0, pal.accent, 255);
         let fw = text.measure(FontKind::SansSemiBold, 12, "Finish Setup");
-        text.draw(fb, FontKind::SansSemiBold, 12, finish_x + (132 - fw) / 2, btn_y + 11, "Finish Setup", 0x041022, 255);
+        text.draw(fb, FontKind::SansSemiBold, 12, finish_x + (132 - fw) / 2, btn_y + 11, "Finish Setup", pal.ink_on_accent, 255);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -495,8 +509,9 @@ impl SetupStudioState {
         wy: i32,
         ww: i32,
         wh: i32,
-        acc: u32,
-        acc_hi: u32,
+        _acc: u32,
+        _acc_hi: u32,
+        pal: &ThemePalette,
     ) {
         let elapsed = match self.phase {
             ProvisionPhase::Running { elapsed_ms } => elapsed_ms,
@@ -506,16 +521,15 @@ impl SetupStudioState {
         let done = self.phase == ProvisionPhase::Verified;
         let cx = wx + ww / 2;
 
-        draw_signature_ammqr_os(fb, (cx - 66) as f32, (wy + 68) as f32, 1.1, 0xE0F2FE);
+        draw_signature_ammqr_os(fb, (cx - 66) as f32, (wy + 68) as f32, 1.1, if pal.is_light { pal.accent } else { 0xE0F2FE });
         let heading = if done {
             "Developer Workspace Verified & Ready"
         } else {
             "Preparing Your Sovereign Workspace..."
         };
         let hw = text.measure(FontKind::SansSemiBold, 24, heading);
-        text.draw(fb, FontKind::SansSemiBold, 24, cx - hw / 2, wy + 112, heading, INK, 255);
+        text.draw(fb, FontKind::SansSemiBold, 24, cx - hw / 2, wy + 112, heading, pal.ink_primary, 255);
 
-        // 3-Step Real Provisioning Glass Cards
         let steps = [
             (
                 "1. Mounting /sys/layers & Persistent Environment",
@@ -538,58 +552,54 @@ impl SetupStudioState {
         let card_x = cx - card_w / 2;
         for (i, (title, sub, ok)) in steps.iter().enumerate() {
             let cy = wy + 174 + (i as i32) * 84;
-            draw_glass_panel_specular(
+            fill_rounded_rect(fb, card_x, cy, card_w, 70, 14.0, pal.card_bg, 250);
+            draw_rounded_border(
                 fb,
                 card_x,
                 cy,
                 card_w,
                 70,
                 14.0,
-                if *ok { 0x0E223A } else { 0x0B1526 },
-                if *ok { 0x132E4E } else { 0x0F1C32 },
-                245,
-                if *ok { acc_hi } else { 0x334155 },
-                if *ok { 185 } else { 85 },
+                if *ok { pal.accent } else { pal.card_border },
+                if *ok { 185 } else { pal.card_border_alpha },
             );
             let ic_x = (card_x + 30) as f32;
             let ic_y = (cy + 35) as f32;
             if *ok {
-                fill_aa_circle(fb, ic_x, ic_y, 13.0, acc, 250);
-                draw_icon_check(fb, ic_x - 5.5, ic_y - 4.0, 0x041022, 255);
+                fill_aa_circle(fb, ic_x, ic_y, 13.0, pal.accent, 250);
+                draw_icon_check(fb, ic_x - 5.5, ic_y - 4.0, pal.ink_on_accent, 255);
             } else {
-                fill_aa_circle(fb, ic_x, ic_y, 12.0, 0x1E293B, 240);
-                draw_aa_line(fb, ic_x - 4.0, ic_y, ic_x + 4.0, ic_y, 1.3, CYAN, 220);
+                fill_aa_circle(fb, ic_x, ic_y, 12.0, pal.pill_bg, 240);
+                draw_aa_line(fb, ic_x - 4.0, ic_y, ic_x + 4.0, ic_y, 1.3, pal.accent, 220);
             }
-            text.draw(fb, FontKind::SansSemiBold, 14, card_x + 58, cy + 16, title, INK, 252);
-            text.draw(fb, FontKind::MonoRegular, 11, card_x + 58, cy + 40, sub, if *ok { 0xBAE6FD } else { MUTED }, 235);
+            text.draw(fb, FontKind::SansSemiBold, 14, card_x + 58, cy + 16, title, pal.ink_primary, 252);
+            text.draw(fb, FontKind::MonoRegular, 11, card_x + 58, cy + 40, sub, if *ok { pal.accent } else { pal.ink_secondary }, 235);
             if *ok {
                 let badge = "Verified";
                 let bw = text.measure(FontKind::SansSemiBold, 11, badge) + 22;
                 let bx = card_x + card_w - bw - 16;
-                fill_rounded_rect(fb, bx, cy + 23, bw, 24, 12.0, GLACIER, 88);
-                draw_rounded_border(fb, bx, cy + 23, bw, 24, 12.0, CYAN, 195);
-                text.draw(fb, FontKind::SansSemiBold, 11, bx + 11, cy + 29, badge, 0xE0F2FE, 255);
+                fill_rounded_rect(fb, bx, cy + 23, bw, 24, 12.0, pal.accent, if pal.is_light { 36 } else { 54 });
+                draw_rounded_border(fb, bx, cy + 23, bw, 24, 12.0, pal.accent, 180);
+                text.draw(fb, FontKind::SansSemiBold, 11, bx + 11, cy + 29, badge, pal.accent, 255);
             }
         }
 
-        // Smooth progress bar or "Open Desktop" CTA
         if done {
             let bx = cx - 110;
             let by = wy + wh - 74;
-            fill_rounded_rect(fb, bx - 3, by - 3, 226, 46, 14.0, acc_hi, 72);
-            draw_glass_panel_specular(fb, bx, by, 220, 40, 12.0, acc_hi, acc, 255, 0xFFFFFF, 220);
+            fill_rounded_rect(fb, bx, by, 220, 40, 12.0, pal.accent, 255);
             let lbl = "Enter Ammqr OS Desktop";
             let lw = text.measure(FontKind::SansSemiBold, 13, lbl);
-            text.draw(fb, FontKind::SansSemiBold, 13, bx + (220 - lw) / 2, by + 13, lbl, 0x041022, 255);
+            text.draw(fb, FontKind::SansSemiBold, 13, bx + (220 - lw) / 2, by + 13, lbl, pal.ink_on_accent, 255);
         } else {
             let pct = ((elapsed as f32 / 2200.0).clamp(0.05, 0.98) * 100.0) as i32;
             let bar_x = card_x;
             let bar_y = wy + wh - 66;
-            fill_rounded_rect(fb, bar_x, bar_y, card_w, 8, 4.0, 0x16243A, 250);
-            fill_rounded_rect(fb, bar_x, bar_y, (card_w * pct) / 100, 8, 4.0, acc_hi, 255);
+            fill_rounded_rect(fb, bar_x, bar_y, card_w, 8, 4.0, pal.control_track, 250);
+            fill_rounded_rect(fb, bar_x, bar_y, (card_w * pct) / 100, 8, 4.0, pal.accent, 255);
             let msg = format!("Verifying toolchains & writing ~/Projects... {pct}%");
             let mw = text.measure(FontKind::MonoRegular, 11, &msg);
-            text.draw(fb, FontKind::MonoRegular, 11, cx - mw / 2, bar_y + 16, &msg, 0x7DD3FC, 235);
+            text.draw(fb, FontKind::MonoRegular, 11, cx - mw / 2, bar_y + 16, &msg, pal.accent, 235);
         }
     }
 }

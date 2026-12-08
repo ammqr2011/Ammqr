@@ -8,6 +8,7 @@ mod apps;
 mod desktop_fs;
 mod gfx;
 mod text;
+mod theme;
 mod widgets;
 
 use std::cell::UnsafeCell;
@@ -59,19 +60,24 @@ use crate::desktop_fs::{
     DesktopIconSize, DesktopItemKind, DesktopWorkspace, DockPinnedShortcut,
 };
 use crate::gfx::{
-    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, blit_genie_window, blit_squircle_icon,
-    compute_blurred_backdrop, draw_aa_line, draw_ammqr_diamond, draw_checkbox, draw_file_icon,
-    draw_file_icon_scaled, draw_folder_icon, draw_folder_icon_scaled,
-    draw_icon_file_sm, draw_icon_folder_sm, draw_icon_search,
-    draw_glass_panel_specular, draw_oscilloscope_wave, draw_ring_glow, draw_rounded_border,
-    draw_shortcut_arrow_badge, draw_soft_shadow, draw_sparkline, draw_sym_apps, draw_sym_battery,
-    draw_sym_bluetooth, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_desktop,
-    draw_sym_display, draw_sym_doc, draw_sym_download, draw_sym_grid, draw_sym_list,
-    draw_sym_pulse, draw_sym_refresh, draw_sym_sliders, draw_sym_sound, draw_sym_trash,
-    draw_sym_wifi, draw_win_exe_icon, fill_aa_circle, fill_rect_alpha, fill_rounded_rect,
-    fill_vibrancy_glass, remap_rect_to_glacier_light, synthesize_light_wallpaper, synthesize_silk_wallpaper, synthesize_wallpaper_preset,
+    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, apply_display_postprocess, blit_genie_window,
+    blit_squircle_icon, compute_blurred_backdrop, draw_aa_line, draw_ammqr_diamond, draw_checkbox,
+    draw_file_icon, draw_file_icon_scaled, draw_folder_icon, draw_folder_icon_scaled,
+    draw_icon_file_sm, draw_icon_folder_sm, draw_icon_search, draw_glass_panel_specular,
+    draw_oscilloscope_wave, draw_ring_glow, draw_rounded_border, draw_shortcut_arrow_badge,
+    draw_soft_shadow, draw_sparkline, draw_sym_apps, draw_sym_battery, draw_sym_bluetooth,
+    draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_desktop, draw_sym_display,
+    draw_sym_doc, draw_sym_download, draw_sym_grid, draw_sym_list,
+    draw_sym_refresh, draw_sym_sliders, draw_sym_sound, draw_sym_trash, draw_sym_wifi,
+    draw_win_exe_icon, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
+    remap_rect_to_glacier_light, synthesize_wallpaper_preset,
 };
+#[cfg(test)]
+use crate::gfx::{synthesize_light_wallpaper, synthesize_silk_wallpaper};
 use crate::text::{FontKind, TextEngine};
+use crate::theme::{
+    ACCENTS, DockStyle, OS_THEMES, ThemeMode, TopBarStyle, UiDesignConfig,
+};
 use crate::widgets::{accent_fg, draw_neutral_btn, draw_toggle};
 
 const MAX_DOCK_SLOTS: usize = 12;
@@ -389,6 +395,9 @@ struct Desktop {
     // v4.0 macOS Sequoia Finder + Marta/Transmit `Files` Application
     files_app: FilesAppState,
 
+    // Unified Semantic Tri-Mode OS Design System (`Slate × Canvas × Forest × HitOS`)
+    design: UiDesignConfig,
+
     // v4.2 Brand-New macOS Sequoia `SettingsKit`, `Ammqr Account`, 12 `Ammqr Seals` & `Open Telemetry Commons`
     settings_app: SettingsAppState,
 
@@ -530,10 +539,51 @@ impl Desktop {
         if let Some(pair) = self.custom_accent {
             return pair;
         }
-        match self.accent_idx {
-            1 => (0x38BDF8, 0x7DD3FC), // Ice Cyan
-            2 => (0xCBD5E1, 0xF8FAFC), // Pure Silver
-            _ => (0x0A84FF, 0x38BDF8), // Glacier Blue (Default)
+        let pal = self.design.palette();
+        (pal.accent, pal.accent_hi)
+    }
+
+    fn live_clock_hm_wday(&self) -> (u64, u64, u64, &'static str) {
+        let elapsed_secs = self.tick_ms.saturating_sub(self.clock_sync_tick_ms) / 1000;
+        let total_secs = (self.clock_hour as u64) * 3600
+            + (self.clock_min as u64) * 60
+            + (self.clock_sec as u64)
+            + elapsed_secs;
+        let day_carry = total_secs / 86_400;
+        let tod = total_secs % 86_400;
+        let hrs = (tod / 3600) % 24;
+        let mins = (tod % 3600) / 60;
+        let secs = tod % 60;
+        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let wday = WDAYS[((self.clock_weekday as u64 + day_carry) % 7) as usize];
+        (hrs, mins, secs, wday)
+    }
+
+    fn apply_wallpaper_now(&mut self, wp_idx: usize) {
+        let wp = wp_idx % OS_THEMES.len();
+        self.design.wallpaper_idx = wp;
+        self.settings_app.store.wallpaper_idx = wp;
+        // SAFETY: single-threaded wasm32 / unit test execution.
+        let bg = unsafe { &mut *WALLPAPER_BG.0.get() };
+        let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
+        synthesize_wallpaper_preset(wp, bg);
+        compute_blurred_backdrop(bg, blur);
+    }
+
+    fn apply_theme_mode_now(&mut self, mode: ThemeMode) {
+        self.design.mode = mode;
+        self.light_mode = mode == ThemeMode::Day;
+        self.settings_app.store.theme = if self.light_mode {
+            ammqr_core::ecosystem::AppearanceTheme::Light
+        } else {
+            ammqr_core::ecosystem::AppearanceTheme::Dark
+        };
+        if mode == ThemeMode::Day && !matches!(self.design.wallpaper_idx, 0 | 5 | 10) {
+            self.apply_wallpaper_now(0);
+        } else if mode == ThemeMode::Midnight && self.design.wallpaper_idx != 2 {
+            self.apply_wallpaper_now(2);
+        } else if mode == ThemeMode::Night && matches!(self.design.wallpaper_idx, 0 | 5 | 10) {
+            self.apply_wallpaper_now(1);
         }
     }
 
@@ -719,6 +769,7 @@ impl Desktop {
             atrium_query: String::new(),
             extra_apps: ExtraAppsState::new(),
             files_app,
+            design: UiDesignConfig::new_default(),
             settings_app: SettingsAppState::new(),
             atlas_app: AtlasAppState::new(),
             wine_ui: WinePrismUiState::new(),
@@ -886,8 +937,21 @@ impl Desktop {
         items
     }
 
+    fn dock_slot_stride(&self) -> f32 {
+        let base = (self.design.dock_icon_size.clamp(36, 56) as f32) + 14.0;
+        match self.design.dock_style {
+            DockStyle::Compact => (base - 6.0).max(44.0),
+            _ => base.clamp(50.0, 70.0),
+        }
+    }
+
+    #[cfg(test)]
     fn dock_target_width(items: &[DockItem]) -> f32 {
-        let mut w = 28.0f32;
+        Self::dock_target_width_with_stride(items, 58.0)
+    }
+
+    fn dock_target_width_with_stride(items: &[DockItem], stride: f32) -> f32 {
+        let mut w = 24.0f32;
         if items.len() > 7 {
             w += 14.0;
         }
@@ -896,23 +960,47 @@ impl Desktop {
                 DockItem::ClosingApp(_, elapsed, dur) => {
                     let p = (elapsed as f32 / (dur.max(1) as f32)).clamp(0.0, 1.0);
                     let shrink = if p < 0.45 { 1.0 } else { 1.0 - ((p - 0.45) / 0.55) };
-                    w += 62.0 * shrink.clamp(0.0, 1.0);
+                    w += stride * shrink.clamp(0.0, 1.0);
                 }
-                _ => w += 62.0,
+                _ => w += stride,
             }
         }
         w
     }
 
-    fn dock_slot_center_x(dock_x: i32, slot: usize) -> i32 {
+    #[allow(clippy::type_complexity)]
+    fn dock_layout_rects(&self) -> (Option<(i32, i32, i32, i32)>, (i32, i32, i32, i32)) {
+        let app_w = self.dock_anim_w.round() as i32;
+        let icon_sz = self.design.dock_icon_size.clamp(36, 56) as i32;
+        let dock_h = match self.design.dock_style {
+            DockStyle::Compact => (icon_sz + 12).clamp(48, 62),
+            _ => (icon_sz + 18).clamp(54, 70),
+        };
+        let dock_y = (HEIGHT as i32) - dock_h - 10;
+        match self.design.dock_style {
+            DockStyle::SplitPill => {
+                let util_w = 138;
+                let gap = 10;
+                let total_w = util_w + gap + app_w;
+                let start_x = (WIDTH as i32 - total_w) / 2;
+                (Some((start_x, dock_y, util_w, dock_h)), (start_x + util_w + gap, dock_y, app_w, dock_h))
+            }
+            _ => {
+                let app_x = (WIDTH as i32 - app_w) / 2;
+                (None, (app_x, dock_y, app_w, dock_h))
+            }
+        }
+    }
+
+    fn dock_slot_center_x_stride(dock_x: i32, slot: usize, stride: i32) -> i32 {
         let sep_pad = if slot >= 7 { 14 } else { 0 };
-        dock_x + 14 + (slot as i32) * 62 + sep_pad + 27
+        dock_x + 12 + (slot as i32) * stride + sep_pad + stride / 2
     }
 
     fn dock_slot_and_center(&self, app_idx: usize) -> (Option<usize>, f32, f32) {
         let items = self.dock_items();
-        let dock_w = Self::dock_target_width(&items).round() as i32;
-        let dock_x = (WIDTH as i32 - dock_w) / 2;
+        let stride = self.dock_slot_stride();
+        let (_, (dock_x, dock_y, _, dock_h)) = self.dock_layout_rects();
         let slot = items.iter().position(|it| match *it {
             DockItem::App(i) | DockItem::ClosingApp(i, _, _) => i == app_idx,
             DockItem::PinnedShortcut(pi) => self
@@ -922,12 +1010,13 @@ impl Desktop {
                 .is_some_and(|p| p.app_idx == Some(app_idx)),
             DockItem::Trash => false,
         });
+        let s_i = stride.round() as i32;
         let cx = if let Some(s) = slot {
-            Self::dock_slot_center_x(dock_x, s) as f32
+            Self::dock_slot_center_x_stride(dock_x, s, s_i) as f32
         } else {
-            Self::dock_slot_center_x(dock_x, 0) as f32
+            Self::dock_slot_center_x_stride(dock_x, 0, s_i) as f32
         };
-        (slot, cx, 664.0)
+        (slot, cx, (dock_y + dock_h / 2) as f32)
     }
 
     fn trigger_dock_hop(&mut self, slot: usize, kind: u8) {
@@ -3265,9 +3354,23 @@ impl Desktop {
 
     pub fn build_state_snapshot(&mut self) -> &str {
         let mut s = String::from("V7STATE\n");
+        s.push_str(&format!("THEME_PRESET={}\n", self.design.active_theme_idx));
         s.push_str(&format!("LIGHT={}\n", u8::from(self.light_mode)));
-        s.push_str(&format!("ACCENT={}\n", self.accent_idx));
-        s.push_str(&format!("WALL={}\n", self.settings_app.store.wallpaper_idx));
+        s.push_str(&format!("THEME_MODE={}\n", self.design.mode as u8));
+        s.push_str(&format!("ACCENT={}\n", self.design.accent_idx));
+        s.push_str(&format!("WALL={}\n", self.design.wallpaper_idx));
+        s.push_str(&format!("GLASS={}\n", self.design.glass_opacity));
+        s.push_str(&format!("RAD={}\n", self.design.corner_radius as u8));
+        s.push_str(&format!("FONT_FAM={}\n", self.design.font_family as u8));
+        s.push_str(&format!("FONT_SCALE={}\n", self.design.font_scale_mode));
+        s.push_str(&format!("DOCK_STYLE={}\n", self.design.dock_style as u8));
+        s.push_str(&format!("DOCK_SIZE={}\n", self.design.dock_icon_size));
+        s.push_str(&format!("DOCK_MAG={}\n", u8::from(self.design.dock_magnify)));
+        s.push_str(&format!("DOCK_HIDE={}\n", u8::from(self.design.dock_auto_hide)));
+        s.push_str(&format!("TOPBAR={}\n", self.design.topbar_style as u8));
+        s.push_str(&format!("WIDGETS={}\n", u8::from(self.design.desktop_widgets)));
+        s.push_str(&format!("WARMTH={}\n", u8::from(self.design.night_warmth)));
+        s.push_str(&format!("BRIGHT={}\n", self.design.brightness_pct));
         s.push_str(&format!("VOL={}\n", self.volume_pct));
         for (title, body) in self.extra_apps.prod.notes.iter().take(8) {
             s.push_str("NOTE=");
@@ -3316,18 +3419,81 @@ impl Desktop {
             if let Some(v) = line.strip_prefix("LIGHT=") {
                 self.set_light_mode(v.trim() == "1");
                 restored_count += 1;
+            } else if let Some(v) = line.strip_prefix("THEME_PRESET=") {
+                if let Ok(p) = v.trim().parse::<usize>() {
+                    self.design.apply_theme_preset(p % OS_THEMES.len());
+                    self.light_mode = self.design.mode == ThemeMode::Day;
+                    self.accent_idx = self.design.accent_idx;
+                    self.apply_wallpaper_now(self.design.wallpaper_idx);
+                    restored_count += 1;
+                }
+            } else if let Some(v) = line.strip_prefix("THEME_MODE=") {
+                if let Ok(m) = v.trim().parse::<u8>() {
+                    self.apply_theme_mode_now(ThemeMode::from_u8(m));
+                    restored_count += 1;
+                }
             } else if let Some(v) = line.strip_prefix("ACCENT=") {
                 if let Ok(a) = v.trim().parse::<usize>() {
-                    self.accent_idx = a % 4;
+                    self.accent_idx = a % ACCENTS.len();
+                    self.design.accent_idx = self.accent_idx;
+                    self.custom_accent = None;
                     restored_count += 1;
                 }
             } else if let Some(v) = line.strip_prefix("WALL=") {
                 if let Ok(w) = v.trim().parse::<usize>() {
-                    self.settings_app.store.wallpaper_idx = w % 4;
-                    if !self.light_mode {
-                        self.set_light_mode(false);
-                    }
+                    self.apply_wallpaper_now(w % OS_THEMES.len());
                     restored_count += 1;
+                }
+            } else if let Some(v) = line.strip_prefix("GLASS=") {
+                if let Ok(g) = v.trim().parse::<u8>() {
+                    self.design.glass_opacity = g.clamp(170, 252);
+                }
+            } else if let Some(v) = line.strip_prefix("RAD=") {
+                if let Ok(r) = v.trim().parse::<u8>() {
+                    self.design.corner_radius = (r.clamp(8, 22)) as f32;
+                }
+            } else if let Some(v) = line.strip_prefix("FONT_FAM=") {
+                if let Ok(f) = v.trim().parse::<u8>() {
+                    let fam = if f == 1 {
+                        crate::text::FontFamily::Inter
+                    } else {
+                        crate::text::FontFamily::PlusJakartaSans
+                    };
+                    self.design.font_family = fam;
+                    self.text.set_font_family(fam);
+                }
+            } else if let Some(v) = line.strip_prefix("FONT_SCALE=") {
+                if let Ok(sc) = v.trim().parse::<u8>() {
+                    self.design.font_scale_mode = sc.min(2);
+                    self.text.set_scale_mode(sc.min(2));
+                }
+            } else if let Some(v) = line.strip_prefix("DOCK_STYLE=") {
+                if let Ok(ds) = v.trim().parse::<usize>() {
+                    self.design.dock_style = DockStyle::ALL[ds % DockStyle::ALL.len()];
+                }
+            } else if let Some(v) = line.strip_prefix("DOCK_SIZE=") {
+                if let Ok(sz) = v.trim().parse::<u16>() {
+                    self.design.dock_icon_size = sz.clamp(36, 56);
+                    self.settings_app.store.dock_icon_size = self.design.dock_icon_size;
+                }
+            } else if let Some(v) = line.strip_prefix("DOCK_MAG=") {
+                self.design.dock_magnify = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("DOCK_HIDE=") {
+                let ah = v.trim() == "1";
+                self.design.dock_auto_hide = ah;
+                self.settings_app.store.dock_auto_hide = ah;
+            } else if let Some(v) = line.strip_prefix("TOPBAR=") {
+                if let Ok(tb) = v.trim().parse::<usize>() {
+                    self.design.topbar_style = TopBarStyle::ALL[tb % TopBarStyle::ALL.len()];
+                }
+            } else if let Some(v) = line.strip_prefix("WIDGETS=") {
+                self.design.desktop_widgets = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("WARMTH=") {
+                self.design.night_warmth = v.trim() == "1";
+                self.settings_app.store.night_warmth = self.design.night_warmth;
+            } else if let Some(v) = line.strip_prefix("BRIGHT=") {
+                if let Ok(br) = v.trim().parse::<u8>() {
+                    self.design.brightness_pct = br.clamp(45, 100);
                 }
             } else if let Some(v) = line.strip_prefix("VOL=") {
                 if let Ok(vol) = v.trim().parse::<u8>() {
@@ -3414,11 +3580,12 @@ impl Desktop {
         let Some(mi) = self.active_menu_bar else {
             return;
         };
+        let pal = self.design.palette();
         let top = self.top_window_idx();
         let slots = self.menu_bar_slots(top);
         let mx = slots[mi.min(3)].0.clamp(12, WIDTH as i32 - 240);
-        let my = 32;
-        let mw = 224;
+        let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 42 } else { 32 };
+        let mw = 232;
         let items: [(&str, &str); 5] = match mi {
             0 => [
                 ("New Terminal Tab", "Ctrl+T"),
@@ -3435,7 +3602,7 @@ impl Desktop {
                 ("Toggle Split btop++", ""),
             ],
             2 => [
-                (if self.light_mode { "Switch to Dark Mode" } else { "Switch to White Mode" }, ""),
+                (if self.light_mode { "Switch to Night Mode" } else { "Switch to Day Mode" }, ""),
                 ("Atlas Split View", ""),
                 ("Activity Monitor", ""),
                 ("Make It Yours Studio", ""),
@@ -3450,37 +3617,32 @@ impl Desktop {
             ],
         };
         let mh = 14 + (items.len() as i32) * 28;
-        draw_soft_shadow(fb, mx, my, mw, mh, 11.0);
-        if self.light_mode {
-            fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 11.0, 0xFFFFFF, 246, 0x94A3B8, 130);
-        } else {
-            fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 11.0, 0x111A2B, 244, 0x38BDF8, 86);
-        }
-        let (acc, _) = self.accent();
+        draw_soft_shadow(fb, mx, my, mw, mh, 13.0);
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            mx,
+            my,
+            mw,
+            mh,
+            13.0,
+            pal.window_bg,
+            242,
+            pal.border,
+            pal.border_alpha,
+        );
         for (ri, (lbl, sc)) in items.iter().enumerate() {
             let ry = my + 7 + (ri as i32) * 28;
             let hovered = (mx + 6..=mx + mw - 6).contains(&self.mouse_x) && (ry..=ry + 25).contains(&self.mouse_y);
             if hovered {
-                fill_rounded_rect(fb, mx + 6, ry, mw - 12, 24, 6.0, if self.light_mode { 0x0284C7 } else { acc }, 232);
+                fill_rounded_rect(fb, mx + 6, ry, mw - 12, 24, 7.0, pal.accent, 238);
             }
-            let fg = if hovered {
-                0xFFFFFF
-            } else if self.light_mode {
-                0x0F172A
-            } else {
-                INK
-            };
-            let sc_fg = if hovered {
-                0xE0F2FE
-            } else if self.light_mode {
-                0x64748B
-            } else {
-                MUTED
-            };
-            self.text.draw_clipped(fb, FontKind::SansRegular, 12, mx + 14, ry + 5, mx + mw - 62, lbl, fg, 250);
+            let fg = if hovered { pal.ink_on_accent } else { pal.ink_primary };
+            let sc_fg = if hovered { pal.ink_on_accent } else { pal.ink_secondary };
+            self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 14, ry + 5, mx + mw - 64, lbl, fg, 252);
             if !sc.is_empty() {
                 let sw = self.text.measure(FontKind::MonoRegular, 10, sc);
-                self.text.draw(fb, FontKind::MonoRegular, 10, mx + mw - sw - 14, ry + 6, sc, sc_fg, 230);
+                self.text.draw(fb, FontKind::MonoRegular, 10, mx + mw - sw - 14, ry + 6, sc, sc_fg, 225);
             }
         }
     }
@@ -3913,26 +4075,31 @@ impl Desktop {
         }
         self.closing_dock_icons.retain(|ci| ci.elapsed_ms < ci.duration_ms);
 
-        // Parabolic Spring-Physics Floating Glass Deck (6 Core + Atrium + up to 3 Extra Apps)
+        // Parabolic Spring-Physics Floating Glass Deck (live dock_icon_size + magnification!)
         let dt = (dt_ms.clamp(1, 33) as f32) / 1000.0;
         let items = self.dock_items();
-        let target_w = Self::dock_target_width(&items);
+        let stride = self.dock_slot_stride();
+        let target_w = Self::dock_target_width_with_stride(&items, stride);
         self.dock_anim_w += (target_w - self.dock_anim_w) * (dt * 15.0).min(1.0);
         if (target_w - self.dock_anim_w).abs() < 0.4 {
             self.dock_anim_w = target_w;
         }
-        let dock_w = self.dock_anim_w.round() as i32;
-        let dock_x = (WIDTH as i32 - dock_w) / 2;
-        let in_band = self.stage == Stage::Desktop && !self.atrium_open && self.mouse_y >= 610 && self.mouse_y <= 716;
+        let (_, (dock_x, dock_y, _, _)) = self.dock_layout_rects();
+        let s_i = stride.round() as i32;
+        let in_band = self.stage == Stage::Desktop
+            && !self.atrium_open
+            && self.design.dock_magnify
+            && self.mouse_y >= dock_y - 24
+            && self.mouse_y <= 718;
 
         for i in 0..MAX_DOCK_SLOTS {
-            let cx = Self::dock_slot_center_x(dock_x, i) as f32;
+            let cx = Self::dock_slot_center_x_stride(dock_x, i, s_i) as f32;
             let target = if in_band && i < items.len() {
                 let dist = (self.mouse_x as f32 - cx).abs();
-                if dist < 116.0 {
-                    let norm = 1.0 - dist / 116.0;
+                if dist < 110.0 {
+                    let norm = 1.0 - dist / 110.0;
                     let smooth = norm * norm * (3.0 - 2.0 * norm);
-                    1.0 + 0.36 * smooth
+                    1.0 + 0.30 * smooth
                 } else {
                     1.0
                 }
@@ -4424,14 +4591,15 @@ impl Desktop {
         }
 
         // 1d. Active Top Menu Bar Dropdown Click
+        let bar_hit_y = if self.design.topbar_style == TopBarStyle::FloatingPills { 38 } else { 30 };
         if let Some(mi) = self.active_menu_bar
-            && y > 30
+            && y > bar_hit_y
         {
             let top = self.top_window_idx();
             let slots = self.menu_bar_slots(top);
             let mx = slots[mi.min(3)].0.clamp(12, WIDTH as i32 - 240);
-            let my = 32;
-            let mw = 224;
+            let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 42 } else { 32 };
+            let mw = 232;
             let mh = 14 + 5 * 28;
             if (mx..=mx + mw).contains(&x) && (my..=my + mh).contains(&y) {
                 let row = ((y - (my + 7)) / 28).clamp(0, 4) as usize;
@@ -4441,12 +4609,14 @@ impl Desktop {
             self.active_menu_bar = None;
         }
 
-        // 2. Top 28px Horizon Menu Bar
-        if y <= 30 {
+        // 2. Top Horizon Bar / Detached Forest×Canvas Floating Top Pills
+        if y <= bar_hit_y {
             self.mission_control_open = false;
-            if x <= 34 {
+            if (8..=40).contains(&x) {
                 self.active_menu_bar = None;
-                self.lock_now();
+                self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+                self.focus_window(AppId::Settings as usize);
+                self.toast("Opened Appearance & Personalization Studio");
                 return;
             }
             let top = self.top_window_idx();
@@ -4460,22 +4630,22 @@ impl Desktop {
                 }
             }
             self.active_menu_bar = None;
-            // Light / Dark Glacier Theme toggle pill in right menu bar (`WIDTH - 304..=WIDTH - 242`)
-            if (WIDTH as i32 - 304..=WIDTH as i32 - 242).contains(&x) {
-                let next = !self.light_mode;
-                self.set_light_mode(next);
+            // 1-Click Tri-Mode Theme Pill (`Day` -> `Night` -> `Midnight`)
+            if (WIDTH as i32 - 332..=WIDTH as i32 - 252).contains(&x) {
+                let next_mode = self.design.mode.next();
+                self.apply_theme_mode_now(next_mode);
                 self.state_dirty = true;
-                self.toast(if next { "Theme -> Glacier White (Light Mode)" } else { "Theme -> Midnight Dark" });
+                self.toast(&format!("Mode -> {}", next_mode.label()));
                 return;
             }
-            // Search icon in right menu bar (`WIDTH - 224`)
-            if (WIDTH as i32 - 236..=WIDTH as i32 - 204).contains(&x) {
+            // Search icon in right top capsule (`WIDTH - 246..=WIDTH - 216`)
+            if (WIDTH as i32 - 246..=WIDTH as i32 - 216).contains(&x) {
                 self.pulse_open = !self.pulse_open;
                 self.pulse_selected = 0;
                 self.control_center_open = false;
                 return;
             }
-            if x >= WIDTH as i32 - 203 {
+            if x >= WIDTH as i32 - 215 {
                 self.control_center_open = !self.control_center_open;
                 self.pulse_open = false;
                 return;
@@ -4483,36 +4653,66 @@ impl Desktop {
             return;
         }
 
-        // 3. Control Center Popover (if open: 296x276 at WIDTH-310, 36)
+        // 3. Bento Control Center Popover (`312 × 364` at `WIDTH - 324, 42`)
         if self.control_center_open {
-            let cx = WIDTH as i32 - 310;
-            let cy = 36;
-            if (cx..=cx + 296).contains(&x) && (cy..=cy + 276).contains(&y) {
+            let cx = WIDTH as i32 - 324;
+            let cy = 42;
+            let cw = 312;
+            let ch = 364;
+            if (cx..=cx + cw).contains(&x) && (cy..=cy + ch).contains(&y) {
                 let rx = x - cx;
                 let ry = y - cy;
-                // Row 1: Wi-Fi & Bluetooth toggles
+                // Row 1 (`14..70`): Wi-Fi & Bluetooth Bento Tiles
                 if (14..=70).contains(&ry) {
-                    if (14..=144).contains(&rx) {
+                    if (14..=150).contains(&rx) {
                         self.wifi_enabled = !self.wifi_enabled;
-                    } else if (152..=282).contains(&rx) {
+                        self.settings_app.store.wifi_enabled = self.wifi_enabled;
+                    } else if (160..=298).contains(&rx) {
                         self.bt_enabled = !self.bt_enabled;
+                        self.settings_app.store.bluetooth_enabled = self.bt_enabled;
                     }
                     return;
                 }
-                // Row 2: Display Brightness slider
-                if (82..=138).contains(&ry) && (22..=274).contains(&rx) {
-                    self.brightness_pct = (((rx - 26).clamp(0, 244) * 100) / 244).clamp(10, 100) as u8;
+                // Row 2 (`78..134`): Night Warmth & Tri-Mode Theme Switcher Bento Tiles
+                if (78..=134).contains(&ry) {
+                    if (14..=150).contains(&rx) {
+                        self.design.night_warmth = !self.design.night_warmth;
+                        self.night_shift = self.design.night_warmth;
+                        self.settings_app.store.night_warmth = self.design.night_warmth;
+                        self.toast(if self.design.night_warmth { "Night Warmth On" } else { "Night Warmth Off" });
+                    } else if (160..=298).contains(&rx) {
+                        let next_mode = self.design.mode.next();
+                        self.apply_theme_mode_now(next_mode);
+                        self.toast(&format!("Mode -> {}", next_mode.label()));
+                    }
                     return;
                 }
-                // Row 3: Sound Volume slider
-                if (150..=206).contains(&ry) && (22..=274).contains(&rx) {
-                    self.volume_pct = (((rx - 26).clamp(0, 244) * 100) / 244).clamp(0, 100) as u8;
+                // Row 3 (`144..202`): Live Display Brightness Slider (`45..=100%`)
+                if (144..=202).contains(&ry) && (20..=292).contains(&rx) {
+                    let p = ((rx - 26).clamp(0, 260) as f32) / 260.0;
+                    let br = (45.0 + p * 55.0).round() as u8;
+                    self.brightness_pct = br;
+                    self.design.brightness_pct = br;
                     return;
                 }
-                // Row 4: System Monitor summary row
-                if (218..=262).contains(&ry) {
+                // Row 4 (`212..270`): Live Sound Volume Slider (`0..=100%`)
+                if (212..=270).contains(&ry) && (20..=292).contains(&rx) {
+                    let v = (((rx - 26).clamp(0, 260) * 100) / 260).clamp(0, 100) as u8;
+                    self.volume_pct = v;
+                    self.settings_app.store.output_volume = v;
+                    return;
+                }
+                // Row 5 (`280..350`): Personalize + Activity + Lock Quick Actions
+                if (280..=350).contains(&ry) {
                     self.control_center_open = false;
-                    self.focus_window(AppId::Monitor as usize);
+                    if rx < 118 {
+                        self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+                        self.focus_window(AppId::Settings as usize);
+                    } else if rx < 224 {
+                        self.focus_window(AppId::Monitor as usize);
+                    } else {
+                        self.lock_now();
+                    }
                 }
                 return;
             }
@@ -4812,15 +5012,34 @@ impl Desktop {
             return;
         }
 
-        // 6. Floating Glass Deck Dock (6 Core + Atrium + Pinned Extra Shortcuts + Running Extra Apps)
-        if (622..=712).contains(&y) {
+        // 6. Floating Glass Deck Dock (Split Utility Pill + Live-Sized App Launcher Pill!)
+        let (util_rect, (dock_x, dock_y, dock_w, dock_h)) = self.dock_layout_rects();
+        if (!self.design.dock_auto_hide || self.mouse_y >= 632) && (dock_y - 16..=dock_y + dock_h + 10).contains(&y) {
+            // Left Slate Utility Pill (`Clock/Date` | `Search` | `Control Center`)
+            if let Some((ux, uy, uw, uh)) = util_rect
+                && (ux..=ux + uw).contains(&x)
+                && (uy..=uy + uh).contains(&y)
+            {
+                let rx = x - ux;
+                if rx >= uw - 34 {
+                    self.control_center_open = !self.control_center_open;
+                    self.pulse_open = false;
+                } else if rx >= uw - 66 {
+                    self.pulse_open = !self.pulse_open;
+                    self.pulse_selected = 0;
+                    self.control_center_open = false;
+                } else {
+                    self.atrium_open = !self.atrium_open;
+                }
+                return;
+            }
             let items = self.dock_items();
-            let dock_w = self.dock_anim_w.round() as i32;
-            let dock_x = (WIDTH as i32 - dock_w) / 2;
+            let s_i = self.dock_slot_stride().round() as i32;
+            let hit_half = (s_i / 2).max(22);
             if (dock_x..=dock_x + dock_w).contains(&x) {
                 for (slot, item) in items.iter().enumerate() {
-                    let cx = Self::dock_slot_center_x(dock_x, slot);
-                    if (x - cx).abs() <= 29 {
+                    let cx = Self::dock_slot_center_x_stride(dock_x, slot, s_i);
+                    if (x - cx).abs() <= hit_half {
                         match *item {
                             DockItem::Trash => {
                                 self.files_app.open_trash();
@@ -4927,13 +5146,13 @@ impl Desktop {
                     }
                 }
 
-                // ShellX Integrated Tab Bar clicks before drag
+                // ShellX Integrated Tab Bar clicks before drag (matches rendered 112px tab width / 118px stride 1:1!)
                 if w.app == AppId::ShellX && ry <= 42 {
                     let mut tx = 86;
                     for ti in 0..self.shell_tabs.len() {
-                        if (tx..=tx + 122).contains(&rx) {
+                        if (tx..=tx + 112).contains(&rx) {
                             // Click on `x` close icon of active tab when > 1 tab
-                            if ti == self.active_shell_tab && self.shell_tabs.len() > 1 && rx >= tx + 98 {
+                            if ti == self.active_shell_tab && self.shell_tabs.len() > 1 && rx >= tx + 90 {
                                 self.shell_tabs.remove(ti);
                                 if self.active_shell_tab >= self.shell_tabs.len() {
                                     self.active_shell_tab = self.shell_tabs.len() - 1;
@@ -4943,10 +5162,10 @@ impl Desktop {
                             }
                             return;
                         }
-                        tx += 128;
+                        tx += 118;
                     }
                     // `+` new tab button
-                    if (tx..=tx + 30).contains(&rx) && self.shell_tabs.len() < 3 {
+                    if (tx..=tx + 28).contains(&rx) && self.shell_tabs.len() < 3 {
                         self.shell_tabs.push(ShellTab {
                             title: "aqsh".into(),
                             cwd: "~/projects/os".into(),
@@ -5377,11 +5596,11 @@ impl Desktop {
         }
         if self.pulse_open {
             let px = 370;
-            let py = 148;
+            let py = 154; // Fixed exact match with draw_pulse_palette (`py = 154`, rows at `py + 64`, stride `50`)!
             let pw = 540;
-            if (px + 12..=px + pw - 12).contains(&x) && (py + 104..py + 336).contains(&y) {
-                let row = ((y - (py + 104)) / 58) as usize;
-                let count = self.pulse_results().len();
+            if (px + 10..=px + pw - 10).contains(&x) && (py + 64..py + 314).contains(&y) {
+                let row = ((y - (py + 64)) / 50) as usize;
+                let count = self.pulse_results().len().min(5);
                 if row < count {
                     self.pulse_selected = row;
                 }
@@ -5430,10 +5649,11 @@ impl Desktop {
             let w = self.windows[AppId::Vault as usize].clone();
             self.files_app.on_mouse_move(x, y, w.x, w.y, w.w);
         }
-        // Forward multi-monitor Arrangement canvas dragging to `Settings` when open
+        // Forward multi-monitor Arrangement & real-time 60 FPS slider dragging to `Settings` when open
         if self.windows[AppId::Settings as usize].open {
             let w = self.windows[AppId::Settings as usize].clone();
-            self.settings_app.on_mouse_move(x, y, w.x, w.y, w.w);
+            let sact = self.settings_app.on_mouse_move(x, y, w.x, w.y, w.w);
+            self.apply_settings_action(sact);
         }
         // Forward freehand paint strokes when Canvas Studio is focused
         if let Some(top) = self.top_window_idx()
@@ -5485,6 +5705,9 @@ impl Desktop {
                 match w.app {
                     AppId::Vault => {
                         self.files_app.on_mouse_wheel(delta_y);
+                    }
+                    AppId::Settings => {
+                        self.settings_app.on_mouse_wheel(delta_y, w.h);
                     }
                     AppId::NavisBrowser => {
                         self.atlas_app.on_mouse_wheel(x - w.x, w.w, delta_y);
@@ -5917,8 +6140,11 @@ impl Desktop {
             return;
         }
 
-        // 1a. Live Interactive Desktop Icons (AQFS Folders, Windows .exe, .aqp Shortcuts & Marquee)
+        // 1a. Live Interactive Desktop Icons + Optional Canvas OS Floating Clock & Status Widgets
         self.draw_desktop_icons(fb, atlas, atlas_ready);
+        if self.design.desktop_widgets {
+            self.draw_desktop_widgets(fb, blur);
+        }
 
         // 1b. Lazily capture crisp offscreen RGBA snapshots for any freshly started Genie/Spring animations
         let pending_caps: Vec<_> = self
@@ -6058,12 +6284,13 @@ impl Desktop {
             self.draw_vault_modal(fb, blur, atlas, atlas_ready);
         }
 
-        // 6b. v4.2 `Settings` Floating Glass Overlays (`Sign In` 400px sheet & `Outgoing Telemetry Payload`)
+        let pal = self.design.palette();
+
+        // 6b. Settings Floating Glass Overlays (`Sign In` & `Outgoing Telemetry Payload`)
         if self.windows[AppId::Settings as usize].open && self.settings_app.has_floating_overlay() {
             let w = self.windows[AppId::Settings as usize].clone();
-            let (acc, _) = self.accent();
             self.settings_app
-                .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, acc);
+                .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, pal.accent, &pal);
         }
 
         // 6c. v4.3 `Atlas` Browser Floating Overlays (`Arc Command Bar` & `Downloads Popover`)
@@ -6076,33 +6303,29 @@ impl Desktop {
 
         // 6d. v5.2 Cinematic "Make It Yours" Setup Studio Overlay (above all windows & Dock!)
         if self.setup_studio.open {
-            self.setup_studio.draw(fb, blur, &mut self.text, atlas, atlas_ready);
+            self.setup_studio.draw(fb, blur, &mut self.text, atlas, atlas_ready, &pal);
         }
 
-        // 7. Control Center popover
+        // 7. Control Center Bento popover
         if self.control_center_open {
             self.draw_control_center(fb, blur, atlas, atlas_ready);
         }
 
-        // 7b. v4.2 Subtle 3-second monochrome `Seal Unlocked` capsule toast (`achievementd`)
-        let seal_y = if self.gaming_toast.active { 134 } else { 42 };
-        self.settings_app.draw_seal_toast(fb, blur, &mut self.text, seal_y);
+        // 7b. Subtle 3-second `Seal Unlocked` capsule toast (`achievementd`)
+        let seal_y = if self.gaming_toast.active { 134 } else { 44 };
+        let seal_visible = self.settings_app.achievements.active_toast.is_some();
+        self.settings_app.draw_seal_toast(fb, blur, &mut self.text, seal_y, &pal);
 
-        // 8. Quiet frosted toast pill (shifts cleanly down if GAMING MODE ON HUD is active)
+        // 8. Quiet frosted toast pill (stacks cleanly below Seal toast so toasts NEVER overlap!)
         if self.toast_ttl_ms > 0 && !self.toast_text.is_empty() {
-            let (acc, _) = self.accent();
-            let tw = (self.text.measure(FontKind::SansRegular, 12, &self.toast_text) + 40).clamp(200, 440);
-            let tx = WIDTH as i32 - tw - 20;
-            let ty = if self.gaming_toast.active { 134 } else { 42 };
-            draw_soft_shadow(fb, tx, ty, tw, 36, 10.0);
-            if self.light_mode {
-                fill_vibrancy_glass(fb, blur, tx, ty, tw, 36, 10.0, 0xFFFFFF, 244, 0x94A3B8, 125);
-            } else {
-                fill_vibrancy_glass(fb, blur, tx, ty, tw, 36, 10.0, 0x1C1C23, 238, 0xFFFFFF, 26);
-            }
-            fill_aa_circle(fb, (tx + 16) as f32, (ty + 18) as f32, 3.5, if self.light_mode { 0x0284C7 } else { acc }, 250);
+            let tw = (self.text.measure(FontKind::SansMedium, 12, &self.toast_text) + 42).clamp(200, 440);
+            let tx = WIDTH as i32 - tw - 16;
+            let ty = if seal_visible { seal_y + 44 } else { seal_y };
+            draw_soft_shadow(fb, tx, ty, tw, 36, 12.0);
+            fill_vibrancy_glass(fb, blur, tx, ty, tw, 36, 12.0, pal.topbar_bg, 236, pal.topbar_rim, pal.topbar_rim_alpha);
+            fill_aa_circle(fb, (tx + 16) as f32, (ty + 18) as f32, 3.8, pal.accent, 255);
             let msg = self.toast_text.clone();
-            self.text.draw_clipped(fb, FontKind::SansRegular, 12, tx + 28, ty + 11, tx + tw - 12, &msg, if self.light_mode { 0x0F172A } else { INK }, 248);
+            self.text.draw_clipped(fb, FontKind::SansMedium, 12, tx + 28, ty + 11, tx + tw - 12, &msg, pal.ink_primary, 252);
         }
 
         // 9. Animated Right-to-Left Slide-In "GAMING MODE ON" HUD Toast
@@ -6120,6 +6343,9 @@ impl Desktop {
         if self.system_dialog.is_some() {
             self.draw_system_dialog(fb, blur, atlas, atlas_ready);
         }
+
+        // 11. Live Night Warmth & Display Brightness color pipeline!
+        apply_display_postprocess(fb, self.design.night_warmth, self.design.brightness_pct);
     }
 
     fn draw_system_dialog(
@@ -6500,7 +6726,7 @@ impl Desktop {
                 }
             } else {
                 let fsz = if self.desktop_ws.icon_size == DesktopIconSize::Small { 10 } else { 11 };
-                let max_lw = cell_w + 18;
+                let max_lw = cell_w + 34;
                 let lw = self.text.measure(FontKind::SansSemiBold, fsz, &it.name).min(max_lw);
                 let lx = (cell_x + (cell_w - lw) / 2).clamp(8, WIDTH as i32 - lw - 8);
                 if self.light_mode {
@@ -6528,11 +6754,15 @@ impl Desktop {
     }
 
     fn draw_context_menu(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
-        let (acc, _) = self.accent();
-        let p_fg = accent_fg(acc);
+        let pal = self.design.palette();
+        let acc = pal.accent;
+        let p_fg = pal.ink_on_accent;
+        let ink = pal.ink_primary;
+        let muted = pal.ink_secondary;
+        let danger = pal.status_red;
         let mx = self.ctx_menu.x;
         let my = self.ctx_menu.y;
-        let mw = 228;
+        let mw = 232;
         let mh = match self.ctx_menu.target {
             ContextMenuTarget::EmptyDesktop => 274,
             ContextMenuTarget::DesktopItem(_) => 176,
@@ -6540,27 +6770,39 @@ impl Desktop {
             ContextMenuTarget::VaultItem(_) => 214,
             ContextMenuTarget::VaultEmpty => 126,
         };
-        draw_soft_shadow(fb, mx, my, mw, mh, 11.0);
-        fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 11.0, 0x1C1C23, 244, 0xFFFFFF, 28);
+        draw_soft_shadow(fb, mx, my, mw, mh, 13.0);
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            mx,
+            my,
+            mw,
+            mh,
+            13.0,
+            pal.window_bg,
+            242,
+            pal.border,
+            pal.border_alpha,
+        );
 
         let draw_row = |fb: &mut [u8; FB_LEN], text: &mut TextEngine, ry: i32, lbl: &str, right: &str, col: u32, hovered: bool| {
             if hovered {
-                fill_rounded_rect(fb, mx + 6, my + ry, mw - 12, 24, 6.0, acc, 232);
+                fill_rounded_rect(fb, mx + 6, my + ry, mw - 12, 24, 7.0, acc, 238);
             }
             text.draw_clipped(
                 fb,
-                FontKind::SansRegular,
+                FontKind::SansMedium,
                 12,
                 mx + 14,
                 my + ry + 5,
-                mx + mw - 54,
+                mx + mw - 56,
                 lbl,
                 if hovered { p_fg } else { col },
-                250,
+                252,
             );
             if !right.is_empty() {
                 let rw = text.measure(FontKind::SansRegular, 10, right);
-                text.draw(fb, FontKind::SansRegular, 10, mx + mw - rw - 14, my + ry + 6, right, if hovered { p_fg } else { MUTED }, 225);
+                text.draw(fb, FontKind::SansRegular, 10, mx + mw - rw - 14, my + ry + 6, right, if hovered { p_fg } else { muted }, 225);
             }
         };
 
@@ -6569,47 +6811,50 @@ impl Desktop {
 
         match self.ctx_menu.target {
             ContextMenuTarget::EmptyDesktop => {
-                draw_row(fb, &mut self.text, 8, "New Folder", "", INK, in_x && (6..=34).contains(&rmy));
-                draw_row(fb, &mut self.text, 38, "New Document", "", INK, in_x && (36..=64).contains(&rmy));
-                fill_rect_alpha(fb, mx + 12, my + 69, mw - 24, 1, 0xFFFFFF, 16);
+                draw_row(fb, &mut self.text, 8, "New Folder", "", ink, in_x && (6..=34).contains(&rmy));
+                draw_row(fb, &mut self.text, 38, "New Document", "", ink, in_x && (36..=64).contains(&rmy));
+                fill_rect_alpha(fb, mx + 12, my + 69, mw - 24, 1, pal.divider, pal.divider_alpha);
 
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 14, my + 82, "Icon Size", MUTED, 235);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 14, my + 82, "Icon Size", muted, 235);
                 let sizes = [
-                    (DesktopIconSize::Small, "S", 104),
-                    (DesktopIconSize::Medium, "M", 142),
-                    (DesktopIconSize::Large, "L", 180),
+                    (DesktopIconSize::Small, "S", 108),
+                    (DesktopIconSize::Medium, "M", 146),
+                    (DesktopIconSize::Large, "L", 184),
                 ];
                 for (sz, lbl, sx) in sizes {
                     let act = self.desktop_ws.icon_size == sz;
-                    fill_rounded_rect(fb, mx + sx, my + 77, 34, 22, 6.0, if act { acc } else { 0x2A2A34 }, 240);
+                    fill_rounded_rect(fb, mx + sx, my + 77, 34, 22, 6.0, if act { acc } else { pal.pill_bg }, 245);
+                    if !act {
+                        draw_rounded_border(fb, mx + sx, my + 77, 34, 22, 6.0, pal.card_border, pal.card_border_alpha);
+                    }
                     let lw = self.text.measure(FontKind::SansSemiBold, 10, lbl);
-                    self.text.draw(fb, FontKind::SansSemiBold, 10, mx + sx + (34 - lw) / 2, my + 82, lbl, if act { p_fg } else { INK }, 252);
+                    self.text.draw(fb, FontKind::SansSemiBold, 10, mx + sx + (34 - lw) / 2, my + 82, lbl, if act { p_fg } else { ink }, 252);
                 }
 
-                fill_rect_alpha(fb, mx + 12, my + 106, mw - 24, 1, 0xFFFFFF, 16);
+                fill_rect_alpha(fb, mx + 12, my + 106, mw - 24, 1, pal.divider, pal.divider_alpha);
                 draw_row(
                     fb,
                     &mut self.text,
                     110,
                     "Auto-Arrange Grid",
                     if self.desktop_ws.auto_arrange { "On" } else { "Off" },
-                    INK,
+                    ink,
                     in_x && (110..=138).contains(&rmy),
                 );
                 let sort_lbl = format!("Sort By: {}", self.desktop_ws.sort_mode.label());
-                draw_row(fb, &mut self.text, 140, &sort_lbl, "", INK, in_x && (140..=168).contains(&rmy));
-                draw_row(fb, &mut self.text, 170, "Clean Up Grid", "", INK, in_x && (170..=198).contains(&rmy));
-                fill_rect_alpha(fb, mx + 12, my + 201, mw - 24, 1, 0xFFFFFF, 16);
+                draw_row(fb, &mut self.text, 140, &sort_lbl, "", ink, in_x && (140..=168).contains(&rmy));
+                draw_row(fb, &mut self.text, 170, "Clean Up Grid", "", ink, in_x && (170..=198).contains(&rmy));
+                fill_rect_alpha(fb, mx + 12, my + 201, mw - 24, 1, pal.divider, pal.divider_alpha);
                 draw_row(
                     fb,
                     &mut self.text,
                     205,
                     "Show Desktop Icons",
                     if self.desktop_ws.show_icons { "On" } else { "Off" },
-                    INK,
+                    ink,
                     in_x && (204..=232).contains(&rmy),
                 );
-                draw_row(fb, &mut self.text, 237, "Appearance Settings...", "", INK, in_x && (236..=268).contains(&rmy));
+                draw_row(fb, &mut self.text, 237, "Appearance Settings...", "", ink, in_x && (236..=268).contains(&rmy));
             }
             ContextMenuTarget::DesktopItem(id) => {
                 let pinned = self
@@ -6618,43 +6863,42 @@ impl Desktop {
                     .iter()
                     .find(|i| i.id == id)
                     .is_some_and(|i| self.desktop_ws.is_pinned_on_dock(&i.name));
-                draw_row(fb, &mut self.text, 8, "Open", "", INK, in_x && (6..=36).contains(&rmy));
+                draw_row(fb, &mut self.text, 8, "Open", "", ink, in_x && (6..=36).contains(&rmy));
                 draw_row(
                     fb,
                     &mut self.text,
                     38,
                     if pinned { "Remove from Dock" } else { "Keep in Dock" },
                     "",
-                    INK,
+                    ink,
                     in_x && (38..=68).contains(&rmy),
                 );
-                draw_row(fb, &mut self.text, 70, "Rename", "", INK, in_x && (70..=100).contains(&rmy));
-                draw_row(fb, &mut self.text, 102, "Duplicate", "", INK, in_x && (102..=132).contains(&rmy));
-                fill_rect_alpha(fb, mx + 12, my + 134, mw - 24, 1, 0xFFFFFF, 16);
-                draw_row(fb, &mut self.text, 140, "Move to Trash", "", CRIMSON, in_x && (138..=170).contains(&rmy));
+                draw_row(fb, &mut self.text, 70, "Rename", "", ink, in_x && (70..=100).contains(&rmy));
+                draw_row(fb, &mut self.text, 102, "Duplicate", "", ink, in_x && (102..=132).contains(&rmy));
+                fill_rect_alpha(fb, mx + 12, my + 134, mw - 24, 1, pal.divider, pal.divider_alpha);
+                draw_row(fb, &mut self.text, 140, "Move to Trash", "", danger, in_x && (138..=170).contains(&rmy));
             }
             ContextMenuTarget::DockPinned(_) => {
-                draw_row(fb, &mut self.text, 8, "Open", "", INK, in_x && (6..=36).contains(&rmy));
-                draw_row(fb, &mut self.text, 40, "Remove from Dock", "", CRIMSON, in_x && (38..=68).contains(&rmy));
+                draw_row(fb, &mut self.text, 8, "Open", "", ink, in_x && (6..=36).contains(&rmy));
+                draw_row(fb, &mut self.text, 40, "Remove from Dock", "", danger, in_x && (38..=68).contains(&rmy));
             }
             ContextMenuTarget::VaultItem(_) => {
-                // Strictly 7 clean rows, zero colored icons
-                draw_row(fb, &mut self.text, 8, "Open", "", INK, in_x && (6..=33).contains(&rmy));
-                draw_row(fb, &mut self.text, 35, "Preview", "Space", INK, in_x && (34..=61).contains(&rmy));
-                fill_rect_alpha(fb, mx + 12, my + 63, mw - 24, 1, 0xFFFFFF, 16);
-                draw_row(fb, &mut self.text, 68, "Get Info", "", INK, in_x && (66..=93).contains(&rmy));
-                draw_row(fb, &mut self.text, 95, "Rename", "", INK, in_x && (94..=121).contains(&rmy));
-                draw_row(fb, &mut self.text, 122, "Compress", "", INK, in_x && (122..=149).contains(&rmy));
-                draw_row(fb, &mut self.text, 149, "Duplicate", "", INK, in_x && (150..=177).contains(&rmy));
-                fill_rect_alpha(fb, mx + 12, my + 178, mw - 24, 1, 0xFFFFFF, 16);
-                draw_row(fb, &mut self.text, 183, "Move to Trash", "", CRIMSON, in_x && (182..=212).contains(&rmy));
+                draw_row(fb, &mut self.text, 8, "Open", "", ink, in_x && (6..=33).contains(&rmy));
+                draw_row(fb, &mut self.text, 35, "Preview", "Space", ink, in_x && (34..=61).contains(&rmy));
+                fill_rect_alpha(fb, mx + 12, my + 63, mw - 24, 1, pal.divider, pal.divider_alpha);
+                draw_row(fb, &mut self.text, 68, "Get Info", "", ink, in_x && (66..=93).contains(&rmy));
+                draw_row(fb, &mut self.text, 95, "Rename", "", ink, in_x && (94..=121).contains(&rmy));
+                draw_row(fb, &mut self.text, 122, "Compress", "", ink, in_x && (122..=149).contains(&rmy));
+                draw_row(fb, &mut self.text, 149, "Duplicate", "", ink, in_x && (150..=177).contains(&rmy));
+                fill_rect_alpha(fb, mx + 12, my + 178, mw - 24, 1, pal.divider, pal.divider_alpha);
+                draw_row(fb, &mut self.text, 183, "Move to Trash", "", danger, in_x && (182..=212).contains(&rmy));
             }
             ContextMenuTarget::VaultEmpty => {
-                draw_row(fb, &mut self.text, 8, "New Folder", "", INK, in_x && (6..=33).contains(&rmy));
-                draw_row(fb, &mut self.text, 36, "SpaceLens...", "", INK, in_x && (34..=61).contains(&rmy));
+                draw_row(fb, &mut self.text, 8, "New Folder", "", ink, in_x && (6..=33).contains(&rmy));
+                draw_row(fb, &mut self.text, 36, "SpaceLens...", "", ink, in_x && (34..=61).contains(&rmy));
                 let v_lbl = if self.vault_list_mode { "View as Icons" } else { "View as List" };
-                draw_row(fb, &mut self.text, 64, v_lbl, "", INK, in_x && (62..=89).contains(&rmy));
-                draw_row(fb, &mut self.text, 92, "Compress Options...", "", INK, in_x && (90..=120).contains(&rmy));
+                draw_row(fb, &mut self.text, 64, v_lbl, "", ink, in_x && (62..=89).contains(&rmy));
+                draw_row(fb, &mut self.text, 92, "Compress Options...", "", ink, in_x && (90..=120).contains(&rmy));
             }
         }
     }
@@ -6758,6 +7002,44 @@ impl Desktop {
         }
     }
 
+    /// Canvas OS-inspired floating desktop clock & minimal translucent status widget on open wallpaper.
+    fn draw_desktop_widgets(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+        let pal = self.design.palette();
+        if !self.pulse_open {
+            let (hrs, mins, _, wday) = self.live_clock_hm_wday();
+            let clk = format!("{hrs:02}:{mins:02}");
+            let cw = self.text.measure(FontKind::SansSemiBold, 48, &clk);
+            let cx = (WIDTH as i32 - cw) / 2;
+            // Subtle soft shadow behind white/slate hero desktop clock for high legibility on all 12 wallpapers
+            let clk_col = if matches!(self.design.wallpaper_idx, 5 | 10) { 0x1E1B4B } else { 0xFFFFFF };
+            if clk_col == 0xFFFFFF {
+                self.text.draw(fb, FontKind::SansSemiBold, 48, cx + 1, 78, &clk, 0x05070B, 90);
+            }
+            self.text.draw(fb, FontKind::SansSemiBold, 48, cx, 76, &clk, clk_col, 248);
+
+            let theme_name = OS_THEMES[self.design.active_theme_idx.min(OS_THEMES.len() - 1)].name;
+            let sub = format!("{wday} · Ammqr OS 1.0 · {theme_name}");
+            let sw = self.text.measure(FontKind::SansMedium, 12, &sub);
+            let pill_w = (sw + 32).clamp(180, 320);
+            let pill_x = (WIDTH as i32 - pill_w) / 2;
+            fill_vibrancy_glass(fb, blur, pill_x, 136, pill_w, 28, 14.0, pal.topbar_bg, 198, pal.topbar_rim, pal.topbar_rim_alpha);
+            self.text.draw(fb, FontKind::SansMedium, 12, pill_x + (pill_w - sw) / 2, 143, &sub, pal.ink_primary, 244);
+        }
+
+        // Compact Canvas-style translucent status card top-right (`208 × 68`, clear of desktop icons on left!)
+        let wx = WIDTH as i32 - 224;
+        let wy = 56;
+        fill_vibrancy_glass(fb, blur, wx, wy, 208, 68, 16.0, pal.topbar_bg, 192, pal.topbar_rim, pal.topbar_rim_alpha);
+        let cpu_pct = ((self.cpu_samples[39] * 12.0).round() as u32).max(1);
+        let bat = self.settings_app.store.battery_pct;
+        self.text.draw(fb, FontKind::SansSemiBold, 11, wx + 14, wy + 12, "System Pulse", pal.ink_secondary, 232);
+        fill_aa_circle(fb, (wx + 190) as f32, (wy + 18) as f32, 3.8, pal.status_green, 252);
+        let m1 = format!("CPU {cpu_pct}%  ·  RAM 68 MiB");
+        self.text.draw(fb, FontKind::MonoMedium, 11, wx + 14, wy + 31, &m1, pal.ink_primary, 248);
+        let m2 = format!("Battery {bat}% · {}", if self.wifi_enabled { "Wi-Fi 6E" } else { "Offline" });
+        self.text.draw(fb, FontKind::SansRegular, 10, wx + 14, wy + 48, &m2, pal.ink_secondary, 230);
+    }
+
     fn draw_horizon_bar(
         &mut self,
         fb: &mut [u8; FB_LEN],
@@ -6766,24 +7048,13 @@ impl Desktop {
         _atlas_ready: bool,
         top: Option<usize>,
     ) {
-        // 28px translucent glass menu bar (Glacier White in light_mode, Midnight Dark in dark mode)
-        let (bar_r, bar_g, bar_b) = if self.light_mode { (250u32, 252u32, 255u32) } else { (18u32, 18u32, 22u32) };
-        let bar_ink = if self.light_mode { 0x0F172Au32 } else { INK };
-        let mono_ic = if self.light_mode { 0x1E293Bu32 } else { 0xE5E5EAu32 };
-        for y in 0..28usize {
-            let row = y * WIDTH * 4;
-            for x in 0..WIDTH {
-                let off = row + x * 4;
-                fb[off] = ((bar_r * 212 + (blur[off] as u32) * 43) / 255) as u8;
-                fb[off + 1] = ((bar_g * 212 + (blur[off + 1] as u32) * 43) / 255) as u8;
-                fb[off + 2] = ((bar_b * 212 + (blur[off + 2] as u32) * 43) / 255) as u8;
-                fb[off + 3] = 255;
-            }
-        }
-        fill_rect_alpha(fb, 0, 28, WIDTH as i32, 1, if self.light_mode { 0x94A3B8 } else { 0xFFFFFF }, if self.light_mode { 72 } else { 18 });
+        let pal = self.design.palette();
+        let floating = self.design.topbar_style == TopBarStyle::FloatingPills;
+        let bar_y = if floating { 7 } else { 0 };
+        let bar_h = 28;
+        let text_y = bar_y + 7;
+        let icon_y = (bar_y + 14) as f32;
 
-        // Left: Minimal Ammqr diamond mark + active app name + clean menus
-        draw_ammqr_diamond(fb, 18, 14, 5, if self.light_mode { 0x0284C7 } else { INK });
         let active_name = if self.pulse_open {
             "Search"
         } else if let Some(i) = top
@@ -6793,104 +7064,92 @@ impl Desktop {
         } else {
             "Desktop"
         };
-        self.text.draw(fb, FontKind::SansSemiBold, 13, 36, 7, active_name, bar_ink, 250);
         let name_w = self.text.measure(FontKind::SansSemiBold, 13, active_name);
-        let mut mx = (36 + name_w + 22).max(116);
+        let slots = self.menu_bar_slots(top);
+        let left_pill_end = slots.last().map(|&(sx, sw)| sx + sw + 14).unwrap_or((36 + name_w + 20).max(160));
+
+        if floating {
+            // Forest OS × Canvas OS Detached Left & Right Floating Frosted Capsules!
+            draw_soft_shadow(fb, 10, bar_y, left_pill_end - 6, bar_h, 14.0);
+            fill_vibrancy_glass(fb, blur, 10, bar_y, left_pill_end - 6, bar_h, 14.0, pal.topbar_bg, pal.topbar_alpha, pal.topbar_rim, pal.topbar_rim_alpha);
+
+            let right_w = 326;
+            let right_x = WIDTH as i32 - right_w - 10;
+            draw_soft_shadow(fb, right_x, bar_y, right_w, bar_h, 14.0);
+            fill_vibrancy_glass(fb, blur, right_x, bar_y, right_w, bar_h, 14.0, pal.topbar_bg, pal.topbar_alpha, pal.topbar_rim, pal.topbar_rim_alpha);
+        } else {
+            // Classic Unified Full-Width Frosted Top Bar (semantic Day/Night/Midnight!)
+            let tr = (pal.topbar_bg >> 16) & 0xFF;
+            let tg = (pal.topbar_bg >> 8) & 0xFF;
+            let tb = pal.topbar_bg & 0xFF;
+            let a = pal.topbar_alpha as u32;
+            let inv = 255 - a;
+            for y in 0..28usize {
+                let row = y * WIDTH * 4;
+                for x in 0..WIDTH {
+                    let off = row + x * 4;
+                    fb[off] = ((tr * a + (blur[off] as u32) * inv) / 255) as u8;
+                    fb[off + 1] = ((tg * a + (blur[off + 1] as u32) * inv) / 255) as u8;
+                    fb[off + 2] = ((tb * a + (blur[off + 2] as u32) * inv) / 255) as u8;
+                    fb[off + 3] = 255;
+                }
+            }
+            fill_rect_alpha(fb, 0, 28, WIDTH as i32, 1, pal.divider, pal.divider_alpha);
+        }
+
+        // Left: Minimal Ammqr diamond mark + active app name + clean menus
+        draw_ammqr_diamond(fb, 24, bar_y + 14, 5, pal.accent);
+        self.text.draw(fb, FontKind::SansSemiBold, 13, 38, text_y, active_name, pal.ink_primary, 255);
+        let mut mx = (38 + name_w + 20).max(116);
         for (mi, lbl) in ["File", "Edit", "View", "Window"].iter().enumerate() {
-            let lw = self.text.measure(FontKind::SansRegular, 13, lbl);
+            let lw = self.text.measure(FontKind::SansMedium, 12, lbl);
             let active_m = self.active_menu_bar == Some(mi);
-            let hover_m = self.mouse_y <= 28 && (mx - 8..=mx + lw + 8).contains(&self.mouse_x);
+            let hover_m = self.mouse_y <= bar_y + bar_h + 2 && (mx - 8..=mx + lw + 8).contains(&self.mouse_x);
             if active_m || hover_m {
                 fill_rounded_rect(
                     fb,
-                    mx - 8,
-                    3,
-                    lw + 16,
+                    mx - 7,
+                    bar_y + 3,
+                    lw + 14,
                     22,
-                    6.0,
-                    if self.light_mode { 0x0284C7 } else { 0xFFFFFF },
-                    if active_m { if self.light_mode { 225 } else { 42 } } else { if self.light_mode { 30 } else { 20 } },
+                    9.0,
+                    if active_m { pal.accent } else { pal.pill_bg },
+                    if active_m { 235 } else { 195 },
                 );
             }
-            let lbl_col = if active_m && self.light_mode { 0xFFFFFF } else { bar_ink };
-            self.text.draw(fb, FontKind::SansRegular, 13, mx, 7, lbl, lbl_col, if active_m || self.light_mode { 242 } else { 208 });
+            let lbl_col = if active_m { pal.ink_on_accent } else { pal.ink_primary };
+            self.text.draw(fb, FontKind::SansMedium, 12, mx, text_y, lbl, lbl_col, if active_m { 255 } else { 232 });
             mx += lw + 20;
         }
 
-        // Live System Clock
-        let elapsed_secs = self.tick_ms.saturating_sub(self.clock_sync_tick_ms) / 1000;
-        let total_secs = (self.clock_hour as u64) * 3600
-            + (self.clock_min as u64) * 60
-            + (self.clock_sec as u64)
-            + elapsed_secs;
-        let day_carry = total_secs / 86_400;
-        let tod = total_secs % 86_400;
-        let hrs = (tod / 3600) % 24;
-        let mins = (tod % 3600) / 60;
-        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let wday = WDAYS[((self.clock_weekday as u64 + day_carry) % 7) as usize];
+        // Right Status Cluster: 1-Click Tri-Mode Pill (`Day`/`Night`/`Midnight`) + Search + Wi-Fi + Sound + Battery + CC + Live Clock
+        let (hrs, mins, _, wday) = self.live_clock_hm_wday();
+        let th_x = WIDTH as i32 - 328;
+        let th_hover = self.mouse_y <= bar_y + bar_h + 2 && (th_x..=th_x + 74).contains(&self.mouse_x);
+        fill_rounded_rect(fb, th_x, bar_y + 4, 74, 20, 10.0, if th_hover { pal.pill_active_bg } else { pal.pill_bg }, 240);
+        fill_aa_circle(fb, (th_x + 12) as f32, icon_y, 4.0, pal.accent, 255);
+        self.text.draw(fb, FontKind::SansSemiBold, 10, th_x + 21, bar_y + 8, self.design.mode.label(), pal.ink_primary, 252);
 
-        // 1-Click OS Theme Pill (`Light` / `Dark`) right beside Search
-        let th_x = WIDTH as i32 - 302;
-        let th_hover = self.mouse_y <= 28 && (th_x..=th_x + 60).contains(&self.mouse_x);
-        fill_rounded_rect(
-            fb,
-            th_x,
-            4,
-            58,
-            20,
-            10.0,
-            if self.light_mode { 0xE0F2FE } else { 0x1E293B },
-            if th_hover { 245 } else { 205 },
-        );
-        draw_rounded_border(
-            fb,
-            th_x,
-            4,
-            58,
-            20,
-            10.0,
-            if self.light_mode { 0x0284C7 } else { 0x38BDF8 },
-            if th_hover { 215 } else { 125 },
-        );
-        fill_aa_circle(fb, (th_x + 12) as f32, 14.0, 4.0, if self.light_mode { 0x0284C7 } else { 0x38BDF8 }, 245);
-        self.text.draw(
-            fb,
-            FontKind::SansSemiBold,
-            10,
-            th_x + 21,
-            8,
-            if self.light_mode { "Light" } else { "Dark" },
-            if self.light_mode { 0x0369A1 } else { 0xE0F2FE },
-            250,
-        );
-
-        // Search (Pulse trigger)
-        let sx = WIDTH as i32 - 224;
-        let search_hover = self.mouse_y <= 28 && (sx - 6..=sx + 20).contains(&self.mouse_x);
+        let sx = WIDTH as i32 - 236;
+        let search_hover = self.mouse_y <= bar_y + bar_h + 2 && (sx - 6..=sx + 18).contains(&self.mouse_x);
         if search_hover || self.pulse_open {
-            fill_rounded_rect(fb, sx - 5, 4, 22, 20, 6.0, if self.light_mode { 0x0284C7 } else { 0xFFFFFF }, if self.pulse_open { 38 } else { 20 });
+            fill_rounded_rect(fb, sx - 5, bar_y + 4, 22, 20, 8.0, pal.accent_soft, if self.pulse_open { 95 } else { 48 });
         }
-        draw_icon_search(fb, (sx + 6) as f32, 13.5, 4.3, mono_ic, 232);
+        draw_icon_search(fb, (sx + 6) as f32, icon_y, 4.2, pal.ink_primary, 235);
 
-        // Wi-Fi 1.5px monochrome
-        draw_sym_wifi(fb, (WIDTH as i32 - 190) as f32, 13.5, mono_ic, if self.wifi_enabled { 235 } else { 95 });
-        // Sound 1.5px monochrome
-        draw_sym_sound(fb, (WIDTH as i32 - 162) as f32, 14.0, mono_ic, if self.volume_pct > 0 { 235 } else { 95 });
-        // Battery 1.5px monochrome
-        draw_sym_battery(fb, WIDTH as i32 - 142, 9, 92, mono_ic, 230);
+        draw_sym_wifi(fb, (WIDTH as i32 - 202) as f32, icon_y, pal.ink_primary, if self.wifi_enabled { 240 } else { 90 });
+        draw_sym_sound(fb, (WIDTH as i32 - 174) as f32, icon_y, pal.ink_primary, if self.volume_pct > 0 { 240 } else { 90 });
+        draw_sym_battery(fb, WIDTH as i32 - 154, bar_y + 9, self.settings_app.store.battery_pct, pal.ink_primary, 235);
 
-        // Control Center sliders 1.5px monochrome
-        let ccx = WIDTH as i32 - 108;
-        let cc_hover = self.mouse_y <= 28 && (ccx - 5..=ccx + 19).contains(&self.mouse_x);
+        let ccx = WIDTH as i32 - 118;
+        let cc_hover = self.mouse_y <= bar_y + bar_h + 2 && (ccx - 5..=ccx + 19).contains(&self.mouse_x);
         if cc_hover || self.control_center_open {
-            fill_rounded_rect(fb, ccx - 5, 4, 24, 20, 6.0, if self.light_mode { 0x0284C7 } else { 0xFFFFFF }, if self.control_center_open { 38 } else { 20 });
+            fill_rounded_rect(fb, ccx - 5, bar_y + 4, 24, 20, 8.0, pal.accent_soft, if self.control_center_open { 95 } else { 48 });
         }
-        draw_sym_sliders(fb, ccx, 7, mono_ic, 235);
+        draw_sym_sliders(fb, ccx, bar_y + 7, pal.ink_primary, 240);
 
-        // Live System Clock
         let clk = format!("{wday} {hrs:02}:{mins:02}");
-        self.text.draw(fb, FontKind::SansRegular, 12, WIDTH as i32 - 78, 7, &clk, bar_ink, 246);
+        self.text.draw(fb, FontKind::SansMedium, 12, WIDTH as i32 - 86, text_y, &clk, pal.ink_primary, 252);
     }
 
     fn draw_window(
@@ -6903,15 +7162,12 @@ impl Desktop {
         focused: bool,
     ) {
         let w = self.windows[idx].clone();
-        draw_soft_shadow(fb, w.x, w.y, w.w, w.h, 14.0);
-        let tint_a = if self.high_contrast { 244 } else { 226 };
-        let rim_a = if focused { 76 } else { 30 };
-        let rim_col = if focused { 0x7DD3FC } else { 0xCBD5E1 };
-        fill_vibrancy_glass(fb, blur, w.x, w.y, w.w, w.h, 15.0, 0x0D1524, tint_a, rim_col, rim_a);
-        if focused {
-            // Crisp 1px top-left sapphire specular refraction sheen (Launch Film Prism 2D quality!)
-            fill_rect_alpha(fb, w.x + 18, w.y + 1, (w.w - 36).max(8), 1, 0xBAE6FD, 150);
-        }
+        let pal = self.design.palette();
+        let rad = pal.radius;
+        draw_soft_shadow(fb, w.x, w.y, w.w, w.h, rad);
+        let tint_a = if self.high_contrast { 248 } else { pal.window_alpha };
+        let rim_a = if focused { pal.border_alpha.saturating_add(18) } else { pal.border_alpha / 2 };
+        fill_vibrancy_glass(fb, blur, w.x, w.y, w.w, w.h, rad, pal.window_bg, tint_a, pal.border, rim_a);
 
         // macOS Sequoia Traffic Lights with hover glyphs
         self.draw_traffic_lights(fb, w.x, w.y);
@@ -6962,14 +7218,13 @@ impl Desktop {
                 );
             }
         }
-        if self.light_mode && w.app != AppId::NavisBrowser {
-            remap_rect_to_glacier_light(fb, w.x, w.y, w.w, w.h, 15.0);
-            match w.app {
-                AppId::Settings => self.settings_app.draw_light_true_color_overlays(fb, w.x, w.y, w.w),
-                AppId::Vault => self.files_app.redraw_light_true_color_art(fb, atlas, atlas_ready),
-                _ => {}
+        // Settings & Atlas render 100% natively in Day/Night/Midnight — ZERO pixel inversion!
+        if self.light_mode && w.app != AppId::NavisBrowser && w.app != AppId::Settings {
+            remap_rect_to_glacier_light(fb, w.x, w.y, w.w, w.h, rad);
+            if w.app == AppId::Vault {
+                self.files_app.redraw_light_true_color_art(fb, atlas, atlas_ready);
             }
-            draw_rounded_border(fb, w.x, w.y, w.w, w.h, 15.0, if focused { 0x0284C7 } else { 0xCBD5E1 }, if focused { 140 } else { 150 });
+            draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.card_border, if focused { 185 } else { 130 });
             self.draw_traffic_lights(fb, w.x, w.y);
         }
     }
@@ -7575,131 +7830,62 @@ impl Desktop {
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
-        let (acc, _) = self.accent();
+        let pal = self.design.palette();
         let px = 370;
         let py = 154;
         let pw = 540;
         let ph = 326;
 
         draw_soft_shadow(fb, px, py, pw, ph, 16.0);
-        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 16.0, 0x16161C, 242, 0xFFFFFF, 28);
+        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 16.0, pal.window_bg, 242, pal.border, pal.border_alpha);
 
         let hits = self.pulse_results();
         if self.pulse_selected >= hits.len() {
             self.pulse_selected = 0;
         }
 
-        // Pure Spotlight Search Bar: monochrome magnifying glass + clean "Search" placeholder (ZERO "Pulse" header or chips!)
-        draw_icon_search(fb, (px + 26) as f32, (py + 29) as f32, 7.2, MUTED, 235);
+        draw_icon_search(fb, (px + 26) as f32, (py + 29) as f32, 7.2, pal.ink_secondary, 240);
         let q_str = self.pulse_query.clone();
         if q_str.is_empty() {
-            self.text.draw(
-                fb,
-                FontKind::SansRegular,
-                18,
-                px + 48,
-                py + 18,
-                "Search",
-                DIM,
-                225,
-            );
+            self.text.draw(fb, FontKind::SansRegular, 18, px + 48, py + 18, "Search apps, files, settings...", pal.ink_tertiary, 225);
             if (self.tick_ms / 480).is_multiple_of(2) {
-                fill_rect_alpha(fb, px + 48, py + 17, 2, 23, acc, 225);
+                fill_rect_alpha(fb, px + 48, py + 17, 2, 23, pal.accent, 235);
             }
         } else {
-            self.text.draw_clipped(
-                fb,
-                FontKind::SansRegular,
-                18,
-                px + 48,
-                py + 18,
-                px + pw - 64,
-                &q_str,
-                INK,
-                255,
-            );
-            let qx = px + 48 + self.text.measure(FontKind::SansRegular, 18, &q_str) + 2;
+            self.text.draw_clipped(fb, FontKind::SansMedium, 18, px + 48, py + 18, px + pw - 64, &q_str, pal.ink_primary, 255);
+            let qx = px + 48 + self.text.measure(FontKind::SansMedium, 18, &q_str) + 2;
             if (self.tick_ms / 480).is_multiple_of(2) && qx < px + pw - 60 {
-                fill_rect_alpha(fb, qx, py + 17, 2, 23, acc, 248);
+                fill_rect_alpha(fb, qx, py + 17, 2, 23, pal.accent, 248);
             }
         }
 
-        fill_rect_alpha(fb, px + 1, py + 56, pw - 2, 1, 0xFFFFFF, 16);
+        fill_rect_alpha(fb, px + 1, py + 56, pw - 2, 1, pal.divider, pal.divider_alpha);
 
         if hits.is_empty() {
             let empty_msg = "No Results";
             let ew = self.text.measure(FontKind::SansRegular, 14, empty_msg);
-            self.text.draw(
-                fb,
-                FontKind::SansRegular,
-                14,
-                px + (pw - ew) / 2,
-                py + 176,
-                empty_msg,
-                0x71717A,
-                235,
-            );
+            self.text.draw(fb, FontKind::SansRegular, 14, px + (pw - ew) / 2, py + 176, empty_msg, pal.ink_tertiary, 235);
             return;
         }
 
-        // Up to 5 Clean Spotlight Rows (zero colored pills or bottom bar clutter!)
         for (ri, hit) in hits.iter().take(5).enumerate() {
             let ry = py + 64 + (ri as i32) * 50;
             let selected = ri == self.pulse_selected;
 
             if selected {
-                fill_rounded_rect(fb, px + 10, ry, pw - 20, 44, 9.0, acc, 42);
+                fill_rounded_rect(fb, px + 10, ry, pw - 20, 44, 10.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
+                draw_rounded_border(fb, px + 10, ry, pw - 20, 44, 10.0, pal.accent, 110);
             }
 
-            blit_squircle_icon(
-                fb,
-                px + 20,
-                ry + 6,
-                32,
-                8.0,
-                atlas,
-                hit.icon_slot,
-                atlas_ready,
-                0xFFFFFF,
-                32,
-            );
+            blit_squircle_icon(fb, px + 20, ry + 6, 32, 8.0, atlas, hit.icon_slot, atlas_ready, 0xFFFFFF, 28);
 
-            let bw_txt = self.text.measure(FontKind::SansRegular, 11, hit.badge);
+            let bw_txt = self.text.measure(FontKind::SansMedium, 11, hit.badge);
             let badge_x = px + pw - 22 - bw_txt;
-            self.text.draw(
-                fb,
-                FontKind::SansRegular,
-                11,
-                badge_x,
-                ry + 16,
-                hit.badge,
-                if selected { INK } else { DIM },
-                if selected { 220 } else { 210 },
-            );
+            self.text.draw(fb, FontKind::SansMedium, 11, badge_x, ry + 16, hit.badge, if selected { pal.accent } else { pal.ink_tertiary }, 235);
 
             let text_max_x = badge_x - 12;
-            self.text.draw_clipped(
-                fb,
-                FontKind::SansSemiBold,
-                13,
-                px + 62,
-                ry + 7,
-                text_max_x,
-                &hit.title,
-                INK,
-                252,
-            );
-            self.text.draw_clipped(
-                fb,
-                FontKind::SansRegular,
-                11,
-                px + 62,
-                ry + 25,
-                text_max_x,
-                &hit.subtitle,
-                if selected { INK } else { MUTED },
-                if selected { 215 } else { 210 },
-            );
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 13, px + 62, ry + 7, text_max_x, &hit.title, pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, px + 62, ry + 25, text_max_x, &hit.subtitle, pal.ink_secondary, 235);
         }
     }
 
@@ -7819,75 +8005,101 @@ impl Desktop {
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
     ) {
-        let (acc, _) = self.accent();
-        let cx = WIDTH as i32 - 310;
-        let cy = 36;
-        let cw = 296;
-        let ch = 276;
-        draw_soft_shadow(fb, cx, cy, cw, ch, 16.0);
-        fill_vibrancy_glass(fb, blur, cx, cy, cw, ch, 16.0, 0x16161B, 236, 0xFFFFFF, 26);
+        let pal = self.design.palette();
+        let cx = WIDTH as i32 - 324;
+        let cy = 42;
+        let cw = 312;
+        let ch = 364;
+        draw_soft_shadow(fb, cx, cy, cw, ch, 18.0);
+        fill_vibrancy_glass(fb, blur, cx, cy, cw, ch, 18.0, pal.window_bg, pal.window_alpha.max(228), pal.border, pal.border_alpha);
 
-        // Row 1: Two sleek quick toggles (Wi-Fi & Bluetooth)
-        let toggles = [
-            (14, "Wi-Fi", if self.wifi_enabled { "Ammqr-5G" } else { "Off" }, self.wifi_enabled, 0),
-            (152, "Bluetooth", if self.bt_enabled { "On" } else { "Off" }, self.bt_enabled, 1),
+        // Row 1 (`14..70`): Wi-Fi & Bluetooth Bento Tiles
+        let row1 = [
+            (14, "Wi-Fi", if self.wifi_enabled { "Ammqr-6E" } else { "Off" }, self.wifi_enabled, 0),
+            (160, "Bluetooth", if self.bt_enabled { "Active" } else { "Off" }, self.bt_enabled, 1),
         ];
-        for (tx, title, sub, on, kind) in toggles {
+        for (tx, title, sub, on, kind) in row1 {
             let x = cx + tx;
             let y = cy + 14;
-            fill_rounded_rect(fb, x, y, 130, 56, 12.0, BLOCK_BG, 232);
-            draw_rounded_border(fb, x, y, 130, 56, 12.0, 0xFFFFFF, 18);
-            fill_aa_circle(fb, (x + 24) as f32, (y + 28) as f32, 15.0, if on { acc } else { 0x2E2E37 }, 252);
-            let ic_fg = if on { accent_fg(acc) } else { MUTED };
+            fill_rounded_rect(fb, x, y, 138, 56, 13.0, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, x, y, 138, 56, 13.0, if on { pal.accent } else { pal.card_border }, if on { 120 } else { pal.card_border_alpha });
+            fill_aa_circle(fb, (x + 25) as f32, (y + 28) as f32, 15.0, if on { pal.accent } else { pal.control_track }, 252);
+            let ic_fg = if on { pal.ink_on_accent } else { pal.ink_secondary };
             if kind == 0 {
-                draw_sym_wifi(fb, (x + 24) as f32, (y + 28) as f32, ic_fg, 250);
+                draw_sym_wifi(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 255);
             } else {
-                draw_sym_bluetooth(fb, (x + 24) as f32, (y + 28) as f32, ic_fg, 250);
+                draw_sym_bluetooth(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 255);
             }
-            self.text.draw(fb, FontKind::SansSemiBold, 12, x + 48, y + 14, title, INK, 250);
-            self.text.draw(fb, FontKind::SansRegular, 11, x + 48, y + 32, sub, MUTED, 230);
+            self.text.draw(fb, FontKind::SansSemiBold, 12, x + 48, y + 14, title, pal.ink_primary, 255);
+            self.text.draw(fb, FontKind::SansRegular, 11, x + 48, y + 32, sub, pal.ink_secondary, 235);
         }
 
-        // Row 2: Display Brightness Slider Card
-        let dy = cy + 82;
-        fill_rounded_rect(fb, cx + 14, dy, 268, 56, 12.0, BLOCK_BG, 232);
-        draw_rounded_border(fb, cx + 14, dy, 268, 56, 12.0, 0xFFFFFF, 18);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, cx + 26, dy + 10, "Display", INK, 248);
-        let b_pct = format!("{}%", self.brightness_pct);
-        let bw_t = self.text.measure(FontKind::SansRegular, 11, &b_pct);
-        self.text.draw(fb, FontKind::SansRegular, 11, cx + 270 - bw_t, dy + 11, &b_pct, MUTED, 225);
-        // Track & white macOS pill fill
-        fill_rounded_rect(fb, cx + 26, dy + 31, 244, 14, 7.0, 0x2A2A33, 245);
-        let b_fill = ((244 * (self.brightness_pct as i32)) / 100).clamp(24, 244);
-        fill_rounded_rect(fb, cx + 26, dy + 31, b_fill, 14, 7.0, 0xE8E8EE, 248);
-        fill_aa_circle(fb, (cx + 26 + b_fill - 7) as f32, (dy + 38) as f32, 6.2, 0xFFFFFF, 255);
-        draw_sym_display(fb, (cx + 36) as f32, (dy + 38) as f32, 0x18181E, 210);
+        // Row 2 (`78..134`): Night Shift & Tri-Mode Theme Switcher Bento Tiles
+        let row2 = [
+            (14, "Night Shift", if self.design.night_warmth { "Amber On" } else { "Off" }, self.design.night_warmth, 2),
+            (160, "Appearance", self.design.mode.label(), true, 3),
+        ];
+        for (tx, title, sub, on, kind) in row2 {
+            let x = cx + tx;
+            let y = cy + 78;
+            fill_rounded_rect(fb, x, y, 138, 56, 13.0, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, x, y, 138, 56, 13.0, if on { pal.accent } else { pal.card_border }, if on { 120 } else { pal.card_border_alpha });
+            fill_aa_circle(fb, (x + 25) as f32, (y + 28) as f32, 15.0, if on { pal.accent } else { pal.control_track }, 252);
+            let ic_fg = if on { pal.ink_on_accent } else { pal.ink_secondary };
+            if kind == 2 {
+                draw_sym_display(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 255);
+            } else {
+                draw_ammqr_diamond(fb, x + 25, y + 28, 5, ic_fg);
+            }
+            self.text.draw(fb, FontKind::SansSemiBold, 12, x + 48, y + 14, title, pal.ink_primary, 255);
+            self.text.draw(fb, FontKind::SansRegular, 11, x + 48, y + 32, sub, pal.ink_secondary, 235);
+        }
 
-        // Row 3: Sound Volume Slider Card
-        let sy = cy + 150;
-        fill_rounded_rect(fb, cx + 14, sy, 268, 56, 12.0, BLOCK_BG, 232);
-        draw_rounded_border(fb, cx + 14, sy, 268, 56, 12.0, 0xFFFFFF, 18);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, cx + 26, sy + 10, "Sound", INK, 248);
+        // Row 3 (`144..202`): Live Display Brightness Pill Slider
+        let dy = cy + 144;
+        fill_rounded_rect(fb, cx + 14, dy, 284, 58, 13.0, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, cx + 14, dy, 284, 58, 13.0, pal.card_border, pal.card_border_alpha);
+        self.text.draw(fb, FontKind::SansSemiBold, 12, cx + 26, dy + 10, "Display Brightness", pal.ink_primary, 252);
+        let b_pct = format!("{}%", self.design.brightness_pct);
+        let bw_t = self.text.measure(FontKind::SansMedium, 11, &b_pct);
+        self.text.draw(fb, FontKind::SansMedium, 11, cx + 286 - bw_t, dy + 11, &b_pct, pal.accent, 245);
+        fill_rounded_rect(fb, cx + 26, dy + 32, 260, 14, 7.0, pal.control_track, 250);
+        let b_norm = ((self.design.brightness_pct.saturating_sub(45) as i32) * 260 / 55).clamp(24, 260);
+        fill_rounded_rect(fb, cx + 26, dy + 32, b_norm, 14, 7.0, pal.accent, 245);
+        fill_aa_circle(fb, (cx + 26 + b_norm - 7) as f32, (dy + 39) as f32, 6.2, 0xFFFFFF, 255);
+
+        // Row 4 (`212..270`): Live Sound Volume Pill Slider
+        let sy = cy + 212;
+        fill_rounded_rect(fb, cx + 14, sy, 284, 58, 13.0, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, cx + 14, sy, 284, 58, 13.0, pal.card_border, pal.card_border_alpha);
+        self.text.draw(fb, FontKind::SansSemiBold, 12, cx + 26, sy + 10, "Sound Volume", pal.ink_primary, 252);
         let v_pct = format!("{}%", self.volume_pct);
-        let vw_t = self.text.measure(FontKind::SansRegular, 11, &v_pct);
-        self.text.draw(fb, FontKind::SansRegular, 11, cx + 270 - vw_t, sy + 11, &v_pct, MUTED, 225);
-        fill_rounded_rect(fb, cx + 26, sy + 31, 244, 14, 7.0, 0x2A2A33, 245);
-        let v_fill = ((244 * (self.volume_pct as i32)) / 100).clamp(24, 244);
-        fill_rounded_rect(fb, cx + 26, sy + 31, v_fill, 14, 7.0, 0xE8E8EE, 248);
-        fill_aa_circle(fb, (cx + 26 + v_fill - 7) as f32, (sy + 38) as f32, 6.2, 0xFFFFFF, 255);
-        draw_sym_sound(fb, (cx + 37) as f32, (sy + 38) as f32, 0x18181E, 210);
+        let vw_t = self.text.measure(FontKind::SansMedium, 11, &v_pct);
+        self.text.draw(fb, FontKind::SansMedium, 11, cx + 286 - vw_t, sy + 11, &v_pct, pal.accent, 245);
+        fill_rounded_rect(fb, cx + 26, sy + 32, 260, 14, 7.0, pal.control_track, 250);
+        let v_fill = ((260 * (self.volume_pct as i32)) / 100).clamp(24, 260);
+        fill_rounded_rect(fb, cx + 26, sy + 32, v_fill, 14, 7.0, pal.accent, 245);
+        fill_aa_circle(fb, (cx + 26 + v_fill - 7) as f32, (sy + 39) as f32, 6.2, 0xFFFFFF, 255);
 
-        // Row 4: Subtle Activity Summary Row (Progressive Disclosure — click opens Activity!)
-        let my = cy + 218;
-        let mon_hover = (cx + 14..=cx + 282).contains(&self.mouse_x) && (my..=my + 44).contains(&self.mouse_y);
-        fill_rounded_rect(fb, cx + 14, my, 268, 44, 12.0, if mon_hover { 0x26262F } else { BLOCK_BG }, 232);
-        draw_rounded_border(fb, cx + 14, my, 268, 44, 12.0, 0xFFFFFF, 18);
-        draw_sym_pulse(fb, (cx + 34) as f32, (my + 22) as f32, MUTED, 235);
-        self.text.draw(fb, FontKind::SansRegular, 12, cx + 50, my + 15, "Activity", INK, 242);
+        // Row 5 (`280..350`): Quick Bento Actions (`Personalize` | `Activity` | `Lock`)
+        let my = cy + 280;
         let cpu_pct = ((self.cpu_samples[39] * 12.0).round() as u32).max(1);
-        let stat = format!("{cpu_pct}% CPU · 64 MiB");
-        let stw = self.text.measure(FontKind::SansRegular, 11, &stat);
-        self.text.draw(fb, FontKind::SansRegular, 11, cx + 270 - stw, my + 16, &stat, MUTED, 220);
+        let act_stat = format!("CPU {cpu_pct}%");
+        let btns = [
+            (14, 102, "Personalize", "Themes"),
+            (122, 100, "Activity", act_stat.as_str()),
+            (228, 70, "Lock", "PIN"),
+        ];
+        for (bx, bw, t1, t2) in btns {
+            let x = cx + bx;
+            let hov = (x..=x + bw).contains(&self.mouse_x) && (my..=my + 68).contains(&self.mouse_y);
+            fill_rounded_rect(fb, x, my, bw, 68, 13.0, if hov { pal.card_hover } else { pal.card_bg }, pal.card_alpha);
+            draw_rounded_border(fb, x, my, bw, 68, 13.0, if hov { pal.accent } else { pal.card_border }, if hov { 150 } else { pal.card_border_alpha });
+            let w1 = self.text.measure(FontKind::SansSemiBold, 12, t1);
+            let w2 = self.text.measure(FontKind::SansRegular, 10, t2);
+            self.text.draw(fb, FontKind::SansSemiBold, 12, x + (bw - w1) / 2, my + 20, t1, pal.ink_primary, 252);
+            self.text.draw(fb, FontKind::SansRegular, 10, x + (bw - w2) / 2, my + 39, t2, pal.ink_secondary, 232);
+        }
     }
 
     fn collect_ssh_key_rows(&self) -> Vec<(String, String, String)> {
@@ -7909,18 +8121,108 @@ impl Desktop {
             ota_available: self.update_state == UpdateCheckState::Available,
             last_checked: self.last_checked_label.clone(),
             tick_ms: self.tick_ms,
+            design: self.design.clone(),
         }
     }
 
     fn apply_settings_action(&mut self, act: SettingsAction) {
+        if let Some(theme_idx) = act.apply_theme_preset {
+            self.custom_accent = None;
+            self.design.apply_theme_preset(theme_idx);
+            self.light_mode = self.design.mode == ThemeMode::Day;
+            self.accent_idx = self.design.accent_idx;
+            self.apply_wallpaper_now(self.design.wallpaper_idx);
+            self.state_dirty = true;
+        }
+        if let Some(mode) = act.set_theme_mode {
+            self.apply_theme_mode_now(mode);
+            self.state_dirty = true;
+        }
         if let Some(a) = act.set_accent_idx {
+            self.custom_accent = None; // Clear any old Setup Studio override so Settings accents ALWAYS work!
             self.accent_idx = a;
+            self.design.accent_idx = a.min(ACCENTS.len() - 1);
+            self.state_dirty = true;
         }
         if let Some(hc) = act.set_high_contrast {
             self.high_contrast = hc;
         }
         if let Some(lm) = act.set_light_mode {
             self.set_light_mode(lm);
+        }
+        if let Some(wp) = act.set_wallpaper_idx {
+            self.apply_wallpaper_now(wp);
+            self.state_dirty = true;
+        }
+        if let Some(op) = act.set_glass_opacity {
+            self.design.glass_opacity = op.clamp(170, 252);
+            self.state_dirty = true;
+        }
+        if let Some(rad) = act.set_corner_radius {
+            self.design.corner_radius = rad.clamp(8.0, 22.0);
+            self.state_dirty = true;
+        }
+        if let Some(fam) = act.set_font_family {
+            self.design.font_family = fam;
+            self.text.set_font_family(fam);
+            self.state_dirty = true;
+        }
+        if let Some(sc) = act.set_font_scale {
+            self.design.font_scale_mode = sc.min(2);
+            self.text.set_scale_mode(sc);
+            self.state_dirty = true;
+        }
+        if let Some(ds) = act.set_dock_style {
+            self.design.dock_style = ds;
+            self.state_dirty = true;
+        }
+        if let Some(sz) = act.set_dock_size {
+            self.design.dock_icon_size = sz.clamp(36, 56);
+            self.settings_app.store.dock_icon_size = self.design.dock_icon_size;
+            self.state_dirty = true;
+        }
+        if let Some(mag) = act.set_dock_magnify {
+            self.design.dock_magnify = mag;
+            self.state_dirty = true;
+        }
+        if let Some(ah) = act.set_dock_auto_hide {
+            self.design.dock_auto_hide = ah;
+            self.settings_app.store.dock_auto_hide = ah;
+            self.state_dirty = true;
+        }
+        if let Some(ts) = act.set_topbar_style {
+            self.design.topbar_style = ts;
+            self.state_dirty = true;
+        }
+        if let Some(dw) = act.set_desktop_widgets {
+            self.design.desktop_widgets = dw;
+            self.state_dirty = true;
+        }
+        if let Some(br) = act.set_brightness {
+            let b = br.clamp(45, 100);
+            self.brightness_pct = b;
+            self.design.brightness_pct = b;
+            self.state_dirty = true;
+        }
+        if act.randomize_theme {
+            self.custom_accent = None;
+            let next = (self.design.active_theme_idx + 1 + ((self.tick_ms / 17) as usize % 5)) % OS_THEMES.len();
+            self.design.apply_theme_preset(next);
+            self.light_mode = self.design.mode == ThemeMode::Day;
+            self.accent_idx = self.design.accent_idx;
+            self.apply_wallpaper_now(self.design.wallpaper_idx);
+            self.toast(&format!("Theme -> {} ({})", OS_THEMES[next].name, self.design.mode.label()));
+            self.state_dirty = true;
+        }
+        if act.reset_theme {
+            self.custom_accent = None;
+            self.design = UiDesignConfig::new_default();
+            self.light_mode = self.design.mode == ThemeMode::Day;
+            self.accent_idx = self.design.accent_idx;
+            self.text.set_font_family(self.design.font_family);
+            self.text.set_scale_mode(self.design.font_scale_mode);
+            self.apply_wallpaper_now(self.design.wallpaper_idx);
+            self.state_dirty = true;
         }
         if let Some(v) = act.set_volume {
             self.volume_pct = v;
@@ -7936,6 +8238,7 @@ impl Desktop {
         }
         if let Some(n) = act.set_night_shift {
             self.night_shift = n;
+            self.design.night_warmth = n;
         }
         if let Some(s) = act.set_alert_sounds {
             self.alert_sounds = s;
@@ -7986,12 +8289,7 @@ impl Desktop {
             self.custom_accent = Some(pair);
         }
         if let Some(wp_idx) = act.set_wallpaper {
-            self.settings_app.store.wallpaper_idx = wp_idx;
-            // SAFETY: single-threaded wasm32 execution.
-            let bg = unsafe { &mut *WALLPAPER_BG.0.get() };
-            let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
-            synthesize_wallpaper_preset(wp_idx, bg);
-            compute_blurred_backdrop(bg, blur);
+            self.apply_wallpaper_now(wp_idx);
         }
         if let Some(pubk) = act.copy_clipboard {
             self.clipboard_out = pubk.clone();
@@ -8452,31 +8750,54 @@ impl Desktop {
         atlas_ready: bool,
         top: Option<usize>,
     ) {
-        let (acc, _acc_hi) = self.accent();
-        let items = self.dock_items();
-        let has_sep = items.len() > 7;
-        let dock_w = self.dock_anim_w.round() as i32;
-        let dock_x = (WIDTH as i32 - dock_w) / 2;
-        if self.settings_app.store.dock_auto_hide && self.mouse_y < 632 && !self.atrium_open {
+        let pal = self.design.palette();
+        // Safe auto-hide: render subtle frosted bottom reveal pill so user is NEVER trapped!
+        if self.design.dock_auto_hide && self.mouse_y < 632 && !self.atrium_open {
+            fill_rounded_rect(fb, WIDTH as i32 / 2 - 64, HEIGHT as i32 - 9, 128, 4, 2.0, pal.ink_primary, 130);
             return;
         }
-        let dock_y = 636;
 
-        draw_soft_shadow(fb, dock_x, dock_y, dock_w, 66, 20.0);
-        if self.light_mode {
-            fill_vibrancy_glass(fb, blur, dock_x, dock_y, dock_w, 66, 20.0, 0xFFFFFF, 216, 0x94A3B8, 125);
-            fill_rect_alpha(fb, dock_x + 24, dock_y + 1, (dock_w - 48).max(16), 1, 0xFFFFFF, 235);
-        } else {
-            fill_vibrancy_glass(fb, blur, dock_x, dock_y, dock_w, 66, 20.0, 0x0C1524, 214, 0x7DD3FC, 92);
-            fill_rect_alpha(fb, dock_x + 24, dock_y + 1, (dock_w - 48).max(16), 1, 0xE0F2FE, 130);
+        let items = self.dock_items();
+        let has_sep = items.len() > 7;
+        let (util_rect, (dock_x, dock_y, dock_w, dock_h)) = self.dock_layout_rects();
+        let dock_rad = if self.design.dock_style == DockStyle::Compact { 14.0 } else { 18.0 };
+
+        // 1. Slate Desktop One Left Utility Capsule (`Time + Date | Search | Bento CC`)
+        if let Some((ux, uy, uw, uh)) = util_rect {
+            draw_soft_shadow(fb, ux, uy, uw, uh, dock_rad);
+            fill_vibrancy_glass(fb, blur, ux, uy, uw, uh, dock_rad, pal.dock_bg, pal.dock_alpha, pal.dock_rim, pal.dock_rim_alpha);
+            let (hrs, mins, _, wday) = self.live_clock_hm_wday();
+            let t_str = format!("{hrs:02}:{mins:02}");
+            self.text.draw(fb, FontKind::SansSemiBold, 14, ux + 14, uy + uh / 2 - 14, &t_str, pal.ink_primary, 255);
+            self.text.draw(fb, FontKind::SansRegular, 10, ux + 14, uy + uh / 2 + 4, wday, pal.ink_secondary, 232);
+            fill_rect_alpha(fb, ux + uw - 66, uy + 14, 1, uh - 28, pal.divider, pal.divider_alpha);
+            // Search (`Pulse`) trigger button
+            let s_hov = (ux + uw - 62..=ux + uw - 36).contains(&self.mouse_x) && (uy..=uy + uh).contains(&self.mouse_y);
+            if s_hov || self.pulse_open {
+                fill_rounded_rect(fb, ux + uw - 60, uy + uh / 2 - 13, 26, 26, 8.0, pal.accent_soft, 80);
+            }
+            draw_icon_search(fb, (ux + uw - 47) as f32, (uy + uh / 2) as f32, 5.2, pal.ink_primary, 240);
+            // Control Center / Bento Dashboard button
+            let c_hov = (ux + uw - 34..=ux + uw - 6).contains(&self.mouse_x) && (uy..=uy + uh).contains(&self.mouse_y);
+            if c_hov || self.control_center_open {
+                fill_rounded_rect(fb, ux + uw - 32, uy + uh / 2 - 13, 26, 26, 8.0, pal.accent_soft, 80);
+            }
+            draw_sym_sliders(fb, ux + uw - 25, uy + uh / 2 - 7, pal.ink_primary, 240);
         }
 
+        // 2. Right App Launcher Frosted Capsule
+        draw_soft_shadow(fb, dock_x, dock_y, dock_w, dock_h, dock_rad);
+        fill_vibrancy_glass(fb, blur, dock_x, dock_y, dock_w, dock_h, dock_rad, pal.dock_bg, pal.dock_alpha, pal.dock_rim, pal.dock_rim_alpha);
+
+        let stride_f = self.dock_slot_stride();
+        let stride = stride_f.round() as i32;
         if has_sep {
-            let sep_x = dock_x + 14 + 7 * 62 + 4;
-            fill_rect_alpha(fb, sep_x, dock_y + 15, 1, 36, if self.light_mode { 0x64748B } else { 0xFFFFFF }, if self.light_mode { 65 } else { 26 });
+            let sep_x = dock_x + 12 + 7 * stride + 6;
+            fill_rect_alpha(fb, sep_x, dock_y + 14, 1, (dock_h - 28).max(16), pal.divider, pal.divider_alpha);
         }
 
-        let in_band = self.stage == Stage::Desktop && !self.atrium_open && self.mouse_y >= 610 && self.mouse_y <= 716;
+        let in_band = self.stage == Stage::Desktop && !self.atrium_open && self.mouse_y >= dock_y - 24 && self.mouse_y <= 718;
+        let base_icon = self.design.dock_icon_size.clamp(36, 56) as f32;
         let mut hovered_tip: Option<(i32, i32, String)> = None;
 
         for (slot, item) in items.iter().enumerate() {
@@ -8484,12 +8805,7 @@ impl Desktop {
             let close_scale = match *item {
                 DockItem::ClosingApp(_, elapsed, dur) => {
                     let p = (elapsed as f32 / (dur.max(1) as f32)).clamp(0.0, 1.0);
-                    if p < 0.42 {
-                        1.0
-                    } else {
-                        let s = 1.0 - ((p - 0.42) / 0.58);
-                        (s * s).clamp(0.0, 1.0)
-                    }
+                    if p < 0.42 { 1.0 } else { let s = 1.0 - ((p - 0.42) / 0.58); (s * s).clamp(0.0, 1.0) }
                 }
                 _ => 1.0,
             };
@@ -8497,17 +8813,17 @@ impl Desktop {
                 continue;
             }
             let sc = self.dock_scales[slot] * hop_sc * close_scale;
-            let sz = (48.0 * sc).round().max(6.0) as i32;
-            let raw_cx = Self::dock_slot_center_x(dock_x, slot);
+            let sz = (base_icon * sc).round().max(10.0) as i32;
+            let raw_cx = Self::dock_slot_center_x_stride(dock_x, slot, stride);
             let cx = if matches!(*item, DockItem::ClosingApp(_, _, _)) {
-                raw_cx.min(dock_x + dock_w - 22)
+                raw_cx.min(dock_x + dock_w - 20)
             } else {
                 raw_cx
             };
             let ix = cx - sz / 2;
             let close_sink = ((1.0 - close_scale) * 14.0) as i32;
-            let iy = (dock_y + 53 - sz) + (hop_y.round() as i32) + close_sink;
-            let radius = (sz as f32) * 0.23;
+            let iy = (dock_y + dock_h - 11 - sz) + (hop_y.round() as i32) + close_sink;
+            let radius = (sz as f32) * 0.24;
 
             let (icon_slot, is_win_exe, is_trash, focused, open, minimized, label) = match *item {
                 DockItem::Trash => (0usize, false, true, false, false, false, "Trash".to_string()),
@@ -8541,66 +8857,43 @@ impl Desktop {
                 ),
             };
 
-            // Subtle tactile halo ring on launch hop or close/genie absorb
             if self.dock_pulse_ms[slot] > 0 {
                 let pp = (self.dock_pulse_ms[slot] as f32 / 380.0).clamp(0.0, 1.0);
-                let ring_r = (sz as f32) * 0.44 + pp * 16.0;
-                let ring_a = ((1.0 - pp) * (1.0 - pp) * 140.0) as u8;
-                draw_ring_glow(fb, cx as f32, (iy + sz / 2) as f32, ring_r, 1.8, 0xFFFFFF, ring_a);
+                let ring_r = (sz as f32) * 0.44 + pp * 14.0;
+                let ring_a = ((1.0 - pp) * (1.0 - pp) * 130.0) as u8;
+                draw_ring_glow(fb, cx as f32, (iy + sz / 2) as f32, ring_r, 1.6, pal.accent, ring_a);
             }
 
             if is_win_exe {
-                draw_win_exe_icon(fb, ix, iy, sz, acc, false);
+                draw_win_exe_icon(fb, ix, iy, sz, pal.accent, false);
             } else if is_trash {
-                if self.light_mode {
-                    fill_aa_circle(fb, cx as f32, (iy + sz / 2 + 2) as f32, (sz as f32) * 0.40, 0x94A3B8, 42);
-                    fill_rounded_rect(fb, ix + 4, iy + 4, sz - 8, sz - 8, 12.0, 0xF1F5F9, 244);
-                    draw_rounded_border(fb, ix + 4, iy + 4, sz - 8, sz - 8, 12.0, 0xCBD5E1, 210);
-                    draw_sym_trash(fb, cx as f32, (iy + sz / 2) as f32, 0x334155, 245);
-                } else {
-                    fill_aa_circle(fb, cx as f32, (iy + sz / 2 + 2) as f32, (sz as f32) * 0.42, 0x05142B, 58);
-                    fill_rounded_rect(fb, ix + 4, iy + 4, sz - 8, sz - 8, 12.0, 0x192538, 228);
-                    draw_rounded_border(fb, ix + 4, iy + 4, sz - 8, sz - 8, 12.0, 0x7DD3FC, 95);
-                    draw_sym_trash(fb, cx as f32, (iy + sz / 2) as f32, 0xF0F9FF, 245);
-                }
+                fill_rounded_rect(fb, ix + 3, iy + 3, sz - 6, sz - 6, 11.0, pal.card_bg, 240);
+                draw_rounded_border(fb, ix + 3, iy + 3, sz - 6, sz - 6, 11.0, pal.card_border, pal.card_border_alpha);
+                draw_sym_trash(fb, cx as f32, (iy + sz / 2) as f32, pal.ink_primary, 240);
             } else {
-                // Freeform Windows 11 Fluent icon — ZERO dark grey squircle shadow box behind sprite!
-                let _ = close_scale;
-                blit_squircle_icon(
-                    fb,
-                    ix,
-                    iy,
-                    sz,
-                    radius,
-                    atlas,
-                    icon_slot,
-                    atlas_ready,
-                    0xFFFFFF,
-                    if focused { 56 } else { 30 },
-                );
+                blit_squircle_icon(fb, ix, iy, sz, radius, atlas, icon_slot, atlas_ready, 0xFFFFFF, if focused { 48 } else { 22 });
             }
 
-            // Luminous cyan-sapphire Fluent active indicator pill beneath open apps!
+            // Refined semantic active indicator pill beneath open apps (zero harsh neon!)
             if open {
                 let pill_w = if focused { 16 } else { 6 };
-                fill_rounded_rect(fb, cx - pill_w / 2 - 2, dock_y + 57, pill_w + 4, 5, 2.5, 0x00E5FF, if focused { 95 } else { 42 });
-                fill_rounded_rect(fb, cx - pill_w / 2, dock_y + 58, pill_w, 3, 1.5, if focused { 0x38BDF8 } else { 0xBAE6FD }, if focused { 255 } else { 200 });
+                fill_rounded_rect(fb, cx - pill_w / 2, dock_y + dock_h - 6, pill_w, 3, 1.5, pal.accent, if focused { 255 } else { 185 });
             } else if minimized {
-                fill_aa_circle(fb, cx as f32, (dock_y + 59) as f32, 2.0, MUTED, 195);
+                fill_aa_circle(fb, cx as f32, (dock_y + dock_h - 5) as f32, 2.0, pal.ink_tertiary, 195);
             }
 
-            if in_band && (self.mouse_x - cx).abs() <= 29 && close_scale > 0.7 {
+            if in_band && (self.mouse_x - cx).abs() <= (stride / 2) && close_scale > 0.7 {
                 hovered_tip = Some((cx, iy - 32, label));
             }
         }
 
-        // Frosted-glass macOS Sequoia Hover Tooltip Pill above magnified Dock icon
+        // Clean Semantic Hover Tooltip Pill above Dock icon
         if let Some((cx, ty, label)) = hovered_tip {
-            let tw = self.text.measure(FontKind::SansRegular, 11, &label) + 22;
+            let tw = self.text.measure(FontKind::SansMedium, 11, &label) + 22;
             let tx = (cx - tw / 2).clamp(12, WIDTH as i32 - tw - 12);
             draw_soft_shadow(fb, tx, ty, tw, 24, 8.0);
-            fill_vibrancy_glass(fb, blur, tx, ty, tw, 24, 8.0, 0x18181F, 236, 0xFFFFFF, 26);
-            self.text.draw(fb, FontKind::SansRegular, 11, tx + 11, ty + 6, &label, INK, 248);
+            fill_vibrancy_glass(fb, blur, tx, ty, tw, 24, 8.0, pal.topbar_bg, 238, pal.topbar_rim, pal.topbar_rim_alpha);
+            self.text.draw(fb, FontKind::SansMedium, 11, tx + 11, ty + 6, &label, pal.ink_primary, 252);
         }
     }
 
@@ -8665,56 +8958,54 @@ impl Desktop {
     }
 
     fn draw_lock_screen(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
-        let (acc, _) = self.accent();
-        let p_fg = accent_fg(acc);
+        let pal = self.design.palette();
+        let bg_r = (pal.window_bg >> 16) & 0xFF;
+        let bg_g = (pal.window_bg >> 8) & 0xFF;
+        let bg_b = pal.window_bg & 0xFF;
         for y in 0..HEIGHT {
             let row = y * WIDTH * 4;
             for x in 0..WIDTH {
                 let off = row + x * 4;
-                fb[off] = ((12u32 * 165 + (blur[off] as u32) * 90) / 255) as u8;
-                fb[off + 1] = ((12u32 * 165 + (blur[off + 1] as u32) * 90) / 255) as u8;
-                fb[off + 2] = ((16u32 * 165 + (blur[off + 2] as u32) * 90) / 255) as u8;
+                fb[off] = ((bg_r * 135 + (blur[off] as u32) * 120) / 255) as u8;
+                fb[off + 1] = ((bg_g * 135 + (blur[off + 1] as u32) * 120) / 255) as u8;
+                fb[off + 2] = ((bg_b * 135 + (blur[off + 2] as u32) * 120) / 255) as u8;
                 fb[off + 3] = 255;
             }
         }
 
-        // Live Clock
-        let secs = self.tick_ms / 1000;
-        let mins = (10 + (secs / 60)) % 60;
-        let hrs = (18 + (10 + (secs / 60)) / 60) % 24;
+        // REAL Live Synced Clock (Canvas OS hero typography!)
+        let (hrs, mins, secs, wday) = self.live_clock_hm_wday();
         let sep = if secs.is_multiple_of(2) { ":" } else { " " };
         let clk = format!("{hrs:02}{sep}{mins:02}");
         let cw = self.text.measure(FontKind::SansSemiBold, 54, &clk);
-        self.text.draw(fb, FontKind::SansSemiBold, 54, (WIDTH as i32 - cw) / 2, 46, &clk, INK, 252);
+        self.text.draw(fb, FontKind::SansSemiBold, 54, (WIDTH as i32 - cw) / 2, 46, &clk, pal.ink_primary, 255);
 
-        let sub = "Monday · Ammqr OS";
-        let sw = self.text.measure(FontKind::SansRegular, 13, sub);
-        self.text.draw(fb, FontKind::SansRegular, 13, (WIDTH as i32 - sw) / 2, 112, sub, MUTED, 230);
+        let sub = format!("{wday}  ·  Ammqr OS 1.0");
+        let sw = self.text.measure(FontKind::SansMedium, 13, &sub);
+        self.text.draw(fb, FontKind::SansMedium, 13, (WIDTH as i32 - sw) / 2, 112, &sub, pal.ink_secondary, 238);
 
-        // Centered Clean Frosted Auth Card
         let cx = 440;
         let cy = 152;
         let card_w = 400;
         let card_h = if self.password_mode { 344 } else { 496 };
         draw_soft_shadow(fb, cx, cy, card_w, card_h, 20.0);
-        fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 20.0, 0x16161C, 232, 0xFFFFFF, 32);
+        fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 20.0, pal.window_bg, pal.window_alpha.max(228), pal.border, pal.border_alpha);
 
-        fill_aa_circle(fb, 640.0, 214.0, 32.0, 0x262632, 255);
-        draw_rounded_border(fb, 608, 182, 64, 64, 32.0, 0xFFFFFF, 32);
-        draw_ammqr_diamond(fb, 640, 214, 11, INK);
+        fill_aa_circle(fb, 640.0, 214.0, 32.0, pal.accent, 238);
+        draw_ammqr_diamond(fb, 640, 214, 11, pal.ink_on_accent);
 
         let uname = "Mohamed";
         let uw = self.text.measure(FontKind::SansSemiBold, 16, uname);
-        self.text.draw(fb, FontKind::SansSemiBold, 16, 640 - uw / 2, 260, uname, INK, 252);
+        self.text.draw(fb, FontKind::SansSemiBold, 16, 640 - uw / 2, 260, uname, pal.ink_primary, 255);
 
-        fill_rounded_rect(fb, 504, 304, 130, 30, 8.0, if !self.password_mode { acc } else { 0x26262E }, 245);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, 538, 312, "PIN", if !self.password_mode { p_fg } else { INK }, 255);
-        fill_rounded_rect(fb, 646, 304, 130, 30, 8.0, if self.password_mode { acc } else { 0x26262E }, 245);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, 678, 312, "Password", if self.password_mode { p_fg } else { INK }, 255);
+        fill_rounded_rect(fb, 504, 304, 130, 30, 8.0, if !self.password_mode { pal.accent } else { pal.pill_bg }, 248);
+        self.text.draw(fb, FontKind::SansSemiBold, 12, 554, 312, "PIN", if !self.password_mode { pal.ink_on_accent } else { pal.ink_primary }, 255);
+        fill_rounded_rect(fb, 646, 304, 130, 30, 8.0, if self.password_mode { pal.accent } else { pal.pill_bg }, 248);
+        self.text.draw(fb, FontKind::SansSemiBold, 12, 680, 312, "Password", if self.password_mode { pal.ink_on_accent } else { pal.ink_primary }, 255);
 
         let has_err = !self.auth_error.is_empty();
-        fill_rounded_rect(fb, 504, 346, 272, 38, 9.0, 0x0E0E13, 235);
-        draw_rounded_border(fb, 504, 346, 272, 38, 9.0, if has_err { CRIMSON } else { 0xFFFFFF }, if has_err { 165 } else { 28 });
+        fill_rounded_rect(fb, 504, 346, 272, 38, 10.0, pal.input_bg, 245);
+        draw_rounded_border(fb, 504, 346, 272, 38, 10.0, if has_err { pal.status_red } else { pal.card_border }, if has_err { 190 } else { pal.card_border_alpha });
         let masked = if self.secret_input.is_empty() {
             if self.password_mode { "Enter Password" } else { "Enter PIN (2026)" }.to_string()
         } else {
@@ -8722,20 +9013,20 @@ impl Desktop {
         };
         self.text.draw_clipped(
             fb,
-            FontKind::SansRegular,
+            FontKind::SansMedium,
             13,
             518,
             358,
             764,
             &masked,
-            if self.secret_input.is_empty() { DIM } else { INK },
-            245,
+            if self.secret_input.is_empty() { pal.ink_tertiary } else { pal.ink_primary },
+            250,
         );
 
-        fill_rounded_rect(fb, 520, 398, 240, 36, 9.0, acc, 255);
+        fill_rounded_rect(fb, 520, 398, 240, 36, 10.0, pal.accent, 255);
         let btn_lbl = "Unlock";
         let bw = self.text.measure(FontKind::SansSemiBold, 13, btn_lbl);
-        self.text.draw(fb, FontKind::SansSemiBold, 13, 640 - bw / 2, 409, btn_lbl, p_fg, 255);
+        self.text.draw(fb, FontKind::SansSemiBold, 13, 640 - bw / 2, 409, btn_lbl, pal.ink_on_accent, 255);
 
         let status = if has_err {
             self.auth_error.clone()
@@ -8743,7 +9034,7 @@ impl Desktop {
             "PIN: 2026  ·  Press Tab for Password".into()
         };
         let stw = self.text.measure(FontKind::SansRegular, 11, &status);
-        self.text.draw(fb, FontKind::SansRegular, 11, 640 - stw / 2, 444, &status, if has_err { CRIMSON } else { MUTED }, 230);
+        self.text.draw(fb, FontKind::SansRegular, 11, 640 - stw / 2, 444, &status, if has_err { pal.status_red } else { pal.ink_secondary }, 235);
 
         if !self.password_mode {
             let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "OK"];
@@ -8753,16 +9044,17 @@ impl Desktop {
                 let bx = 528 + col * 78;
                 let by = 466 + row * 42;
                 let (bg, fg) = match *key {
-                    "OK" => (acc, p_fg),
-                    "CLR" => (0x241B1D, CRIMSON),
-                    _ => (0x24242C, INK),
+                    "OK" => (pal.accent, pal.ink_on_accent),
+                    "CLR" => (pal.pill_bg, pal.status_red),
+                    _ => (pal.card_bg, pal.ink_primary),
                 };
-                fill_rounded_rect(fb, bx, by, 68, 34, 8.0, bg, 235);
-                draw_rounded_border(fb, bx, by, 68, 34, 8.0, 0xFFFFFF, 22);
+                fill_rounded_rect(fb, bx, by, 68, 34, 9.0, bg, 242);
+                draw_rounded_border(fb, bx, by, 68, 34, 9.0, pal.card_border, pal.card_border_alpha);
                 let kw = self.text.measure(FontKind::SansSemiBold, 13, key);
-                self.text.draw(fb, FontKind::SansSemiBold, 13, bx + (68 - kw) / 2, by + 10, key, fg, 250);
+                self.text.draw(fb, FontKind::SansSemiBold, 13, bx + (68 - kw) / 2, by + 10, key, fg, 255);
             }
         }
+        apply_display_postprocess(fb, self.design.night_warmth, self.design.brightness_pct);
     }
 }
 
@@ -8780,7 +9072,7 @@ pub extern "C" fn wasm_init() {
     let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
     let atlas = unsafe { &*ICON_ATLAS.0.get() };
     let atlas_ready = unsafe { *ICON_ATLAS_READY.0.get() };
-    synthesize_silk_wallpaper(bg);
+    synthesize_wallpaper_preset(1, bg);
     compute_blurred_backdrop(bg, blur);
     with_desktop(|d| {
         let fb = unsafe { &mut *FB.0.get() };
@@ -8879,21 +9171,8 @@ pub extern "C" fn wasm_set_locale(idx: u32) {
 
 impl Desktop {
     pub fn set_light_mode(&mut self, on: bool) {
-        self.light_mode = on;
-        self.settings_app.store.theme = if on {
-            ammqr_core::ecosystem::AppearanceTheme::Light
-        } else {
-            ammqr_core::ecosystem::AppearanceTheme::Dark
-        };
-        // SAFETY: single-threaded wasm32 / unit test execution.
-        let bg = unsafe { &mut *WALLPAPER_BG.0.get() };
-        let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
-        if on {
-            synthesize_light_wallpaper(bg);
-        } else {
-            synthesize_wallpaper_preset(self.settings_app.store.wallpaper_idx, bg);
-        }
-        compute_blurred_backdrop(bg, blur);
+        let mode = if on { ThemeMode::Day } else { ThemeMode::Night };
+        self.apply_theme_mode_now(mode);
     }
 }
 
@@ -10990,8 +11269,8 @@ mod visual_qa {
         }
         d.pulse_open = false;
 
-        // 1. Verify Crystal White + Glacier Blue defaults, Ammqr ID, 8 Seals & Opt-in Telemetry OFF!
-        assert_eq!(d.accent(), (0x0A84FF, 0x38BDF8));
+        // 1. Verify Slate Night + Glacier Sky defaults, Ammqr ID, 8 Seals & Opt-in Telemetry OFF!
+        assert_eq!(d.accent(), (0x38BDF8, 0x7DD3FC));
         assert_eq!(SettingsCategory::Account.title(), "Ammqr ID");
         assert_eq!(SettingsCategory::KeyboardMouse.title(), "Keyboard");
         assert_eq!(d.settings_app.store.accent, AccentChoice::Blue);
@@ -11007,11 +11286,11 @@ mod visual_qa {
         let sidx = AppId::Settings as usize;
         d.focus_window(sidx);
         let sw = d.windows[sidx].clone();
-        let stage_x = 241;
-        let stage_w = sw.w - 241;
-        let cw = (stage_w - 64).min(560);
+        let stage_x = 229;
+        let stage_w = sw.w - 229;
+        let cw = (stage_w - 48).min(600);
         let cx = sw.x + stage_x + (stage_w - cw) / 2;
-        let cy = sw.y + 60;
+        let cy = sw.y + 62;
 
         // Privacy & Security: direct [Inspect Payload...] button opens JSON overlay!
         d.settings_app.navigate(SettingsCategory::PrivacySecurity, SettingsSubpage::Root);
@@ -11028,7 +11307,7 @@ mod visual_qa {
 
         // Ammqr ID: inline [Restore Apps] pill works!
         d.settings_app.navigate(SettingsCategory::Account, SettingsSubpage::Root);
-        d.on_mouse_down(cx + cw - 115, cy + 230, 0);
+        d.on_mouse_down(cx + cw - 115, cy + 252, 0);
         assert!(d.settings_app.blueprint_restored);
 
         // General: inline [Optimize Storage] pill works!
@@ -11793,5 +12072,128 @@ mod visual_qa {
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
             save_png(fb_arr, "v800_atlas_mbaai_real_catalog");
         }
+    }
+
+    #[test]
+    fn v900_behance_ui_redesign_visual_audit() {
+        let mut d = Desktop::new();
+        d.stage = Stage::Desktop;
+        let mut fb = vec![0u8; FB_LEN];
+        let mut scratch = vec![0u8; FB_LEN];
+        let mut bg = vec![0u8; FB_LEN];
+        let mut blur = vec![0u8; FB_LEN];
+        let atlas = vec![0u8; ICON_ATLAS_LEN];
+        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
+
+        let dir = std::path::PathBuf::from(
+            "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605",
+        );
+        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+            if dir.exists() {
+                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                for px in buf.as_chunks::<4>().0 {
+                    rgb.push(px[0]);
+                    rgb.push(px[1]);
+                    rgb.push(px[2]);
+                }
+                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                ppm.extend_from_slice(&rgb);
+                let ppm_p = dir.join(format!("{name}.ppm"));
+                let png_p = dir.join(format!("{name}.png"));
+                let _ = std::fs::write(&ppm_p, &ppm);
+                let _ = std::process::Command::new("ffmpeg")
+                    .args(["-y", "-loglevel", "error", "-i", &ppm_p.to_string_lossy(), &png_p.to_string_lossy()])
+                    .status();
+                let _ = std::fs::remove_file(&ppm_p);
+            }
+        };
+
+        // 1. Slate Day (Light) + Settings Appearance Studio (`2x6` Themes + 3-Col Customize Bento)
+        d.design.apply_theme_preset(0); // Day
+        d.light_mode = true;
+        synthesize_wallpaper_preset(0, bg_arr);
+        compute_blurred_backdrop(bg_arr, blur_arr);
+        for w in &mut d.windows {
+            w.open = false;
+        }
+        d.focus_window(AppId::Settings as usize);
+        d.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+        for _ in 0..12 {
+            d.on_tick(32);
+        }
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "v900_ui_slate_day_appearance");
+
+        // 2. Slate Night + Floating Desktop Clock & System Pulse + Bento Control Center + Split Pill Dock
+        d.design.apply_theme_preset(1); // Night
+        d.light_mode = false;
+        synthesize_wallpaper_preset(1, bg_arr);
+        compute_blurred_backdrop(bg_arr, blur_arr);
+        for w in &mut d.windows {
+            w.open = false;
+        }
+        d.control_center_open = true;
+        d.on_tick(32);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "v900_ui_slate_night_desktop_cc");
+        d.control_center_open = false;
+
+        // 3. Forest OS (`#002E2E` deep teal + `#BBFF00` lime) + Floating Top Pills + Context Menu
+        d.design.apply_theme_preset(3); // Forest
+        d.light_mode = false;
+        synthesize_wallpaper_preset(3, bg_arr);
+        compute_blurred_backdrop(bg_arr, blur_arr);
+        d.ctx_menu.open = true;
+        d.ctx_menu.x = 460;
+        d.ctx_menu.y = 220;
+        d.ctx_menu.target = ContextMenuTarget::EmptyDesktop;
+        d.on_tick(32);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "v900_ui_forest_os_theme");
+        d.ctx_menu.open = false;
+
+        // 4. HitOS Midnight OLED (Pure Black + Lavender Hairline) + Settings scrolled to Dock/TopBar controls
+        d.design.apply_theme_preset(2); // Midnight OLED
+        d.light_mode = false;
+        synthesize_wallpaper_preset(2, bg_arr);
+        compute_blurred_backdrop(bg_arr, blur_arr);
+        d.focus_window(AppId::Settings as usize);
+        d.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+        d.settings_app.stage_scroll_y = 260;
+        for _ in 0..16 {
+            d.on_tick(32);
+        }
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "v900_ui_hitos_midnight_oled");
+
+        // 5. Canvas OS Warm Spatial Glass + Pulse Command Palette
+        d.design.apply_theme_preset(4); // Canvas
+        d.light_mode = false;
+        synthesize_wallpaper_preset(4, bg_arr);
+        compute_blurred_backdrop(bg_arr, blur_arr);
+        for w in &mut d.windows {
+            w.open = false;
+        }
+        d.pulse_open = true;
+        for _ in 0..16 {
+            d.on_tick(32);
+        }
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "v900_ui_canvas_warm_pulse");
+
+        // Verify persistence snapshot round-trip preserves Tri-Mode + Dock + Typography settings!
+        d.design.apply_theme_preset(2); // Midnight
+        d.design.dock_icon_size = 50;
+        d.design.glass_opacity = 200;
+        let snap = d.build_state_snapshot().to_string();
+        let mut restored = Desktop::new();
+        restored.apply_state_snapshot(&snap);
+        assert_eq!(restored.design.mode, ThemeMode::Midnight);
+        assert_eq!(restored.design.dock_icon_size, 50);
+        assert_eq!(restored.design.glass_opacity, 200);
     }
 }

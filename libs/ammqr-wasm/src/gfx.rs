@@ -21,6 +21,7 @@ pub const ICON_ATLAS_H: usize = ICON_TILE * ICON_ROWS;
 pub const ICON_ATLAS_LEN: usize = ICON_ATLAS_W * ICON_ATLAS_H * 4;
 
 /// Analytical serene macOS Sequoia / Windows 11 Fluent Midnight Slate & Cobalt-Silver Silk wallpaper.
+#[allow(dead_code)]
 pub fn synthesize_silk_wallpaper(dst: &mut [u8; FB_LEN]) {
     let mut x_sin = [0.0f32; WIDTH];
     let mut x_cos = [0.0f32; WIDTH];
@@ -269,9 +270,9 @@ pub fn fill_rounded_rect(
     }
 }
 
-/// Draws a genuine Prism 2D **Obsidian-Sapphire Frosted Glass** rounded surface:
-/// composites the pre-blurred backdrop + multi-stop sapphire-obsidian gradient (`#0B1220` -> `#111C30`)
-/// + ordered Bayer 2x2 dithering + `1px` `135deg` diagonal sapphire-white-cyan specular rim!
+/// Draws a genuine frosted glass rounded surface (`Slate × Canvas × Forest × HitOS`):
+/// composites the pre-blurred backdrop with the caller's exact semantic `tint_rgb` and `tint_alpha`,
+/// subtle vertical sheen + ordered 2x2 Bayer dithering + crisp `1px` specular top hairline.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_vibrancy_glass(
     fb: &mut [u8; FB_LEN],
@@ -286,31 +287,37 @@ pub fn fill_vibrancy_glass(
     rim_rgb: u32,
     rim_alpha: u8,
 ) {
-    // Shift neutral charcoal tints gently into deep obsidian-sapphire (`#0B1220 -> #111C30`)
     let raw_r = ((tint_rgb >> 16) & 0xFF) as i32;
     let raw_g = ((tint_rgb >> 8) & 0xFF) as i32;
     let raw_b = (tint_rgb & 0xFF) as i32;
-    let is_neutral_dark = raw_r <= 44 && raw_g <= 44 && raw_b <= 52;
-    let (top_r, top_g, top_b, bot_r, bot_g, bot_b) = if is_neutral_dark {
-        (11i32, 18i32, 32i32, 17i32, 28i32, 48i32)
+    let is_light_tint = (raw_r + raw_g + raw_b) > 380;
+    // Ultra-subtle ambient glass gradient (top slightly brighter for natural skylight refraction)
+    let (top_r, top_g, top_b, bot_r, bot_g, bot_b) = if is_light_tint {
+        (
+            (raw_r + 4).min(255),
+            (raw_g + 4).min(255),
+            (raw_b + 4).min(255),
+            (raw_r - 6).max(0),
+            (raw_g - 5).max(0),
+            (raw_b - 3).max(0),
+        )
     } else {
         (
-            raw_r.saturating_sub(3),
-            raw_g.saturating_sub(1),
-            (raw_b + 4).min(255),
-            (raw_r + 6).min(255),
-            (raw_g + 10).min(255),
-            (raw_b + 18).min(255),
+            (raw_r + 5).min(255),
+            (raw_g + 6).min(255),
+            (raw_b + 8).min(255),
+            (raw_r - 3).max(0),
+            (raw_g - 3).max(0),
+            (raw_b - 2).max(0),
         )
     };
-    let ta = (tint_alpha as u32).min(228);
+    let ta = tint_alpha as u32;
     let inv_t = 255 - ta;
 
     let rr_in = (rim_rgb >> 16) & 0xFF;
     let rg_in = (rim_rgb >> 8) & 0xFF;
     let rb_in = rim_rgb & 0xFF;
-    let use_sapphire_rim = rr_in == 0xFF && rg_in == 0xFF && rb_in == 0xFF;
-    let ra_base = (rim_alpha as u32).max(46);
+    let ra_base = rim_alpha as u32;
 
     let x0 = x.max(0) as usize;
     let y0 = y.max(0) as usize;
@@ -323,7 +330,6 @@ pub fn fill_vibrancy_glass(
     let hy = h as f32 * 0.5;
     let r = radius.min(hx).min(hy);
     let h_div = (h - 1).max(1) as f32;
-    let diag_div = (w + h - 2).max(1) as f32;
 
     let pad = (r.ceil() as usize) + 3;
     let ix0 = x0.saturating_add(pad).min(x1);
@@ -344,7 +350,6 @@ pub fn fill_vibrancy_glass(
 
         for px in x0..x1 {
             let off = row + px * 4;
-            let lx = (px as i32 - x).max(0);
             let dither = (((px & 1) + ((py & 1) << 1)) as i32 - 1) >> 1;
             let tr = (gr_base + dither).clamp(0, 255) as u32;
             let tg = (gg_base + dither).clamp(0, 255) as u32;
@@ -363,34 +368,17 @@ pub fn fill_vibrancy_glass(
                 let mut gg = (tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255;
                 let mut gb = (tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255;
 
-                // 1px diagonal 135deg sapphire-white-cyan specular glass refraction rim!
-                if d > -1.45 {
-                    let diag = ((lx + ly) as f32 / diag_div).clamp(0.0, 1.0);
-                    let (rr, rg, rb, rim_a) = if use_sapphire_rim {
-                        if diag < 0.45 {
-                            // Top-left bright glacier cyan -> ice white
-                            let u = diag / 0.45;
-                            let r_c = 56.0 + (224.0 - 56.0) * u;
-                            let g_c = 189.0 + (242.0 - 189.0) * u;
-                            let b_c = 248.0 + (254.0 - 248.0) * u;
-                            let a_c = if is_top_edge || lx <= 1 { 172.0 } else { 118.0 };
-                            (r_c as u32, g_c as u32, b_c as u32, a_c as u32)
-                        } else {
-                            // Mid soft white -> bottom-right deep azure refraction
-                            let u = (diag - 0.45) / 0.55;
-                            let r_c = 224.0 + (14.0 - 224.0) * u;
-                            let g_c = 242.0 + (165.0 - 242.0) * u;
-                            let b_c = 254.0 + (233.0 - 254.0) * u;
-                            (r_c as u32, g_c as u32, b_c as u32, (92.0 - u * 24.0) as u32)
-                        }
+                // Subtle 1px specular glass border (slightly brighter along top bevel)
+                if d > -1.25 && ra_base > 0 {
+                    let rim_a = if is_top_edge {
+                        (ra_base * 135 / 100).min(230)
                     } else {
-                        let boost = if is_top_edge { (ra_base * 15 / 10).min(210) } else { ra_base };
-                        (rr_in, rg_in, rb_in, boost)
+                        ra_base
                     };
                     let inv_r = 255 - rim_a;
-                    gr = (rr * rim_a + gr * inv_r) / 255;
-                    gg = (rg * rim_a + gg * inv_r) / 255;
-                    gb = (rb * rim_a + gb * inv_r) / 255;
+                    gr = (rr_in * rim_a + gr * inv_r) / 255;
+                    gg = (rg_in * rim_a + gg * inv_r) / 255;
+                    gb = (rb_in * rim_a + gb * inv_r) / 255;
                 }
 
                 let cov = (0.5 - d).clamp(0.0, 1.0);
@@ -1292,6 +1280,7 @@ fn draw_sym_general_scaled(
 }
 
 /// Clean `1.5px` monochrome Pulse / Activity waveform symbol.
+#[allow(dead_code)]
 pub fn draw_sym_pulse(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 6.5, cy + 0.5, cx - 3.0, cy + 0.5, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 3.0, cy + 0.5, cx - 1.2, cy - 4.8, 0.78, rgb, alpha);
@@ -2581,74 +2570,309 @@ pub fn draw_wallpaper_thumb(
     );
 }
 
-/// Synthesizes one of the 4 luminous 4K-style sapphire/obsidian wallpapers directly into `dst`
-/// so clicking a wallpaper in `"Make It Yours"` transforms the live OS desktop immediately!
+/// Renders a crisp rounded rectangle strictly clipped vertically to `[y_min, y_max)` for scrolling views.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_rect_y_clip(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+    y_min: i32,
+    y_max: i32,
+) {
+    if alpha == 0 || w <= 0 || h <= 0 || y + h <= y_min || y >= y_max {
+        return;
+    }
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let x0 = x.max(0);
+    let x1 = (x + w).min(WIDTH as i32);
+    let y0 = y.max(y_min).max(0);
+    let y1 = (y + h).min(y_max).min(HEIGHT as i32);
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = (py as usize) * WIDTH * 4;
+        for px in x0..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let a = ((cov * alpha as f32) + 0.5) as u32;
+                blend_px(fb, row + (px as usize) * 4, sr, sg, sb, a);
+            }
+        }
+    }
+}
+
+/// Draws a crisp `1px` rounded outline ring clipped vertically to `[y_min, y_max)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_border_y_clip(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+    y_min: i32,
+    y_max: i32,
+) {
+    if alpha == 0 || w <= 2 || h <= 2 || y + h <= y_min || y >= y_max {
+        return;
+    }
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let x0 = x.max(0);
+    let x1 = (x + w).min(WIDTH as i32);
+    let y0 = y.max(y_min).max(0);
+    let y1 = (y + h).min(y_max).min(HEIGHT as i32);
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = (py as usize) * WIDTH * 4;
+        for px in x0..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if d > -1.35 && d < 0.75 {
+                let edge = 1.0 - ((d + 0.35).abs() / 1.05).clamp(0.0, 1.0);
+                let a = ((edge * alpha as f32) + 0.5) as u32;
+                blend_px(fb, row + (px as usize) * 4, sr, sg, sb, a);
+            }
+        }
+    }
+}
+
+/// Renders a miniature Slate-style smooth gradient + luminous sphere swatch card for the 2×6 Themes grid!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_theme_swatch_gradient(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    top_rgb: u32,
+    bot_rgb: u32,
+    orb_rgb: u32,
+    y_min: i32,
+    y_max: i32,
+) {
+    if w <= 2 || h <= 2 || y + h <= y_min || y >= y_max {
+        return;
+    }
+    let tr = ((top_rgb >> 16) & 0xFF) as f32;
+    let tg = ((top_rgb >> 8) & 0xFF) as f32;
+    let tb = (top_rgb & 0xFF) as f32;
+    let br = ((bot_rgb >> 16) & 0xFF) as f32;
+    let bg = ((bot_rgb >> 8) & 0xFF) as f32;
+    let bb = (bot_rgb & 0xFF) as f32;
+    let or = ((orb_rgb >> 16) & 0xFF) as f32;
+    let og = ((orb_rgb >> 8) & 0xFF) as f32;
+    let ob = (orb_rgb & 0xFF) as f32;
+
+    let x0 = x.max(0);
+    let x1 = (x + w).min(WIDTH as i32);
+    let y0 = y.max(y_min).max(0);
+    let y1 = (y + h).min(y_max).min(HEIGHT as i32);
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+
+    for py in y0..y1 {
+        let ny = (py - y) as f32 / hf;
+        let row = (py as usize) * WIDTH * 4;
+        for px in x0..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
+            if d >= 0.75 {
+                continue;
+            }
+            let nx = (px - x) as f32 / wf;
+            let t = (nx * 0.42 + ny * 0.58).clamp(0.0, 1.0);
+            // Soft radial luminous orb bloom (Slate Desktop One spherical highlight)
+            let dx = (nx - 0.68) * 1.35;
+            let dy = ny - 0.34;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let orb = (1.0 - (dist * 1.45).min(1.0)).powi(2) * 0.52;
+            let rr = ((tr + (br - tr) * t) * (1.0 - orb) + or * orb).clamp(0.0, 255.0) as u32;
+            let rg = ((tg + (bg - tg) * t) * (1.0 - orb) + og * orb).clamp(0.0, 255.0) as u32;
+            let rb = ((tb + (bb - tb) * t) * (1.0 - orb) + ob * orb).clamp(0.0, 255.0) as u32;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            blend_px(fb, row + (px as usize) * 4, rr, rg, rb, (cov * 255.0) as u32);
+        }
+    }
+}
+
+/// Applies real-time **Night Warmth** (amber color-temperature shift) and **Display Brightness**
+/// (`45..=100%`) directly to the composited framebuffer in pure integer arithmetic (`< 0.8 ms`).
+pub fn apply_display_postprocess(fb: &mut [u8; FB_LEN], night_warmth: bool, brightness_pct: u8) {
+    let br = brightness_pct.clamp(45, 100) as u32;
+    if !night_warmth && br >= 100 {
+        return;
+    }
+    let rm = (br * 256) / 100;
+    let gm = if night_warmth { (br * 232) / 100 } else { rm };
+    let bm = if night_warmth { (br * 194) / 100 } else { rm };
+    for px in fb.as_chunks_mut::<4>().0 {
+        px[0] = (((px[0] as u32) * rm) >> 8).min(255) as u8;
+        px[1] = (((px[1] as u32) * gm) >> 8).min(255) as u8;
+        px[2] = (((px[2] as u32) * bm) >> 8).min(255) as u8;
+    }
+}
+
+/// Synthesizes one of 12 curated Behance-inspired OS wallpapers directly into `dst`:
+/// - `0`: **Slate Day** (3D luminous cerulean-sky floating glass spheres — Slate Desktop One)
+/// - `1`: **Slate Night** (Deep cool graphite with luminous slate-sapphire glass spheres)
+/// - `2`: **Midnight OLED** (Pure `#05060A` obsidian canvas with delicate HitOS lavender horizon bloom)
+/// - `3`: **Forest OS** (Deep `#002E2E` emerald silk waves with subtle lime-teal crest)
+/// - `4`: **Canvas Botanical** (Warm apricot-peach canvas with sculptural terracotta bloom)
+/// - `5`: **HitOS Porcelain** (Soft `#F4F3FA` luminous light with floating pastel lavender spheres)
+/// - `6..11`: **Nord**, **Ocean**, **Sunset**, **Canvas Sage**, **Blush Rose**, **Monochrome Studio**
 pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
-    let (r0, g0, b0, r1, g1, b1, rib_r, rib_g, rib_b) = match preset % 4 {
-        0 => (5.0f32, 11.0, 24.0, 12.0, 30.0, 58.0, 22.0f32, 125.0, 225.0),  // Sapphire Silk Waves
-        1 => (5.0, 7.0, 12.0, 14.0, 19.0, 30.0, 34.0, 72.0, 128.0),          // Obsidian Prism
-        2 => (6.0, 14.0, 44.0, 18.0, 42.0, 108.0, 46.0, 152.0, 248.0),       // Royal Cobalt Bloom
-        _ => (12.0, 36.0, 68.0, 34.0, 98.0, 158.0, 145.0, 222.0, 255.0),     // Glacier Horizon
+    let p = preset % 12;
+    // Mode flag: 0 = Slate 3D Luminous Spheres, 1 = Forest/Silk Flowing Waves, 2 = Canvas Botanical Bloom
+    let style: u8 = match p {
+        0 | 1 | 5 | 7 | 10 => 0, // Sculptural 3D luminous glass spheres (Slate / HitOS)
+        4 | 8 => 2,              // Warm organic radial botanical / horizon bloom (Canvas / Sunset)
+        _ => 1,                  // Flowing silk emerald / obsidian / nord / sage ribbons (Forest / Midnight)
     };
+    let (r0, g0, b0, r1, g1, b1, a_r, a_g, a_b, h_r, h_g, h_b): (
+        f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32,
+    ) = match p {
+        // 0: Slate Day — exact cerulean/sky fluid 3D spheres from Slate Desktop One!
+        0 => (46.0, 126.0, 194.0, 74.0, 168.0, 214.0, 186.0, 232.0, 248.0, 242.0, 250.0, 255.0),
+        // 1: Slate Night — calm cool slate with soft glass spheres
+        1 => (14.0, 20.0, 32.0, 26.0, 38.0, 58.0, 56.0, 108.0, 174.0, 134.0, 196.0, 248.0),
+        // 2: Midnight OLED — deep pure black with delicate HitOS lavender silk wave
+        2 => (4.0, 5.0, 9.0, 12.0, 11.0, 22.0, 94.0, 72.0, 184.0, 184.0, 165.0, 255.0),
+        // 3: Forest OS — authentic `#002E2E -> #005450` emerald silk waves!
+        3 => (0.0, 34.0, 36.0, 4.0, 68.0, 66.0, 18.0, 128.0, 118.0, 140.0, 232.0, 186.0),
+        // 4: Canvas OS Botanical — warm apricot-peach with coral-crimson sculptural petals!
+        4 => (224.0, 168.0, 144.0, 242.0, 196.0, 174.0, 198.0, 68.0, 46.0, 255.0, 228.0, 212.0),
+        // 5: HitOS Porcelain — airy `#F4F3FA` luminous light with soft pastel lavender spheres
+        5 => (234.0, 230.0, 250.0, 212.0, 202.0, 248.0, 158.0, 134.0, 246.0, 255.0, 252.0, 255.0),
+        // 6: Nord — polar slate aurora
+        6 => (22.0, 29.0, 42.0, 38.0, 54.0, 72.0, 78.0, 146.0, 168.0, 168.0, 224.0, 238.0),
+        // 7: Ocean — deep Pacific sapphire glass spheres
+        7 => (10.0, 28.0, 66.0, 22.0, 68.0, 142.0, 58.0, 146.0, 242.0, 182.0, 228.0, 255.0),
+        // 8: Sunset — twilight violet-plum fading to warm amber coral horizon
+        8 => (34.0, 22.0, 52.0, 162.0, 74.0, 96.0, 246.0, 142.0, 98.0, 255.0, 218.0, 164.0),
+        // 9: Canvas Sage — spatial dark botanical sage-teal
+        9 => (14.0, 26.0, 24.0, 28.0, 52.0, 46.0, 54.0, 122.0, 104.0, 152.0, 224.0, 198.0),
+        // 10: Blush Rose — luminous soft porcelain rose spheres
+        10 => (248.0, 224.0, 234.0, 242.0, 184.0, 208.0, 236.0, 118.0, 162.0, 255.0, 244.0, 248.0),
+        // 11: Studio Monochrome — architectural brushed titanium
+        _ => (18.0, 20.0, 24.0, 38.0, 42.0, 50.0, 92.0, 102.0, 118.0, 198.0, 208.0, 222.0),
+    };
+
     for py in 0..HEIGHT {
         let ny = py as f32 / HEIGHT as f32;
         let row = py * WIDTH * 4;
         for px in 0..WIDTH {
             let nx = px as f32 / WIDTH as f32;
-            let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
-            // Sweeping volumetric aurora ribbon wave
-            let wave1 = (nx * 4.2 + ny * 1.8).sin() * 0.16;
-            let dist1 = ((ny - (0.56 - nx * 0.24 + wave1)).abs() * 5.2).min(1.0);
-            let glow1 = (1.0 - dist1).powi(3);
-            let dist2 = ((ny - (0.34 + nx * 0.18 - wave1 * 0.7)).abs() * 6.5).min(1.0);
-            let glow2 = (1.0 - dist2).powi(3) * 0.55;
-            let g_sum = (glow1 + glow2).min(1.1);
+            let diag = (nx * 0.52 + ny * 0.48).clamp(0.0, 1.0);
+            let mut r = r0 + (r1 - r0) * diag;
+            let mut g = g0 + (g1 - g0) * diag;
+            let mut b = b0 + (b1 - b0) * diag;
 
-            let r = (r0 + (r1 - r0) * diag + rib_r * g_sum * 0.58).clamp(0.0, 255.0) as u8;
-            let g = (g0 + (g1 - g0) * diag + rib_g * g_sum * 0.58).clamp(0.0, 255.0) as u8;
-            let b = (b0 + (b1 - b0) * diag + rib_b * g_sum * 0.64).clamp(0.0, 255.0) as u8;
+            match style {
+                0 => {
+                    // Sculptural 3D floating glass spheres with Fresnel rim (Slate Desktop One!)
+                    // Sphere 1: Large bottom-center luminous dome
+                    let d1x = (nx - 0.44) * 1.77;
+                    let d1y = ny - 0.88;
+                    let dist1 = (d1x * d1x + d1y * d1y).sqrt();
+                    if dist1 < 0.68 {
+                        let u = dist1 / 0.68;
+                        let rim = u.powi(3) * 0.62;
+                        let dome = (1.0 - u * u).max(0.0).sqrt() * 0.28;
+                        let mix = (rim + dome).clamp(0.0, 0.78);
+                        r = r * (1.0 - mix) + h_r * mix;
+                        g = g * (1.0 - mix) + h_g * mix;
+                        b = b * (1.0 - mix) + h_b * mix;
+                    }
+                    // Sphere 2: Upper-right cyan/accent glass orb
+                    let d2x = (nx - 0.84) * 1.77;
+                    let d2y = ny - 0.22;
+                    let dist2 = (d2x * d2x + d2y * d2y).sqrt();
+                    if dist2 < 0.48 {
+                        let u = dist2 / 0.48;
+                        let rim = u.powi(3) * 0.55;
+                        let core = (1.0 - u).powi(2) * 0.35;
+                        let mix = (rim + core).clamp(0.0, 0.72);
+                        r = r * (1.0 - mix) + a_r * mix;
+                        g = g * (1.0 - mix) + a_g * mix;
+                        b = b * (1.0 - mix) + a_b * mix;
+                    }
+                    // Sphere 3: Soft bokeh orb upper-left
+                    let d3x = (nx - 0.16) * 1.77;
+                    let d3y = ny - 0.42;
+                    let dist3 = (d3x * d3x + d3y * d3y).sqrt();
+                    let bokeh = (1.0 - (dist3 / 0.32).min(1.0)).powi(2) * 0.26;
+                    r = r * (1.0 - bokeh) + a_r * bokeh;
+                    g = g * (1.0 - bokeh) + a_g * bokeh;
+                    b = b * (1.0 - bokeh) + a_b * bokeh;
+                }
+                2 => {
+                    // Sculptural organic botanical / warm horizon radial blooms (Canvas OS / Sunset!)
+                    let d1x = (nx - 0.28) * 1.5;
+                    let d1y = ny - 0.42;
+                    let b1 = (1.0 - ((d1x * d1x + d1y * d1y).sqrt() / 0.46).min(1.0)).powi(2) * 0.58;
+                    let d2x = (nx - 0.66) * 1.45;
+                    let d2y = ny - 0.60;
+                    let b2 = (1.0 - ((d2x * d2x + d2y * d2y).sqrt() / 0.52).min(1.0)).powi(2) * 0.54;
+                    let hi = (1.0 - (((nx - 0.52) * 1.2).hypot(ny - 0.26) / 0.65).min(1.0)).powi(2) * 0.32;
+                    let bm = (b1 + b2).clamp(0.0, 0.76);
+                    r = r * (1.0 - bm) + a_r * bm + (h_r - r) * hi;
+                    g = g * (1.0 - bm) + a_g * bm + (h_g - g) * hi;
+                    b = b * (1.0 - bm) + a_b * bm + (h_b - b) * hi;
+                }
+                _ => {
+                    // Flowing multi-layer volumetric silk waves (Forest OS / Midnight / Nord / Sage!)
+                    let wave1 = (nx * 3.8 + ny * 1.4).sin() * 0.15;
+                    let dist1 = ((ny - (0.58 - nx * 0.26 + wave1)).abs() * 4.4).min(1.0);
+                    let glow1 = (1.0 - dist1).powi(3);
+                    let dist2 = ((ny - (0.30 + nx * 0.20 - wave1 * 0.8)).abs() * 5.6).min(1.0);
+                    let glow2 = (1.0 - dist2).powi(3) * 0.62;
+                    let crest = (1.0 - ((ny - (0.57 - nx * 0.26 + wave1)).abs() * 14.0).min(1.0)).powi(2) * 0.28;
+                    let w_mix = (glow1 * 0.55 + glow2 * 0.45).clamp(0.0, 0.82);
+                    r = r + (a_r - r) * w_mix + (h_r - r) * crest;
+                    g = g + (a_g - g) * w_mix + (h_g - g) * crest;
+                    b = b + (a_b - b) * w_mix + (h_b - b) * crest;
+                }
+            }
+
+            let dither = (((px & 1) + ((py & 1) << 1)) as f32 - 1.5) * 0.45;
             let off = row + px * 4;
-            dst[off] = r;
-            dst[off + 1] = g;
-            dst[off + 2] = b;
+            dst[off] = (r + dither).clamp(0.0, 255.0) as u8;
+            dst[off + 1] = (g + dither).clamp(0.0, 255.0) as u8;
+            dst[off + 2] = (b + dither).clamp(0.0, 255.0) as u8;
             dst[off + 3] = 255;
         }
     }
 }
 
-/// Synthesizes a bright luminous **Glacier White / Ice Silk** desktop wallpaper for Light Mode
-/// (macOS Sequoia Light + Windows 11 Light Bloom crystalline white-sky silk ribbons).
+/// Synthesizes the default luminous **Slate Day** light wallpaper (delegating to preset `0`).
+#[allow(dead_code)]
 pub fn synthesize_light_wallpaper(dst: &mut [u8; FB_LEN]) {
-    for py in 0..HEIGHT {
-        let ny = py as f32 / HEIGHT as f32;
-        let row = py * WIDTH * 4;
-        for px in 0..WIDTH {
-            let nx = px as f32 / WIDTH as f32;
-            let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
-            // Base bright porcelain white -> crystalline ice sky
-            let base_r = 247.0 - 24.0 * diag;
-            let base_g = 250.0 - 13.0 * diag;
-            let base_b = 255.0 - 1.0 * diag;
-
-            // Flowing sky-sapphire silk ribbon waves
-            let wave1 = (nx * 4.0 + ny * 1.7).sin() * 0.15;
-            let dist1 = ((ny - (0.58 - nx * 0.24 + wave1)).abs() * 4.8).min(1.0);
-            let glow1 = (1.0 - dist1).powi(3);
-            let dist2 = ((ny - (0.30 + nx * 0.18 - wave1 * 0.7)).abs() * 6.0).min(1.0);
-            let glow2 = (1.0 - dist2).powi(3) * 0.55;
-
-            // Blend cool sky sapphire tint subtly into luminous white
-            let r = (base_r - 92.0 * glow1 - 54.0 * glow2).clamp(168.0, 255.0) as u8;
-            let g = (base_g - 32.0 * glow1 - 18.0 * glow2).clamp(210.0, 255.0) as u8;
-            let b = (base_b + 4.0 * glow1).clamp(235.0, 255.0) as u8;
-
-            let off = row + px * 4;
-            dst[off] = r;
-            dst[off + 1] = g;
-            dst[off + 2] = b;
-            dst[off + 3] = 255;
-        }
-    }
+    synthesize_wallpaper_preset(0, dst);
 }
 
 /// Chromatic-preserving Glacier Light perceptual tone mapper for rendered window/overlay interiors.

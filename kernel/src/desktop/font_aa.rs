@@ -3,19 +3,19 @@
 
 //! Anti-Aliased TrueType Vector Font Engine for Bare-Metal UEFI GOP (`0 unsafe`, `#![no_std]`).
 //!
-//! Embeds open-licensed `Inter Regular`, `Inter SemiBold`, and `IBM Plex Mono Regular`
-//! directly into the safe kernel and rasterizes smooth 8-bit anti-aliased glyphs via
-//! `ab_glyph` (`#![no_std]` + `alloc` + `libm`) onto the 1920×1080 UEFI GOP framebuffer.
+//! Embeds open-licensed full Unicode + Turkish **`Plus Jakarta Sans`** (Regular & SemiBold)
+//! and **`JetBrains Mono`** directly into the safe kernel, rasterizing smooth 8-bit anti-aliased
+//! glyphs via `ab_glyph` with exact `ascent` baselines, kerning, and γ=2.0 linear-light blending.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 
-static INTER_REG: &[u8] = include_bytes!("../../../libs/ammqr-wasm/assets/fonts/Inter-Regular.ttf");
-static INTER_SEMI: &[u8] = include_bytes!("../../../libs/ammqr-wasm/assets/fonts/Inter-SemiBold.ttf");
-static MONO_REG: &[u8] = include_bytes!("../../../libs/ammqr-wasm/assets/fonts/IBMPlexMono-Regular.ttf");
+static SANS_REG: &[u8] = include_bytes!("../../../libs/ammqr-wasm/assets/fonts/PlusJakartaSans-Regular.ttf");
+static SANS_SEMI: &[u8] = include_bytes!("../../../libs/ammqr-wasm/assets/fonts/PlusJakartaSans-SemiBold.ttf");
+static MONO_REG: &[u8] = include_bytes!("../../../libs/ammqr-wasm/assets/fonts/JetBrainsMono-Regular.ttf");
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AaFontKind {
@@ -25,6 +25,7 @@ pub enum AaFontKind {
 }
 
 struct CachedGlyph {
+    gid: GlyphId,
     w: usize,
     h: usize,
     x_off: i32,
@@ -40,12 +41,18 @@ pub struct KernelTextEngine {
     cache: BTreeMap<(AaFontKind, u16, char), CachedGlyph>,
 }
 
+impl Default for KernelTextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KernelTextEngine {
     pub fn new() -> Self {
         Self {
-            sans_reg: FontRef::try_from_slice(INTER_REG).expect("Inter Regular TTF"),
-            sans_semi: FontRef::try_from_slice(INTER_SEMI).expect("Inter SemiBold TTF"),
-            mono_reg: FontRef::try_from_slice(MONO_REG).expect("IBM Plex Mono TTF"),
+            sans_reg: FontRef::try_from_slice(SANS_REG).expect("Plus Jakarta Sans Regular TTF"),
+            sans_semi: FontRef::try_from_slice(SANS_SEMI).expect("Plus Jakarta Sans SemiBold TTF"),
+            mono_reg: FontRef::try_from_slice(MONO_REG).expect("JetBrains Mono Regular TTF"),
             cache: BTreeMap::new(),
         }
     }
@@ -61,11 +68,13 @@ impl KernelTextEngine {
     fn glyph(&mut self, kind: AaFontKind, size_px: u16, ch: char) -> &CachedGlyph {
         let key = (kind, size_px, ch);
         if !self.cache.contains_key(&key) {
-            let scaled = self.font(kind).as_scaled(PxScale::from((size_px as f32) * 1.18));
+            let scale = PxScale::from(size_px as f32);
+            let font = self.font(kind);
+            let scaled = font.as_scaled(scale);
             let gid = scaled.glyph_id(ch);
             let advance = scaled.h_advance(gid);
-            let q = gid.with_scale(PxScale::from((size_px as f32) * 1.18));
-            let cached = if let Some(og) = self.font(kind).outline_glyph(q) {
+            let q = gid.with_scale(scale);
+            let cached = if let Some(og) = font.outline_glyph(q) {
                 let bb = og.px_bounds();
                 let w = ((bb.max.x - bb.min.x) as i32).max(0) as usize;
                 let h = ((bb.max.y - bb.min.y) as i32).max(0) as usize;
@@ -80,6 +89,7 @@ impl KernelTextEngine {
                     });
                 }
                 CachedGlyph {
+                    gid,
                     w,
                     h,
                     x_off: bb.min.x as i32,
@@ -89,6 +99,7 @@ impl KernelTextEngine {
                 }
             } else {
                 CachedGlyph {
+                    gid,
                     w: 0,
                     h: 0,
                     x_off: 0,
@@ -103,10 +114,19 @@ impl KernelTextEngine {
     }
 
     pub fn measure(&mut self, kind: AaFontKind, size_px: u16, text: &str) -> i32 {
+        let scale = PxScale::from(size_px as f32);
         let mut adv = 0.0f32;
+        let mut prev: Option<GlyphId> = None;
         for ch in text.chars() {
-            let g = self.glyph(kind, size_px, ch);
-            adv += g.advance;
+            let (gid, g_adv) = {
+                let g = self.glyph(kind, size_px, ch);
+                (g.gid, g.advance)
+            };
+            if let Some(p) = prev {
+                adv += self.font(kind).as_scaled(scale).kern(p, gid);
+            }
+            adv += g_adv;
+            prev = Some(gid);
         }
         (adv + 0.5) as i32
     }
@@ -122,9 +142,16 @@ impl KernelTextEngine {
         rgb: u32,
         alpha: u8,
     ) {
-        let baseline = y + ((size_px as i32) * 86) / 100;
+        let scale = PxScale::from(size_px as f32);
+        let ascent = self.font(kind).as_scaled(scale).ascent();
+        let baseline = y + (ascent * 0.94 + 0.5) as i32;
         let mut cursor_x = x as f32;
+        let mut prev: Option<GlyphId> = None;
         for ch in text.chars() {
+            let gid = self.glyph(kind, size_px, ch).gid;
+            if let Some(p) = prev {
+                cursor_x += self.font(kind).as_scaled(scale).kern(p, gid);
+            }
             let g = self.glyph(kind, size_px, ch);
             let gx = (cursor_x + 0.5) as i32 + g.x_off;
             let gy = baseline + g.y_off;
@@ -132,6 +159,7 @@ impl KernelTextEngine {
                 ammqr_hal::fb_blend_alpha_mask(gx, gy, g.w, g.h, rgb, alpha, &g.mask);
             }
             cursor_x += g.advance;
+            prev = Some(gid);
         }
     }
 

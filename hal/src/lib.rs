@@ -1079,7 +1079,30 @@ pub fn fb_fill_silk_wallpaper(x: u32, y: u32, w: u32, h: u32, radius: u32, prese
     }
 }
 
-/// Blends an 8-bit anti-aliased alpha coverage bitmap (e.g. `fontdue` TrueType glyph) directly onto UEFI GOP.
+#[inline]
+fn blend_xrgb_px_gamma(dst: u32, sr: u32, sg: u32, sb: u32, alpha: u32) -> u32 {
+    if alpha >= 255 {
+        return (sr << 16) | (sg << 8) | sb;
+    }
+    if alpha == 0 {
+        return dst;
+    }
+    let inv = 255 - alpha;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    // Fast integer γ=2.0 linear-light glyph blend (`c^2` -> blend -> `isqrt`) for crisp AA text
+    let rl = (sr * sr * alpha + dr * dr * inv) / 255;
+    let gl = (sg * sg * alpha + dg * dg * inv) / 255;
+    let bl = (sb * sb * alpha + db * db * inv) / 255;
+    let r = isqrt_u64(rl as u64).min(255) as u32;
+    let g = isqrt_u64(gl as u64).min(255) as u32;
+    let b = isqrt_u64(bl as u64).min(255) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+/// Blends an 8-bit anti-aliased alpha coverage bitmap (TrueType glyph) directly onto UEFI GOP
+/// using γ=2.0 linear-light blending for razor-sharp stems on both dark and light surfaces.
 #[allow(clippy::too_many_arguments)]
 pub fn fb_blend_alpha_mask(
     dst_x: i32,
@@ -1125,7 +1148,7 @@ pub fn fb_blend_alpha_mask(
             // SAFETY: Validated 32-bpp Limine framebuffer bounds (`0 <= px < fw`, `0 <= py < fh`).
             unsafe {
                 let dst = core::ptr::read_volatile(ptr);
-                core::ptr::write_volatile(ptr, blend_xrgb_px(dst, sr, sg, sb, a));
+                core::ptr::write_volatile(ptr, blend_xrgb_px_gamma(dst, sr, sg, sb, a));
             }
         }
     }
