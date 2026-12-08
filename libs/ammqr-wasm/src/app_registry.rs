@@ -118,8 +118,8 @@ pub struct AppMeta {
 pub const APP_CATALOG: [AppMeta; APP_COUNT] = [
     // Core
     AppMeta { id: AppId::ShellX,       name: "Terminal",   short_name: "Terminal",   subtitle: "Command line",                category: AppCategory::Core,         default_rect: (134, 70, 560, 504), visible_in_apps: true },
-    AppMeta { id: AppId::Vault,        name: "Files",      short_name: "Files",      subtitle: "Folders and documents",       category: AppCategory::Core,         default_rect: (200, 58, 880, 540), visible_in_apps: true },
-    AppMeta { id: AppId::Settings,     name: "Settings",   short_name: "Settings",   subtitle: "System preferences",          category: AppCategory::Core,         default_rect: (200, 34, 880, 594), visible_in_apps: true },
+    AppMeta { id: AppId::Vault,        name: "Files",      short_name: "Files",      subtitle: "Folders and documents",       category: AppCategory::Core,         default_rect: (136, 54, 868, 536), visible_in_apps: true },
+    AppMeta { id: AppId::Settings,     name: "Settings",   short_name: "Settings",   subtitle: "System preferences",          category: AppCategory::Core,         default_rect: (200, 42, 880, 586), visible_in_apps: true },
     AppMeta { id: AppId::Orb,          name: "Store",      short_name: "Store",      subtitle: "Discover and install apps",   category: AppCategory::Core,         default_rect: (272, 76, 736, 504), visible_in_apps: true },
     AppMeta { id: AppId::XRay,         name: "Activity",   short_name: "Activity",   subtitle: "System performance",          category: AppCategory::Utilities,    default_rect: (264, 74, 752, 504), visible_in_apps: false },
     AppMeta { id: AppId::Monitor,      name: "Activity",   short_name: "Activity",   subtitle: "CPU, memory, disk & network", category: AppCategory::Utilities,    default_rect: (264, 74, 752, 504), visible_in_apps: true },
@@ -139,7 +139,7 @@ pub const APP_CATALOG: [AppMeta; APP_COUNT] = [
     AppMeta { id: AppId::Keyring,      name: "Passwords",  short_name: "Passwords",  subtitle: "Saved credentials",           category: AppCategory::Utilities,    default_rect: (246, 74, 788, 504), visible_in_apps: false },
     AppMeta { id: AppId::PacketScope,  name: "Activity",   short_name: "Activity",   subtitle: "Network activity",            category: AppCategory::Utilities,    default_rect: (264, 74, 752, 504), visible_in_apps: false },
     AppMeta { id: AppId::AegisGuard,   name: "Settings",   short_name: "Settings",   subtitle: "Privacy & Security",          category: AppCategory::Core,         default_rect: (244, 72, 792, 508), visible_in_apps: false },
-    AppMeta { id: AppId::NavisBrowser, name: "Atlas",      short_name: "Atlas",      subtitle: "Web browser",                 category: AppCategory::Security,     default_rect: (72, 34, 1136, 600), visible_in_apps: true },
+    AppMeta { id: AppId::NavisBrowser, name: "Atlas",      short_name: "Atlas",      subtitle: "Web browser",                 category: AppCategory::Security,     default_rect: (64, 42, 1152, 586), visible_in_apps: true },
     // Creative
     AppMeta { id: AppId::PrismGallery, name: "Preview",    short_name: "Preview",    subtitle: "Image viewer",                category: AppCategory::Media,        default_rect: (240, 74, 800, 504), visible_in_apps: false },
     AppMeta { id: AppId::CanvasStudio, name: "Canvas",     short_name: "Canvas",     subtitle: "Drawing and sketches",        category: AppCategory::Media,        default_rect: (252, 72, 776, 510), visible_in_apps: true },

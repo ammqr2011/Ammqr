@@ -119,6 +119,16 @@ pub enum PaintOp {
     },
 }
 
+/// Real-time render diagnostic item surfaced in Atlas DevTools ("Render Doctor").
+#[derive(Clone, Debug)]
+pub struct RenderDiagnostic {
+    pub kind: String,
+    pub severity: u8, // 0=info/healed, 1=warn, 2=error
+    pub element: String,
+    pub detail: String,
+    pub auto_healed: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PaintList {
     pub ops: Vec<PaintOp>,

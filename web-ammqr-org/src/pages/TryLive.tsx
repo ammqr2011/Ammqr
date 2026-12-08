@@ -34,12 +34,21 @@ interface WasmExports {
   wasm_atlas_pending_url_len?: () => number;
   wasm_atlas_clear_pending_url?: () => void;
   wasm_atlas_alloc_rx?: (len: number) => number;
+  wasm_atlas_nav_gen?: () => number;
+  wasm_atlas_accept_lang_idx?: () => number;
   wasm_atlas_deliver_html?: (urlLen: number, htmlLen: number) => void;
+  wasm_atlas_deliver_error?: (urlLen: number, errLen: number) => void;
   wasm_atlas_deliver_search?: (urlLen: number, jsonLen: number) => void;
+  wasm_atlas_record_asset_error?: (urlLen: number, errLen: number) => void;
   wasm_atlas_next_asset_kind?: () => number;
   wasm_atlas_next_asset_url_ptr?: () => number;
   wasm_atlas_next_asset_url_len?: () => number;
   wasm_atlas_pop_asset?: () => void;
+  wasm_atlas_next_svg_xml_len?: () => number;
+  wasm_atlas_next_svg_key_ptr?: () => number;
+  wasm_atlas_next_svg_key_len?: () => number;
+  wasm_atlas_next_svg_xml_ptr?: () => number;
+  wasm_atlas_pop_svg?: () => void;
   wasm_atlas_deliver_css?: (urlLen: number, cssLen: number) => void;
   wasm_atlas_deliver_image?: (urlLen: number, imgW: number, imgH: number, rgbaLen: number) => void;
   wasm_atlas_deliver_script?: (urlLen: number, jsLen: number) => void;
@@ -194,7 +203,7 @@ export const TryLivePage: React.FC = () => {
     let frameCount = 0;
     let fpsWindowStart = performance.now();
 
-    fetch('/live/ammqr-web-live.wasm?v=11.0.0', { headers: { Range: 'bytes=0-63' } })
+    fetch('/live/ammqr-web-live.wasm?v=13.0.0', { headers: { Range: 'bytes=0-63' } })
       .then((r) => {
         if (alive) setRangeOk(r.status === 206);
       })
@@ -216,7 +225,7 @@ export const TryLivePage: React.FC = () => {
     async function boot() {
       const t0 = performance.now();
       try {
-        const resp = await fetch('/live/ammqr-web-live.wasm?v=11.0.0');
+        const resp = await fetch('/live/ammqr-web-live.wasm?v=13.0.0');
         if (!resp.ok) throw new Error('WASM fetch failed');
         const bytes = await resp.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -247,8 +256,103 @@ export const TryLivePage: React.FC = () => {
         syncLiveClock();
         let lastClockSyncMs = performance.now();
         let lastPersistMs = performance.now();
-        let atlasInFlight = false;
+        let atlasFetchCtrl: AbortController | null = null;
         let assetInFlightCount = 0;
+        let svgInFlightCount = 0;
+
+        // Matches `AtlasBrowserSettings::accept_lang_idx`: 0=Auto, 1=English (en-US), 2=Turkish (tr-TR), 3=German (de-DE)
+        const langTagForAtlas = () => {
+          const idx = ex.wasm_atlas_accept_lang_idx?.() ?? 1;
+          if (idx === 2) return 'tr-TR';
+          if (idx === 3) return 'de-DE';
+          if (idx === 0) {
+            if (langRef.current === 'tr') return 'tr-TR';
+            if (langRef.current === 'de') return 'de-DE';
+          }
+          return 'en-US';
+        };
+
+        const reportAssetErr = (assetUrl: string, reason: string) => {
+          if (!alive || !ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_record_asset_error) return;
+          const enc = new TextEncoder();
+          const ub = enc.encode(assetUrl);
+          const eb = enc.encode(reason.slice(0, 120));
+          const rxPtr = ex.wasm_atlas_alloc_rx(ub.length + eb.length);
+          if (!rxPtr) return;
+          const dst = new Uint8Array(ex.memory.buffer, rxPtr, ub.length + eb.length);
+          dst.set(ub, 0);
+          dst.set(eb, ub.length);
+          ex.wasm_atlas_record_asset_error(ub.length, eb.length);
+        };
+
+        const rasterizeBlobToRgba = async (
+          blob: Blob,
+          forceSvg: boolean,
+          maxW = 960,
+          maxH = 640,
+        ): Promise<{ w: number; h: number; rgba: Uint8ClampedArray } | null> => {
+          const isSvg = forceSvg || blob.type.toLowerCase().includes('svg');
+          if (!isSvg && typeof createImageBitmap === 'function') {
+            try {
+              const bmp = await createImageBitmap(blob);
+              try {
+                const scale = Math.min(1, maxW / Math.max(1, bmp.width), maxH / Math.max(1, bmp.height));
+                const iw = Math.max(8, Math.round(bmp.width * scale));
+                const ih = Math.max(8, Math.round(bmp.height * scale));
+                const off = document.createElement('canvas');
+                off.width = iw;
+                off.height = ih;
+                const octx = off.getContext('2d');
+                if (!octx) return null;
+                octx.drawImage(bmp, 0, 0, iw, ih);
+                return { w: iw, h: ih, rgba: octx.getImageData(0, 0, iw, ih).data };
+              } finally {
+                bmp.close();
+              }
+            } catch {
+              // Fall back to HTMLImageElement (handles SVG, ICO, quirky WebP!)
+            }
+          }
+          const objUrl = URL.createObjectURL(blob);
+          try {
+            const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.decoding = 'async';
+              el.onload = () => resolve(el);
+              el.onerror = () => reject(new Error('Image decode error'));
+              el.src = objUrl;
+            });
+            const natW = imgEl.naturalWidth || imgEl.width || 48;
+            const natH = imgEl.naturalHeight || imgEl.height || 48;
+            const scale = Math.min(2, maxW / Math.max(1, natW), maxH / Math.max(1, natH));
+            const effScale = isSvg ? scale : Math.min(1, scale);
+            const iw = Math.max(8, Math.min(maxW, Math.round(natW * effScale)));
+            const ih = Math.max(8, Math.min(maxH, Math.round(natH * effScale)));
+            const off = document.createElement('canvas');
+            off.width = iw;
+            off.height = ih;
+            const octx = off.getContext('2d');
+            if (!octx) return null;
+            octx.clearRect(0, 0, iw, ih);
+            octx.drawImage(imgEl, 0, 0, iw, ih);
+            return { w: iw, h: ih, rgba: octx.getImageData(0, 0, iw, ih).data };
+          } finally {
+            URL.revokeObjectURL(objUrl);
+          }
+        };
+
+        const deliverRgbaToWasm = (urlKey: string, iw: number, ih: number, rgba: Uint8ClampedArray) => {
+          if (!alive || !ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_deliver_image) return;
+          const enc = new TextEncoder();
+          const ub = enc.encode(urlKey);
+          const total = ub.length + rgba.length;
+          const rxPtr = ex.wasm_atlas_alloc_rx(total);
+          if (!rxPtr) return;
+          const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+          dst.set(ub, 0);
+          dst.set(rgba, ub.length);
+          ex.wasm_atlas_deliver_image(ub.length, iw, ih, rgba.length);
+        };
         ex.wasm_set_locale(LOCALE_TO_IDX[langRef.current] ?? 0);
         ex.wasm_set_theme(themeRef.current === 'daylight' ? 1 : themeRef.current === 'high-contrast' ? 2 : 0);
 
@@ -320,9 +424,8 @@ export const TryLivePage: React.FC = () => {
             }
           }
 
-          // 3. Atlas v3 Main HTML & Live DuckDuckGo Search Proxy Fetch
+          // 3. Atlas v3 Main HTML & Live DuckDuckGo Search Proxy Fetch (abortable + nav_gen race guard + Accept-Language!)
           if (
-            !atlasInFlight &&
             ex.wasm_atlas_pending_url_len &&
             ex.wasm_atlas_pending_url_ptr &&
             ex.wasm_atlas_clear_pending_url &&
@@ -335,15 +438,19 @@ export const TryLivePage: React.FC = () => {
               const ubytes = new Uint8Array(ex.memory.buffer, uptr, ulen).slice();
               ex.wasm_atlas_clear_pending_url();
               const targetUrl = new TextDecoder().decode(ubytes);
-              atlasInFlight = true;
+              const reqGen = ex.wasm_atlas_nav_gen?.() ?? 0;
+              const reqLang = langTagForAtlas();
+              atlasFetchCtrl?.abort();
+              const ctrl = new AbortController();
+              atlasFetchCtrl = ctrl;
               if (targetUrl.startsWith('atlas://search?') && ex.wasm_atlas_deliver_search) {
                 const qs = targetUrl.slice('atlas://search?'.length);
                 const params = new URLSearchParams(qs);
                 const q = params.get('q') || '';
-                fetch(`/api/v1/atlas/search?q=${encodeURIComponent(q)}`)
+                fetch(`/api/v1/atlas/search?q=${encodeURIComponent(q)}&lang=${encodeURIComponent(reqLang)}`, { signal: ctrl.signal })
                   .then((r) => r.text())
                   .then((jsonText) => {
-                    if (!alive) return;
+                    if (!alive || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
                     const enc = new TextEncoder();
                     const ub = enc.encode(targetUrl);
                     const jb = enc.encode(jsonText);
@@ -355,15 +462,23 @@ export const TryLivePage: React.FC = () => {
                     dst.set(jb, ub.length);
                     ex.wasm_atlas_deliver_search!(ub.length, jb.length);
                   })
-                  .catch(() => {})
-                  .finally(() => {
-                    atlasInFlight = false;
+                  .catch((err) => {
+                    if (!alive || ctrl.signal.aborted || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen) || !ex.wasm_atlas_deliver_error) return;
+                    const enc = new TextEncoder();
+                    const ub = enc.encode(targetUrl);
+                    const eb = enc.encode(String(err?.message || 'Search proxy unavailable'));
+                    const rxPtr = ex.wasm_atlas_alloc_rx!(ub.length + eb.length);
+                    if (!rxPtr) return;
+                    const dst = new Uint8Array(ex.memory.buffer, rxPtr, ub.length + eb.length);
+                    dst.set(ub, 0);
+                    dst.set(eb, ub.length);
+                    ex.wasm_atlas_deliver_error(ub.length, eb.length);
                   });
               } else {
-                fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}`)
+                fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}&lang=${encodeURIComponent(reqLang)}`, { signal: ctrl.signal })
                   .then((r) => r.json())
                   .then((data) => {
-                    if (!alive) return;
+                    if (!alive || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
                     const enc = new TextEncoder();
                     const finalUrl = String(data?.final_url || targetUrl);
                     const html = data?.ok
@@ -379,15 +494,23 @@ export const TryLivePage: React.FC = () => {
                     dst.set(hb, fb.length);
                     ex.wasm_atlas_deliver_html!(fb.length, hb.length);
                   })
-                  .catch(() => {})
-                  .finally(() => {
-                    atlasInFlight = false;
+                  .catch((err) => {
+                    if (!alive || ctrl.signal.aborted || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen) || !ex.wasm_atlas_deliver_error) return;
+                    const enc = new TextEncoder();
+                    const ub = enc.encode(targetUrl);
+                    const eb = enc.encode(String(err?.message || 'Network connection failed'));
+                    const rxPtr = ex.wasm_atlas_alloc_rx!(ub.length + eb.length);
+                    if (!rxPtr) return;
+                    const dst = new Uint8Array(ex.memory.buffer, rxPtr, ub.length + eb.length);
+                    dst.set(ub, 0);
+                    dst.set(eb, ub.length);
+                    ex.wasm_atlas_deliver_error(ub.length, eb.length);
                   });
               }
             }
           }
 
-          // 4. Atlas v3 Parallel Subresource Proxy Pipeline (CSS + HD RGBA Images + Data Scripts, up to 6 concurrent!)
+          // 4. Atlas v3 Parallel Subresource Proxy Pipeline (CSS + HD RGBA WebP/PNG/SVG/data:image up to 512 KiB + Data Scripts, up to 6 concurrent!)
           if (
             ex.wasm_atlas_next_asset_kind &&
             ex.wasm_atlas_next_asset_url_ptr &&
@@ -399,77 +522,120 @@ export const TryLivePage: React.FC = () => {
               const kind = ex.wasm_atlas_next_asset_kind();
               if (kind !== 1 && kind !== 2 && kind !== 3) break;
               const alen = ex.wasm_atlas_next_asset_url_len();
-              if (alen > 0 && alen < 2048) {
+              const maxUrlLen = kind === 2 ? 512 * 1024 : 4096;
+              if (alen > 0 && alen < maxUrlLen) {
                 const aptr = ex.wasm_atlas_next_asset_url_ptr();
                 const abytes = new Uint8Array(ex.memory.buffer, aptr, alen).slice();
                 ex.wasm_atlas_pop_asset();
                 const assetUrl = new TextDecoder().decode(abytes);
+                const reqGen = ex.wasm_atlas_nav_gen?.() ?? 0;
+                const stillFresh = () => alive && (!ex.wasm_atlas_nav_gen || ex.wasm_atlas_nav_gen() === reqGen);
                 assetInFlightCount += 1;
+                if (kind === 2 && assetUrl.startsWith('data:image/')) {
+                  fetch(assetUrl)
+                    .then((r) => r.blob())
+                    .then((blob) => rasterizeBlobToRgba(blob, assetUrl.startsWith('data:image/svg')))
+                    .then((dec) => {
+                      if (!stillFresh() || !dec) return;
+                      deliverRgbaToWasm(assetUrl, dec.w, dec.h, dec.rgba);
+                    })
+                    .catch(() => {
+                      if (stillFresh()) reportAssetErr(assetUrl.slice(0, 64), 'data:image decode failed');
+                    })
+                    .finally(() => {
+                      assetInFlightCount = Math.max(0, assetInFlightCount - 1);
+                    });
+                  continue;
+                }
                 fetch(`/api/v1/atlas/asset?url=${encodeURIComponent(assetUrl)}`)
                   .then(async (r) => {
-                    if (!alive || !r.ok) return;
+                    if (!stillFresh()) return;
+                    if (!r.ok) {
+                      reportAssetErr(assetUrl, `HTTP ${r.status}`);
+                      return;
+                    }
                     const enc = new TextEncoder();
                     const ub = enc.encode(assetUrl);
                     if (kind === 1 && ex.wasm_atlas_deliver_css) {
                       const cssText = (await r.text()).slice(0, 256 * 1024);
-                      if (!alive) return;
+                      if (!stillFresh()) return;
                       const cb = enc.encode(cssText);
                       const total = ub.length + cb.length;
                       const rxPtr = ex.wasm_atlas_alloc_rx!(total);
-                      if (!alive || !rxPtr) return;
+                      if (!stillFresh() || !rxPtr) return;
                       const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
                       dst.set(ub, 0);
                       dst.set(cb, ub.length);
                       ex.wasm_atlas_deliver_css(ub.length, cb.length);
                     } else if (kind === 2 && ex.wasm_atlas_deliver_image) {
                       const blob = await r.blob();
-                      if (!alive) return;
-                      const bmp = await createImageBitmap(blob);
-                      try {
-                        if (!alive) return;
-                        const maxW = 960;
-                        const maxH = 640;
-                        const scale = Math.min(1, maxW / Math.max(1, bmp.width), maxH / Math.max(1, bmp.height));
-                        const iw = Math.max(8, Math.round(bmp.width * scale));
-                        const ih = Math.max(8, Math.round(bmp.height * scale));
-                        const off = document.createElement('canvas');
-                        off.width = iw;
-                        off.height = ih;
-                        const octx = off.getContext('2d');
-                        if (octx) {
-                          octx.drawImage(bmp, 0, 0, iw, ih);
-                          const rgba = octx.getImageData(0, 0, iw, ih).data;
-                          const total = ub.length + rgba.length;
-                          const rxPtr = ex.wasm_atlas_alloc_rx!(total);
-                          if (!alive || !rxPtr) return;
-                          const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
-                          dst.set(ub, 0);
-                          dst.set(rgba, ub.length);
-                          ex.wasm_atlas_deliver_image(ub.length, iw, ih, rgba.length);
-                        }
-                      } finally {
-                        bmp.close();
+                      if (!stillFresh()) return;
+                      const looksSvg =
+                        blob.type.toLowerCase().includes('svg') ||
+                        assetUrl.toLowerCase().split('?')[0].endsWith('.svg');
+                      const dec = await rasterizeBlobToRgba(blob, looksSvg);
+                      if (!stillFresh()) return;
+                      if (!dec) {
+                        reportAssetErr(assetUrl, 'image rasterization failed');
+                        return;
                       }
+                      deliverRgbaToWasm(assetUrl, dec.w, dec.h, dec.rgba);
                     } else if (kind === 3 && ex.wasm_atlas_deliver_script) {
                       const jsText = (await r.text()).slice(0, 256 * 1024);
-                      if (!alive) return;
+                      if (!stillFresh()) return;
                       const jb = enc.encode(jsText);
                       const total = ub.length + jb.length;
                       const rxPtr = ex.wasm_atlas_alloc_rx!(total);
-                      if (!alive || !rxPtr) return;
+                      if (!stillFresh() || !rxPtr) return;
                       const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
                       dst.set(ub, 0);
                       dst.set(jb, ub.length);
                       ex.wasm_atlas_deliver_script(ub.length, jb.length);
                     }
                   })
-                  .catch(() => {})
+                  .catch(() => {
+                    if (stillFresh()) reportAssetErr(assetUrl, 'network fetch failed');
+                  })
                   .finally(() => {
                     assetInFlightCount = Math.max(0, assetInFlightCount - 1);
                   });
               } else {
                 ex.wasm_atlas_pop_asset();
               }
+            }
+          }
+
+          // 4b. Atlas v3 Native Inline `<svg>` Pixel-Perfect Rasterizer (Lucide icons, brand marks, Google logo!)
+          if (
+            ex.wasm_atlas_next_svg_xml_len &&
+            ex.wasm_atlas_next_svg_key_ptr &&
+            ex.wasm_atlas_next_svg_key_len &&
+            ex.wasm_atlas_next_svg_xml_ptr &&
+            ex.wasm_atlas_pop_svg
+          ) {
+            while (svgInFlightCount < 6) {
+              const xlen = ex.wasm_atlas_next_svg_xml_len();
+              if (xlen <= 0) break;
+              const klen = ex.wasm_atlas_next_svg_key_len();
+              const kptr = ex.wasm_atlas_next_svg_key_ptr();
+              const xptr = ex.wasm_atlas_next_svg_xml_ptr();
+              const keyBytes = new Uint8Array(ex.memory.buffer, kptr, klen).slice();
+              const xmlBytes = new Uint8Array(ex.memory.buffer, xptr, xlen).slice();
+              ex.wasm_atlas_pop_svg();
+              const svgKey = new TextDecoder().decode(keyBytes);
+              const svgXml = new TextDecoder().decode(xmlBytes);
+              const reqGen = ex.wasm_atlas_nav_gen?.() ?? 0;
+              svgInFlightCount += 1;
+              const svgBlob = new Blob([svgXml], { type: 'image/svg+xml;charset=utf-8' });
+              rasterizeBlobToRgba(svgBlob, true, 512, 320)
+                .then((dec) => {
+                  if (!alive || !dec || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
+                  deliverRgbaToWasm(svgKey, dec.w, dec.h, dec.rgba);
+                })
+                .catch(() => reportAssetErr(svgKey, 'inline SVG decode error'))
+                .finally(() => {
+                  svgInFlightCount = Math.max(0, svgInFlightCount - 1);
+                });
             }
           }
 
@@ -514,6 +680,23 @@ export const TryLivePage: React.FC = () => {
     };
   }, [isMobileGuard]);
 
+  // Non-passive native wheel listener on canvas (ZERO console warnings, ZERO host page scroll leak!)
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c || isMobileGuard) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (!wasmRef.current?.wasm_mouse_wheel) return;
+      e.preventDefault();
+      const rect = c.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = Math.round(((e.clientX - rect.left) * c.width) / rect.width);
+      const y = Math.round(((e.clientY - rect.top) * c.height) / rect.height);
+      wasmRef.current.wasm_mouse_wheel(x, y, Math.round(e.deltaY));
+    };
+    c.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => c.removeEventListener('wheel', onNativeWheel);
+  }, [isMobileGuard]);
+
   // Synchronize Pointer Lock & Keyboard Lock states cleanly
   useEffect(() => {
     const onPlChange = () => {
@@ -542,7 +725,7 @@ export const TryLivePage: React.FC = () => {
         keyboard?: { lock?: (keys?: string[]) => Promise<void> };
       };
       if (nav.keyboard?.lock) {
-        await nav.keyboard.lock(['AltLeft', 'Space', 'Escape', 'KeyW', 'KeyT']);
+        await nav.keyboard.lock(['AltLeft', 'AltRight', 'Tab', 'Space', 'Escape', 'KeyW', 'KeyT']);
         setKbdLocked(true);
       }
       canvasRef.current?.focus({ preventScroll: true });
@@ -601,13 +784,28 @@ export const TryLivePage: React.FC = () => {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!wasmRef.current) return;
     ensureWebAudio();
-    const mod = e.metaKey || e.ctrlKey;
+    const isAltGr = e.getModifierState?.('AltGraph') || (e.ctrlKey && e.altKey);
+    const mod = (e.metaKey || e.ctrlKey) && !isAltGr;
     const low = e.key.toLowerCase();
 
-    // Global Search (Alt+Space) & Mission Control (Alt+Tab / F3)
-    if (e.altKey && e.code === 'Space') {
+    // Animated Keyboard Layout Switcher (`Alt+Shift`, guarded against `AltGr+Shift` / `Ctrl+Alt+Shift`!)
+    if (!isAltGr && !e.ctrlKey && !e.metaKey && ((e.altKey && e.key === 'Shift') || (e.shiftKey && e.key === 'Alt'))) {
       e.preventDefault();
-      if (!e.repeat) wasmRef.current.wasm_run_cmd_preset(11);
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE029);
+      return;
+    }
+
+    // Atlas DevTools Render Doctor (`F12`)
+    if (e.key === 'F12') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE02A);
+      return;
+    }
+
+    // Global Search (`Alt+Space` & `Ctrl+Space` / `Cmd+Space`) & Mission Control (`Alt+Tab` / `F3`)
+    if ((e.altKey || e.ctrlKey || e.metaKey) && !isAltGr && e.code === 'Space') {
+      e.preventDefault();
+      if (!e.repeat) wasmRef.current.wasm_key_char(0xE02C);
       return;
     }
     if (e.altKey && e.key === 'Tab') {
@@ -623,6 +821,11 @@ export const TryLivePage: React.FC = () => {
 
     // Finder / Atlas / OS shortcuts (Unicode PUA 0xE000..=0xE0FF so international/Turkish letters NEVER collide!)
     if (mod) {
+      if (low === 'a') {
+        e.preventDefault();
+        if (!e.repeat) wasmRef.current.wasm_key_char(0xE02B);
+        return;
+      }
       if (low === 'c') {
         e.preventDefault();
         if (!e.repeat) wasmRef.current.wasm_key_char(0xE028);
@@ -690,6 +893,18 @@ export const TryLivePage: React.FC = () => {
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       wasmRef.current.wasm_key_char(18);
+    } else if (e.key === 'PageUp') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(0xE02D);
+    } else if (e.key === 'PageDown') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(0xE02E);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(0xE02F);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      wasmRef.current.wasm_key_char(0xE030);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
       wasmRef.current.wasm_key_char(19);
@@ -985,16 +1200,6 @@ export const TryLivePage: React.FC = () => {
                 onContextMenu={(e) => {
                   e.preventDefault();
                   canvasRef.current?.focus({ preventScroll: true });
-                }}
-                onWheel={(e) => {
-                  if (!wasmRef.current?.wasm_mouse_wheel) return;
-                  e.preventDefault();
-                  const c = canvasRef.current;
-                  if (!c) return;
-                  const rect = c.getBoundingClientRect();
-                  const x = Math.round(((e.clientX - rect.left) * c.width) / rect.width);
-                  const y = Math.round(((e.clientY - rect.top) * c.height) / rect.height);
-                  wasmRef.current.wasm_mouse_wheel(x, y, Math.round(e.deltaY));
                 }}
                 onPointerDown={(e) => {
                   ensureWebAudio();

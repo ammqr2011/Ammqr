@@ -427,16 +427,33 @@ pub fn parse_html5(html: &str) -> DomTree {
                 },
             );
 
-            // Raw-text elements (`<script>`, `<style>`): scan literally to matching `</script>` or `</style>`
-            if (tag_name == "script" || tag_name == "style") && !self_closing {
-                let close_needle = format!("</{tag_name}>");
-                let rem_low = html[i..].to_lowercase();
-                let end_off = rem_low.find(&close_needle).unwrap_or(bytes.len() - i);
-                let raw_text = &html[i..i + end_off];
+            // Raw-text elements (`<script>`, `<style>`, `<noscript>`, `<template>`): scan literally to matching close tag (ASCII CI — safe for Turkish `İ` & all UTF-8!)
+            if matches!(tag_name.as_str(), "script" | "style" | "noscript" | "template") && !self_closing {
+                let close_prefix = format!("</{tag_name}");
+                let needle = close_prefix.as_bytes();
+                let mut found: Option<(usize, usize)> = None;
+                let mut p = i;
+                while p + needle.len() <= bytes.len() {
+                    if bytes[p] == b'<'
+                        && bytes[p..p + needle.len()].eq_ignore_ascii_case(needle)
+                    {
+                        let mut q = p + needle.len();
+                        while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                            q += 1;
+                        }
+                        if q < bytes.len() && bytes[q] == b'>' {
+                            found = Some((p, q + 1));
+                            break;
+                        }
+                    }
+                    p += 1;
+                }
+                let (end_pos, next_i) = found.unwrap_or((bytes.len(), bytes.len()));
+                let raw_text = &html[i..end_pos];
                 if !raw_text.is_empty() {
                     dom.add_node(nid, NodeKind::Text(raw_text.to_string()));
                 }
-                i = (i + end_off + close_needle.len()).min(bytes.len());
+                i = next_i;
             } else if !self_closing && !is_void_tag(&tag_name) {
                 stack.push(nid);
             }
@@ -587,7 +604,7 @@ pub fn parse_css_color(raw: &str) -> Option<u32> {
         if hex.len() == 6 {
             return u32::from_str_radix(hex, 16).ok();
         }
-        if hex.len() == 3 {
+        if hex.len() == 3 && hex.is_ascii() {
             let cs: Vec<char> = hex.chars().collect();
             let expanded = format!("{0}{0}{1}{1}{2}{2}", cs[0], cs[1], cs[2]);
             return u32::from_str_radix(&expanded, 16).ok();
@@ -991,7 +1008,8 @@ fn layout_node(
 
             if tag == "button" {
                 let label = dom.text_content(nid);
-                let bw = (((label.len() as i32) * 8) + 32).clamp(96, w);
+                let max_bw = w.max(1);
+                let bw = (((label.len() as i32) * 8) + 32).clamp(96.min(max_bw), max_bw);
                 let h = 32;
                 out.push(LayoutBox {
                     node_id: nid,
@@ -1030,11 +1048,12 @@ fn layout_node(
 
             // `<img>` visual element (carries `src` in `href` and `alt` in `text`)
             if tag == "img" {
+                let max_iw = w.max(1);
                 let iw = attrs
                     .get("width")
                     .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
-                    .unwrap_or(w.min(320))
-                    .clamp(32, w);
+                    .unwrap_or(max_iw.min(320))
+                    .clamp(32.min(max_iw), max_iw);
                 let ih = attrs
                     .get("height")
                     .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
@@ -1062,11 +1081,12 @@ fn layout_node(
             }
             // `<svg>` inline vector graphic element
             if tag == "svg" {
+                let max_sw = w.min(240).max(1);
                 let sw = attrs
                     .get("width")
                     .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
                     .unwrap_or(64)
-                    .clamp(24, w.min(240));
+                    .clamp(24.min(max_sw), max_sw);
                 let sh = attrs
                     .get("height")
                     .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
@@ -1494,6 +1514,7 @@ impl AtlasJsVm {
         if stmt.starts_with("setTimeout(")
             && let Some(bo) = stmt.find('{')
             && let Some(bc) = stmt.rfind('}')
+            && bo + 1 <= bc
         {
             self.timers_fired += 1;
             let body = stmt[bo + 1..bc].to_string();
@@ -1505,6 +1526,7 @@ impl AtlasJsVm {
             && let Some(target_id) = extract_selector_id(stmt)
             && let Some(bo) = stmt.find('{')
             && let Some(bc) = stmt.rfind('}')
+            && bo + 1 <= bc
         {
             self.click_handlers.insert(target_id, stmt[bo + 1..bc].to_string());
             return;
@@ -1672,6 +1694,8 @@ pub struct AtlasTab {
     pub url: String,
     pub title: String,
     pub is_start_page: bool,
+    pub is_loading: bool,
+    pub load_progress: f32,
     pub reader_mode: bool,
     pub scroll_y: i32,
     pub dom: DomTree,
@@ -1684,7 +1708,8 @@ pub struct AtlasTab {
     pub history_back: Vec<String>,
     pub history_fwd: Vec<String>,
     pub net_log: Vec<NetworkLogEntry>,
-    /// Real decoded RGBA bitmaps (`w, h, rgba`) fetched via `/api/v1/atlas/asset`, keyed by resolved URL.
+    pub failed_assets: Vec<(String, String)>,
+    /// Real decoded RGBA bitmaps (`w, h, rgba`) fetched via `/api/v1/atlas/asset` or rasterized from inline `<svg>`/`data:image/*`.
     pub loaded_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
     /// Atlas v3 Ladybird-modeled pure-Rust DOM + CSS3 + Tailwind JIT + 4-Context Layout & Paint output.
     pub web_dom: atlas_web::DomTree,
@@ -1701,6 +1726,8 @@ impl AtlasTab {
             url: String::from("atlas://start"),
             title: String::from("New Tab"),
             is_start_page: true,
+            is_loading: false,
+            load_progress: 0.0,
             reader_mode: false,
             scroll_y: 0,
             dom: DomTree::new(),
@@ -1713,6 +1740,7 @@ impl AtlasTab {
             history_back: Vec::new(),
             history_fwd: Vec::new(),
             net_log: Vec::new(),
+            failed_assets: Vec::new(),
             loaded_images: BTreeMap::new(),
             web_dom: empty_dom,
             extra_css: Vec::new(),
@@ -1730,8 +1758,11 @@ impl AtlasTab {
     pub fn load_html(&mut self, url: &str, html: &str, viewport_w: i32) {
         self.url = url.to_string();
         self.is_start_page = url == "atlas://start";
+        self.is_loading = false;
+        self.load_progress = 1.0;
         self.scroll_y = 0;
         self.loaded_images.clear();
+        self.failed_assets.clear();
         self.extra_css.clear();
         self.tls_secure = url.starts_with("https://") || url.starts_with("atlas://");
         self.net_log.clear();
@@ -1785,12 +1816,12 @@ impl AtlasTab {
         } else {
             dom.title()
         };
-        let (layout, legacy_ch) = compute_layout(&dom, &rules, viewport_w);
+        let (layout, _legacy_ch) = compute_layout(&dom, &rules, viewport_w);
         self.dom = dom;
         self.css_rules = rules;
         self.js_vm = vm;
         self.layout = layout;
-        self.content_height = web_render.content_height.max(legacy_ch);
+        self.content_height = web_render.content_height;
         self.web_dom = web_dom;
         self.web_render = web_render;
     }
@@ -1804,9 +1835,9 @@ impl AtlasTab {
             &self.url,
             viewport_w,
         );
-        let (layout, legacy_ch) = compute_layout(&self.dom, &self.css_rules, viewport_w);
+        let (layout, _legacy_ch) = compute_layout(&self.dom, &self.css_rules, viewport_w);
         self.layout = layout;
-        self.content_height = web_render.content_height.max(legacy_ch);
+        self.content_height = web_render.content_height;
         self.web_render = web_render;
     }
 
@@ -1927,8 +1958,12 @@ pub struct AtlasBrowserEngine {
     pub cookies: BTreeMap<String, String>,
     /// Live network URL awaiting fetch by the host/WASM HTTPS bridge (zero hardcoded fake pages!).
     pub pending_fetch_url: Option<String>,
-    /// Prioritized external subresources (`kind: 0=CSS, 1=Image`, `resolved_url`) awaiting host asset fetch.
+    /// Prioritized external subresources (`kind: 0=CSS, 1=Image/WebP/SVG/Data, 2=JS Data`, `resolved_url`).
     pub pending_assets: Vec<(u8, String)>,
+    /// Queued inline `<svg>` standalone XML payloads `(svg_key, xml)` for native host rasterization.
+    pub pending_inline_svgs: Vec<(String, String)>,
+    pub nav_gen: u64,
+    pub active_fetch_tab_id: u32,
     pub last_viewport_w: i32,
     next_tab_id: u32,
 }
@@ -1956,8 +1991,22 @@ impl AtlasBrowserEngine {
             cookies: BTreeMap::new(),
             pending_fetch_url: None,
             pending_assets: Vec::new(),
+            pending_inline_svgs: Vec::new(),
+            nav_gen: 1,
+            active_fetch_tab_id: 1,
             last_viewport_w: 760,
             next_tab_id: 2,
+        }
+    }
+
+    pub fn tick_loading(&mut self, dt_ms: u32) {
+        let dt = (dt_ms as f32) / 1000.0;
+        for tab in &mut self.tabs {
+            if tab.is_loading {
+                tab.load_progress += (0.88 - tab.load_progress) * (dt * 2.4).min(0.35);
+            } else if tab.load_progress > 0.0 && tab.load_progress < 1.0 {
+                tab.load_progress = (tab.load_progress + dt * 4.5).min(1.0);
+            }
         }
     }
 
@@ -2027,18 +2076,22 @@ impl AtlasBrowserEngine {
             self.current_mut().load_html(&target, lab_html, viewport_w);
             return;
         }
-        // Queue real network fetch (`https://...` or `atlas://search?q=...`) — ZERO hardcoded fake templates!
+        // Queue real network fetch (`https://...` or `atlas://search?q=...`) with a sleek non-blocking
+        // top progress bar — NEVER overwrite the viewport with a primitive full-page "Loading..." screen!
+        self.nav_gen = self.nav_gen.saturating_add(1);
+        self.pending_assets.clear();
+        self.pending_inline_svgs.clear();
         self.pending_fetch_url = Some(target.clone());
-        let is_search = target.starts_with("atlas://search?");
-        let label = if is_search { "Aranıyor..." } else { "Yükleniyor..." };
-        let loading_html = format!(
-            "<!doctype html><html><head><title>{label}</title><style>\
-            body {{ background: #FFFFFF; color: #0F172A; padding: 48px 32px; }}\
-            .box {{ max-width: 560px; margin: 0 auto; border: 1px solid #E2E8F0; border-radius: 14px; padding: 24px; background: #F8FAFC; }}\
-            .sub {{ color: #64748B; font-size: 13px; margin-top: 6px; }}\
-            </style></head><body><div class=\"box\"><h2 style=\"margin:0;font-size:18px;\">{label}</h2><p class=\"sub\">{target}</p></div></body></html>"
-        );
-        self.current_mut().load_html(&target, &loading_html, viewport_w);
+        let tid = self.current().id;
+        self.active_fetch_tab_id = tid;
+        let tab = self.current_mut();
+        tab.url = target.clone();
+        tab.tls_secure = target.starts_with("https://") || target.starts_with("atlas://");
+        tab.is_loading = true;
+        tab.load_progress = 0.16;
+        if tab.is_start_page || tab.title == "New Tab" {
+            tab.title = extract_display_domain(&target);
+        }
     }
 
     pub fn navigate_live_html(&mut self, url: &str, live_html: &str, viewport_w: i32) {
@@ -2054,16 +2107,22 @@ impl AtlasBrowserEngine {
 
     pub fn deliver_live_response(&mut self, final_url: &str, html: &str) {
         let vw = self.last_viewport_w.max(320);
-        self.pending_fetch_url = None;
         self.pending_assets.clear();
-        self.current_mut().load_html(final_url, html, vw);
-        // Queue real external CSS stylesheets, `<img>` images & same-origin data scripts!
-        let mut css_urls: Vec<String> = self.current().web_render.external_stylesheets.clone();
-        let mut img_urls: Vec<String> = self.current().web_render.external_images.clone();
-        let script_urls: Vec<String> = self.current().web_render.external_scripts.clone();
+        self.pending_inline_svgs.clear();
+        let target_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == self.active_fetch_tab_id)
+            .unwrap_or(self.active_tab.min(self.tabs.len() - 1));
+        self.tabs[target_idx].load_html(final_url, html, vw);
+        // Queue real external CSS stylesheets, `<img>`/`<picture>`/`data:image` images, inline `<svg>`s & same-origin data scripts!
+        let mut css_urls: Vec<String> = self.tabs[target_idx].web_render.external_stylesheets.clone();
+        let mut img_urls: Vec<String> = self.tabs[target_idx].web_render.external_images.clone();
+        let script_urls: Vec<String> = self.tabs[target_idx].web_render.external_scripts.clone();
+        let inline_svgs = self.tabs[target_idx].web_render.inline_svgs.clone();
 
         let mut shield = crate::atlas_net::AtlasPrivacyEngine::new();
-        let (subs, _blocked) = crate::atlas_net::collect_subresources(&self.current().dom, final_url, &mut shield);
+        let (subs, _blocked) = crate::atlas_net::collect_subresources(&self.tabs[target_idx].dom, final_url, &mut shield);
         for s in subs {
             match s.kind {
                 crate::atlas_net::SubresourceKind::Stylesheet if !css_urls.contains(&s.url) => css_urls.push(s.url),
@@ -2071,24 +2130,104 @@ impl AtlasBrowserEngine {
                 _ => {}
             }
         }
-        for u in css_urls.into_iter().take(8) {
+        for u in css_urls.into_iter().take(12) {
             self.pending_assets.push((0, u));
         }
-        for u in img_urls.into_iter().take(24) {
+        for u in img_urls.into_iter().take(64) {
             self.pending_assets.push((1, u));
         }
-        for u in script_urls.into_iter().take(4) {
+        for u in script_urls.into_iter().take(6) {
             self.pending_assets.push((2, u));
+        }
+        for (k, xml) in inline_svgs.into_iter().take(48) {
+            self.pending_inline_svgs.push((k, xml));
         }
     }
 
-    pub fn deliver_live_search(&mut self, raw_search_url: &str, json_body: &str, dark_mode: bool) {
+    fn target_tab_index(&self) -> usize {
+        self.tabs
+            .iter()
+            .position(|t| t.id == self.active_fetch_tab_id)
+            .unwrap_or(self.active_tab.min(self.tabs.len().saturating_sub(1)))
+    }
+
+    pub fn enqueue_missing_assets_for_tab(&mut self, tab_idx: usize) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let new_svgs: Vec<(String, String)> = self.tabs[tab_idx]
+            .web_render
+            .inline_svgs
+            .iter()
+            .filter(|(k, _)| {
+                !self.tabs[tab_idx].loaded_images.contains_key(k)
+                    && !self.pending_inline_svgs.iter().any(|(pk, _)| pk == k)
+            })
+            .cloned()
+            .collect();
+        for pair in new_svgs {
+            if self.pending_inline_svgs.len() < 48 {
+                self.pending_inline_svgs.push(pair);
+            }
+        }
+        let new_imgs: Vec<String> = self.tabs[tab_idx]
+            .web_render
+            .external_images
+            .iter()
+            .filter(|u| {
+                !self.tabs[tab_idx].loaded_images.contains_key(*u)
+                    && !self.tabs[tab_idx].failed_assets.iter().any(|(fu, _)| fu == *u)
+                    && !self.pending_assets.iter().any(|(_, pu)| pu == *u)
+            })
+            .cloned()
+            .collect();
+        for u in new_imgs {
+            if self.pending_assets.len() < 80 {
+                self.pending_assets.push((1, u));
+            }
+        }
+    }
+
+    pub fn enqueue_missing_assets_for_current(&mut self) {
+        let idx = self.active_tab;
+        self.enqueue_missing_assets_for_tab(idx);
+    }
+
+    pub fn deliver_live_error(&mut self, failed_url: &str, err_msg: &str) {
+        let html = format!(
+            "<!doctype html><html><head><title>Connection Notice</title><style>\
+            body {{ background: #F8FAFC; color: #0F172A; padding: 48px 32px; }}\
+            .card {{ max-width: 560px; margin: 0 auto; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 14px; padding: 24px; }}\
+            h2 {{ margin: 0 0 8px 0; font-size: 18px; }}\
+            p {{ color: #475569; font-size: 13px; margin: 6px 0; }}\
+            </style></head><body><div class=\"card\"><h2>Unable to reach {failed_url}</h2><p>{err_msg}</p><p>Open DevTools (F12) &rarr; Render Doctor to inspect diagnostics.</p></div></body></html>"
+        );
+        self.deliver_live_response(failed_url, &html);
+        let idx = self.target_tab_index();
+        self.tabs[idx].web_render.diagnostics.push(atlas_web::RenderDiagnostic {
+            kind: String::from("network"),
+            element: failed_url.to_string(),
+            detail: err_msg.to_string(),
+            severity: 2,
+            auto_healed: false,
+        });
+        if !self.tabs[idx].failed_assets.iter().any(|(u, _)| u == failed_url) {
+            self.tabs[idx].failed_assets.push((failed_url.to_string(), err_msg.to_string()));
+        }
+    }
+
+    pub fn deliver_live_search_localized(&mut self, raw_search_url: &str, json_body: &str, dark_mode: bool, is_turkish: bool) {
         let vw = self.last_viewport_w.max(320);
-        self.pending_fetch_url = None;
         self.pending_assets.clear();
+        self.pending_inline_svgs.clear();
         let (query, engine, results) = atlas_web::parse_search_json(json_body);
-        let serp_html = atlas_web::build_search_page_html(&query, &engine, &results, dark_mode);
-        self.current_mut().load_html(raw_search_url, &serp_html, vw);
+        let serp_html = atlas_web::build_search_page_html_localized(&query, &engine, &results, dark_mode, is_turkish);
+        let target_idx = self.target_tab_index();
+        self.tabs[target_idx].load_html(raw_search_url, &serp_html, vw);
+    }
+
+    pub fn deliver_live_search(&mut self, raw_search_url: &str, json_body: &str, dark_mode: bool) {
+        self.deliver_live_search_localized(raw_search_url, json_body, dark_mode, false);
     }
 
     pub fn pop_pending_asset(&mut self) -> Option<(u8, String)> {
@@ -2099,21 +2238,49 @@ impl AtlasBrowserEngine {
         }
     }
 
+    pub fn pop_pending_inline_svg(&mut self) -> Option<(String, String)> {
+        if self.pending_inline_svgs.is_empty() {
+            None
+        } else {
+            Some(self.pending_inline_svgs.remove(0))
+        }
+    }
+
+    pub fn record_asset_error(&mut self, asset_url: &str, reason: &str) {
+        let idx = self.target_tab_index();
+        let tab = &mut self.tabs[idx];
+        if tab.failed_assets.len() < 48 && !tab.failed_assets.iter().any(|(u, _)| u == asset_url) {
+            tab.failed_assets.push((asset_url.to_string(), reason.to_string()));
+        }
+        tab.net_log.push(NetworkLogEntry {
+            method: String::from("GET"),
+            url: asset_url.to_string(),
+            status: 0,
+            bytes: 0,
+            protocol: reason.to_string(),
+            blocked: true,
+        });
+    }
+
     pub fn deliver_live_css(&mut self, css_url: &str, css_text: &str) {
         let vw = self.last_viewport_w.max(320);
         let parsed = parse_css_stylesheet(css_text);
-        let tab = self.current_mut();
-        tab.extra_css.push(css_text.to_string());
-        tab.css_rules.extend(parsed);
-        tab.net_log.push(NetworkLogEntry {
-            method: String::from("GET"),
-            url: css_url.to_string(),
-            status: 200,
-            bytes: css_text.len(),
-            protocol: String::from("CSS3 Asset"),
-            blocked: false,
-        });
-        tab.relayout(vw);
+        let idx = self.target_tab_index();
+        {
+            let tab = &mut self.tabs[idx];
+            tab.extra_css.push(css_text.to_string());
+            tab.css_rules.extend(parsed);
+            tab.net_log.push(NetworkLogEntry {
+                method: String::from("GET"),
+                url: css_url.to_string(),
+                status: 200,
+                bytes: css_text.len(),
+                protocol: String::from("CSS3 Asset"),
+                blocked: false,
+            });
+            tab.relayout(vw);
+        }
+        self.enqueue_missing_assets_for_tab(idx);
     }
 
     pub fn deliver_live_image(&mut self, img_url: &str, w: u32, h: u32, rgba: Vec<u8>) {
@@ -2122,7 +2289,8 @@ impl AtlasBrowserEngine {
         }
         let vw = self.last_viewport_w.max(320);
         let byte_len = rgba.len();
-        let tab = self.current_mut();
+        let idx = self.target_tab_index();
+        let tab = &mut self.tabs[idx];
         tab.loaded_images.insert(img_url.to_string(), (w, h, rgba));
         tab.net_log.push(NetworkLogEntry {
             method: String::from("GET"),
@@ -2137,28 +2305,67 @@ impl AtlasBrowserEngine {
 
     pub fn deliver_live_script(&mut self, script_url: &str, js_text: &str) {
         let vw = self.last_viewport_w.max(320);
-        let tab = self.current_mut();
-        tab.net_log.push(NetworkLogEntry {
-            method: String::from("GET"),
-            url: script_url.to_string(),
-            status: 200,
-            bytes: js_text.len(),
-            protocol: String::from("JS Data Asset"),
-            blocked: false,
-        });
-        // Generic hydration for catalog/program data scripts (`"programs": [...]` + empty grid target)
-        if js_text.contains("\"programs\"") && js_text.contains("\"title\"") {
-            let cards = extract_catalog_cards_html(js_text);
-            if !cards.is_empty()
-                && let Some(grid_id) = tab
-                    .web_dom
-                    .get_element_by_id("workshopGrid")
-                    .or_else(|| tab.web_dom.get_element_by_id("catalogGrid"))
-                    .or_else(|| tab.web_dom.get_element_by_id("programsGrid"))
-            {
-                tab.web_dom.set_inner_html(grid_id, &cards);
-                tab.relayout(vw);
+        let idx = self.target_tab_index();
+        let mut hydrated = false;
+        {
+            let tab = &mut self.tabs[idx];
+            tab.net_log.push(NetworkLogEntry {
+                method: String::from("GET"),
+                url: script_url.to_string(),
+                status: 200,
+                bytes: js_text.len(),
+                protocol: String::from("JS Data Asset"),
+                blocked: false,
+            });
+            // Generic hydration for catalog/program data scripts (`"programs": [...]` + empty grid target)
+            if js_text.contains("\"programs\"") && js_text.contains("\"title\"") {
+                let cards = extract_catalog_cards_html(js_text);
+                if !cards.is_empty()
+                    && let Some(grid_id) = tab
+                        .web_dom
+                        .get_element_by_id("workshopGrid")
+                        .or_else(|| tab.web_dom.get_element_by_id("catalogGrid"))
+                        .or_else(|| tab.web_dom.get_element_by_id("programsGrid"))
+                {
+                    tab.web_dom.set_inner_html(grid_id, &cards);
+                    tab.relayout(vw);
+                    hydrated = true;
+                }
             }
+        }
+        if hydrated {
+            self.enqueue_missing_assets_for_tab(idx);
+        }
+    }
+
+    fn navigate_history_target(&mut self, url: String, viewport_w: i32) {
+        self.last_viewport_w = viewport_w.max(320);
+        if url == "atlas://start" {
+            let tab = self.current_mut();
+            tab.is_start_page = true;
+            tab.is_loading = false;
+            tab.load_progress = 0.0;
+            tab.url = url;
+            tab.title = String::from("New Tab");
+            self.pending_fetch_url = None;
+        } else if url == "atlas://js-lab" {
+            self.pending_fetch_url = None;
+            let saved_back = self.current().history_back.clone();
+            let saved_fwd = self.current().history_fwd.clone();
+            self.navigate("atlas://js-lab", viewport_w);
+            self.current_mut().history_back = saved_back;
+            self.current_mut().history_fwd = saved_fwd;
+        } else {
+            self.nav_gen = self.nav_gen.saturating_add(1);
+            self.pending_assets.clear();
+            self.pending_inline_svgs.clear();
+            self.pending_fetch_url = Some(url.clone());
+            self.active_fetch_tab_id = self.current().id;
+            let tab = self.current_mut();
+            tab.url = url;
+            tab.is_start_page = false;
+            tab.is_loading = true;
+            tab.load_progress = 0.16;
         }
     }
 
@@ -2166,16 +2373,7 @@ impl AtlasBrowserEngine {
         if let Some(prev) = self.current_mut().history_back.pop() {
             let cur = self.current().url.clone();
             self.current_mut().history_fwd.push(cur);
-            if prev == "atlas://start" {
-                self.current_mut().is_start_page = true;
-                self.current_mut().url = prev;
-                self.current_mut().title = String::from("Start Page");
-                self.pending_fetch_url = None;
-            } else {
-                self.pending_fetch_url = Some(prev.clone());
-                self.current_mut().url = prev;
-                self.current_mut().relayout(viewport_w);
-            }
+            self.navigate_history_target(prev, viewport_w);
         }
     }
 
@@ -2183,9 +2381,7 @@ impl AtlasBrowserEngine {
         if let Some(next) = self.current_mut().history_fwd.pop() {
             let cur = self.current().url.clone();
             self.current_mut().history_back.push(cur);
-            self.pending_fetch_url = Some(next.clone());
-            self.current_mut().url = next;
-            self.current_mut().relayout(viewport_w);
+            self.navigate_history_target(next, viewport_w);
         }
     }
 

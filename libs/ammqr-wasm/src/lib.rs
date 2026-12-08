@@ -524,6 +524,12 @@ struct Desktop {
     resize_idx: Option<(usize, u8)>, // (win_idx, edge: 1=Right, 2=Bottom, 3=Corner)
     cursor_kind: u32,                // 0=default, 1=ew-resize, 2=ns-resize, 3=nwse-resize
     mission_control_open: bool,
+    mc_anim: f32,
+    mc_selected: usize,
+    alt_shift_hud_ttl_ms: u32,
+    alt_shift_hud_anim: f32,
+    atlas_svg_key: String,
+    atlas_svg_xml: String,
     clipboard_in_buf: Vec<u8>,
     clipboard_out: String,
     state_export_buf: String,
@@ -887,6 +893,12 @@ impl Desktop {
             resize_idx: None,
             cursor_kind: 0,
             mission_control_open: false,
+            mc_anim: 0.0,
+            mc_selected: 0,
+            alt_shift_hud_ttl_ms: 0,
+            alt_shift_hud_anim: 0.0,
+            atlas_svg_key: String::new(),
+            atlas_svg_xml: String::new(),
             clipboard_in_buf: Vec::new(),
             clipboard_out: String::new(),
             state_export_buf: String::new(),
@@ -1608,6 +1620,11 @@ impl Desktop {
         self.windows[idx].z = self.z_counter;
         self.atrium_open = false;
         self.desktop_focused = false;
+        if idx != AppId::NavisBrowser as usize {
+            self.atlas_app.url_bar_focused = false;
+            self.atlas_app.start_box_focused = false;
+            self.atlas_app.menu_open = false;
+        }
 
         if was_hidden {
             let (slot_opt, dock_cx, dock_cy) = self.dock_slot_and_center(idx);
@@ -3109,11 +3126,18 @@ impl Desktop {
         if w.maximized || !w.open {
             return 0;
         }
-        let near_r = x >= w.x + w.w - 10 && x <= w.x + w.w + 4 && y >= w.y + 36 && y <= w.y + w.h + 4;
-        let near_b = y >= w.y + w.h - 10 && y <= w.y + w.h + 4 && x >= w.x + 12 && x <= w.x + w.w + 4;
-        if near_r && near_b {
-            3
-        } else if near_r {
+        // Generous bottom-right corner hit zone (14px in, 6px out) + clean 5px interior edge strips
+        // so right-edge resize NEVER hijacks Atlas's scrollbar while corner drag is effortless!
+        let in_corner = x >= w.x + w.w - 14
+            && x <= w.x + w.w + 6
+            && y >= w.y + w.h - 14
+            && y <= w.y + w.h + 6;
+        if in_corner {
+            return 3;
+        }
+        let near_r = x >= w.x + w.w - 5 && x <= w.x + w.w + 5 && y >= w.y + 36 && y <= w.y + w.h + 5;
+        let near_b = y >= w.y + w.h - 6 && y <= w.y + w.h + 5 && x >= w.x + 12 && x <= w.x + w.w + 5;
+        if near_r {
             1
         } else if near_b {
             2
@@ -3648,68 +3672,163 @@ impl Desktop {
     }
 
     fn draw_mission_control(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN], atlas: &[u8; ICON_ATLAS_LEN], atlas_ready: bool) {
+        let p = self.mc_anim.clamp(0.0, 1.0);
+        let inv = 1.0 - p;
+        let ease = 1.0 - inv * inv * inv;
+        let lift = ((1.0 - ease) * 26.0) as i32;
+        let scrim_a = (ease * 195.0) as u32;
+        let blur_w = 255u32.saturating_sub(scrim_a);
         for y in 28..HEIGHT {
             let row = y * WIDTH * 4;
             for x in 0..WIDTH {
                 let off = row + x * 4;
                 if self.light_mode {
-                    fb[off] = ((241u32 * 185 + (blur[off] as u32) * 70) / 255) as u8;
-                    fb[off + 1] = ((245u32 * 185 + (blur[off + 1] as u32) * 70) / 255) as u8;
-                    fb[off + 2] = ((249u32 * 185 + (blur[off + 2] as u32) * 70) / 255) as u8;
+                    fb[off] = ((241u32 * scrim_a + (blur[off] as u32) * blur_w) / 255) as u8;
+                    fb[off + 1] = ((245u32 * scrim_a + (blur[off + 1] as u32) * blur_w) / 255) as u8;
+                    fb[off + 2] = ((249u32 * scrim_a + (blur[off + 2] as u32) * blur_w) / 255) as u8;
                 } else {
-                    fb[off] = ((7u32 * 195 + (blur[off] as u32) * 60) / 255) as u8;
-                    fb[off + 1] = ((12u32 * 195 + (blur[off + 1] as u32) * 60) / 255) as u8;
-                    fb[off + 2] = ((24u32 * 195 + (blur[off + 2] as u32) * 60) / 255) as u8;
+                    fb[off] = ((7u32 * scrim_a + (blur[off] as u32) * blur_w) / 255) as u8;
+                    fb[off + 1] = ((12u32 * scrim_a + (blur[off + 1] as u32) * blur_w) / 255) as u8;
+                    fb[off + 2] = ((24u32 * scrim_a + (blur[off + 2] as u32) * blur_w) / 255) as u8;
                 }
                 fb[off + 3] = 255;
             }
         }
+        let (acc, _) = self.accent();
         let title_col = if self.light_mode { 0x0F172A } else { INK };
         let sub_col = if self.light_mode { 0x475569 } else { MUTED };
-        let hdr = "Mission Control  ·  Click a window to focus or press Esc";
-        let hw = self.text.measure(FontKind::SansSemiBold, 16, hdr);
-        self.text.draw(fb, FontKind::SansSemiBold, 16, (WIDTH as i32 - hw) / 2, 56, hdr, title_col, 252);
+        let hdr = "Mission Control  ·  Alt+Tab or Arrows to cycle  ·  Enter to focus  ·  Esc to close";
+        let hw = self.text.measure(FontKind::SansSemiBold, 15, hdr);
+        self.text.draw(fb, FontKind::SansSemiBold, 15, (WIDTH as i32 - hw) / 2, 54 + lift / 2, hdr, title_col, (252.0 * ease) as u8);
 
-        let open_list: Vec<usize> = self
+        let mut open_list: Vec<usize> = self
             .windows
             .iter()
             .enumerate()
             .filter(|(_, w)| w.open || w.minimized)
             .map(|(i, _)| i)
             .collect();
+        open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
+        open_list.truncate(9);
+        if open_list.is_empty() {
+            let empty_msg = "No open windows";
+            let ew = self.text.measure(FontKind::SansRegular, 14, empty_msg);
+            self.text.draw(fb, FontKind::SansRegular, 14, (WIDTH as i32 - ew) / 2, 260, empty_msg, sub_col, (220.0 * ease) as u8);
+            return;
+        }
+        let sel_idx = self.mc_selected % open_list.len();
         let top = self.top_window_idx();
         let card_w = 340;
-        let card_h = 156;
+        let card_h = 160;
         let gap = 24;
         let cols = 3usize;
         let grid_w = (cols as i32) * card_w + ((cols as i32) - 1) * gap;
         let x0 = (WIDTH as i32 - grid_w) / 2;
-        let y0 = 104;
+        let y0 = 104 + lift;
+        let card_a = (242.0 * ease) as u8;
         for (ci, &wi) in open_list.iter().take(9).enumerate() {
             let col = (ci % cols) as i32;
             let row = (ci / cols) as i32;
             let cx = x0 + col * (card_w + gap);
             let cy = y0 + row * (card_h + gap);
             let hovered = (cx..=cx + card_w).contains(&self.mouse_x) && (cy..=cy + card_h).contains(&self.mouse_y);
+            let is_sel = ci == sel_idx;
             let is_top = top == Some(wi);
+            let active = hovered || is_sel;
             let w = &self.windows[wi];
             let meta = &APP_CATALOG[wi];
             draw_soft_shadow(fb, cx, cy, card_w, card_h, 16.0);
             if self.light_mode {
-                fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 16.0, 0xFFFFFF, 245, if hovered || is_top { 0x0284C7 } else { 0xCBD5E1 }, if hovered || is_top { 220 } else { 150 });
+                fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 16.0, 0xFFFFFF, card_a, if active { acc } else if is_top { 0x0284C7 } else { 0xCBD5E1 }, if active { 245 } else { 150 });
             } else {
-                fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 16.0, 0x0E192D, 240, if hovered || is_top { 0x38BDF8 } else { 0x94A3B8 }, if hovered || is_top { 210 } else { 65 });
+                fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 16.0, 0x0E192D, card_a, if active { acc } else if is_top { 0x38BDF8 } else { 0x94A3B8 }, if active { 240 } else { 70 });
             }
-            blit_squircle_icon(fb, cx + 18, cy + 18, 48, 12.0, atlas, meta.id.icon_idx(), atlas_ready, 0xFFFFFF, 34);
-            self.text.draw(fb, FontKind::SansSemiBold, 15, cx + 80, cy + 22, meta.name, title_col, 252);
-            self.text.draw(fb, FontKind::SansRegular, 11, cx + 80, cy + 44, meta.subtitle, sub_col, 232);
-            let status = if w.minimized { "Minimized" } else if is_top { "Focused" } else { "Open" };
+            if active {
+                draw_rounded_border(fb, cx - 1, cy - 1, card_w + 2, card_h + 2, 17.0, acc, (210.0 * ease) as u8);
+            }
+            blit_squircle_icon(fb, cx + 18, cy + 16, 46, 12.0, atlas, meta.id.icon_idx(), atlas_ready, 0xFFFFFF, 34);
+            self.text.draw(fb, FontKind::SansSemiBold, 15, cx + 76, cy + 20, meta.name, title_col, (252.0 * ease) as u8);
+            self.text.draw(fb, FontKind::SansRegular, 11, cx + 76, cy + 41, meta.subtitle, sub_col, (232.0 * ease) as u8);
+            // Mini stylized window preview card (no empty black void!)
+            let preview_bg = if self.light_mode { 0xF1F5F9 } else { 0x0B1324 };
+            let bar_tint = if self.light_mode { 0xCBD5E1 } else { 0x1E293B };
+            fill_rounded_rect(fb, cx + 18, cy + 72, card_w - 36, 52, 9.0, preview_bg, (242.0 * ease) as u8);
+            draw_rounded_border(fb, cx + 18, cy + 72, card_w - 36, 52, 9.0, bar_tint, (180.0 * ease) as u8);
+            fill_aa_circle(fb, (cx + 31) as f32, (cy + 85) as f32, 3.2, 0xFF5F56, 245);
+            fill_aa_circle(fb, (cx + 42) as f32, (cy + 85) as f32, 3.2, 0xFFBD2E, 245);
+            fill_aa_circle(fb, (cx + 53) as f32, (cy + 85) as f32, 3.2, 0x27C93F, 245);
+            fill_rounded_rect(fb, cx + 68, cy + 81, 130, 8, 4.0, acc, if active { 145 } else { 72 });
+            fill_rounded_rect(fb, cx + 30, cy + 98, card_w - 80, 6, 3.0, bar_tint, 190);
+            fill_rounded_rect(fb, cx + 30, cy + 110, card_w - 134, 6, 3.0, bar_tint, 135);
+            let status = if w.minimized { "Minimized" } else if is_sel { "Selected · Enter" } else if is_top { "Focused" } else { "Open" };
             let geom = format!("{}x{} · {status}", w.w, w.h);
-            self.text.draw(fb, FontKind::MonoRegular, 10, cx + 20, cy + card_h - 30, &geom, if is_top { 0x0284C7 } else { sub_col }, 235);
-            fill_rounded_rect(fb, cx + 18, cy + 78, card_w - 36, 40, 8.0, if self.light_mode { 0xF1F5F9 } else { 0x09111E }, 240);
-            fill_aa_circle(fb, (cx + 32) as f32, (cy + 92) as f32, 3.5, 0xFF5F56, 255);
-            fill_aa_circle(fb, (cx + 44) as f32, (cy + 92) as f32, 3.5, 0xFFBD2E, 255);
-            fill_aa_circle(fb, (cx + 56) as f32, (cy + 92) as f32, 3.5, 0x27C93F, 255);
+            self.text.draw(fb, FontKind::MonoRegular, 10, cx + 20, cy + card_h - 24, &geom, if active { acc } else { sub_col }, (238.0 * ease) as u8);
+        }
+    }
+
+    fn draw_alt_shift_hud(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+        if self.alt_shift_hud_ttl_ms == 0 {
+            return;
+        }
+        let pal = self.design.palette();
+        let enter_p = self.alt_shift_hud_anim.clamp(0.0, 1.0);
+        let inv = 1.0 - enter_p;
+        let enter_e = 1.0 - inv * inv * inv; // crisp spring-out curve
+        let exit_e = (self.alt_shift_hud_ttl_ms as f32 / 240.0).clamp(0.0, 1.0);
+        let vis = (enter_e * exit_e).clamp(0.0, 1.0);
+        if vis < 0.02 {
+            return;
+        }
+        let hw = 356;
+        let hh = 76;
+        let hx = (WIDTH as i32 - hw) / 2;
+        let hy = 548 + ((1.0 - enter_e) * 20.0) as i32;
+        draw_soft_shadow(fb, hx, hy, hw, hh, 20.0);
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            hx,
+            hy,
+            hw,
+            hh,
+            20.0,
+            pal.topbar_bg,
+            (242.0 * vis) as u8,
+            pal.accent,
+            (180.0 * vis) as u8,
+        );
+        let title = if self.locale == 1 {
+            "Alt + Shift · Klavye Düzeni"
+        } else {
+            "Alt + Shift · Input Language"
+        };
+        let tw = self.text.measure(FontKind::SansMedium, 11, title);
+        self.text.draw(fb, FontKind::SansMedium, 11, hx + (hw - tw) / 2, hy + 10, title, pal.ink_secondary, (235.0 * vis) as u8);
+
+        let layouts = [
+            ("US", "English US"),
+            ("TR", "Türkçe Q"),
+            ("DE", "Deutsch"),
+        ];
+        let active_idx = self.settings_app.store.keyboard_layout_idx % layouts.len();
+        let pill_w = 104;
+        let pill_h = 34;
+        let gap = 10;
+        let px0 = hx + (hw - (3 * pill_w + 2 * gap)) / 2;
+        let py = hy + 30;
+        for (i, (code, name)) in layouts.iter().enumerate() {
+            let px = px0 + (i as i32) * (pill_w + gap);
+            let is_act = i == active_idx;
+            if is_act {
+                fill_rounded_rect(fb, px, py, pill_w, pill_h, 10.0, pal.accent, (240.0 * vis) as u8);
+            } else {
+                fill_rounded_rect(fb, px, py, pill_w, pill_h, 10.0, pal.card_bg, (190.0 * vis) as u8);
+                draw_rounded_border(fb, px, py, pill_w, pill_h, 10.0, pal.card_border, (150.0 * vis) as u8);
+            }
+            let fg_code = if is_act { accent_fg(pal.accent) } else { pal.ink_primary };
+            let fg_name = if is_act { accent_fg(pal.accent) } else { pal.ink_secondary };
+            self.text.draw(fb, FontKind::MonoRegular, 11, px + 10, py + 11, code, fg_code, (250.0 * vis) as u8);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 11, px + 32, py + 11, px + pill_w - 6, name, fg_name, (245.0 * vis) as u8);
         }
     }
 
@@ -3942,7 +4061,19 @@ impl Desktop {
         self.extra_apps.tick(dt_ms, self.tick_ms);
         self.files_app.tick(dt_ms);
         self.settings_app.tick(dt_ms, self.tick_ms);
+        self.atlas_app.tick(dt_ms);
         self.desktop_ws.tick(dt_ms);
+        if self.alt_shift_hud_ttl_ms > 0 {
+            self.alt_shift_hud_ttl_ms = self.alt_shift_hud_ttl_ms.saturating_sub(dt_ms);
+            self.alt_shift_hud_anim = (self.alt_shift_hud_anim + (dt_ms as f32) / 180.0).min(1.0);
+        } else {
+            self.alt_shift_hud_anim = 0.0;
+        }
+        if self.mission_control_open {
+            self.mc_anim = (self.mc_anim + (dt_ms as f32) / 190.0).min(1.0);
+        } else {
+            self.mc_anim = 0.0;
+        }
         if let Some(sact) = self.setup_studio.tick(dt_ms) {
             self.apply_setup_studio_action(sact);
         }
@@ -4232,17 +4363,27 @@ impl Desktop {
             return;
         }
 
-        // 00c. Active Floating `Atlas` Command Bar / Downloads Popover
-        if self.windows[AppId::NavisBrowser as usize].open && self.atlas_app.has_floating_overlay() {
+        // 00c. Active Floating `Atlas` Command Bar / Downloads Popover (only when Atlas is topmost!)
+        if self.top_window_idx() == Some(AppId::NavisBrowser as usize)
+            && self.atlas_app.has_floating_overlay()
+        {
             let w = self.windows[AppId::NavisBrowser as usize].clone();
-            let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
-            if let Some(exe) = act.launch_wine_exe {
-                let _ = self.wine_ui.open_named_exe_or_sample(&exe);
+            if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
+                let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
+                if let Some(exe) = act.launch_wine_exe {
+                    let _ = self.wine_ui.open_named_exe_or_sample(&exe);
+                }
+                if let Some(msg) = act.toast {
+                    self.toast(&msg);
+                }
+                return;
+            } else {
+                // Click outside Atlas dismisses its floating menu/autocomplete and falls through cleanly!
+                self.atlas_app.menu_open = false;
+                self.atlas_app.engine.downloads_open = false;
+                self.atlas_app.url_bar_focused = false;
+                self.atlas_app.start_box_focused = false;
             }
-            if let Some(msg) = act.toast {
-                self.toast(&msg);
-            }
-            return;
         }
 
         // 0. Active Right-Click Frosted-Glass Context Menu (highest priority)
@@ -4562,15 +4703,17 @@ impl Desktop {
 
         // 1c. Mission Control Window Switcher Overlay Click
         if self.mission_control_open && y > 30 {
-            let open_list: Vec<usize> = self
+            let mut open_list: Vec<usize> = self
                 .windows
                 .iter()
                 .enumerate()
                 .filter(|(_, w)| w.open || w.minimized)
                 .map(|(i, _)| i)
                 .collect();
+            open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
+            open_list.truncate(9);
             let card_w = 340;
-            let card_h = 156;
+            let card_h = 160;
             let gap = 24;
             let grid_w = 3 * card_w + 2 * gap;
             let x0 = (WIDTH as i32 - grid_w) / 2;
@@ -5014,7 +5157,7 @@ impl Desktop {
 
         // 6. Floating Glass Deck Dock (Split Utility Pill + Live-Sized App Launcher Pill!)
         let (util_rect, (dock_x, dock_y, dock_w, dock_h)) = self.dock_layout_rects();
-        if (!self.design.dock_auto_hide || self.mouse_y >= 632) && (dock_y - 16..=dock_y + dock_h + 10).contains(&y) {
+        if (!self.design.dock_auto_hide || self.mouse_y >= 632) && (dock_y - 24..=dock_y + dock_h + 10).contains(&y) {
             // Left Slate Utility Pill (`Clock/Date` | `Search` | `Control Center`)
             if let Some((ux, uy, uw, uh)) = util_rect
                 && (ux..=ux + uw).contains(&x)
@@ -5116,6 +5259,16 @@ impl Desktop {
         let order = self.sorted_open_indices();
         for &idx in order.iter().rev() {
             let w = self.windows[idx].clone();
+            // Edge & Corner Resize Halo extends 5..6px outside window bounds to match hover cursor 1:1!
+            if button == 0 {
+                let edge = Self::detect_resize_edge(&w, x, y);
+                if edge != 0 {
+                    self.focus_window(idx);
+                    self.resize_idx = Some((idx, edge));
+                    self.cursor_kind = edge as u32;
+                    return;
+                }
+            }
             if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
                 let rx = x - w.x;
                 let ry = y - w.y;
@@ -5135,16 +5288,6 @@ impl Desktop {
                     return;
                 }
                 self.focus_window(idx);
-
-                // v7.0.0 Edge & Corner Window Resizing (Right, Bottom, Bottom-Right)
-                if button == 0 {
-                    let edge = Self::detect_resize_edge(&w, x, y);
-                    if edge != 0 {
-                        self.resize_idx = Some((idx, edge));
-                        self.cursor_kind = edge as u32;
-                        return;
-                    }
-                }
 
                 // ShellX Integrated Tab Bar clicks before drag (matches rendered 112px tab width / 118px stride 1:1!)
                 if w.app == AppId::ShellX && ry <= 42 {
@@ -5611,10 +5754,12 @@ impl Desktop {
             let wx = self.windows[idx].x;
             let wy = self.windows[idx].y;
             if edge == 1 || edge == 3 {
-                self.windows[idx].w = (x - wx).clamp(440, WIDTH as i32 - wx - 8);
+                let max_w = (WIDTH as i32 - wx - 8).max(440);
+                self.windows[idx].w = (x - wx).clamp(440, max_w);
             }
             if edge == 2 || edge == 3 {
-                self.windows[idx].h = (y - wy).clamp(320, HEIGHT as i32 - wy - 76);
+                let max_h = (HEIGHT as i32 - wy - 76).max(320);
+                self.windows[idx].h = (y - wy).clamp(320, max_h);
             }
             if self.windows[idx].app == AppId::NavisBrowser {
                 let nw = self.windows[idx].w;
@@ -5697,20 +5842,29 @@ impl Desktop {
         if self.stage != Stage::Desktop || delta_y == 0 {
             return;
         }
-        // Route wheel scrolling to topmost window under pointer (Files / Atlas)
+        let adj_delta = if self.settings_app.store.natural_scrolling { delta_y } else { -delta_y };
+        // Route wheel scrolling to topmost window under pointer (Files / Settings / Atlas / Activity)
         let order = self.sorted_open_indices();
         for &idx in order.iter().rev() {
             let w = &self.windows[idx];
             if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
                 match w.app {
                     AppId::Vault => {
-                        self.files_app.on_mouse_wheel(delta_y);
+                        self.files_app.on_mouse_wheel(adj_delta);
                     }
                     AppId::Settings => {
-                        self.settings_app.on_mouse_wheel(delta_y, w.h);
+                        self.settings_app.on_mouse_wheel(adj_delta, w.h);
                     }
                     AppId::NavisBrowser => {
-                        self.atlas_app.on_mouse_wheel(x - w.x, w.w, delta_y);
+                        self.atlas_app.on_mouse_wheel(x - w.x, w.w, adj_delta);
+                    }
+                    AppId::Monitor | AppId::XRay | AppId::PacketScope => {
+                        let count = self.activity_procs.len().max(1);
+                        if adj_delta > 0 {
+                            self.monitor_selected = (self.monitor_selected + 1).min(count - 1);
+                        } else {
+                            self.monitor_selected = self.monitor_selected.saturating_sub(1);
+                        }
                     }
                     _ => {}
                 }
@@ -5729,15 +5883,146 @@ impl Desktop {
             if c == 0xE020 { Some(' ') } else { char::from_u32(c) }
         };
 
-        // 000. Global Mission Control (`Alt+Tab`=0xE025, `F3`=0xE026) & Copy (`Ctrl+C`=0xE027)
+        // 0000. Lock Screen Guard (highest priority — NEVER allow Alt+Tab, Ctrl+Space, F3, Ctrl+W, etc. to bypass!)
+        if self.stage == Stage::Lock {
+            if ch == 9 {
+                self.password_mode = !self.password_mode;
+                zeroize_string(&mut self.secret_input);
+                if !self.auth_error.starts_with("Locked for ") {
+                    self.auth_error.clear();
+                }
+            } else if ch == 13 {
+                self.attempt_login();
+            } else if ch == 8 {
+                self.secret_input.pop();
+            } else if ch == 0xE02B {
+                zeroize_string(&mut self.secret_input);
+            } else if is_printable_unicode(ch)
+                && self.secret_input.len() < 24
+                && let Some(c) = to_text_char(ch)
+                && (self.password_mode || c.is_ascii_digit())
+            {
+                self.secret_input.push(c);
+                if !self.auth_error.starts_with("Locked for ") {
+                    self.auth_error.clear();
+                }
+            }
+            return;
+        }
+
+        // 000a. Animated `Alt+Shift` Keyboard Layout Switcher (`0xE029`)
+        // Switches keyboard layout + Atlas Accept-Language cleanly without abruptly translating OS chrome!
+        if ch == 0xE029 {
+            let next_layout = (self.settings_app.store.keyboard_layout_idx + 1) % 3;
+            self.settings_app.store.keyboard_layout_idx = next_layout;
+            self.atlas_app.eco.settings.accept_lang_idx = match next_layout {
+                1 => 2, // Turkish (tr-TR)
+                2 => 3, // German (de-DE)
+                _ => 1, // English (en-US)
+            };
+            self.alt_shift_hud_ttl_ms = 1450;
+            self.alt_shift_hud_anim = 0.0;
+            return;
+        }
+
+        // Guard modal Setup Studio & System Dialogs before desktop global shortcuts
+        if self.setup_studio.open || self.system_dialog.is_some() {
+            if ch == 27 {
+                self.setup_studio.open = false;
+                self.system_dialog = None;
+            }
+            return;
+        }
+
+        // 000b. Global Pulse Search (`Ctrl+Space` = `0xE02C`)
+        if ch == 0xE02C {
+            self.active_menu_bar = None;
+            self.mission_control_open = false;
+            self.control_center_open = false;
+            self.atrium_open = false;
+            self.pulse_open = !self.pulse_open;
+            self.pulse_selected = 0;
+            return;
+        }
+
+        // 000c. Atlas DevTools Render Doctor (`F12` = `0xE02A`) & Focus URL Bar (`Ctrl+L` = `0xE021`)
+        if ch == 0xE02A {
+            self.active_menu_bar = None;
+            self.pulse_open = false;
+            self.mission_control_open = false;
+            self.control_center_open = false;
+            self.focus_window(AppId::NavisBrowser as usize);
+            let ww = self.windows[AppId::NavisBrowser as usize].w;
+            let _ = self.atlas_app.on_key_char(0xE02A, ww);
+            self.toast(if self.atlas_app.engine.devtools_open {
+                "Atlas DevTools Render Doctor opened (F12)"
+            } else {
+                "Atlas DevTools closed"
+            });
+            return;
+        }
+        if ch == 0xE021 && self.windows[AppId::NavisBrowser as usize].open {
+            self.pulse_open = false;
+            self.mission_control_open = false;
+            self.control_center_open = false;
+            self.focus_window(AppId::NavisBrowser as usize);
+            let ww = self.windows[AppId::NavisBrowser as usize].w;
+            let _ = self.atlas_app.on_key_char(0xE021, ww);
+            return;
+        }
+
+        // 000. Global Mission Control (`Alt+Tab`=0xE025, `F3`=0xE026) & Copy (`Ctrl+C`=0xE027/0xE028)
         if ch == 0xE025 || ch == 0xE026 {
             self.active_menu_bar = None;
-            self.mission_control_open = !self.mission_control_open;
+            self.pulse_open = false;
+            self.control_center_open = false;
+            let mut open_list: Vec<usize> = self
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.open || w.minimized)
+                .map(|(i, _)| i)
+                .collect();
+            open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
+            open_list.truncate(9);
+            if ch == 0xE026 {
+                self.mission_control_open = !self.mission_control_open;
+                if self.mission_control_open {
+                    self.mc_anim = 0.0;
+                    self.mc_selected = 0;
+                }
+            } else if !self.mission_control_open {
+                self.mission_control_open = true;
+                self.mc_anim = 0.0;
+                self.mc_selected = if open_list.len() > 1 { 1 } else { 0 };
+            } else if !open_list.is_empty() {
+                self.mc_selected = (self.mc_selected + 1) % open_list.len();
+            }
             return;
         }
         if self.mission_control_open {
+            let mut open_list: Vec<usize> = self
+                .windows
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| w.open || w.minimized)
+                .map(|(i, _)| i)
+                .collect();
+            open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
+            open_list.truncate(9);
             if ch == 27 {
                 self.mission_control_open = false;
+            } else if ch == 13 {
+                if let Some(&wi) = open_list.get(self.mc_selected % open_list.len().max(1)) {
+                    self.mission_control_open = false;
+                    self.focus_window(wi);
+                } else {
+                    self.mission_control_open = false;
+                }
+            } else if (ch == 9 || ch == 19 || ch == 17) && !open_list.is_empty() {
+                self.mc_selected = (self.mc_selected + 1) % open_list.len();
+            } else if (ch == 18 || ch == 16) && !open_list.is_empty() {
+                self.mc_selected = if self.mc_selected == 0 { open_list.len() - 1 } else { self.mc_selected - 1 };
             }
             return;
         }
@@ -5816,31 +6101,6 @@ impl Desktop {
                 }
                 if self.rename_buf.chars().count() < 48 {
                     self.rename_buf.push(c);
-                }
-            }
-            return;
-        }
-
-        // 1. Lock Screen keys
-        if self.stage == Stage::Lock {
-            if ch == 9 {
-                self.password_mode = !self.password_mode;
-                zeroize_string(&mut self.secret_input);
-                if !self.auth_error.starts_with("Locked for ") {
-                    self.auth_error.clear();
-                }
-            } else if ch == 13 {
-                self.attempt_login();
-            } else if ch == 8 {
-                self.secret_input.pop();
-            } else if is_printable_unicode(ch)
-                && self.secret_input.len() < 24
-                && let Some(c) = to_text_char(ch)
-                && (self.password_mode || c.is_ascii_digit())
-            {
-                self.secret_input.push(c);
-                if !self.auth_error.starts_with("Locked for ") {
-                    self.auth_error.clear();
                 }
             }
             return;
@@ -6006,13 +6266,9 @@ impl Desktop {
             }
         }
 
-        // 3d. Atlas v3 Ladybird Inline LocationEdit, Search, Find & Scroll Keyboard Input
-        if self.windows[AppId::NavisBrowser as usize].open
-            && (self.atlas_app.has_floating_overlay()
-                || self.atlas_app.url_bar_focused
-                || self.atlas_app.start_box_focused
-                || self.atlas_app.engine.find_open
-                || self.top_window_idx() == Some(AppId::NavisBrowser as usize))
+        // 3d. Atlas v3 Ladybird Inline LocationEdit, Search, Find & Scroll Keyboard Input (ONLY when Atlas is focused!)
+        if self.top_window_idx() == Some(AppId::NavisBrowser as usize)
+            && self.windows[AppId::NavisBrowser as usize].open
         {
             let ww = self.windows[AppId::NavisBrowser as usize].w;
             let act = self.atlas_app.on_key_char(text_ch, ww);
@@ -6293,10 +6549,11 @@ impl Desktop {
                 .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, pal.accent, &pal);
         }
 
-        // 6c. v4.3 `Atlas` Browser Floating Overlays (`Arc Command Bar` & `Downloads Popover`)
-        if self.windows[AppId::NavisBrowser as usize].open && self.atlas_app.has_floating_overlay() {
+        // 6c. v4.3 `Atlas` Browser Floating Overlays (`Arc Command Bar` & `Downloads Popover` — only when topmost!)
+        if top == Some(AppId::NavisBrowser as usize) && self.atlas_app.has_floating_overlay() {
             let w = self.windows[AppId::NavisBrowser as usize].clone();
             let (acc, _) = self.accent();
+            self.atlas_app.last_locale = self.locale;
             self.atlas_app
                 .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, acc);
         }
@@ -6328,9 +6585,12 @@ impl Desktop {
             self.text.draw_clipped(fb, FontKind::SansMedium, 12, tx + 28, ty + 11, tx + tw - 12, &msg, pal.ink_primary, 252);
         }
 
-        // 9. Animated Right-to-Left Slide-In "GAMING MODE ON" HUD Toast
+        // 9. Animated Right-to-Left Slide-In "GAMING MODE ON" HUD Toast & Animated `Alt+Shift` Layout HUD
         if self.gaming_toast.active {
             self.draw_gaming_toast(fb, blur, atlas, atlas_ready);
+        }
+        if self.alt_shift_hud_ttl_ms > 0 {
+            self.draw_alt_shift_hud(fb, blur);
         }
 
         // 10. Top Menu Dropdown, Right-Click Frosted-Glass Context Menu & System Dialogs (topmost!)
@@ -7193,6 +7453,7 @@ impl Desktop {
             AppId::Settings => self.draw_settings(fb, blur, atlas, atlas_ready, &w),
             AppId::NavisBrowser => {
                 let (acc, _) = self.accent();
+                self.atlas_app.last_locale = self.locale;
                 self.atlas_app
                     .draw(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, acc, self.light_mode);
                 self.draw_traffic_lights(fb, w.x, w.y);
@@ -9187,9 +9448,11 @@ pub extern "C" fn wasm_set_theme(idx: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_open_app(app_id: u32) {
     with_desktop(|d| {
+        if d.stage == Stage::Lock {
+            return;
+        }
         let idx = app_id as usize;
         if idx < APP_COUNT {
-            d.stage = Stage::Desktop;
             d.pulse_open = false;
             d.control_center_open = false;
             d.atrium_open = false;
@@ -9201,7 +9464,9 @@ pub extern "C" fn wasm_open_app(app_id: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_toggle_atrium() {
     with_desktop(|d| {
-        d.stage = Stage::Desktop;
+        if d.stage == Stage::Lock {
+            return;
+        }
         d.control_center_open = false;
         d.atrium_open = false;
         d.pulse_open = !d.pulse_open;
@@ -9245,7 +9510,9 @@ pub extern "C" fn wasm_run_cmd_preset(idx: u32) {
             d.focus_window(AppId::XRay as usize);
         }
         11 => {
-            d.stage = Stage::Desktop;
+            if d.stage == Stage::Lock {
+                return;
+            }
             d.pulse_open = !d.pulse_open;
             d.pulse_selected = 0;
         }
@@ -9989,10 +10256,85 @@ pub extern "C" fn wasm_atlas_clear_pending_url() {
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_atlas_alloc_rx(len: usize) -> *mut u8 {
     with_desktop(|d| {
-        let clamped = len.min(6 * 1024 * 1024);
-        d.atlas_rx_buf.resize(clamped, 0);
+        if len == 0 || len > 6 * 1024 * 1024 {
+            return core::ptr::null_mut();
+        }
+        d.atlas_rx_buf.resize(len, 0);
         d.atlas_rx_buf.as_mut_ptr()
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_nav_gen() -> u32 {
+    with_desktop(|d| d.atlas_app.engine.nav_gen as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_accept_lang_idx() -> u32 {
+    with_desktop(|d| d.atlas_app.eco.settings.accept_lang_idx as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_deliver_error(url_len: usize, err_len: usize) {
+    with_desktop(|d| {
+        let total = url_len.saturating_add(err_len);
+        if total <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            let err = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
+            d.atlas_app.engine.deliver_live_error(&url, &err);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_record_asset_error(url_len: usize, err_len: usize) {
+    with_desktop(|d| {
+        let total = url_len.saturating_add(err_len);
+        if total <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            let err = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
+            d.atlas_app.engine.record_asset_error(&url, &err);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_next_svg_xml_len() -> usize {
+    with_desktop(|d| {
+        if !d.atlas_app.eco.settings.native_svg_webp {
+            return 0;
+        }
+        if d.atlas_svg_xml.is_empty()
+            && let Some((key, xml)) = d.atlas_app.engine.pop_pending_inline_svg()
+        {
+            d.atlas_svg_key = key;
+            d.atlas_svg_xml = xml;
+        }
+        d.atlas_svg_xml.len()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_next_svg_key_ptr() -> *const u8 {
+    with_desktop(|d| d.atlas_svg_key.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_next_svg_key_len() -> usize {
+    with_desktop(|d| d.atlas_svg_key.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_next_svg_xml_ptr() -> *const u8 {
+    with_desktop(|d| d.atlas_svg_xml.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_pop_svg() {
+    with_desktop(|d| {
+        d.atlas_svg_key.clear();
+        d.atlas_svg_xml.clear();
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -10002,6 +10344,7 @@ pub extern "C" fn wasm_atlas_deliver_html(url_len: usize, html_len: usize) {
         if total <= d.atlas_rx_buf.len() {
             let final_url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let html = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
+            d.text.reset_glyph_diagnostics();
             d.atlas_app.engine.deliver_live_response(&final_url, &html);
         }
     });
@@ -10015,7 +10358,9 @@ pub extern "C" fn wasm_atlas_deliver_search(url_len: usize, json_len: usize) {
             let search_url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let json = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
             let dark = !d.light_mode;
-            d.atlas_app.engine.deliver_live_search(&search_url, &json, dark);
+            let is_tr = d.atlas_app.eco.settings.accept_lang_idx == 2 || d.locale == 1;
+            d.text.reset_glyph_diagnostics();
+            d.atlas_app.engine.deliver_live_search_localized(&search_url, &json, dark, is_tr);
         }
     });
 }

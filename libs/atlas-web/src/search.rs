@@ -164,6 +164,17 @@ pub fn build_search_page_html(
     results: &[SearchResultItem],
     dark_mode: bool,
 ) -> String {
+    build_search_page_html_localized(query, engine, results, dark_mode, false)
+}
+
+/// Localized SERP builder (`turkish = false` -> clean English default, `turkish = true` -> Turkish).
+pub fn build_search_page_html_localized(
+    query: &str,
+    engine: &str,
+    results: &[SearchResultItem],
+    dark_mode: bool,
+    turkish: bool,
+) -> String {
     let (bg, card_bg, border, ink, sub, link_col, dom_col) = if dark_mode {
         ("#0F172A", "#1E293B", "#334155", "#F8FAFC", "#CBD5E1", "#60A5FA", "#34D399")
     } else {
@@ -174,9 +185,15 @@ pub fn build_search_page_html(
     let e_esc = esc_html(engine);
     let mut cards = String::new();
     if results.is_empty() {
-        cards.push_str(&format!(
-            "<div class=\"card\"><h3>Sonuç bulunamadı: \"{q_esc}\"</h3><p>Farklı bir anahtar kelime deneyin veya doğrudan bir web adresi (ör. mbaai.com.tr) yazın.</p></div>"
-        ));
+        if turkish {
+            cards.push_str(&format!(
+                "<div class=\"card\"><h3>Sonuç bulunamadı: \"{q_esc}\"</h3><p>Farklı bir anahtar kelime deneyin veya doğrudan bir web adresi (ör. google.com) yazın.</p></div>"
+            ));
+        } else {
+            cards.push_str(&format!(
+                "<div class=\"card\"><h3>No results found for \"{q_esc}\"</h3><p>Try different keywords or enter a direct web address (e.g. google.com, wikipedia.org).</p></div>"
+            ));
+        }
     } else {
         for item in results {
             let t = esc_html(&item.title);
@@ -188,6 +205,11 @@ pub fn build_search_page_html(
             ));
         }
     }
+    let meta_line = if turkish {
+        format!("{e_esc} · {} sonuç · Reklamsız canlı arama", results.len())
+    } else {
+        format!("{e_esc} · {} results · Ad-free live search", results.len())
+    };
 
     format!(
         "<!doctype html><html><head><title>{q_esc} — Atlas Search</title><style>\
@@ -204,10 +226,9 @@ pub fn build_search_page_html(
         </style></head><body>\
         <header class=\"top\"><div class=\"wrap\">\
         <h2 style=\"margin:0; font-size:20px; font-weight:700;\">{q_esc}</h2>\
-        <div class=\"meta\">{e_esc} · {} sonuç · Reklamsız canlı arama</div>\
+        <div class=\"meta\">{meta_line}</div>\
         </div></header>\
         <main class=\"list\">{cards}</main>\
-        </body></html>",
-        results.len()
+        </body></html>"
     )
 }

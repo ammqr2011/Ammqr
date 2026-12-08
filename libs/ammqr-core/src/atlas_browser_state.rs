@@ -88,29 +88,67 @@ impl SearchEngine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevToolsTab {
+    Doctor,
     Elements,
     Console,
     Network,
-    Application,
+    Settings,
     Security,
 }
 
 impl DevToolsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Doctor,
         Self::Elements,
         Self::Console,
         Self::Network,
-        Self::Application,
+        Self::Settings,
         Self::Security,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Doctor => "Render Doctor",
             Self::Elements => "Elements",
             Self::Console => "Console",
             Self::Network => "Network",
-            Self::Application => "Application",
+            Self::Settings => "Settings",
             Self::Security => "Security",
+        }
+    }
+}
+
+/// In-browser Atlas Settings & Auto-Heal preferences.
+#[derive(Clone, Debug)]
+pub struct AtlasBrowserSettings {
+    pub auto_heal_glyphs: bool,
+    pub native_svg_webp: bool,
+    pub accept_lang_idx: u8, // 0=Auto (EN), 1=English (US), 2=Turkish (TR), 3=German (DE)
+    pub compat_ua: bool,
+    pub js_enabled: bool,
+    pub show_render_badges: bool,
+}
+
+impl Default for AtlasBrowserSettings {
+    fn default() -> Self {
+        Self {
+            auto_heal_glyphs: true,
+            native_svg_webp: true,
+            accept_lang_idx: 1, // English (US) default so Google & global sites render in English cleanly
+            compat_ua: true,
+            js_enabled: true,
+            show_render_badges: true,
+        }
+    }
+}
+
+impl AtlasBrowserSettings {
+    pub fn lang_label(&self) -> &'static str {
+        match self.accept_lang_idx % 4 {
+            0 => "Auto",
+            1 => "English (en-US)",
+            2 => "Turkish (tr-TR)",
+            _ => "German (de-DE)",
         }
     }
 }
@@ -124,6 +162,7 @@ pub enum AtlasDrawerPanel {
     VaultPass,
     Extensions,
     PrivacyShield,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +301,7 @@ pub struct AtlasEcosystemV2 {
     pub private_cookie_jar: PartitionedCookieJar,
     pub zoom_pct: u16,
     pub auto_dark_reader: bool,
+    pub settings: AtlasBrowserSettings,
 }
 
 impl Default for AtlasEcosystemV2 {
@@ -327,20 +367,20 @@ impl AtlasEcosystemV2 {
             },
             bookmarks: vec![
                 BookmarkItem {
+                    title: String::from("Google"),
+                    url: String::from("https://www.google.com/"),
+                    folder: String::from("Favorites"),
+                    mono: String::from("G"),
+                },
+                BookmarkItem {
                     title: String::from("MBAAI"),
                     url: String::from("https://mbaai.com.tr/"),
                     folder: String::from("Favorites"),
                     mono: String::from("MB"),
                 },
                 BookmarkItem {
-                    title: String::from("Ammqr OS"),
-                    url: String::from("https://ammqr.org/"),
-                    folder: String::from("Favorites"),
-                    mono: String::from("AQ"),
-                },
-                BookmarkItem {
                     title: String::from("Wikipedia"),
-                    url: String::from("https://tr.wikipedia.org/"),
+                    url: String::from("https://en.wikipedia.org/"),
                     folder: String::from("Research"),
                     mono: String::from("WK"),
                 },
@@ -351,21 +391,21 @@ impl AtlasEcosystemV2 {
                     mono: String::from("GH"),
                 },
                 BookmarkItem {
-                    title: String::from("JS Lab"),
-                    url: String::from("atlas://js-lab"),
-                    folder: String::from("Engineering"),
-                    mono: String::from("JS"),
+                    title: String::from("Ammqr OS"),
+                    url: String::from("https://ammqr.org/"),
+                    folder: String::from("Favorites"),
+                    mono: String::from("AQ"),
                 },
             ],
             history: vec![
                 HistoryEntry {
-                    title: String::from("MBAAI | STEM, Robotik ve Kodlama Atölyeleri"),
-                    url: String::from("https://mbaai.com.tr/"),
+                    title: String::from("Ammqr OS — Sovereign Rust Operating System"),
+                    url: String::from("https://ammqr.org/"),
                     timestamp: String::from("Today"),
                 },
                 HistoryEntry {
-                    title: String::from("Ammqr OS — Sovereign Rust Operating System"),
-                    url: String::from("https://ammqr.org/"),
+                    title: String::from("MBAAI — STEM & Robotics Workshops"),
+                    url: String::from("https://mbaai.com.tr/"),
                     timestamp: String::from("Today"),
                 },
             ],
@@ -448,7 +488,7 @@ impl AtlasEcosystemV2 {
                 },
             ],
             active_drawer: AtlasDrawerPanel::None,
-            devtools_tab: DevToolsTab::Console,
+            devtools_tab: DevToolsTab::Doctor,
             console_input: String::new(),
             console_focused: false,
             js_v2: AtlasJsV2::new(),
@@ -459,6 +499,7 @@ impl AtlasEcosystemV2 {
             private_cookie_jar: PartitionedCookieJar::new(true),
             zoom_pct: 100,
             auto_dark_reader: false,
+            settings: AtlasBrowserSettings::default(),
         }
     }
 

@@ -1468,6 +1468,62 @@ async function readBoundedBody(upstream, maxBytes = 2 * 1024 * 1024) {
   return Buffer.concat(chunks, total);
 }
 
+function resolveAtlasAcceptLang(rawLang) {
+  const s = String(rawLang || '').trim().toLowerCase();
+  if (s.startsWith('tr')) return 'tr-TR,tr;q=0.9,en-US;q=0.7,en;q=0.5';
+  if (s.startsWith('de')) return 'de-DE,de;q=0.9,en-US;q=0.7,en;q=0.5';
+  if (s.startsWith('fr')) return 'fr-FR,fr;q=0.9,en-US;q=0.7,en;q=0.5';
+  return 'en-US,en;q=0.9';
+}
+
+function decodeHtmlBufferCharset(buf, contentType) {
+  let charset = '';
+  const ctMatch = String(contentType || '').match(/charset\s*=\s*["']?([a-zA-Z0-9._-]+)/i);
+  if (ctMatch) charset = ctMatch[1].toLowerCase();
+  if (!charset) {
+    const headLatin = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1');
+    const metaMatch =
+      headLatin.match(/<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i) ||
+      headLatin.match(/<meta[^>]+content\s*=\s*["'][^"']*charset=([a-zA-Z0-9._-]+)/i);
+    if (metaMatch) charset = metaMatch[1].toLowerCase();
+  }
+  if (!charset || charset === 'utf-8' || charset === 'utf8') {
+    return buf.toString('utf8');
+  }
+  try {
+    return new TextDecoder(charset, { fatal: false }).decode(buf);
+  } catch {
+    return buf.toString('utf8');
+  }
+}
+
+function sniffAssetMimeFromBytes(buf, urlStr) {
+  if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+    return 'image/webp';
+  }
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) {
+    return 'image/jpeg';
+  }
+  if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii').startsWith('GIF8')) {
+    return 'image/gif';
+  }
+  const head = buf.subarray(0, Math.min(buf.length, 256)).toString('utf8').trimStart();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
+    return 'image/svg+xml';
+  }
+  const lowUrl = String(urlStr || '').toLowerCase().split('?')[0];
+  if (lowUrl.endsWith('.svg')) return 'image/svg+xml';
+  if (lowUrl.endsWith('.webp')) return 'image/webp';
+  if (lowUrl.endsWith('.png')) return 'image/png';
+  if (lowUrl.endsWith('.jpg') || lowUrl.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowUrl.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (lowUrl.endsWith('.js') || lowUrl.endsWith('.mjs')) return 'application/javascript';
+  return '';
+}
+
 app.get('/api/v1/atlas/fetch', async (req, res) => {
   const rl = enforceRateLimit(`atlas-fetch:${getClientIp(req)}`, 60, 60_000);
   if (rl.blocked) {
@@ -1477,6 +1533,7 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
   if (!rawUrl || rawUrl.length > 2048) {
     return res.status(400).json({ ok: false, error: 'Missing or invalid url parameter' });
   }
+  const acceptLang = resolveAtlasAcceptLang(req.query.lang);
   const t0 = Date.now();
   try {
     const dnsMod = await import('node:dns');
@@ -1497,7 +1554,7 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
           headers: {
             'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/1.0 Chrome/131.0.0.0 Safari/537.36',
             'Accept': 'text/html,application/xhtml+xml,text/css,application/json,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Language': acceptLang,
           },
         });
         if ([301, 302, 303, 307, 308].includes(upstream.status)) {
@@ -1510,8 +1567,9 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
         }
         const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
         const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
-        const isText = ctype.includes('text') || ctype.includes('json') || ctype.includes('xml') || ctype.includes('javascript');
-        const textBody = isText ? buf.toString('utf8') : undefined;
+        const ctypeLow = ctype.toLowerCase();
+        const isText = ctypeLow.includes('text') || ctypeLow.includes('json') || ctypeLow.includes('xml') || ctypeLow.includes('javascript');
+        const textBody = isText ? decodeHtmlBufferCharset(buf, ctype) : undefined;
         return res.json({
           ok: true,
           final_url: curUrl,
@@ -1587,10 +1645,10 @@ app.post('/api/v1/atlas/fetch', async (req, res) => {
   }
 });
 
-// Atlas v3 SSRF-hardened Subresource Asset Proxy (Images / CSS / JSON / Fonts — NO raw JS execution on same origin, sandboxed CSP)
-const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/json', 'font/'];
+// Atlas v3 SSRF-hardened Subresource Asset Proxy (Images/WebP/SVG / CSS / JSON / Fonts / Safe Sandboxed JS Data — NO raw JS execution on same origin, sandboxed CSP)
+const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/json', 'font/', 'application/javascript', 'text/javascript', 'application/x-javascript'];
 app.get('/api/v1/atlas/asset', async (req, res) => {
-  const rl = enforceRateLimit(`atlas-asset:${getClientIp(req)}`, 120, 60_000);
+  const rl = enforceRateLimit(`atlas-asset:${getClientIp(req)}`, 180, 60_000);
   if (rl.blocked) {
     return res.status(429).json({ ok: false, error: `Atlas asset rate limit exceeded. Retry in ${rl.retrySecs}s.` });
   }
@@ -1610,12 +1668,16 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 8000);
       try {
+        const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(new URL(curUrl).hostname);
         const upstream = await fetch(curUrl, {
           method: 'GET',
           redirect: 'manual',
           signal: ctrl.signal,
           headers: {
-            'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Safari/537.36',
+            'User-Agent': isWikimedia
+              ? 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)'
+              : 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Chrome/134.0.0.0 Safari/537.36',
+            'Accept': 'image/avif,image/webp,image/png,image/svg+xml,image/*,text/css,application/javascript,*/*;q=0.8',
             'Sec-GPC': '1',
           },
         });
@@ -1627,18 +1689,20 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
           redirects += 1;
           continue;
         }
-        const ctype = (upstream.headers.get('content-type') || '').toLowerCase();
-        if (!ATLAS_ASSET_ALLOWED_MIME.some((p) => ctype.startsWith(p))) {
-          await upstream.body?.cancel?.().catch(() => {});
-          return res.status(415).json({ ok: false, blocked: 'mime', contentType: ctype });
-        }
+        let ctype = (upstream.headers.get('content-type') || '').toLowerCase();
         const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
-        res.setHeader('Content-Type', ctype);
+        if (!ATLAS_ASSET_ALLOWED_MIME.some((p) => ctype.startsWith(p))) {
+          const sniffed = sniffAssetMimeFromBytes(buf, curUrl);
+          if (sniffed && ATLAS_ASSET_ALLOWED_MIME.some((p) => sniffed.startsWith(p))) {
+            ctype = sniffed;
+          } else {
+            return res.status(415).json({ ok: false, blocked: 'mime', contentType: ctype || 'unknown' });
+          }
+        }
+        const isJs = ctype.startsWith('application/javascript') || ctype.startsWith('text/javascript') || ctype.startsWith('application/x-javascript');
+        res.setHeader('Content-Type', isJs ? 'text/plain; charset=utf-8' : ctype);
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        if (ctype.startsWith('image/svg+xml')) {
-          res.setHeader('Content-Disposition', 'attachment');
-        }
         res.setHeader('Cache-Control', 'public, max-age=600');
         res.setHeader('X-Atlas-Asset-Bytes', String(buf.length));
         return res.status(upstream.status).send(buf);
@@ -1662,8 +1726,14 @@ function decodeBasicHtmlEntities(str) {
     .replace(/&quot;/g, '"')
     .replace(/&#x27;|&#39;|&apos;/g, "'")
     .replace(/&nbsp;/g, ' ')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)));
+    .replace(/&#(\d+);/g, (_, n) => {
+      const cp = Number(n);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => {
+      const cp = Number.parseInt(h, 16);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    });
 }
 function unwrapDdgHref(rawHref) {
   const clean = decodeBasicHtmlEntities(rawHref || '').trim();
@@ -1689,7 +1759,8 @@ app.get('/api/v1/atlas/search', async (req, res) => {
   if (!q) {
     return res.status(400).json({ ok: false, error: 'Missing query parameter q' });
   }
-  const cacheKey = q.toLowerCase();
+  const acceptLang = resolveAtlasAcceptLang(req.query.lang);
+  const cacheKey = `${acceptLang.slice(0, 5)}:${q.toLowerCase()}`;
   const cached = atlasSearchCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 60_000) {
     return res.json(cached.payload);
@@ -1707,7 +1778,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
           'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+          'Accept-Language': acceptLang,
         },
       });
     } finally {

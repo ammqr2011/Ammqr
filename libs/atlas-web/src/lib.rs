@@ -28,8 +28,8 @@ use alloc::vec::Vec;
 pub use css::{ComputedStyle, CssRule, Display, Rgba, StyleContext, TextAlign};
 pub use dom::{DomNode, DomTree, NodeKind, decode_html_entities, parse_html5};
 pub use layout::{HitKind, HitTarget, LayoutResult};
-pub use paint::{PaintList, PaintOp};
-pub use search::{SearchResultItem, build_search_page_html, parse_search_json};
+pub use paint::{PaintList, PaintOp, RenderDiagnostic};
+pub use search::{SearchResultItem, build_search_page_html, build_search_page_html_localized, parse_search_json};
 
 /// Rendered document snapshot produced by `AtlasWebDocument::render()`.
 #[derive(Clone, Debug)]
@@ -39,6 +39,9 @@ pub struct WebRenderOutput {
     pub content_height: i32,
     pub paint_ops: Vec<PaintOp>,
     pub hit_targets: Vec<HitTarget>,
+    pub anchor_offsets: BTreeMap<String, i32>,
+    pub inline_svgs: Vec<(String, String)>,
+    pub diagnostics: Vec<RenderDiagnostic>,
     pub external_stylesheets: Vec<String>,
     pub external_images: Vec<String>,
     pub external_scripts: Vec<String>,
@@ -88,6 +91,9 @@ pub fn render_dom_tree(
     let mut trackers_blocked = 0u32;
 
     for node in &dom.nodes {
+        if dom.has_ancestor_tag(node.id, &["noscript", "template"]) {
+            continue;
+        }
         let Some(tag) = node.tag() else { continue };
         match tag {
             "link" => {
@@ -106,11 +112,8 @@ pub fn render_dom_tree(
                     }
                 }
             }
-            "img" => {
-                if let Some(src) = node.attr("src").or_else(|| node.attr("data-src"))
-                    && !src.starts_with("data:")
-                    && let Some(resolved) = resolve_url(base_url, src)
-                {
+            "img" | "picture" => {
+                if let Some(resolved) = layout::resolve_image_src(dom, node.id, base_url) {
                     if is_known_tracker(&resolved) {
                         trackers_blocked += 1;
                     } else if !external_images.contains(&resolved) {
@@ -145,6 +148,9 @@ pub fn render_dom_tree(
         content_height: layout_res.content_height,
         paint_ops: layout_res.paint_ops,
         hit_targets: layout_res.hit_targets,
+        anchor_offsets: layout_res.anchor_offsets,
+        inline_svgs: layout_res.inline_svgs,
+        diagnostics: layout_res.diagnostics,
         external_stylesheets,
         external_images,
         external_scripts,
@@ -432,5 +438,34 @@ mod tests {
         let (_, _, items) = parse_search_json(sj);
         assert_eq!(items.len(), 1);
         assert!(items[0].title.contains('🚀'));
+    }
+
+    #[test]
+    fn google_noscript_guard_custom_vars_case_svg_webp_picture_and_anchors() {
+        // 1. Exact Google `<noscript><style>table,div,span,p{display:none}</style></noscript>` MUST NOT hide page!
+        let google_html = r##"<!doctype html><html><head><title>Google</title><style>
+          :root { --xhUGwc: #FFFFFF; --YLNNHc: #1F1F1F; }
+          body { background: var(--xhUGwc); color: var(--YLNNHc); }
+          .gb_A { display: none; }
+          .gb_a { display: flex; }
+          .F6Q4e::-webkit-scrollbar { display: none; }
+          .R0DW9c:not(.vpR9sb) { display: none; }
+        </style></head><body>
+          <noscript><style>table,div,span,p{display:none}</style></noscript>
+          <div class="gb_a F6Q4e R0DW9c"><a href="/mail">Gmail</a></div>
+          <div id="logo"><svg width="272" height="92" viewBox="0 0 272 92"><path d="M10 10 L260 80" fill="#4285F4"/></svg></div>
+          <form action="/search">
+            <div style="display:flex"><div style="flex:1"><textarea name="q" aria-label="Search"></textarea></div></div>
+            <center><input type="submit" value="Google Search" /></center>
+          </form>
+          <section id="features"><picture><source type="image/webp" srcset="hero.webp"><img src="hero.png" alt="Hero"></picture></section>
+        </body></html>"##;
+        let (_, out) = render_html_document(google_html, &[], &BTreeMap::new(), "https://www.google.com/", 1080);
+        assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Gmail"))), "Google Gmail link must survive <noscript> style & case-sensitive classes & pseudo-selector rejection!");
+        assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawInput { placeholder, w, .. } if placeholder == "Search" && *w >= 200)), "Google search box must expand via flex:1!");
+        assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Google Search"))), "Google Search submit button must render!");
+        assert!(!out.inline_svgs.is_empty(), "Google inline <svg> logo must be queued for native SVG rasterization!");
+        assert!(out.external_images.iter().any(|u| u.ends_with("/hero.webp")), "<picture><source type=image/webp> must discover WebP URL!");
+        assert!(out.anchor_offsets.contains_key("features"), "#features anchor offset must be recorded!");
     }
 }

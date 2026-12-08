@@ -25,6 +25,7 @@ use crate::text::{FontKind, TextEngine};
 const TAB_BAR_H: i32 = 34;
 const NAV_BAR_H: i32 = 40;
 const CHROME_TOP_H: i32 = TAB_BAR_H + NAV_BAR_H; // 74px total ultra-clean Ladybird chrome
+const DEVTOOLS_TAB_WIDTHS: [i32; 6] = [106, 74, 68, 70, 70, 68];
 
 #[derive(Clone, Debug, Default)]
 pub struct AtlasAction {
@@ -109,12 +110,15 @@ pub struct AtlasAppState {
     pub eco: AtlasEcosystemV2,
     /// True when the user is typing directly inside the Ladybird inline LocationEdit bar.
     pub url_bar_focused: bool,
+    pub url_bar_select_all: bool,
     pub url_bar_text: String,
     /// True when the user clicked the centered search box on the clean Start Page.
     pub start_box_focused: bool,
     /// Single clean `[ ≡ ]` Ladybird menu popover toggle.
     pub menu_open: bool,
     pub last_light_mode: bool,
+    pub last_locale: usize,
+    pub last_window_h: i32,
 }
 
 impl Default for AtlasAppState {
@@ -129,11 +133,24 @@ impl AtlasAppState {
             engine: AtlasBrowserEngine::new(),
             eco: AtlasEcosystemV2::new(),
             url_bar_focused: false,
+            url_bar_select_all: false,
             url_bar_text: String::new(),
             start_box_focused: false,
             menu_open: false,
             last_light_mode: false,
+            last_locale: 0,
+            last_window_h: 584,
         }
+    }
+
+    pub fn tick(&mut self, dt_ms: u32) {
+        self.engine.tick_loading(dt_ms);
+    }
+
+    fn tab_width(&self, ww: i32) -> i32 {
+        let tab_count = self.engine.tabs.len().max(1) as i32;
+        let max_tabs_area = (ww - 130).max(180);
+        172.min((max_tabs_area / tab_count).max(92))
     }
 
     pub fn has_floating_overlay(&self) -> bool {
@@ -146,22 +163,36 @@ impl AtlasAppState {
         if ry > TAB_BAR_H {
             return false;
         }
-        let tabs_end = 76 + (self.engine.tabs.len() as i32) * 168 + 36;
+        let tw = self.tab_width(ww);
+        let tabs_end = 76 + (self.engine.tabs.len() as i32) * tw + 34;
         rx > tabs_end && rx < ww - 16
     }
 
     fn right_drawer_w(&self) -> i32 {
-        if self.eco.active_drawer == AtlasDrawerPanel::None { 0 } else { 256 }
+        if self.eco.active_drawer == AtlasDrawerPanel::None { 0 } else { 264 }
     }
 
     pub fn viewport_width(&self, ww: i32) -> i32 {
-        (ww - self.right_drawer_w() - 2).max(320)
+        let base = (ww - self.right_drawer_w() - 2).max(320);
+        if self.eco.split_view.active && self.engine.tabs.len() >= 2 {
+            (base / 2 - 2).max(260)
+        } else {
+            base
+        }
     }
 
     pub fn relayout_visible(&mut self, ww: i32) {
         let vw = self.viewport_width(ww);
-        self.engine.last_viewport_w = vw;
-        self.engine.current_mut().relayout(vw);
+        let scaled_vw = ((vw * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
+        self.engine.last_viewport_w = scaled_vw;
+        self.engine.current_mut().relayout(scaled_vw);
+        if self.eco.split_view.active && self.eco.split_view.secondary_tab_idx < self.engine.tabs.len() {
+            let sec = self.eco.split_view.secondary_tab_idx;
+            if sec != self.engine.active_tab {
+                self.engine.tabs[sec].relayout(scaled_vw);
+            }
+        }
+        self.engine.enqueue_missing_assets_for_current();
     }
 
     pub fn toggle_split_view(&mut self, ww: i32) -> bool {
@@ -180,30 +211,72 @@ impl AtlasAppState {
         if trimmed.is_empty() {
             return;
         }
-        // Handle same-page `#anchor` smooth scroll without reloading the page!
-        if let Some(anchor) = trimmed.strip_prefix('#') {
-            if let Some(nid) = self.engine.current().web_dom.get_element_by_id(anchor) {
-                let target_y = self
-                    .engine
-                    .current()
-                    .web_render
-                    .hit_targets
-                    .iter()
-                    .find(|h| h.node_id == nid)
-                    .map(|h| h.y)
-                    .unwrap_or(0);
-                self.engine.current_mut().scroll_y = target_y.max(0);
+        // Handle `atlas://settings` cleanly by opening the Settings drawer / DevTools Settings tab!
+        if trimmed.eq_ignore_ascii_case("atlas://settings") {
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.start_box_focused = false;
+            self.menu_open = false;
+            self.eco.active_drawer = AtlasDrawerPanel::Settings;
+            self.relayout_visible(ww);
+            return;
+        }
+        // Handle same-page `#anchor` or `currentBaseUrl#anchor` smooth scroll (including `#` -> top & percent-encoded IDs)!
+        let cur_base = self.engine.current().url.split('#').next().unwrap_or("").trim_end_matches('/');
+        let same_page_anchor: Option<String> = if let Some(a) = trimmed.strip_prefix('#') {
+            Some(percent_decode_utf8(a))
+        } else if let Some((base, frag)) = trimmed.split_once('#')
+            && !cur_base.is_empty()
+            && base.trim_end_matches('/').eq_ignore_ascii_case(cur_base)
+        {
+            Some(percent_decode_utf8(frag))
+        } else {
+            None
+        };
+        if let Some(anchor) = same_page_anchor {
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.start_box_focused = false;
+            self.menu_open = false;
+            if anchor.is_empty() {
+                self.engine.current_mut().scroll_y = 0;
+                return;
+            }
+            let target_y = self
+                .engine
+                .current()
+                .web_render
+                .anchor_offsets
+                .get(&anchor)
+                .copied()
+                .or_else(|| {
+                    self.engine.current().web_dom.get_element_by_id(&anchor).and_then(|nid| {
+                        self.engine
+                            .current()
+                            .web_render
+                            .hit_targets
+                            .iter()
+                            .find(|h| h.node_id == nid)
+                            .map(|h| h.y)
+                    })
+                });
+            if let Some(ty) = target_y {
+                let dev_h = if self.engine.devtools_open { 206 } else { 0 };
+                let vh = (self.last_window_h - CHROME_TOP_H - 2 - dev_h).max(160);
+                let max_s = (self.engine.current().content_height - vh).max(0);
+                self.engine.current_mut().scroll_y = ty.clamp(0, max_s);
             }
             return;
         }
         self.url_bar_focused = false;
+        self.url_bar_select_all = false;
         self.start_box_focused = false;
         self.menu_open = false;
         self.engine.command_bar_open = false;
 
         let resolved = self.eco.resolve_smart_omnibox(trimmed);
-        let vw = self.viewport_width(ww);
-        self.engine.navigate(&resolved, vw);
+        let scaled_vw = ((self.viewport_width(ww) * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
+        self.engine.navigate(&resolved, scaled_vw);
         let title = self.engine.current().title.clone();
         let final_u = self.engine.current().url.clone();
         self.eco.record_visit(&title, &final_u);
@@ -222,6 +295,7 @@ impl AtlasAppState {
         } else {
             cur.url.clone()
         };
+        self.url_bar_select_all = !self.url_bar_text.is_empty();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,7 +312,15 @@ impl AtlasAppState {
         light_mode: bool,
     ) {
         self.last_light_mode = light_mode;
+        self.last_window_h = wh;
+        text.set_auto_heal_glyphs(self.eco.settings.auto_heal_glyphs);
         let pal = ChromePalette::for_mode(light_mode, self.eco.private_window);
+
+        // Auto-relayout if window width changed (e.g. Maximize / Snap / Corner Resize!)
+        let expected_vw = ((self.viewport_width(ww) * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
+        if !self.engine.current().is_start_page && (self.engine.last_viewport_w - expected_vw).abs() > 4 {
+            self.relayout_visible(ww);
+        }
 
         // Clean window background base (rounded frame)
         fill_rounded_rect(fb, wx, wy, ww, wh, 14.0, pal.bar_bg, 255);
@@ -246,21 +328,50 @@ impl AtlasAppState {
         // 1. Minimal Ladybird Tab Strip (`34px`)
         self.draw_tab_strip(fb, text, wx, wy, ww, accent, pal);
 
-        // 2. Single Clean Ladybird Navigation Toolbar (`40px`)
+        // 2. Single Clean Navigation Toolbar (`40px`) + Direct DevTools (`</>`) & Settings (`⚙`) pills
         self.draw_nav_toolbar(fb, text, wx, wy + TAB_BAR_H, ww, accent, pal);
 
-        // Crisp 1px chrome bottom divider
+        // Crisp 1px chrome bottom divider + Sleek Modern 2px Animated Loading Shimmer Progress Bar (NO primitive Loading screen!)
         fill_rect_alpha(fb, wx + 1, wy + CHROME_TOP_H, ww - 2, 1, pal.divider, 255);
+        let cur_loading = self.engine.current().is_loading;
+        let cur_prog = self.engine.current().load_progress;
+        if cur_loading {
+            let pw = (((ww - 2) as f32) * cur_prog.clamp(0.08, 0.96)) as i32;
+            fill_rect_alpha(fb, wx + 1, wy + CHROME_TOP_H - 1, pw, 2, accent, 255);
+            // Leading subtle luminous tip
+            fill_rect_alpha(fb, (wx + 1 + pw - 22).max(wx + 1), wy + CHROME_TOP_H - 1, 22.min(pw), 2, 0xFFFFFF, 140);
+        }
 
-        // 3. Full-Bleed Web Viewport (authentic webpage canvas — NEVER dimmed or inverted!)
+        // 3. Full-Bleed Web Viewport (supports Split View side-by-side too!)
         let dr_w = self.right_drawer_w();
-        let dev_h = if self.engine.devtools_open { 176 } else { 0 };
+        let dev_h = if self.engine.devtools_open { 206 } else { 0 };
         let vx = wx + 1;
         let vy = wy + CHROME_TOP_H + 1;
         let vw = (ww - dr_w - 2).max(240);
         let vh = (wh - CHROME_TOP_H - 2 - dev_h).max(120);
 
-        if self.engine.current().is_start_page {
+        if self.eco.split_view.active && self.engine.tabs.len() >= 2 && self.eco.split_view.secondary_tab_idx < self.engine.tabs.len() {
+            let left_w = (vw / 2) - 1;
+            let right_x = vx + left_w + 2;
+            let right_w = vw - left_w - 2;
+            let active_idx = self.engine.active_tab;
+            let sec_idx = if self.eco.split_view.secondary_tab_idx == active_idx {
+                (active_idx + 1) % self.engine.tabs.len()
+            } else {
+                self.eco.split_view.secondary_tab_idx
+            };
+            if self.engine.tabs[active_idx].is_start_page {
+                self.draw_start_page(fb, text, vx, vy, left_w, vh, accent, pal);
+            } else {
+                self.draw_web_viewport_for_tab(fb, text, active_idx, vx, vy, left_w, vh, accent);
+            }
+            fill_rect_alpha(fb, vx + left_w, vy, 2, vh, pal.divider, 255);
+            if self.engine.tabs[sec_idx].is_start_page {
+                self.draw_start_page(fb, text, right_x, vy, right_w, vh, accent, pal);
+            } else {
+                self.draw_web_viewport_for_tab(fb, text, sec_idx, right_x, vy, right_w, vh, accent);
+            }
+        } else if self.engine.current().is_start_page {
             self.draw_start_page(fb, text, vx, vy, vw, vh, accent, pal);
         } else if self.engine.current().reader_mode {
             self.draw_reader_mode(fb, text, vx, vy, vw, vh, pal);
@@ -294,9 +405,7 @@ impl AtlasAppState {
         pal: ChromePalette,
     ) {
         let mut tx = wx + 76; // Clears macOS traffic lights cleanly
-        let tab_count = self.engine.tabs.len().max(1) as i32;
-        let max_tabs_area = (ww - 130).max(180);
-        let tab_w = 172.min((max_tabs_area / tab_count).max(92));
+        let tab_w = self.tab_width(ww);
 
         for (i, tab) in self.engine.tabs.iter().enumerate() {
             let active = i == self.engine.active_tab;
@@ -316,12 +425,12 @@ impl AtlasAppState {
                 11,
                 tx + 22,
                 wy + 11,
-                tx + tab_w - 24,
+                tx + tab_w - 28,
                 label,
                 if active { pal.ink } else { pal.sub },
                 250,
             );
-            text.draw(fb, FontKind::SansRegular, 10, tx + tab_w - 19, wy + 11, "x", pal.muted, 210);
+            text.draw(fb, FontKind::SansRegular, 10, tx + tab_w - 18, wy + 11, "x", pal.muted, 210);
             tx += tab_w;
         }
 
@@ -353,9 +462,9 @@ impl AtlasAppState {
         draw_sym_chevron_right(fb, (wx + 52) as f32, (y + 20) as f32, if can_fwd { pal.ink } else { pal.muted }, if can_fwd { 245 } else { 110 });
         draw_sym_refresh(fb, (wx + 82) as f32, (y + 20) as f32, pal.sub, 235);
 
-        // Full-Width Clean Inline `LocationEdit` (`wx + 104 .. wx + ww - 48`)
+        // Full-Width Clean Inline `LocationEdit` (`wx + 104 .. wx + ww - 116`) + DevTools `</>` + Settings + `[ ≡ ]`
         let bar_x = wx + 104;
-        let bar_w = (ww - 156).max(200);
+        let bar_w = (ww - 220).max(200);
         let bar_y = y + 6;
         let bar_h = 28;
         fill_rounded_rect(fb, bar_x, bar_y, bar_w, bar_h, 8.0, pal.field_bg, 255);
@@ -365,8 +474,10 @@ impl AtlasAppState {
             draw_rounded_border(fb, bar_x, bar_y, bar_w, bar_h, 8.0, pal.field_border, 220);
         }
 
-        // Left icon inside address bar: green TLS lock or search glass
-        if cur.is_start_page || cur.url.starts_with("atlas://search") || self.url_bar_focused {
+        // Left icon inside address bar: loading accent ring, green TLS dot, or search glass
+        if cur.is_loading {
+            fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.5, accent, 245);
+        } else if cur.is_start_page || cur.url.starts_with("atlas://search") || self.url_bar_focused {
             draw_sym_search_sm(fb, (bar_x + 15) as f32, (bar_y + 14) as f32, pal.muted, 220);
         } else if cur.tls_secure {
             fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.0, 0x10B981, 240);
@@ -374,15 +485,22 @@ impl AtlasAppState {
             fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.0, 0xF59E0B, 240);
         }
 
-        // Inline editable URL / Search text
-        let (display_txt, txt_col) = if self.url_bar_focused {
+        // Inline editable URL / Search text (localized cleanly — NEVER mirrors when Start Page box is focused!)
+        let is_tr = self.last_locale == 1;
+        let top_bar_editing = self.url_bar_focused && !self.start_box_focused;
+        let (display_txt, txt_col) = if top_bar_editing {
             if self.url_bar_text.is_empty() {
                 (String::from("|"), pal.ink)
+            } else if self.url_bar_select_all {
+                (self.url_bar_text.clone(), pal.ink)
             } else {
                 (format!("{}|", self.url_bar_text), pal.ink)
             }
         } else if cur.is_start_page {
-            (String::from("Web'de ara veya adres yaz..."), pal.muted)
+            (
+                String::from(if is_tr { "Web'de ara veya adres yaz..." } else { "Search the web or enter URL..." }),
+                pal.muted,
+            )
         } else if let Some(q) = extract_search_query_display(&cur.url) {
             (q, pal.ink)
         } else {
@@ -393,6 +511,10 @@ impl AtlasAppState {
                 .trim_end_matches('/');
             (shown.to_string(), pal.ink)
         };
+        if top_bar_editing && self.url_bar_select_all && !self.url_bar_text.is_empty() {
+            let sel_w = text.measure(FontKind::SansRegular, 12, &display_txt).min(bar_w - 60);
+            fill_rounded_rect(fb, bar_x + 26, bar_y + 4, sel_w + 6, 20, 4.0, accent, 82);
+        }
         text.draw_clipped(
             fb,
             FontKind::SansRegular,
@@ -405,14 +527,32 @@ impl AtlasAppState {
             252,
         );
 
-        // Trailing bookmark star inside `LocationEdit` (crisp vector 5-point star — zero tofu!)
+        // Trailing bookmark star inside `LocationEdit`
         let is_bm = !cur.is_start_page && self.eco.bookmarks.iter().any(|b| b.url == cur.url);
         let star_col = if is_bm { 0xF59E0B } else { pal.muted };
         draw_vector_star(fb, (bar_x + bar_w - 15) as f32, (bar_y + 14) as f32, 6.0, star_col, is_bm);
 
-        // Far-right single clean Ladybird `[ ≡ ]` Menu button
-        let mx = wx + ww - 40;
+        // Direct DevTools Render Doctor button (`</>`)
+        let dt_x = wx + ww - 106;
         let my = y + 6;
+        fill_rounded_rect(fb, dt_x, my, 30, 28, 7.0, if self.engine.devtools_open { accent } else { pal.tab_idle_bg }, if self.engine.devtools_open { 235 } else { 150 });
+        text.draw(fb, FontKind::MonoMedium, 10, dt_x + 5, my + 8, "</>", if self.engine.devtools_open { 0xFFFFFF } else { pal.ink }, 245);
+        // Subtle green/amber diagnostic indicator dot when Render Doctor healed or spotted issues
+        let issue_cnt = cur.failed_assets.len() + cur.web_render.diagnostics.iter().filter(|d| d.severity > 0).count();
+        if issue_cnt > 0 || text.healed_glyph_count > 0 {
+            let dot_c = if issue_cnt > 0 { 0xF59E0B } else { 0x10B981 };
+            fill_aa_circle(fb, (dt_x + 26) as f32, (my + 5) as f32, 3.0, dot_c, 250);
+        }
+
+        // Direct Atlas Settings button (crisp 8-tooth vector gear!)
+        let st_x = wx + ww - 72;
+        let st_open = self.eco.active_drawer == AtlasDrawerPanel::Settings;
+        fill_rounded_rect(fb, st_x, my, 28, 28, 7.0, if st_open { accent } else { pal.tab_idle_bg }, if st_open { 235 } else { 150 });
+        let gcol = if st_open { 0xFFFFFF } else { pal.ink };
+        draw_vector_gear(fb, (st_x + 14) as f32, (my + 14) as f32, 5.2, gcol, 240);
+
+        // Far-right single clean `[ ≡ ]` Menu button
+        let mx = wx + ww - 40;
         if self.menu_open {
             fill_rounded_rect(fb, mx, my, 28, 28, 7.0, pal.tab_idle_bg, 240);
         }
@@ -459,18 +599,27 @@ impl AtlasAppState {
             bar_w,
             44,
             12.0,
-            if self.start_box_focused || self.url_bar_focused { accent } else { pal.field_border },
+            if self.start_box_focused { accent } else { pal.field_border },
             240,
         );
         draw_sym_search_sm(fb, (bx + 18) as f32, (by + 22) as f32, pal.muted, 235);
-        let (box_txt, box_col) = if self.start_box_focused || self.url_bar_focused {
+        let is_tr = self.last_locale == 1;
+        // Only mirror typed text in Start Box when Start Box itself is focused (fixes duplicate mirroring!)
+        let (box_txt, box_col) = if self.start_box_focused {
             if self.url_bar_text.is_empty() {
                 (String::from("|"), pal.ink)
             } else {
                 (format!("{}|", self.url_bar_text), pal.ink)
             }
         } else {
-            (String::from("Web'de ara veya adres yaz (ör. mbaai.com.tr)"), pal.muted)
+            (
+                String::from(if is_tr {
+                    "Web'de ara veya adres yaz (ör. google.com)"
+                } else {
+                    "Search the web or enter URL (e.g. google.com, mbaai.com.tr)"
+                }),
+                pal.muted,
+            )
         };
         text.draw_clipped(fb, FontKind::SansRegular, 13, bx + 38, by + 14, bx + bar_w - 18, &box_txt, box_col, 250);
 
@@ -506,10 +655,27 @@ impl AtlasAppState {
         vh: i32,
         accent: u32,
     ) {
-        let tab = self.engine.current();
+        self.draw_web_viewport_for_tab(fb, text, self.engine.active_tab, vx, vy, vw, vh, accent);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_web_viewport_for_tab(
+        &self,
+        fb: &mut [u8; FB_LEN],
+        text: &mut TextEngine,
+        tab_idx: usize,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+        accent: u32,
+    ) {
+        let tab = &self.engine.tabs[tab_idx.min(self.engine.tabs.len() - 1)];
         let scroll = tab.scroll_y;
         let render = &tab.web_render;
         let dark_override = self.eco.auto_dark_reader;
+        let zp = (self.eco.zoom_pct as i32).clamp(75, 150);
+        let sc = |v: i32| -> i32 { (v * zp) / 100 };
 
         // 1. Fill full viewport with authentic webpage background (pure `#FFFFFF` on light sites like `mbaai.com.tr`!)
         let canvas_bg = if dark_override && is_light_rgb(render.page_bg) {
@@ -535,12 +701,12 @@ impl AtlasAppState {
             match op {
                 PaintOp::PushClip { x, y, w, h } => {
                     clip_stack.push((clip_x0, clip_y0, clip_x1, clip_y1));
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
                     clip_x0 = clip_x0.max(sx);
                     clip_y0 = clip_y0.max(sy);
-                    clip_x1 = clip_x1.min(sx + *w);
-                    clip_y1 = clip_y1.min(sy + *h);
+                    clip_x1 = clip_x1.min(sx + sc(*w));
+                    clip_y1 = clip_y1.min(sy + sc(*h));
                 }
                 PaintOp::PopClip => {
                     if let Some(prev) = clip_stack.pop() {
@@ -556,95 +722,113 @@ impl AtlasAppState {
                     }
                 }
                 PaintOp::DrawSvgShape { x, y, w, h, kind, color } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w);
+                    let sh = sc(*h);
+                    let x0 = sx.min(sx + sw);
+                    let x1 = sx.max(sx + sw);
+                    let y0 = sy.min(sy + sh);
+                    let y1 = sy.max(sy + sh);
+                    if y1 < clip_y0 || y0 >= clip_y1 || x1 < clip_x0 || x0 >= clip_x1 {
                         continue;
                     }
                     match *kind {
-                        0 => fill_rect_clipped(fb, sx, sy, *w, *h, *color, clip_x0, clip_y0, clip_x1, clip_y1),
+                        0 => fill_rect_clipped(fb, sx, sy, sw, sh, *color, clip_x0, clip_y0, clip_x1, clip_y1),
                         1 => {
-                            let r = ((*w).min(*h) as f32) * 0.5;
-                            let cx = (sx as f32) + (*w as f32) * 0.5;
-                            let cy = (sy as f32) + (*h as f32) * 0.5;
-                            if sy >= clip_y0 && sy + *h <= clip_y1 && sx >= clip_x0 && sx + *w <= clip_x1 {
+                            let r = (sw.min(sh) as f32) * 0.5;
+                            let cx = (sx as f32) + (sw as f32) * 0.5;
+                            let cy = (sy as f32) + (sh as f32) * 0.5;
+                            if y0 >= clip_y0 && y1 <= clip_y1 && x0 >= clip_x0 && x1 <= clip_x1 {
                                 fill_aa_circle(fb, cx, cy, r.max(1.0), color.to_u32(), color.a);
                             } else {
-                                fill_rect_clipped(fb, sx, sy, *w, *h, *color, clip_x0, clip_y0, clip_x1, clip_y1);
+                                fill_rect_clipped(fb, sx, sy, sw, sh, *color, clip_x0, clip_y0, clip_x1, clip_y1);
                             }
                         }
                         _ => {
-                            if sy >= clip_y0 && sy + *h <= clip_y1 && sx >= clip_x0 && sx + *w <= clip_x1 {
-                                draw_aa_line(fb, sx as f32, sy as f32, (sx + *w) as f32, (sy + *h) as f32, 1.25, color.to_u32(), color.a);
+                            if y0 >= clip_y0 && y1 <= clip_y1 && x0 >= clip_x0 && x1 <= clip_x1 {
+                                draw_aa_line(fb, sx as f32, sy as f32, (sx + sw) as f32, (sy + sh) as f32, 1.35, color.to_u32(), color.a);
                             }
                         }
                     }
                 }
                 PaintOp::FillRect { x, y, w, h, color } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w);
+                    let sh = sc(*h);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
                     let c = maybe_dark_bg(*color, dark_override);
-                    fill_rect_clipped(fb, sx, sy, *w, *h, c, clip_x0, clip_y0, clip_x1, clip_y1);
+                    fill_rect_clipped(fb, sx, sy, sw, sh, c, clip_x0, clip_y0, clip_x1, clip_y1);
                 }
                 PaintOp::FillRoundedRect { x, y, w, h, radius, color } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w);
+                    let sh = sc(*h);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
                     let c = maybe_dark_bg(*color, dark_override);
-                    if sy >= clip_y0 && sy + *h <= clip_y1 && sx >= clip_x0 && sx + *w <= clip_x1 {
-                        fill_rounded_rect(fb, sx, sy, *w, *h, *radius as f32, c.to_u32(), c.a);
+                    if sy >= clip_y0 && sy + sh <= clip_y1 && sx >= clip_x0 && sx + sw <= clip_x1 {
+                        fill_rounded_rect(fb, sx, sy, sw, sh, sc(*radius) as f32, c.to_u32(), c.a);
                     } else {
-                        fill_rect_clipped(fb, sx, sy, *w, *h, c, clip_x0, clip_y0, clip_x1, clip_y1);
+                        fill_rect_clipped(fb, sx, sy, sw, sh, c, clip_x0, clip_y0, clip_x1, clip_y1);
                     }
                 }
                 PaintOp::FillLinearGradient { x, y, w, h, from, to, horizontal, .. } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w);
+                    let sh = sc(*h);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
-                    fill_gradient_clipped(fb, sx, sy, *w, *h, *from, *to, *horizontal, clip_x0, clip_y0, clip_x1, clip_y1);
+                    fill_gradient_clipped(fb, sx, sy, sw, sh, *from, *to, *horizontal, clip_x0, clip_y0, clip_x1, clip_y1);
                 }
                 PaintOp::BoxShadow { x, y, w, h, radius, level } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h + 8 < clip_y0 || sy - 4 >= clip_y1 || sx + *w + 8 < clip_x0 || sx - 4 >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w);
+                    let sh = sc(*h);
+                    if sy + sh + 8 < clip_y0 || sy - 4 >= clip_y1 || sx + sw + 8 < clip_x0 || sx - 4 >= clip_x1 {
                         continue;
                     }
                     let alpha = level.saturating_mul(10).min(28);
                     let ox = sx + 1;
                     let oy = sy + 2;
-                    if oy >= clip_y0 && oy + *h <= clip_y1 && ox >= clip_x0 && ox + *w <= clip_x1 {
-                        fill_rounded_rect(fb, ox, oy, *w, *h, *radius as f32, 0x0F172A, alpha);
+                    if oy >= clip_y0 && oy + sh <= clip_y1 && ox >= clip_x0 && ox + sw <= clip_x1 {
+                        fill_rounded_rect(fb, ox, oy, sw, sh, sc(*radius) as f32, 0x0F172A, alpha);
                     }
                 }
                 PaintOp::StrokeRoundedBorder { x, y, w, h, radius, color, .. } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w);
+                    let sh = sc(*h);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
-                    if sy >= clip_y0 && sy + *h <= clip_y1 && sx >= clip_x0 && sx + *w <= clip_x1 {
-                        draw_rounded_border(fb, sx, sy, *w, *h, *radius as f32, color.to_u32(), color.a);
+                    if sy >= clip_y0 && sy + sh <= clip_y1 && sx >= clip_x0 && sx + sw <= clip_x1 {
+                        draw_rounded_border(fb, sx, sy, sw, sh, sc(*radius) as f32, color.to_u32(), color.a);
                     } else {
-                        fill_rect_clipped(fb, sx, sy, *w, 1, *color, clip_x0, clip_y0, clip_x1, clip_y1);
-                        fill_rect_clipped(fb, sx, sy + *h - 1, *w, 1, *color, clip_x0, clip_y0, clip_x1, clip_y1);
-                        fill_rect_clipped(fb, sx, sy, 1, *h, *color, clip_x0, clip_y0, clip_x1, clip_y1);
-                        fill_rect_clipped(fb, sx + *w - 1, sy, 1, *h, *color, clip_x0, clip_y0, clip_x1, clip_y1);
+                        fill_rect_clipped(fb, sx, sy, sw, 1, *color, clip_x0, clip_y0, clip_x1, clip_y1);
+                        fill_rect_clipped(fb, sx, sy + sh - 1, sw, 1, *color, clip_x0, clip_y0, clip_x1, clip_y1);
+                        fill_rect_clipped(fb, sx, sy, 1, sh, *color, clip_x0, clip_y0, clip_x1, clip_y1);
+                        fill_rect_clipped(fb, sx + sw - 1, sy, 1, sh, *color, clip_x0, clip_y0, clip_x1, clip_y1);
                     }
                 }
                 PaintOp::BorderSide { x, y, w, h, color } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w).max(1);
+                    let sh = sc(*h).max(1);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
-                    fill_rect_clipped(fb, sx, sy, *w, *h, *color, clip_x0, clip_y0, clip_x1, clip_y1);
+                    fill_rect_clipped(fb, sx, sy, sw, sh, *color, clip_x0, clip_y0, clip_x1, clip_y1);
                 }
                 PaintOp::DrawText {
                     x,
@@ -658,11 +842,13 @@ impl AtlasAppState {
                     underline,
                     align,
                 } => {
-                    let sy = vy + *y - scroll;
-                    let fsz = (((*font_size as u32) * (self.eco.zoom_pct as u32)) / 100).clamp(10, 42) as u16;
-                    if sy < clip_y0 + 1 || sy + (fsz as i32) > clip_y1 {
+                    let sy = vy + sc(*y - scroll);
+                    let fsz = (((*font_size as u32) * (zp as u32)) / 100).clamp(10, 42) as u16;
+                    // Pixel-accurate Y clipping (never culls `y = 0` top-bar lines like `mbaai.com.tr`'s announcement strip!)
+                    if sy + (fsz as i32) + 4 <= clip_y0 || sy >= clip_y1 {
                         continue;
                     }
+                    text.set_clip_y(clip_y0, clip_y1);
                     let fk = if *monospace {
                         FontKind::MonoRegular
                     } else if *bold {
@@ -670,19 +856,21 @@ impl AtlasAppState {
                     } else {
                         FontKind::SansRegular
                     };
+                    let smw = sc(*max_w);
                     let measured = text.measure(fk, fsz, txt);
                     let sx = match align {
-                        TextAlign::Left => vx + *x,
-                        TextAlign::Center => vx + *x + ((*max_w - measured) / 2).max(0),
-                        TextAlign::Right => vx + *x + (*max_w - measured).max(0),
+                        TextAlign::Left => vx + sc(*x),
+                        TextAlign::Center => vx + sc(*x) + ((smw - measured) / 2).max(0),
+                        TextAlign::Right => vx + sc(*x) + (smw - measured).max(0),
                     };
-                    let right_clip = (vx + *x + *max_w).min(clip_x1 - 4);
+                    let right_clip = (vx + sc(*x) + smw).min(clip_x1 - 2);
                     if !find_q.is_empty() && txt.to_lowercase().contains(&find_q) {
                         find_matches += 1;
                         fill_rect_clipped(fb, sx - 2, sy - 1, measured + 4, (fsz as i32) + 4, Rgba::from_hex_alpha(0xFACC15, 110), clip_x0, clip_y0, clip_x1, clip_y1);
                     }
                     let fg = if dark_override && !is_light_rgb(*color) { 0xE2E8F0 } else { color.to_u32() };
                     text.draw_clipped(fb, fk, fsz, sx, sy, right_clip, txt, fg, color.a);
+                    text.clear_clip_y();
                     if *underline {
                         let uw = measured.min((right_clip - sx).max(0));
                         fill_rect_clipped(fb, sx, sy + (fsz as i32) + 2, uw, 1, Rgba::from_hex_alpha(fg, 190), clip_x0, clip_y0, clip_x1, clip_y1);
@@ -698,9 +886,11 @@ impl AtlasAppState {
                     alt,
                     object_cover,
                 } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w).max(1);
+                    let sh = sc(*h).max(1);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
                     if let Some((iw, ih, rgba)) = tab.loaded_images.get(resolved_url)
@@ -711,9 +901,9 @@ impl AtlasAppState {
                             fb,
                             sx,
                             sy,
-                            *w,
-                            *h,
-                            *radius,
+                            sw,
+                            sh,
+                            sc(*radius),
                             *iw,
                             *ih,
                             rgba,
@@ -723,21 +913,22 @@ impl AtlasAppState {
                             clip_x1,
                             clip_y1,
                         );
-                    } else {
-                        // Subtle light skeleton while parallel image asset loads (<150ms)
-                        fill_rect_clipped(fb, sx, sy, *w, *h, Rgba::rgb(0xEFECE7), clip_x0, clip_y0, clip_x1, clip_y1);
-                        if *h >= 36 && !alt.is_empty() && sy + 12 >= clip_y0 && sy + 26 < clip_y1 {
-                            text.draw_clipped(fb, FontKind::SansRegular, 11, sx + 10, sy + (*h / 2) - 6, (sx + *w - 8).min(clip_x1), alt, 0x78716C, 210);
+                    } else if !resolved_url.starts_with("svg://") {
+                        // Subtle light skeleton while external image loads (<150ms); inline SVGs stay clean until rasterized!
+                        fill_rect_clipped(fb, sx, sy, sw, sh, Rgba::rgb(0xEFECE7), clip_x0, clip_y0, clip_x1, clip_y1);
+                        if sh >= 36 && !alt.is_empty() && sy + 12 >= clip_y0 && sy + 26 < clip_y1 {
+                            text.draw_clipped(fb, FontKind::SansRegular, 11, sx + 10, sy + (sh / 2) - 6, (sx + sw - 8).min(clip_x1), alt, 0x78716C, 210);
                         }
                     }
                 }
                 PaintOp::DrawLucideIcon { x, y, size, name, color } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *size < clip_y0 || sy >= clip_y1 || sx + *size < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let ssz = sc(*size).max(10);
+                    if sy + ssz < clip_y0 || sy >= clip_y1 || sx + ssz < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
-                    draw_lucide_glyph(fb, sx, sy, *size, name, color.to_u32(), color.a);
+                    draw_lucide_glyph(fb, sx, sy, ssz, name, color.to_u32(), color.a);
                 }
                 PaintOp::DrawInput {
                     x,
@@ -751,9 +942,11 @@ impl AtlasAppState {
                     border,
                     color,
                 } => {
-                    let sx = vx + *x;
-                    let sy = vy + *y - scroll;
-                    if sy + *h < clip_y0 || sy >= clip_y1 || sx + *w < clip_x0 || sx >= clip_x1 {
+                    let sx = vx + sc(*x);
+                    let sy = vy + sc(*y - scroll);
+                    let sw = sc(*w).max(24);
+                    let sh = sc(*h).max(20);
+                    if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
                     let focused = self.eco.form_state.focused_field.as_deref() == Some(field_key.as_str());
@@ -766,20 +959,20 @@ impl AtlasAppState {
                         placeholder.clone()
                     };
                     let vy0 = sy.max(clip_y0);
-                    let vy1 = (sy + *h).min(clip_y1);
+                    let vy1 = (sy + sh).min(clip_y1);
                     let vx0 = sx.max(clip_x0);
-                    let vx1 = (sx + *w).min(clip_x1);
+                    let vx1 = (sx + sw).min(clip_x1);
                     if vy1 > vy0 && vx1 > vx0 {
-                        if sy >= clip_y0 && sy + *h <= clip_y1 {
-                            fill_rounded_rect(fb, sx, sy, *w, *h, *radius as f32, bg.to_u32(), bg.a);
-                            draw_rounded_border(fb, sx, sy, *w, *h, *radius as f32, if focused { accent } else { border.to_u32() }, 235);
+                        if sy >= clip_y0 && sy + sh <= clip_y1 {
+                            fill_rounded_rect(fb, sx, sy, sw, sh, sc(*radius) as f32, bg.to_u32(), bg.a);
+                            draw_rounded_border(fb, sx, sy, sw, sh, sc(*radius) as f32, if focused { accent } else { border.to_u32() }, 235);
                         } else {
                             fill_rect_alpha(fb, vx0, vy0, vx1 - vx0, vy1 - vy0, bg.to_u32(), bg.a);
                         }
-                        let ty = sy + (*h - 14) / 2;
+                        let ty = sy + (sh - 14) / 2;
                         if ty >= clip_y0 && ty + 14 <= clip_y1 {
                             let col = if typed.is_empty() && !focused { 0x94A3B8 } else { color.to_u32() };
-                            text.draw_clipped(fb, FontKind::SansRegular, 12, sx + 10, ty, (sx + *w - 8).min(clip_x1), &shown, col, 245);
+                            text.draw_clipped(fb, FontKind::SansRegular, 12, sx + 10, ty, (sx + sw - 8).min(clip_x1), &shown, col, 245);
                         }
                     }
                 }
@@ -909,7 +1102,8 @@ impl AtlasAppState {
         let title = match self.eco.active_drawer {
             AtlasDrawerPanel::Bookmarks => "Bookmarks",
             AtlasDrawerPanel::History => "History",
-            AtlasDrawerPanel::PrivacyShield => "Privacy",
+            AtlasDrawerPanel::PrivacyShield => "Privacy Shield",
+            AtlasDrawerPanel::Settings => "Atlas Settings",
             _ => "Panel",
         };
         text.draw(fb, FontKind::SansSemiBold, 13, x + 14, y + 12, title, pal.ink, 255);
@@ -934,6 +1128,36 @@ impl AtlasAppState {
                     text.draw_clipped(fb, FontKind::SansSemiBold, 11, x + 22, cy + 7, x + w - 20, &h_it.title, pal.ink, 250);
                     text.draw_clipped(fb, FontKind::MonoRegular, 9, x + 22, cy + 24, x + w - 20, &h_it.url, pal.muted, 230);
                     cy += 48;
+                }
+            }
+            AtlasDrawerPanel::Settings => {
+                let compact = h < 380;
+                let row_h = if compact { 34 } else { 42 };
+                let stride = if compact { 38 } else { 48 };
+                let s = &self.eco.settings;
+                let rows: [(&str, String, bool); 6] = [
+                    ("Auto-Heal '?' Glyphs", if s.auto_heal_glyphs { "Active".into() } else { "Off".into() }, s.auto_heal_glyphs),
+                    ("Native SVG & WebP", if s.native_svg_webp { "Active".into() } else { "Off".into() }, s.native_svg_webp),
+                    ("Site Language", s.lang_label().into(), true),
+                    ("Page Zoom", format!("{}% (- / +)", self.eco.zoom_pct), true),
+                    ("Dark Site Reader", if self.eco.auto_dark_reader { "On".into() } else { "Original".into() }, self.eco.auto_dark_reader),
+                    ("Search Engine", self.eco.search_engine.label().into(), true),
+                ];
+                for (lbl, val, on) in rows {
+                    if cy + row_h <= y + h - 4 {
+                        fill_rounded_rect(fb, x + 12, cy, w - 24, row_h, 8.0, pal.start_card, 255);
+                        draw_rounded_border(fb, x + 12, cy, w - 24, row_h, 8.0, pal.divider, 200);
+                        text.draw_clipped(fb, FontKind::SansMedium, if compact { 10 } else { 11 }, x + 20, cy + if compact { 4 } else { 6 }, x + w - 20, lbl, pal.ink, 250);
+                        text.draw_clipped(fb, FontKind::MonoRegular, if compact { 9 } else { 10 }, x + 20, cy + if compact { 18 } else { 23 }, x + w - 20, &val, if on { _accent } else { pal.muted }, 240);
+                    }
+                    cy += stride;
+                }
+                let btn_h = if compact { 26 } else { 34 };
+                if cy + 4 + btn_h <= y + h - 4 {
+                    fill_rounded_rect(fb, x + 12, cy + 4, w - 24, btn_h, 8.0, _accent, 235);
+                    let bt = "Open Render Doctor (F12)";
+                    let bw = text.measure(FontKind::SansSemiBold, if compact { 10 } else { 11 }, bt);
+                    text.draw(fb, FontKind::SansSemiBold, if compact { 10 } else { 11 }, x + (w - bw) / 2, cy + if compact { 10 } else { 15 }, bt, 0xFFFFFF, 255);
                 }
             }
             _ => {
@@ -961,20 +1185,96 @@ impl AtlasAppState {
         fill_rect_alpha(fb, x, y, w, 1, pal.divider, 255);
 
         let mut tx = x + 14;
-        for dt in DevToolsTab::ALL {
-            let act = self.eco.devtools_tab == dt;
-            let lw = text.measure(FontKind::SansSemiBold, 11, dt.label()) + 18;
+        for (ti, dt) in DevToolsTab::ALL.iter().enumerate() {
+            let act = self.eco.devtools_tab == *dt;
+            let lw = DEVTOOLS_TAB_WIDTHS[ti];
             if act {
                 fill_rounded_rect(fb, tx, y + 5, lw, 22, 6.0, pal.tab_idle_bg, 255);
                 draw_rounded_border(fb, tx, y + 5, lw, 22, 6.0, accent, 200);
             }
-            text.draw(fb, FontKind::SansSemiBold, 11, tx + 9, y + 10, dt.label(), if act { pal.ink } else { pal.muted }, 250);
-            tx += lw + 8;
+            let lbl_w = text.measure(FontKind::SansSemiBold, 11, dt.label());
+            text.draw_clipped(fb, FontKind::SansSemiBold, 11, tx + ((lw - lbl_w) / 2).max(6), y + 10, tx + lw - 4, dt.label(), if act { pal.ink } else { pal.muted }, 250);
+            tx += lw + 6;
         }
+        // Close `×` button on far right of DevTools header!
+        fill_rounded_rect(fb, x + w - 32, y + 5, 22, 22, 6.0, pal.tab_idle_bg, 190);
+        text.draw(fb, FontKind::SansSemiBold, 11, x + w - 24, y + 9, "x", pal.ink, 240);
         fill_rect_alpha(fb, x, y + 31, w, 1, pal.divider, 255);
 
         let by = y + 38;
         match self.eco.devtools_tab {
+            DevToolsTab::Doctor => {
+                let cur = self.engine.current();
+                let svg_healed = cur.web_render.inline_svgs.len();
+                let lucide_cnt = cur
+                    .web_render
+                    .paint_ops
+                    .iter()
+                    .filter(|op| matches!(op, PaintOp::DrawLucideIcon { .. }))
+                    .count();
+                let img_loaded = cur.loaded_images.len();
+                let img_failed = cur.failed_assets.len();
+                let glyph_healed = text.healed_glyph_count;
+                let summary = format!(
+                    "Render Doctor  ·  Auto-Heal '?': {} ({} healed)  ·  Img/WebP: {} ok / {} err  ·  SVGs: {}  ·  Lucide: {}",
+                    if self.eco.settings.auto_heal_glyphs { "ON" } else { "OFF" },
+                    glyph_healed,
+                    img_loaded,
+                    img_failed,
+                    svg_healed,
+                    lucide_cnt,
+                );
+                text.draw_clipped(fb, FontKind::MonoMedium, 10, x + 14, by, x + w - 196, &summary, accent, 250);
+
+                // Action pills: `[Toggle Auto-Heal]` & `[Re-Render & Fix]`
+                fill_rounded_rect(fb, x + w - 186, by - 2, 86, 20, 6.0, if self.eco.settings.auto_heal_glyphs { 0x10B981 } else { pal.tab_idle_bg }, 235);
+                text.draw(fb, FontKind::SansSemiBold, 9, x + w - 178, by + 3, if self.eco.settings.auto_heal_glyphs { "Heal: ON" } else { "Heal: OFF" }, if self.eco.settings.auto_heal_glyphs { 0xFFFFFF } else { pal.ink }, 255);
+                fill_rounded_rect(fb, x + w - 94, by - 2, 82, 20, 6.0, accent, 235);
+                text.draw(fb, FontKind::SansSemiBold, 9, x + w - 84, by + 3, "Fix & Reload", 0xFFFFFF, 255);
+
+                let mut row_y = by + 24;
+                let mut shown = 0usize;
+                let healed_snap: Vec<(u32, &'static str)> = text.healed_glyph_samples.iter().take(3).copied().collect();
+                for (cp, strat) in healed_snap {
+                    let msg = format!("[HEALED GLYPH] U+{cp:04X} (would render '?') -> resolved via {strat}");
+                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, &msg, 0x10B981, 245);
+                    row_y += 17;
+                    shown += 1;
+                }
+                for (u, reason) in cur.failed_assets.iter().take(3) {
+                    let msg = format!("[ASSET ERROR] {reason} -> {u}");
+                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, &msg, 0xF59E0B, 245);
+                    row_y += 17;
+                    shown += 1;
+                }
+                for diag in cur.web_render.diagnostics.iter().take(4usize.saturating_sub(shown)) {
+                    let col = if diag.auto_healed { 0x10B981 } else if diag.severity >= 2 { 0xEF4444 } else { 0xF59E0B };
+                    let tag = if diag.auto_healed { "HEALED" } else { "AUDIT" };
+                    let msg = format!("[{tag} · {}] {} — {}", diag.kind, diag.element, diag.detail);
+                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, &msg, col, 242);
+                    row_y += 17;
+                    shown += 1;
+                }
+                if shown == 0 {
+                    text.draw(fb, FontKind::SansMedium, 11, x + 14, row_y + 6, "All glyphs, SVGs, WebP images & CSS boxes verified clean (0 unresolved '?' characters).", 0x10B981, 245);
+                }
+            }
+            DevToolsTab::Settings => {
+                let s = &self.eco.settings;
+                let items = [
+                    (format!("1. Auto-Heal Missing '?' Glyphs: {}", if s.auto_heal_glyphs { "Enabled (JetBrainsMono + Vector)" } else { "Disabled" }), s.auto_heal_glyphs),
+                    (format!("2. Native SVG & WebP Rasterizer: {}", if s.native_svg_webp { "Enabled" } else { "Disabled" }), s.native_svg_webp),
+                    (format!("3. Accept-Language Header: {}  (click to cycle)", s.lang_label()), true),
+                    (format!("4. Page Zoom: {}%  (click to cycle 90/100/110/125%)", self.eco.zoom_pct), true),
+                    (format!("5. Dark Site Reader: {}", if self.eco.auto_dark_reader { "Forced Dark" } else { "Authentic Site Colors" }), self.eco.auto_dark_reader),
+                    (format!("6. Tracker Shield & Search: {} · {}", self.eco.privacy.level.label(), self.eco.search_engine.label()), true),
+                ];
+                for (i, (line, on)) in items.iter().enumerate() {
+                    let ry = by + (i as i32) * 24;
+                    fill_rounded_rect(fb, x + 12, ry, w - 24, 21, 5.0, pal.start_card, 235);
+                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 20, ry + 4, x + w - 22, line, if *on { pal.ink } else { pal.muted }, 248);
+                }
+            }
             DevToolsTab::Elements => {
                 let info = format!(
                     "DOM Nodes: {}  ·  PaintOps: {}  ·  Images Loaded: {}  ·  PageBg: #{:06X}",
@@ -1040,7 +1340,7 @@ impl AtlasAppState {
         // 1. Clean Ladybird Inline Autocomplete Dropdown (anchored directly below LocationEdit — NOT a dark modal!)
         if self.url_bar_focused && !self.url_bar_text.is_empty() {
             let bar_x = wx + 104;
-            let bar_w = (ww - 156).max(200);
+            let bar_w = (ww - 220).max(200);
             let suggs = self.build_suggestions(&self.url_bar_text);
             if !suggs.is_empty() {
                 let row_h = 34;
@@ -1109,21 +1409,30 @@ impl AtlasAppState {
     fn build_suggestions(&self, raw: &str) -> Vec<(String, String, &'static str)> {
         let q = raw.trim();
         let low = q.to_ascii_lowercase();
+        let is_tr = self.last_locale == 1;
         let mut out = Vec::new();
         if !q.is_empty() {
             let looks_url = !q.contains(' ') && q.contains('.');
             if looks_url {
                 let dest = if q.starts_with("http") { q.to_string() } else { format!("https://{q}") };
-                out.push((format!("Siteye git: {q}"), dest, "URL"));
+                out.push((format!("{}{q}", if is_tr { "Siteye git: " } else { "Go to: " }), dest, "URL"));
             }
-            out.push((format!("Ara: {q}"), self.eco.resolve_smart_omnibox(q), "DuckDuckGo"));
+            out.push((
+                format!("{}{q}", if is_tr { "Ara: " } else { "Search: " }),
+                self.eco.resolve_smart_omnibox(q),
+                self.eco.search_engine.label(),
+            ));
         }
         for bm in &self.eco.bookmarks {
             if out.len() >= 5 {
                 break;
             }
             if bm.title.to_ascii_lowercase().contains(&low) || bm.url.to_ascii_lowercase().contains(&low) {
-                out.push((format!("{} — {}", bm.title, extract_display_domain(&bm.url)), bm.url.clone(), "Yer İmi"));
+                out.push((
+                    format!("{} — {}", bm.title, extract_display_domain(&bm.url)),
+                    bm.url.clone(),
+                    if is_tr { "Yer İmi" } else { "Bookmark" },
+                ));
             }
         }
         out
@@ -1137,14 +1446,16 @@ impl AtlasAppState {
                 String::new(),
             ),
             (String::from("Zoom In (+)"), format!("{}%", self.eco.zoom_pct)),
+            (String::from("Zoom Out (-)"), String::from("-10%")),
             (String::from("Zoom Reset"), String::from("100%")),
             (String::from("Bookmarks"), String::new()),
             (String::from("History"), String::new()),
             (String::from("Downloads"), String::new()),
             (
-                String::from(if self.engine.devtools_open { "Close DevTools" } else { "Inspect / DevTools" }),
-                String::new(),
+                String::from(if self.engine.devtools_open { "Close DevTools" } else { "Render Doctor / DevTools" }),
+                String::from("F12"),
             ),
+            (String::from("Atlas Settings"), String::new()),
             (
                 String::from(if self.eco.auto_dark_reader { "Site Colors: Dark" } else { "Site Colors: Original" }),
                 String::new(),
@@ -1181,28 +1492,41 @@ impl AtlasAppState {
                     }
                     2 => {
                         self.eco.zoom_pct = (self.eco.zoom_pct + 10).min(150);
+                        self.relayout_visible(ww);
                     }
                     3 => {
-                        self.eco.zoom_pct = 100;
+                        self.eco.zoom_pct = self.eco.zoom_pct.saturating_sub(10).max(75);
+                        self.relayout_visible(ww);
                     }
                     4 => {
-                        self.eco.toggle_drawer(AtlasDrawerPanel::Bookmarks);
+                        self.eco.zoom_pct = 100;
                         self.relayout_visible(ww);
                     }
                     5 => {
-                        self.eco.toggle_drawer(AtlasDrawerPanel::History);
+                        self.eco.toggle_drawer(AtlasDrawerPanel::Bookmarks);
                         self.relayout_visible(ww);
                     }
                     6 => {
-                        self.engine.downloads_open = true;
+                        self.eco.toggle_drawer(AtlasDrawerPanel::History);
+                        self.relayout_visible(ww);
                     }
                     7 => {
-                        self.engine.devtools_open = !self.engine.devtools_open;
+                        self.engine.downloads_open = true;
                     }
                     8 => {
-                        self.eco.auto_dark_reader = !self.eco.auto_dark_reader;
+                        self.engine.devtools_open = !self.engine.devtools_open;
+                        if self.engine.devtools_open {
+                            self.eco.devtools_tab = DevToolsTab::Doctor;
+                        }
                     }
                     9 => {
+                        self.eco.toggle_drawer(AtlasDrawerPanel::Settings);
+                        self.relayout_visible(ww);
+                    }
+                    10 => {
+                        self.eco.auto_dark_reader = !self.eco.auto_dark_reader;
+                    }
+                    11 => {
                         self.eco.clear_browsing_data();
                         act.toast = Some(String::from("Browsing data cleared"));
                     }
@@ -1236,7 +1560,7 @@ impl AtlasAppState {
         // 3. Inline Autocomplete Dropdown clicks (directly below URL bar!)
         if self.url_bar_focused && !self.url_bar_text.is_empty() {
             let bar_x = 104;
-            let bar_w = (ww - 156).max(200);
+            let bar_w = (ww - 220).max(200);
             let suggs = self.build_suggestions(&self.url_bar_text);
             let ph = 8 + (suggs.len() as i32) * 34;
             if rx >= bar_x && rx <= bar_x + bar_w && ry >= CHROME_TOP_H && ry <= CHROME_TOP_H + ph {
@@ -1254,8 +1578,7 @@ impl AtlasAppState {
             self.url_bar_focused = false;
             self.start_box_focused = false;
             let tab_count = self.engine.tabs.len().max(1) as i32;
-            let max_tabs_area = (ww - 130).max(180);
-            let tab_w = 172.min((max_tabs_area / tab_count).max(92));
+            let tab_w = self.tab_width(ww);
             if rx >= 76 {
                 let idx = ((rx - 76) / tab_w) as usize;
                 if idx < self.engine.tabs.len() {
@@ -1264,6 +1587,7 @@ impl AtlasAppState {
                         self.engine.close_tab(idx);
                     } else {
                         self.engine.active_tab = idx;
+                        self.relayout_visible(ww);
                     }
                 } else if rx <= 76 + tab_count * tab_w + 32 {
                     self.engine.new_tab();
@@ -1276,7 +1600,7 @@ impl AtlasAppState {
         // 5. Minimal Navigation Toolbar clicks (`TAB_BAR_H < ry <= CHROME_TOP_H`)
         if ry <= CHROME_TOP_H {
             let bar_x = 104;
-            let bar_w = (ww - 156).max(200);
+            let bar_w = (ww - 220).max(200);
             if (10..=38).contains(&rx) {
                 self.url_bar_focused = false;
                 self.engine.go_back(vw);
@@ -1287,13 +1611,25 @@ impl AtlasAppState {
                 self.url_bar_focused = false;
                 let u = self.engine.current().url.clone();
                 self.navigate_smart(&u, ww);
-            } else if rx >= ww - 44 {
+            } else if (ww - 108..=ww - 74).contains(&rx) {
+                // Direct `</>` DevTools Render Doctor button!
+                self.url_bar_focused = false;
+                self.engine.devtools_open = !self.engine.devtools_open;
+                if self.engine.devtools_open {
+                    self.eco.devtools_tab = DevToolsTab::Doctor;
+                }
+            } else if (ww - 73..=ww - 44).contains(&rx) {
+                // Direct `⚙` Atlas Settings drawer button!
+                self.url_bar_focused = false;
+                self.eco.toggle_drawer(AtlasDrawerPanel::Settings);
+                self.relayout_visible(ww);
+            } else if rx >= ww - 43 {
                 self.url_bar_focused = false;
                 self.menu_open = !self.menu_open;
             } else if (bar_x + bar_w - 28..=bar_x + bar_w).contains(&rx) {
                 let cur = self.engine.current();
                 if !cur.is_start_page && self.eco.add_bookmark(&cur.title, &cur.url) {
-                    act.toast = Some(format!("Yer imlerine eklendi: {}", cur.title));
+                    act.toast = Some(format!("Bookmarked: {}", cur.title));
                 }
             } else if (bar_x..=bar_x + bar_w).contains(&rx) {
                 self.focus_url_bar();
@@ -1305,20 +1641,63 @@ impl AtlasAppState {
         self.url_bar_focused = false;
         self.start_box_focused = false;
 
-        // 6. DevTools clicks
-        let dev_h = if self.engine.devtools_open { 176 } else { 0 };
+        // 6. DevTools clicks (including Render Doctor actions, Settings toggles & Close `×`!)
+        let dev_h = if self.engine.devtools_open { 206 } else { 0 };
         if dev_h > 0 && ry >= wh - dev_h {
             let dy = ry - (wh - dev_h);
             if dy <= 32 {
-                let idx = ((rx - 14) / 80).clamp(0, 4) as usize;
-                self.eco.devtools_tab = DevToolsTab::ALL[idx];
+                if rx >= ww - 36 {
+                    self.engine.devtools_open = false;
+                    return act;
+                }
+                // Pixel-exact match with `DEVTOOLS_TAB_WIDTHS` in `draw_devtools_drawer`!
+                let mut cur_x = 15;
+                for (i, &w_tab) in DEVTOOLS_TAB_WIDTHS.iter().enumerate() {
+                    if rx >= cur_x && rx <= cur_x + w_tab {
+                        self.eco.devtools_tab = DevToolsTab::ALL[i];
+                        return act;
+                    }
+                    cur_x += w_tab + 6;
+                }
+            } else if self.eco.devtools_tab == DevToolsTab::Doctor && (34..=62).contains(&dy) {
+                if (ww - 190..=ww - 98).contains(&rx) {
+                    self.eco.settings.auto_heal_glyphs = !self.eco.settings.auto_heal_glyphs;
+                    act.toast = Some(String::from(if self.eco.settings.auto_heal_glyphs {
+                        "Auto-Heal '?' Glyphs enabled"
+                    } else {
+                        "Auto-Heal '?' Glyphs disabled"
+                    }));
+                } else if rx >= ww - 96 {
+                    let u = self.engine.current().url.clone();
+                    self.navigate_smart(&u, ww);
+                    act.toast = Some(String::from("Re-rendering page with Render Doctor Auto-Heal"));
+                }
+            } else if self.eco.devtools_tab == DevToolsTab::Settings && dy >= 36 {
+                let row = ((dy - 36) / 24) as usize;
+                match row {
+                    0 => self.eco.settings.auto_heal_glyphs = !self.eco.settings.auto_heal_glyphs,
+                    1 => self.eco.settings.native_svg_webp = !self.eco.settings.native_svg_webp,
+                    2 => self.eco.settings.accept_lang_idx = (self.eco.settings.accept_lang_idx + 1) % 4,
+                    3 => {
+                        self.eco.zoom_pct = match self.eco.zoom_pct {
+                            90 => 100,
+                            100 => 110,
+                            110 => 125,
+                            _ => 90,
+                        };
+                        self.relayout_visible(ww);
+                    }
+                    4 => self.eco.auto_dark_reader = !self.eco.auto_dark_reader,
+                    5 => self.eco.search_engine = self.eco.search_engine.next(),
+                    _ => {}
+                }
             } else if self.eco.devtools_tab == DevToolsTab::Console && dy >= dev_h - 36 {
                 self.eco.console_focused = true;
             }
             return act;
         }
 
-        // 7. Right Drawer clicks (when opened from `[ ≡ ]`)
+        // 7. Right Drawer clicks (Bookmarks / History / Atlas Settings)
         let dr_w = self.right_drawer_w();
         let vy = CHROME_TOP_H + 1;
         if dr_w > 0 && rx >= ww - dr_w {
@@ -1328,17 +1707,46 @@ impl AtlasAppState {
                 self.relayout_visible(ww);
                 return act;
             }
+            let vh_dr = (wh - CHROME_TOP_H - 2 - dev_h).max(120);
             match self.eco.active_drawer {
-                AtlasDrawerPanel::Bookmarks => {
+                AtlasDrawerPanel::Bookmarks if dy >= 46 => {
                     let idx = ((dy - 46) / 48) as usize;
                     if let Some(bm) = self.eco.bookmarks.get(idx).cloned() {
                         self.navigate_smart(&bm.url, ww);
                     }
                 }
-                AtlasDrawerPanel::History => {
+                AtlasDrawerPanel::History if dy >= 46 => {
                     let idx = ((dy - 46) / 48) as usize;
                     if let Some(h_it) = self.eco.history.get(idx).cloned() {
                         self.navigate_smart(&h_it.url, ww);
+                    }
+                }
+                AtlasDrawerPanel::Settings if dy >= 46 => {
+                    let compact = vh_dr < 380;
+                    let stride = if compact { 38 } else { 48 };
+                    let btn_top = 46 + 6 * stride + 4;
+                    let btn_bot = btn_top + if compact { 26 } else { 34 };
+                    if dy < 46 + 6 * stride {
+                        let idx = ((dy - 46) / stride) as usize;
+                        match idx {
+                            0 => self.eco.settings.auto_heal_glyphs = !self.eco.settings.auto_heal_glyphs,
+                            1 => self.eco.settings.native_svg_webp = !self.eco.settings.native_svg_webp,
+                            2 => self.eco.settings.accept_lang_idx = (self.eco.settings.accept_lang_idx + 1) % 4,
+                            3 => {
+                                self.eco.zoom_pct = if rx < ww - dr_w / 2 {
+                                    self.eco.zoom_pct.saturating_sub(10).max(75)
+                                } else {
+                                    (self.eco.zoom_pct + 10).min(150)
+                                };
+                                self.relayout_visible(ww);
+                            }
+                            4 => self.eco.auto_dark_reader = !self.eco.auto_dark_reader,
+                            5 => self.eco.search_engine = self.eco.search_engine.next(),
+                            _ => {}
+                        }
+                    } else if (btn_top..=btn_bot).contains(&dy) {
+                        self.engine.devtools_open = true;
+                        self.eco.devtools_tab = DevToolsTab::Doctor;
                     }
                 }
                 _ => {}
@@ -1362,8 +1770,8 @@ impl AtlasAppState {
                 return act;
             }
             let fy = cy + 124;
-            if (fy..=fy + 84).contains(&ly) {
-                let count = self.eco.bookmarks.len().min(5) as i32;
+            let count = self.eco.bookmarks.len().min(5) as i32;
+            if count > 0 && (fy..=fy + 84).contains(&ly) {
                 let total_w = count * 88 + (count - 1) * 18;
                 let fx0 = (stage_w - total_w) / 2;
                 if lx >= fx0 && lx <= fx0 + total_w {
@@ -1376,8 +1784,10 @@ impl AtlasAppState {
             return act;
         }
 
-        // 9. Interactive Web Page Hits (`<a>`, `<button>`, `<input>`) from `atlas_web` Layout!
-        let scroll = self.engine.current().scroll_y;
+        // 9. Interactive Web Page Hits (`<a>`, `<button>`, `<input>`) from `atlas_web` Layout (zoom-accurate)!
+        let zp = (self.eco.zoom_pct as i32).clamp(75, 150);
+        let doc_x = (lx * 100) / zp;
+        let doc_y = (ly * 100) / zp + self.engine.current().scroll_y;
         let hit = self
             .engine
             .current()
@@ -1385,7 +1795,7 @@ impl AtlasAppState {
             .hit_targets
             .iter()
             .rev()
-            .find(|h| lx >= h.x && lx <= h.x + h.w && ly + scroll >= h.y && ly + scroll <= h.y + h.h)
+            .find(|h| doc_x >= h.x && doc_x <= h.x + h.w && doc_y >= h.y && doc_y <= h.y + h.h)
             .cloned();
         if let Some(h) = hit {
             match h.kind {
@@ -1428,8 +1838,11 @@ impl AtlasAppState {
     }
 
     pub fn on_mouse_wheel(&mut self, _rx: i32, _ww: i32, delta_y: i32) {
-        let step = if delta_y > 0 { 64 } else { -64 };
-        let max_s = (self.engine.current().content_height - 280).max(0);
+        let dev_h = if self.engine.devtools_open { 206 } else { 0 };
+        let vh = (self.last_window_h - CHROME_TOP_H - 2 - dev_h).max(160);
+        let step = delta_y.clamp(-110, 110);
+        let step = if step == 0 { 0 } else if step.abs() < 24 { step.signum() * 32 } else { step };
+        let max_s = (self.engine.current().content_height - vh).max(0);
         let s = &mut self.engine.current_mut().scroll_y;
         *s = (*s + step).clamp(0, max_s);
     }
@@ -1437,6 +1850,14 @@ impl AtlasAppState {
     pub fn on_key_char(&mut self, ch: u32, ww: i32) -> AtlasAction {
         let mut act = AtlasAction::default();
         match ch {
+            0xE02A => {
+                // `F12` toggles Atlas DevTools Render Doctor immediately!
+                self.engine.devtools_open = !self.engine.devtools_open;
+                if self.engine.devtools_open {
+                    self.eco.devtools_tab = DevToolsTab::Doctor;
+                }
+                return act;
+            }
             0xE021 => {
                 // `Ctrl+L` focuses Ladybird inline LocationEdit immediately!
                 self.focus_url_bar();
@@ -1465,24 +1886,52 @@ impl AtlasAppState {
             _ => {}
         }
 
-        // 1. Direct Inline Ladybird Address/Search Bar typing (supports UTF-8 Turkish chars too!)
+        // 0. `Escape` cleanly dismisses floating `[ ≡ ]` menu or Downloads popover
+        if ch == 27 && (self.menu_open || self.engine.downloads_open) {
+            self.menu_open = false;
+            self.engine.downloads_open = false;
+            return act;
+        }
+
+        let is_printable = |c: u32| {
+            (0x20..=0x7E).contains(&c) || (c >= 0xA0 && !(0xE000..=0xF8FF).contains(&c))
+        };
+
+        // 1. Direct Inline Ladybird Address/Search Bar typing (supports UTF-8 Turkish chars & Ctrl+L Select-All!)
         if self.url_bar_focused || self.start_box_focused {
             if ch == 27 {
                 self.url_bar_focused = false;
+                self.url_bar_select_all = false;
                 self.start_box_focused = false;
+            } else if ch == 0xE02B {
+                // `Ctrl+A` selects all text cleanly for immediate replacement
+                self.url_bar_select_all = true;
+            } else if ch == 18 || ch == 19 {
+                self.url_bar_select_all = false;
             } else if ch == 13 {
                 let q = self.url_bar_text.clone();
                 self.url_bar_focused = false;
+                self.url_bar_select_all = false;
                 self.start_box_focused = false;
                 self.navigate_smart(&q, ww);
             } else if ch == 8 {
-                self.url_bar_text.pop();
-            } else if ch >= 0x20
-                && self.url_bar_text.chars().count() < 160
+                if self.url_bar_select_all {
+                    self.url_bar_text.clear();
+                    self.url_bar_select_all = false;
+                } else {
+                    self.url_bar_text.pop();
+                }
+            } else if is_printable(ch)
                 && let Some(c) = char::from_u32(ch)
                 && !c.is_control()
             {
-                self.url_bar_text.push(c);
+                if self.url_bar_select_all {
+                    self.url_bar_text.clear();
+                    self.url_bar_select_all = false;
+                }
+                if self.url_bar_text.chars().count() < 160 {
+                    self.url_bar_text.push(c);
+                }
             }
             return act;
         }
@@ -1491,6 +1940,8 @@ impl AtlasAppState {
         if self.engine.devtools_open && self.eco.devtools_tab == DevToolsTab::Console && self.eco.console_focused {
             if ch == 27 {
                 self.eco.console_focused = false;
+            } else if ch == 0xE02B {
+                self.eco.console_input.clear();
             } else if ch == 13 {
                 let expr = self.eco.console_input.clone();
                 self.eco.console_input.clear();
@@ -1501,7 +1952,7 @@ impl AtlasAppState {
                 act.toast = Some(format!("JS -> {res}"));
             } else if ch == 8 {
                 self.eco.console_input.pop();
-            } else if ch >= 0x20
+            } else if is_printable(ch)
                 && self.eco.console_input.len() < 120
                 && let Some(c) = char::from_u32(ch)
                 && !c.is_control()
@@ -1516,9 +1967,11 @@ impl AtlasAppState {
             if ch == 27 {
                 self.engine.find_open = false;
                 self.engine.find_query.clear();
+            } else if ch == 0xE02B {
+                self.engine.find_query.clear();
             } else if ch == 8 {
                 self.engine.find_query.pop();
-            } else if ch >= 0x20
+            } else if is_printable(ch)
                 && self.engine.find_query.chars().count() < 64
                 && let Some(c) = char::from_u32(ch)
                 && !c.is_control()
@@ -1559,7 +2012,7 @@ impl AtlasAppState {
                 }
             } else if ch == 8 {
                 self.eco.form_state.backspace();
-            } else if ch >= 0x20
+            } else if is_printable(ch)
                 && let Some(c) = char::from_u32(ch)
                 && !c.is_control()
             {
@@ -1568,21 +2021,34 @@ impl AtlasAppState {
             return act;
         }
 
-        // 4. Keyboard scroll (Up=16, Down=17) or start typing directly on Start Page!
+        // 4. Keyboard scroll (Up=16, Down=17, PageUp=0xE02D, PageDown=0xE02E, Home=0xE02F, End=0xE030) or start typing on Start Page!
+        let dev_h = if self.engine.devtools_open { 206 } else { 0 };
+        let vh = (self.last_window_h - CHROME_TOP_H - 2 - dev_h).max(160);
+        let max_s = (self.engine.current().content_height - vh).max(0);
         if ch == 16 {
             let s = &mut self.engine.current_mut().scroll_y;
             *s = (*s - 56).max(0);
         } else if ch == 17 {
-            let max_s = (self.engine.current().content_height - 280).max(0);
             let s = &mut self.engine.current_mut().scroll_y;
             *s = (*s + 56).min(max_s);
+        } else if ch == 0xE02D {
+            let s = &mut self.engine.current_mut().scroll_y;
+            *s = (*s - (vh - 40).max(120)).max(0);
+        } else if ch == 0xE02E {
+            let s = &mut self.engine.current_mut().scroll_y;
+            *s = (*s + (vh - 40).max(120)).min(max_s);
+        } else if ch == 0xE02F {
+            self.engine.current_mut().scroll_y = 0;
+        } else if ch == 0xE030 {
+            self.engine.current_mut().scroll_y = max_s;
         } else if self.engine.current().is_start_page
-            && ch >= 0x20
+            && is_printable(ch)
             && let Some(c) = char::from_u32(ch)
             && !c.is_control()
         {
             self.start_box_focused = true;
-            self.url_bar_focused = true;
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
             self.url_bar_text.clear();
             self.url_bar_text.push(c);
         }
@@ -1737,39 +2203,54 @@ fn blit_web_image_clipped(
     let src_aspect = (iw as f32) / (ih as f32);
     let dst_aspect = (w as f32) / (h as f32);
 
-    // Compute source crop rectangle for `object-cover` (no squishing!) or letterbox for `object-contain`
-    let (src_x0, src_y0, src_w, src_h) = if object_cover {
+    // Compute true aspect-preserving bounds: `object-cover` crops source; `object-contain` letterboxes cleanly inside `(x, y, w, h)`!
+    let (dst_x, dst_y, dst_w, dst_h, src_x0, src_y0, src_w, src_h) = if object_cover {
         if src_aspect > dst_aspect {
             let sw = (ih as f32) * dst_aspect;
-            (((iw as f32 - sw) * 0.5).max(0.0), 0.0, sw.min(iw as f32), ih as f32)
+            (x, y, w, h, ((iw as f32 - sw) * 0.5).max(0.0), 0.0, sw.min(iw as f32), ih as f32)
         } else {
             let sh = (iw as f32) / dst_aspect;
-            (0.0, ((ih as f32 - sh) * 0.5).max(0.0), iw as f32, sh.min(ih as f32))
+            (x, y, w, h, 0.0, ((ih as f32 - sh) * 0.5).max(0.0), iw as f32, sh.min(ih as f32))
+        }
+    } else if (src_aspect - dst_aspect).abs() > 0.03 {
+        if src_aspect > dst_aspect {
+            let fh = ((w as f32) / src_aspect).round().clamp(1.0, h as f32) as i32;
+            (x, y + (h - fh) / 2, w, fh, 0.0, 0.0, iw as f32, ih as f32)
+        } else {
+            let fw = ((h as f32) * src_aspect).round().clamp(1.0, w as f32) as i32;
+            (x + (w - fw) / 2, y, fw, h, 0.0, 0.0, iw as f32, ih as f32)
         }
     } else {
-        (0.0, 0.0, iw as f32, ih as f32)
+        (x, y, w, h, 0.0, 0.0, iw as f32, ih as f32)
     };
+    let dx0 = dst_x.max(cx0);
+    let dy0 = dst_y.max(cy0);
+    let dx1 = (dst_x + dst_w).min(cx1);
+    let dy1 = (dst_y + dst_h).min(cy1);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
 
     for py in dy0..dy1 {
-        let ly = (py - y) as f32;
-        let sy = (src_y0 + (ly * src_h) / (h as f32)).clamp(0.0, (ih - 1) as f32) as usize;
+        let ly = (py - dst_y) as f32;
+        let sy = (src_y0 + (ly * src_h) / (dst_h as f32)).clamp(0.0, (ih - 1) as f32) as usize;
         let row_off = (py as usize) * WIDTH * 4;
         for px in dx0..dx1 {
-            let lx = (px - x) as f32;
+            let lx = (px - dst_x) as f32;
             // Smooth rounded-corner clip
             if rad > 1.0 {
                 let mut corner_d = 0.0f32;
                 let rx = if lx < rad {
                     rad - lx
-                } else if lx > (w as f32 - rad) {
-                    lx - (w as f32 - rad)
+                } else if lx > (dst_w as f32 - rad) {
+                    lx - (dst_w as f32 - rad)
                 } else {
                     0.0
                 };
                 let ry = if ly < rad {
                     rad - ly
-                } else if ly > (h as f32 - rad) {
-                    ly - (h as f32 - rad)
+                } else if ly > (dst_h as f32 - rad) {
+                    ly - (dst_h as f32 - rad)
                 } else {
                     0.0
                 };
@@ -1780,7 +2261,7 @@ fn blit_web_image_clipped(
                     continue;
                 }
             }
-            let sx = (src_x0 + (lx * src_w) / (w as f32)).clamp(0.0, (iw - 1) as f32) as usize;
+            let sx = (src_x0 + (lx * src_w) / (dst_w as f32)).clamp(0.0, (iw - 1) as f32) as usize;
             let s_off = (sy * (iw as usize) + sx) * 4;
             if s_off + 3 < rgba.len() {
                 let a = rgba[s_off + 3] as u32;
@@ -1802,7 +2283,7 @@ fn blit_web_image_clipped(
     }
 }
 
-/// Clean anti-aliased Lucide vector icon glyphs (`<i data-lucide="...">`).
+/// Clean anti-aliased Lucide vector icon glyphs (`<i data-lucide="...">`) — 25+ crisp vector paths (zero diagonal dashes!).
 fn draw_lucide_glyph(fb: &mut [u8; FB_LEN], x: i32, y: i32, size: i32, name: &str, col: u32, a: u8) {
     let cx = x as f32 + (size as f32) * 0.5;
     let cy = y as f32 + (size as f32) * 0.5;
@@ -1817,19 +2298,67 @@ fn draw_lucide_glyph(fb: &mut [u8; FB_LEN], x: i32, y: i32, size: i32, name: &st
             draw_aa_line(fb, cx - r * 0.75, cy - r * 0.25, cx, cy + r * 0.45, 1.4, col, a);
             draw_aa_line(fb, cx, cy + r * 0.45, cx + r * 0.75, cy - r * 0.25, 1.4, col, a);
         }
-        "check-circle-2" | "check-square" => {
-            draw_aa_line(fb, cx - r * 0.6, cy + r * 0.05, cx - r * 0.1, cy + r * 0.55, 1.5, col, a);
-            draw_aa_line(fb, cx - r * 0.1, cy + r * 0.55, cx + r * 0.7, cy - r * 0.45, 1.5, col, a);
+        "chevron-right" => {
+            draw_aa_line(fb, cx - r * 0.25, cy - r * 0.7, cx + r * 0.45, cy, 1.4, col, a);
+            draw_aa_line(fb, cx + r * 0.45, cy, cx - r * 0.25, cy + r * 0.7, 1.4, col, a);
+        }
+        "check" | "check-circle" | "check-circle-2" | "check-square" | "book-open-check" => {
+            draw_rounded_border(fb, x + 2, y + 2, (size - 4).max(8), (size - 4).max(8), (size as f32) * 0.42, col, a / 2);
+            draw_aa_line(fb, cx - r * 0.55, cy + r * 0.05, cx - r * 0.1, cy + r * 0.52, 1.5, col, a);
+            draw_aa_line(fb, cx - r * 0.1, cy + r * 0.52, cx + r * 0.65, cy - r * 0.42, 1.5, col, a);
         }
         "phone" | "phone-call" => {
-            draw_aa_line(fb, cx - r * 0.5, cy - r * 0.5, cx + r * 0.5, cy + r * 0.5, 1.8, col, a);
-            fill_aa_circle(fb, cx - r * 0.5, cy - r * 0.5, 2.0, col, a);
-            fill_aa_circle(fb, cx + r * 0.5, cy + r * 0.5, 2.0, col, a);
+            // Crisp curved handset C-arc (stays sharp and recognizable even at 12x12px!)
+            let sw = if size <= 14 { 1.15 } else { 1.45 };
+            draw_aa_line(fb, cx - r * 0.62, cy - r * 0.68, cx - r * 0.25, cy - r * 0.35, sw, col, a);
+            draw_aa_line(fb, cx - r * 0.62, cy - r * 0.68, cx - r * 0.52, cy + r * 0.05, sw, col, a);
+            draw_aa_line(fb, cx - r * 0.52, cy + r * 0.05, cx - r * 0.05, cy + r * 0.52, sw, col, a);
+            draw_aa_line(fb, cx - r * 0.05, cy + r * 0.52, cx + r * 0.68, cy + r * 0.62, sw, col, a);
+            draw_aa_line(fb, cx + r * 0.35, cy + r * 0.25, cx + r * 0.68, cy + r * 0.62, sw, col, a);
+            if size >= 14 {
+                draw_aa_line(fb, cx + r * 0.22, cy - r * 0.58, cx + r * 0.58, cy - r * 0.22, 1.0, col, a);
+            }
         }
-        "mail" => {
+        "mail" | "send" => {
             draw_rounded_border(fb, x + 2, y + 3, (size - 4).max(8), (size - 6).max(6), 2.0, col, a);
             draw_aa_line(fb, x as f32 + 3.0, y as f32 + 4.5, cx, cy + 1.0, 1.2, col, a);
             draw_aa_line(fb, (x + size) as f32 - 3.0, y as f32 + 4.5, cx, cy + 1.0, 1.2, col, a);
+        }
+        "calendar" | "clock" => {
+            draw_rounded_border(fb, x + 2, y + 2, (size - 4).max(8), (size - 4).max(8), 3.0, col, a);
+            draw_aa_line(fb, cx, cy - r * 0.45, cx, cy, 1.3, col, a);
+            draw_aa_line(fb, cx, cy, cx + r * 0.45, cy + r * 0.2, 1.3, col, a);
+        }
+        "cpu" | "layout-grid" | "package" | "school" => {
+            draw_rounded_border(fb, x + 3, y + 3, (size - 6).max(6), (size - 6).max(6), 2.5, col, a);
+            draw_aa_line(fb, cx, y as f32 + 3.5, cx, (y + size) as f32 - 3.5, 1.1, col, a);
+            draw_aa_line(fb, x as f32 + 3.5, cy, (x + size) as f32 - 3.5, cy, 1.1, col, a);
+        }
+        "shield" | "shield-check" | "award" | "trophy" => {
+            draw_aa_line(fb, cx, cy - r, cx + r * 0.8, cy - r * 0.55, 1.4, col, a);
+            draw_aa_line(fb, cx, cy - r, cx - r * 0.8, cy - r * 0.55, 1.4, col, a);
+            draw_aa_line(fb, cx + r * 0.8, cy - r * 0.55, cx + r * 0.55, cy + r * 0.45, 1.4, col, a);
+            draw_aa_line(fb, cx - r * 0.8, cy - r * 0.55, cx - r * 0.55, cy + r * 0.45, 1.4, col, a);
+            draw_aa_line(fb, cx + r * 0.55, cy + r * 0.45, cx, cy + r, 1.4, col, a);
+            draw_aa_line(fb, cx - r * 0.55, cy + r * 0.45, cx, cy + r, 1.4, col, a);
+        }
+        "users" | "user" | "message-circle" => {
+            draw_rounded_border(fb, (cx - r * 0.5) as i32, (cy - r * 0.85) as i32, (r * 1.0).max(5.0) as i32, (r * 1.0).max(5.0) as i32, r * 0.5, col, a);
+            draw_aa_line(fb, cx - r * 0.8, cy + r * 0.7, cx + r * 0.8, cy + r * 0.7, 1.4, col, a);
+        }
+        "map-pin" | "eye" => {
+            draw_rounded_border(fb, (cx - r * 0.7) as i32, (cy - r * 0.7) as i32, (r * 1.4).max(6.0) as i32, (r * 1.4).max(6.0) as i32, r * 0.7, col, a);
+            fill_aa_circle(fb, cx, cy, (r * 0.28).max(1.8), col, a);
+        }
+        "x" => {
+            draw_aa_line(fb, cx - r * 0.6, cy - r * 0.6, cx + r * 0.6, cy + r * 0.6, 1.4, col, a);
+            draw_aa_line(fb, cx + r * 0.6, cy - r * 0.6, cx - r * 0.6, cy + r * 0.6, 1.4, col, a);
+        }
+        "sparkles" => {
+            draw_aa_line(fb, cx, cy - r * 0.85, cx, cy + r * 0.85, 1.3, col, a);
+            draw_aa_line(fb, cx - r * 0.85, cy, cx + r * 0.85, cy, 1.3, col, a);
+            draw_aa_line(fb, cx - r * 0.45, cy - r * 0.45, cx + r * 0.45, cy + r * 0.45, 1.0, col, a);
+            draw_aa_line(fb, cx + r * 0.45, cy - r * 0.45, cx - r * 0.45, cy + r * 0.45, 1.0, col, a);
         }
         "menu" => {
             draw_aa_line(fb, cx - r, cy - r * 0.55, cx + r, cy - r * 0.55, 1.4, col, a);
@@ -1837,9 +2366,44 @@ fn draw_lucide_glyph(fb: &mut [u8; FB_LEN], x: i32, y: i32, size: i32, name: &st
             draw_aa_line(fb, cx - r, cy + r * 0.55, cx + r, cy + r * 0.55, 1.4, col, a);
         }
         _ => {
-            fill_aa_circle(fb, cx, cy, (r * 0.55).max(2.5), col, a);
+            // Crisp outline ring + center dot for any other Lucide icon
+            draw_rounded_border(fb, x + 3, y + 3, (size - 6).max(6), (size - 6).max(6), (size as f32) * 0.35, col, a);
+            fill_aa_circle(fb, cx, cy, (r * 0.25).max(1.8), col, a);
         }
     }
+}
+
+/// Crisp 8-tooth anti-aliased vector Settings Gear icon (never renders as a flat circle-dot!).
+fn draw_vector_gear(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, col: u32, a: u8) {
+    let tooth_in = r * 0.78;
+    let tooth_out = r * 1.24;
+    for i in 0..8 {
+        let ang = (i as f32) * core::f32::consts::FRAC_PI_4;
+        let cos_a = ang.cos();
+        let sin_a = ang.sin();
+        draw_aa_line(
+            fb,
+            cx + tooth_in * cos_a,
+            cy + tooth_in * sin_a,
+            cx + tooth_out * cos_a,
+            cy + tooth_out * sin_a,
+            1.6,
+            col,
+            a,
+        );
+    }
+    let outer_d = ((r * 1.65) as i32).max(6);
+    draw_rounded_border(
+        fb,
+        (cx - (outer_d as f32) * 0.5) as i32,
+        (cy - (outer_d as f32) * 0.5) as i32,
+        outer_d,
+        outer_d,
+        (outer_d as f32) * 0.5,
+        col,
+        a,
+    );
+    fill_aa_circle(fb, cx, cy, (r * 0.36).max(1.6), col, a);
 }
 
 /// Crisp 5-point anti-aliased vector bookmark star (never relies on missing Unicode TTF glyphs!).

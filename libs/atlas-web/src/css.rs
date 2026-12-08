@@ -58,6 +58,7 @@ pub enum Display {
     Flex,
     InlineFlex,
     Grid,
+    Contents,
     None,
 }
 
@@ -119,6 +120,10 @@ pub struct ComputedStyle {
     pub right: Option<i32>,
     pub bottom: Option<i32>,
     pub left: Option<i32>,
+    pub top_pct: Option<f32>,
+    pub right_pct: Option<f32>,
+    pub left_pct: Option<f32>,
+    pub visibility_hidden: bool,
     pub width_px: Option<i32>,
     pub width_pct: Option<f32>,
     pub max_width_px: Option<i32>,
@@ -166,7 +171,7 @@ pub struct ComputedStyle {
 impl ComputedStyle {
     /// Inherited defaults from parent computed style (true CSS inheritance!).
     pub fn inherit_from(parent: Option<&Self>) -> Self {
-        let (color, font_size, font_weight, line_height_x10, text_align, monospace, text_upper) =
+        let (color, font_size, font_weight, line_height_x10, text_align, monospace, text_upper, nowrap, visibility_hidden) =
             if let Some(p) = parent {
                 (
                     p.color,
@@ -176,9 +181,11 @@ impl ComputedStyle {
                     p.text_align,
                     p.monospace,
                     p.text_upper,
+                    p.nowrap,
+                    p.visibility_hidden,
                 )
             } else {
-                (Rgba::rgb(0x1C1713), 14, 400, 15, TextAlign::Left, false, false)
+                (Rgba::rgb(0x1C1713), 14, 400, 15, TextAlign::Left, false, false, false, false)
             };
         Self {
             display: Display::Block,
@@ -198,6 +205,10 @@ impl ComputedStyle {
             right: None,
             bottom: None,
             left: None,
+            top_pct: None,
+            right_pct: None,
+            left_pct: None,
+            visibility_hidden,
             width_px: None,
             width_pct: None,
             max_width_px: None,
@@ -228,7 +239,7 @@ impl ComputedStyle {
             text_upper,
             underline: false,
             monospace,
-            nowrap: false,
+            nowrap,
             border_t: 0,
             border_r: 0,
             border_b: 0,
@@ -263,6 +274,7 @@ pub struct SelectorPart {
     pub tag: Option<String>,
     pub id: Option<String>,
     pub classes: Vec<String>,
+    pub attrs: Vec<(String, Option<String>)>,
     pub direct_child: bool,
 }
 
@@ -440,6 +452,13 @@ impl StyleContext {
                 let low_hdr = header.to_ascii_lowercase();
                 if low_hdr.starts_with("@media") && eval_media_query(&low_hdr, self.viewport_w) {
                     self.parse_block(inner);
+                } else if low_hdr.starts_with("@layer") {
+                    self.parse_block(inner);
+                } else if low_hdr.starts_with("@supports") {
+                    let c_hdr: String = low_hdr.chars().filter(|c| !c.is_whitespace()).collect();
+                    if !c_hdr.contains("not(display:flex)") && !c_hdr.contains("not(display:grid)") {
+                        self.parse_block(inner);
+                    }
                 }
                 continue;
             }
@@ -474,15 +493,30 @@ impl StyleContext {
                         }
                     }
                 }
-                // Ignore dynamic pseudo-states (`:hover`, `:focus`, `:active`, `::before`, `::after`)
-                if s.contains(":hover")
+                // Reject dynamic pseudo-states, pseudo-elements (`::*`, `::-webkit-*`), and unsupported
+                // conditional pseudo-classes (`:not(...)`, `:empty`, `:checked`, `:disabled`, etc.) so they
+                // NEVER get stripped into broad unconditional `display: none` rules (e.g. Google homepage!).
+                if s.contains("::")
+                    || s.contains(":hover")
                     || s.contains(":focus")
                     || s.contains(":active")
-                    || s.contains("::before")
-                    || s.contains("::after")
+                    || s.contains(":visited")
                     || s.contains(":before")
                     || s.contains(":after")
-                    || s.contains("::placeholder")
+                    || s.contains(":not(")
+                    || s.contains(":has(")
+                    || s.contains(":is(")
+                    || s.contains(":where(")
+                    || s.contains(":empty")
+                    || s.contains(":checked")
+                    || s.contains(":disabled")
+                    || s.contains(":target")
+                    || s.contains(":placeholder")
+                    || s.contains(":nth-")
+                    || s.contains(":last-child")
+                    || s.contains(":only-child")
+                    || s.contains(":valid")
+                    || s.contains(":invalid")
                 {
                     continue;
                 }
@@ -660,27 +694,27 @@ impl StyleContext {
         while let Some((prefix, rest)) = cls.split_once(':') {
             match prefix {
                 "sm" => {
-                    if self.viewport_w < 540 {
+                    if self.viewport_w < 640 {
                         return;
                     }
                 }
                 "md" => {
-                    if self.viewport_w < 720 {
+                    if self.viewport_w < 768 {
                         return;
                     }
                 }
                 "lg" => {
-                    if self.viewport_w < 920 {
+                    if self.viewport_w < 1024 {
                         return;
                     }
                 }
                 "xl" => {
-                    if self.viewport_w < 1080 {
+                    if self.viewport_w < 1280 {
                         return;
                     }
                 }
                 "2xl" => {
-                    if self.viewport_w < 1380 {
+                    if self.viewport_w < 1536 {
                         return;
                     }
                 }
@@ -796,6 +830,20 @@ impl StyleContext {
             }
             "sticky" => {
                 st.position = Position::Sticky;
+                return;
+            }
+            "visually-hidden"
+            | "screen-reader-text"
+            | "skip-link"
+            | "mw-jump-link"
+            | "vector-dropdown-content"
+            | "vector-dropdown-checkbox"
+            | "vector-pinnable-header-toggle-button"
+            | "vector-pinnable-header"
+            | "vector-menu-heading"
+            | "mw-aria-live-region"
+            | "vector-dropdown-label-text" => {
+                st.display = Display::None;
                 return;
             }
             "fixed" => {
@@ -1502,6 +1550,22 @@ fn apply_ua_defaults(st: &mut ComputedStyle, tag: &str, node: &DomNode) {
             st.display = Display::Block;
         }
     }
+    // HTML presentational attributes (`bgcolor`, `width` on `table`/`td`/`body` — e.g. Hacker News, Wikipedia!)
+    if let Some(bg_attr) = node.attr("bgcolor")
+        && let Some(c) = parse_color(bg_attr)
+    {
+        st.bg = Some(c);
+    }
+    if matches!(tag, "table" | "td" | "th")
+        && let Some(w_attr) = node.attr("width")
+    {
+        let wt = w_attr.trim();
+        if let Some(pct) = wt.strip_suffix('%').and_then(|s| s.parse::<f32>().ok()) {
+            st.width_pct = Some(pct.clamp(1.0, 100.0));
+        } else if let Some(px) = parse_length_px(wt) {
+            st.width_px = Some(px);
+        }
+    }
 }
 
 fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
@@ -1509,14 +1573,40 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
     match key {
         "display" => match v {
             "none" => st.display = Display::None,
-            "block" => st.display = Display::Block,
+            "block" | "table" | "list-item" => st.display = Display::Block,
             "inline" => st.display = Display::Inline,
-            "inline-block" => st.display = Display::InlineBlock,
+            "inline-block" | "inline-table" => st.display = Display::InlineBlock,
             "flex" => st.display = Display::Flex,
             "inline-flex" => st.display = Display::InlineFlex,
             "grid" | "inline-grid" => st.display = Display::Grid,
+            "contents" => st.display = Display::Contents,
             _ => {}
         },
+        "flex" => {
+            if v == "none" || v.starts_with("0 0") {
+                st.flex_grow = 0.0;
+                st.flex_shrink = 0.0;
+            } else if v == "auto" {
+                st.flex_grow = 1.0;
+                st.flex_shrink = 1.0;
+            } else if let Some(first) = v.split_whitespace().next() {
+                if first.ends_with('%') {
+                    st.flex_grow = 1.0;
+                } else if let Ok(g) = first.parse::<f32>() {
+                    st.flex_grow = g.max(0.0);
+                }
+            }
+        }
+        "flex-grow" => {
+            if let Ok(g) = v.parse::<f32>() {
+                st.flex_grow = g.max(0.0);
+            }
+        }
+        "flex-shrink" => {
+            if let Ok(s) = v.parse::<f32>() {
+                st.flex_shrink = s.max(0.0);
+            }
+        }
         "flex-direction" => {
             st.flex_dir = if v.starts_with("column") { FlexDir::Column } else { FlexDir::Row };
         }
@@ -1572,10 +1662,28 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             "fixed" => st.position = Position::Fixed,
             _ => {}
         },
-        "top" => if let Some(px) = parse_length_px(v) { st.top = Some(px); },
+        "top" => {
+            if let Some(p) = v.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+                st.top_pct = Some(p);
+            } else if let Some(px) = parse_length_px(v) {
+                st.top = Some(px);
+            }
+        }
         "bottom" => if let Some(px) = parse_length_px(v) { st.bottom = Some(px); },
-        "left" => if let Some(px) = parse_length_px(v) { st.left = Some(px); },
-        "right" => if let Some(px) = parse_length_px(v) { st.right = Some(px); },
+        "left" => {
+            if let Some(p) = v.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+                st.left_pct = Some(p);
+            } else if let Some(px) = parse_length_px(v) {
+                st.left = Some(px);
+            }
+        }
+        "right" => {
+            if let Some(p) = v.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+                st.right_pct = Some(p);
+            } else if let Some(px) = parse_length_px(v) {
+                st.right = Some(px);
+            }
+        }
         "color" => {
             if let Some(c) = parse_color(v) {
                 st.color = c;
@@ -1675,7 +1783,7 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
         "padding-left" => if let Some(px) = parse_length_px(v) { st.pad_l = px; },
         "margin" => {
             let parts: Vec<&str> = v.split_whitespace().collect();
-            if parts.len() >= 2 && parts[1] == "auto" {
+            if parts.as_slice() == ["auto"] || (parts.len() >= 2 && parts[1] == "auto") {
                 st.margin_auto_x = true;
             }
             let nums: Vec<Option<i32>> = parts.iter().map(|p| parse_length_px(p)).collect();
@@ -1813,6 +1921,24 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
         "opacity" => {
             if let Ok(f) = v.parse::<f32>() {
                 st.opacity = ((f.clamp(0.0, 1.0)) * 255.0) as u8;
+            }
+        }
+        "visibility" => {
+            if v == "hidden" || v == "collapse" {
+                st.visibility_hidden = true;
+            } else if v == "visible" {
+                st.visibility_hidden = false;
+            }
+        }
+        "clip" => {
+            let low = v.replace(' ', "");
+            if low.contains("rect(1px,1px,1px,1px)") || low.contains("rect(0,0,0,0)") || low.contains("rect(0px,0px,0px,0px)") {
+                st.display = Display::None;
+            }
+        }
+        "clip-path" => {
+            if v.contains("inset(50%)") || v.contains("inset(100%)") {
+                st.display = Display::None;
             }
         }
         _ => {}
@@ -2081,39 +2207,83 @@ fn find_matching_brace(s: &str, open_idx: usize) -> usize {
 }
 
 fn eval_media_query(hdr: &str, viewport_w: i32) -> bool {
-    if hdr.contains("prefers-color-scheme: dark") || hdr.contains("print") {
-        return false;
+    let body = hdr.trim().strip_prefix("@media").unwrap_or(hdr).trim();
+    if body.is_empty() {
+        return true;
     }
-    if let Some(pos) = hdr.find("min-width:") {
-        let rest = &hdr[pos + "min-width:".len()..];
-        let num_str = rest.split([')', ';', ' ']).find(|s| !s.is_empty()).unwrap_or("");
-        if let Some(min_px) = parse_length_px(num_str)
-            && viewport_w < min_px
+    for branch in body.split(',') {
+        let compact: String = branch.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+        if compact.is_empty() {
+            continue;
+        }
+        let is_not_print = compact.contains("notprint");
+        let is_print_only = !is_not_print && (compact == "print" || compact.starts_with("printand") || compact.starts_with("onlyprint"));
+        if is_print_only
+            || compact.contains("prefers-color-scheme:dark")
+            || compact.contains("forced-colors:active")
+            || compact.contains("prefers-contrast:more")
+            || compact.contains("pointer:coarse")
         {
-            return false;
+            continue;
+        }
+        let mut branch_ok = true;
+        if let Some(pos) = compact.find("min-width:") {
+            let rest = &compact[pos + "min-width:".len()..];
+            let num_str = rest.split([')', ';']).next().unwrap_or("");
+            if let Some(min_px) = parse_length_px(num_str)
+                && viewport_w < min_px
+            {
+                branch_ok = false;
+            }
+        }
+        if branch_ok
+            && let Some(pos) = compact.find("max-width:")
+        {
+            let rest = &compact[pos + "max-width:".len()..];
+            let num_str = rest.split([')', ';']).next().unwrap_or("");
+            if let Some(max_px) = parse_length_px(num_str)
+                && viewport_w > max_px
+            {
+                branch_ok = false;
+            }
+        }
+        if branch_ok {
+            return true;
         }
     }
-    if let Some(pos) = hdr.find("max-width:") {
-        let rest = &hdr[pos + "max-width:".len()..];
-        let num_str = rest.split([')', ';', ' ']).find(|s| !s.is_empty()).unwrap_or("");
-        if let Some(max_px) = parse_length_px(num_str)
-            && viewport_w > max_px
-        {
-            return false;
-        }
-    }
-    true
+    false
 }
 
 fn parse_declarations(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for part in raw.split(';') {
         if let Some((k, v)) = part.split_once(':') {
-            let kk = k.trim().to_ascii_lowercase();
+            let kt = k.trim();
+            // CSS Custom Properties (`--*`) are strictly case-sensitive per W3C spec!
+            let kk = if kt.starts_with("--") {
+                kt.to_string()
+            } else {
+                kt.to_ascii_lowercase()
+            };
             let vv = v.trim().to_string();
             if !kk.is_empty() && !vv.is_empty() {
                 out.push((kk, vv));
             }
+        }
+    }
+    out
+}
+
+fn unescape_css_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
         }
     }
     out
@@ -2135,61 +2305,108 @@ fn parse_selector_chain(sel: &str) -> Option<(Vec<SelectorPart>, (u16, u16, u16)
         if raw_tok == "+" || raw_tok == "~" {
             return None;
         }
-        // Strip attribute `[...]` or benign pseudo-classes (`:root`, `:first-child`)
-        let tok = raw_tok.split(['[', ':']).next().unwrap_or("");
-        if tok.is_empty() || tok == "*" {
-            if raw_tok == ":root" {
-                chain.push(SelectorPart {
-                    tag: Some(String::from("html")),
-                    id: None,
-                    classes: Vec::new(),
-                    direct_child: next_direct,
-                });
+        if raw_tok == ":root" {
+            chain.push(SelectorPart {
+                tag: Some(String::from("html")),
+                id: None,
+                classes: Vec::new(),
+                attrs: Vec::new(),
+                direct_child: next_direct,
+            });
+            classes += 1;
+            next_direct = false;
+            continue;
+        }
+        // Parse optional `[attr]` / `[attr="val"]` suffixes instead of silently stripping them!
+        let mut attrs: Vec<(String, Option<String>)> = Vec::new();
+        let mut base_end = raw_tok.len();
+        if let Some(br_start) = raw_tok.find('[') {
+            base_end = br_start;
+            let mut rest = &raw_tok[br_start..];
+            while let Some(s_idx) = rest.find('[') {
+                let after = &rest[s_idx + 1..];
+                let Some(e_idx) = after.find(']') else { return None };
+                let inner = after[..e_idx].trim();
+                // Reject complex attribute operators (`~=`, `*=`, `^=`, `$=`, `|=`) cleanly
+                if inner.contains("~=") || inner.contains("*=") || inner.contains("^=") || inner.contains("$=") || inner.contains("|=") {
+                    return None;
+                }
+                if let Some((ak, av)) = inner.split_once('=') {
+                    let clean_v = av.trim().trim_matches('"').trim_matches('\'').to_string();
+                    attrs.push((ak.trim().to_ascii_lowercase(), Some(clean_v)));
+                } else if !inner.is_empty() {
+                    attrs.push((inner.to_ascii_lowercase(), None));
+                }
                 classes += 1;
-                next_direct = false;
+                rest = &after[e_idx + 1..];
             }
+        }
+        let before_attr = &raw_tok[..base_end];
+        // Allow only benign `:first-child` / `:link`; reject any other unescaped `:` pseudo-class
+        let tok = if let Some(colon_pos) = before_attr.find(':') {
+            let is_escaped = colon_pos > 0 && before_attr.as_bytes()[colon_pos - 1] == b'\\';
+            if is_escaped {
+                before_attr
+            } else {
+                let pseudo = &before_attr[colon_pos..];
+                if pseudo == ":first-child" || pseudo == ":link" {
+                    &before_attr[..colon_pos]
+                } else {
+                    return None;
+                }
+            }
+        } else {
+            before_attr
+        };
+
+        if (tok.is_empty() || tok == "*") && attrs.is_empty() {
             continue;
         }
         let mut part = SelectorPart {
             tag: None,
             id: None,
             classes: Vec::new(),
+            attrs,
             direct_child: next_direct,
         };
         next_direct = false;
 
-        let mut cur_kind = 't'; // t=tag, #=id, .=class
-        let mut buf = String::new();
-        let flush = |kind: char, buf: &mut String, part: &mut SelectorPart, ids: &mut u16, classes: &mut u16, tags: &mut u16| {
-            if buf.is_empty() {
-                return;
-            }
-            let s = buf.to_ascii_lowercase();
-            buf.clear();
-            match kind {
-                '#' => {
-                    part.id = Some(s);
-                    *ids += 1;
+        if !tok.is_empty() && tok != "*" {
+            let mut cur_kind = 't'; // t=tag, #=id, .=class
+            let mut buf = String::new();
+            let flush = |kind: char, buf: &mut String, part: &mut SelectorPart, ids: &mut u16, classes: &mut u16, tags: &mut u16| {
+                if buf.is_empty() {
+                    return;
                 }
-                '.' => {
-                    part.classes.push(s);
-                    *classes += 1;
+                let raw = unescape_css_ident(buf);
+                buf.clear();
+                match kind {
+                    '#' => {
+                        part.id = Some(raw);
+                        *ids += 1;
+                    }
+                    '.' => {
+                        part.classes.push(raw);
+                        *classes += 1;
+                    }
+                    _ => {
+                        part.tag = Some(raw.to_ascii_lowercase());
+                        *tags += 1;
+                    }
                 }
-                _ => {
-                    part.tag = Some(s);
-                    *tags += 1;
+            };
+            let mut prev_bs = false;
+            for c in tok.chars() {
+                if !prev_bs && (c == '#' || c == '.') {
+                    flush(cur_kind, &mut buf, &mut part, &mut ids, &mut classes, &mut tags);
+                    cur_kind = c;
+                } else {
+                    prev_bs = !prev_bs && c == '\\';
+                    buf.push(c);
                 }
             }
-        };
-        for c in tok.chars() {
-            if c == '#' || c == '.' {
-                flush(cur_kind, &mut buf, &mut part, &mut ids, &mut classes, &mut tags);
-                cur_kind = c;
-            } else {
-                buf.push(c);
-            }
+            flush(cur_kind, &mut buf, &mut part, &mut ids, &mut classes, &mut tags);
         }
-        flush(cur_kind, &mut buf, &mut part, &mut ids, &mut classes, &mut tags);
         chain.push(part);
     }
 
@@ -2207,12 +2424,22 @@ fn selector_part_matches(node: &DomNode, part: &SelectorPart) -> bool {
         return false;
     }
     if let Some(ref req_id) = part.id
-        && !node.dom_id().is_some_and(|i| i.eq_ignore_ascii_case(req_id))
+        && node.dom_id() != Some(req_id.as_str())
     {
         return false;
     }
     for req_cls in &part.classes {
-        if !node.classes().iter().any(|c| c.eq_ignore_ascii_case(req_cls)) {
+        if !node.classes().iter().any(|c| c == req_cls) {
+            return false;
+        }
+    }
+    for (ak, av_opt) in &part.attrs {
+        let Some(actual) = node.attr(ak) else {
+            return false;
+        };
+        if let Some(expected) = av_opt
+            && actual != expected
+        {
             return false;
         }
     }

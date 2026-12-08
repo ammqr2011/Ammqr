@@ -1270,6 +1270,13 @@ tr:last-child td {
   position: relative;
 }
 
+.wasm-stage:fullscreen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #02050d;
+}
+
 .wasm-canvas {
   display: block;
   width: 100%;
@@ -1279,6 +1286,12 @@ tr:last-child td {
   aspect-ratio: 16 / 9;
   cursor: default;
   touch-action: none;
+}
+
+.wasm-stage:fullscreen .wasm-canvas {
+  max-width: none;
+  width: min(100vw, calc(100vh * 16 / 9));
+  height: auto;
 }
 
 /* ---------- Mobile Navigation ---------- */

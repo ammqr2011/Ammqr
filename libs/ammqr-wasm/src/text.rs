@@ -353,6 +353,9 @@ pub struct TextEngine {
     lut: GammaLut,
     pub family: FontFamily,
     pub scale_mode: u8, // 0 = Compact (0.96x), 1 = Balanced (1.06x), 2 = Large (1.16x)
+    pub auto_heal_glyphs: bool,
+    pub healed_glyph_count: u32,
+    pub healed_glyph_samples: Vec<(u32, &'static str)>,
     clip_y_min: i32,
     clip_y_max: i32,
     cache: HashMap<(FontFamily, FontKind, u16, char), CachedGlyph>,
@@ -401,6 +404,9 @@ impl TextEngine {
             lut: GammaLut::new(),
             family: FontFamily::PlusJakartaSans,
             scale_mode: 1, // Balanced crisp modern OS scale
+            auto_heal_glyphs: true,
+            healed_glyph_count: 0,
+            healed_glyph_samples: Vec::new(),
             clip_y_min: 0,
             clip_y_max: HEIGHT as i32,
             cache: HashMap::with_capacity(1024),
@@ -495,26 +501,114 @@ impl TextEngine {
         k
     }
 
-    fn rasterize_glyph(&self, kind: FontKind, eff_px: u16, ch: char) -> CachedGlyph {
+    pub fn set_auto_heal_glyphs(&mut self, on: bool) {
+        if self.auto_heal_glyphs != on {
+            self.auto_heal_glyphs = on;
+            self.cache.clear();
+            self.reset_glyph_diagnostics();
+        }
+    }
+
+    pub fn reset_glyph_diagnostics(&mut self) {
+        self.healed_glyph_count = 0;
+        self.healed_glyph_samples.clear();
+    }
+
+    fn record_healed_glyph(&mut self, cp: u32, strategy: &'static str) {
+        self.healed_glyph_count = self.healed_glyph_count.saturating_add(1);
+        if self.healed_glyph_samples.len() < 16 && !self.healed_glyph_samples.iter().any(|(c, _)| *c == cp) {
+            self.healed_glyph_samples.push((cp, strategy));
+        }
+    }
+
+    /// Normalizes invisible format codepoints / typographic punctuation / emojis so `.notdef` `?` boxes NEVER appear.
+    #[inline]
+    fn normalize_char(ch: char) -> Option<char> {
+        let cp = ch as u32;
+        // Strip zero-width, BOM, soft hyphen, bidi controls, and emoji variation selectors cleanly
+        if matches!(
+            cp,
+            0x00AD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F | 0xFEFF
+        ) {
+            return None;
+        }
+        Some(match ch {
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => ' ',
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2212}' => '-',
+            '\u{2013}' => '-',
+            '\u{2018}' | '\u{2019}' | '\u{201A}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' => '"',
+            '\u{FF08}' => '(',
+            '\u{FF09}' => ')',
+            '\u{FF0C}' => ',',
+            '\u{FF1A}' => ':',
+            '\u{2714}' => '✓',
+            '\u{2716}' | '\u{2717}' | '\u{2718}' => '✕',
+            '\u{25CF}' | '\u{2023}' => '•',
+            '\u{2605}' | '\u{2B50}' => '★',
+            '\u{2606}' => '☆',
+            '\u{FFFD}' => '·',
+            other => other,
+        })
+    }
+
+    fn rasterize_glyph(&mut self, kind: FontKind, eff_px: u16, ch: char) -> CachedGlyph {
         let font = self.font(kind);
         if font.lookup_glyph_index(ch) != 0 {
             let (metrics, bitmap) = font.rasterize(ch, eff_px as f32);
             return CachedGlyph { metrics, bitmap };
         }
-        // Fallback to Plus Jakarta Sans (which natively includes full Turkish + arrows + Latin-Ext!)
-        // before synthesizing anything, so even when Inter subset is selected Turkish letters stay true vector!
-        let fallback = match kind {
+        // Fallback 1: Plus Jakarta Sans (full Turkish + Latin-Ext + arrows)
+        let jakarta_fb = match kind {
             FontKind::SansSemiBold => &self.jakarta_semi,
             FontKind::SansMedium => &self.jakarta_med,
             FontKind::MonoRegular => &self.mono_reg,
             FontKind::MonoMedium => &self.mono_med,
             FontKind::SansRegular => &self.jakarta_reg,
         };
-        if fallback.lookup_glyph_index(ch) != 0 {
-            let (metrics, bitmap) = fallback.rasterize(ch, eff_px as f32);
+        if jakarta_fb.lookup_glyph_index(ch) != 0 {
+            let (metrics, bitmap) = jakarta_fb.rasterize(ch, eff_px as f32);
             return CachedGlyph { metrics, bitmap };
         }
-        let (metrics, bitmap) = font.rasterize(ch, eff_px as f32);
+        // Fallback 2: JetBrains Mono (1,372 glyphs — natively includes ✓, ✕, Cyrillic, Greek, math, arrows!)
+        let mono_fb = if matches!(kind, FontKind::SansSemiBold | FontKind::SansMedium | FontKind::MonoMedium) {
+            &self.mono_med
+        } else {
+            &self.mono_reg
+        };
+        if mono_fb.lookup_glyph_index(ch) != 0 {
+            let (metrics, bitmap) = mono_fb.rasterize(ch, eff_px as f32);
+            self.record_healed_glyph(ch as u32, "JetBrainsMono fallback");
+            return CachedGlyph { metrics, bitmap };
+        }
+        // Fallback 3: Auto-Heal unmapped symbols/emojis cleanly (NEVER draw ugly `.notdef` `?` boxes!)
+        if self.auto_heal_glyphs {
+            let healed = match ch as u32 {
+                0x1F50D | 0x1F50E => Some(('○', "Search icon heal")),
+                0x1F512 | 0x1F513 => Some(('▪', "Lock icon heal")),
+                0x1F30D..=0x1F310 => Some(('◎', "Globe icon heal")),
+                0x1F4DE | 0x260E => Some(('☎', "Phone icon heal")),
+                0x2709 | 0x1F4E7 => Some(('✉', "Mail icon heal")),
+                0x26A1 | 0x1F680 | 0x2728 => Some(('✦', "Spark icon heal")),
+                0x1F4C5 | 0x1F550..=0x1F567 => Some(('◷', "Time icon heal")),
+                0x1F600..=0x1FAFF => Some(('•', "Emoji safe dot")),
+                _ => None,
+            };
+            if let Some((rep, why)) = healed {
+                self.record_healed_glyph(ch as u32, why);
+                if self.mono_reg.lookup_glyph_index(rep) != 0 {
+                    let (metrics, bitmap) = self.mono_reg.rasterize(rep, eff_px as f32);
+                    return CachedGlyph { metrics, bitmap };
+                }
+                let (metrics, bitmap) = self.jakarta_reg.rasterize('·', eff_px as f32);
+                return CachedGlyph { metrics, bitmap };
+            }
+            // Any remaining unknown script glyph -> subtle clean middle-dot rather than `.notdef` `?`
+            self.record_healed_glyph(ch as u32, "Safe glyph heal");
+            let (metrics, bitmap) = self.jakarta_reg.rasterize('·', eff_px as f32);
+            return CachedGlyph { metrics, bitmap };
+        }
+        let (metrics, bitmap) = self.font(kind).rasterize(ch, eff_px as f32);
         CachedGlyph { metrics, bitmap }
     }
 
@@ -531,7 +625,10 @@ impl TextEngine {
         let eff_px = self.effective_px(kind, size_px);
         let mut w = 0.0f32;
         let mut prev: Option<char> = None;
-        for ch in text.chars() {
+        for raw_ch in text.chars() {
+            let Some(ch) = Self::normalize_char(raw_ch) else {
+                continue;
+            };
             if let Some(p) = prev {
                 w += self.kern_pair(kind, eff_px, p, ch);
             }
@@ -606,7 +703,10 @@ impl TextEngine {
         let y_max = self.clip_y_max;
         let mut prev_ch: Option<char> = None;
 
-        for ch in text.chars() {
+        for raw_ch in text.chars() {
+            let Some(ch) = Self::normalize_char(raw_ch) else {
+                continue;
+            };
             let cp = ch as u32;
             if (0x2800..=0x28FF).contains(&cp) || (0x2500..=0x259F).contains(&cp) {
                 let cx = pen_x.round() as i32;

@@ -142,10 +142,24 @@ impl DomTree {
         out
     }
 
+    pub fn has_ancestor_tag(&self, nid: usize, tags: &[&str]) -> bool {
+        let mut cur = self.nodes.get(nid).and_then(|n| n.parent);
+        while let Some(pid) = cur {
+            let Some(p) = self.nodes.get(pid) else { break };
+            if let Some(t) = p.tag()
+                && tags.contains(&t)
+            {
+                return true;
+            }
+            cur = p.parent;
+        }
+        false
+    }
+
     pub fn collect_tag_raw_text(&self, target_tag: &str) -> Vec<String> {
         let mut out = Vec::new();
         for n in &self.nodes {
-            if n.tag() == Some(target_tag) {
+            if n.tag() == Some(target_tag) && !self.has_ancestor_tag(n.id, &["noscript", "template"]) {
                 let raw = self.raw_text_content(n.id);
                 if !raw.trim().is_empty() {
                     out.push(raw);
@@ -153,6 +167,140 @@ impl DomTree {
             }
         }
         out
+    }
+
+    /// Serializes an inline `<svg>` DOM subtree into a standalone XML document with `xmlns`,
+    /// explicit `width`/`height`, and `currentColor` replaced by the computed CSS text color
+    /// so browser/host SVG rasterizers render gradients, Bezier `<path>`s, and icons pixel-perfectly.
+    pub fn serialize_svg_standalone(&self, nid: usize, color_hex: &str, w: i32, h: i32) -> String {
+        let mut out = String::new();
+        self.write_svg_node(nid, color_hex, Some((w, h)), &mut out);
+        out
+    }
+
+    fn write_svg_node(&self, nid: usize, color_hex: &str, root_dims: Option<(i32, i32)>, out: &mut String) {
+        let Some(node) = self.nodes.get(nid) else { return };
+        match &node.kind {
+            NodeKind::Text(t) => {
+                for ch in t.chars() {
+                    match ch {
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        '&' => out.push_str("&amp;"),
+                        _ => out.push(ch),
+                    }
+                }
+            }
+            NodeKind::Element { tag, attrs, .. } => {
+                // Skip unsafe script/foreignObject elements inside SVG
+                if matches!(tag.as_str(), "script" | "foreignobject") {
+                    return;
+                }
+                let canonical_tag = match tag.as_str() {
+                    "lineargradient" => "linearGradient",
+                    "radialgradient" => "radialGradient",
+                    "clippath" => "clipPath",
+                    "textpath" => "textPath",
+                    "fegaussianblur" => "feGaussianBlur",
+                    "fecolormatrix" => "feColorMatrix",
+                    "feoffset" => "feOffset",
+                    "fedropshadow" => "feDropShadow",
+                    "femerge" => "feMerge",
+                    "femergenode" => "feMergeNode",
+                    "feblend" => "feBlend",
+                    "feflood" => "feFlood",
+                    "fecomposite" => "feComposite",
+                    other => other,
+                };
+                out.push('<');
+                out.push_str(canonical_tag);
+                let mut has_xmlns = false;
+                let mut has_viewbox = false;
+                for (k, v) in attrs {
+                    let kl = k.to_ascii_lowercase();
+                    if kl.starts_with("on") || kl == "class" {
+                        continue;
+                    }
+                    if kl == "style" {
+                        let low_v = v.to_ascii_lowercase();
+                        if low_v.contains("expression(") || low_v.contains("javascript:") || low_v.contains("http://") || low_v.contains("https://") {
+                            continue;
+                        }
+                    }
+                    if root_dims.is_some() && (kl == "width" || kl == "height") {
+                        continue;
+                    }
+                    if kl == "xmlns" {
+                        has_xmlns = true;
+                    }
+                    if kl == "viewbox" {
+                        has_viewbox = true;
+                    }
+                    let attr_name = match kl.as_str() {
+                        "viewbox" => "viewBox",
+                        "preserveaspectratio" => "preserveAspectRatio",
+                        "gradientunits" => "gradientUnits",
+                        "gradienttransform" => "gradientTransform",
+                        "clippathunits" => "clipPathUnits",
+                        "patternunits" => "patternUnits",
+                        "patterntransform" => "patternTransform",
+                        "spreadmethod" => "spreadMethod",
+                        "stddeviation" => "stdDeviation",
+                        "markerwidth" => "markerWidth",
+                        "markerheight" => "markerHeight",
+                        "refx" => "refX",
+                        "refy" => "refY",
+                        "basefrequency" => "baseFrequency",
+                        "textlength" => "textLength",
+                        "startoffset" => "startOffset",
+                        "pathlength" => "pathLength",
+                        _ => k.as_str(),
+                    };
+                    let val = v
+                        .replace("currentColor", color_hex)
+                        .replace("currentcolor", color_hex);
+                    out.push(' ');
+                    out.push_str(attr_name);
+                    out.push_str("=\"");
+                    for ch in val.chars() {
+                        match ch {
+                            '"' => out.push_str("&quot;"),
+                            '<' => out.push_str("&lt;"),
+                            '>' => out.push_str("&gt;"),
+                            '&' => out.push_str("&amp;"),
+                            _ => out.push(ch),
+                        }
+                    }
+                    out.push('"');
+                }
+                if let Some((rw, rh)) = root_dims {
+                    if !has_xmlns {
+                        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                    }
+                    if !has_viewbox {
+                        let vw = attrs.get("width").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok()).unwrap_or(rw as f32).max(1.0);
+                        let vh = attrs.get("height").and_then(|s| s.trim_end_matches("px").parse::<f32>().ok()).unwrap_or(rh as f32).max(1.0);
+                        out.push_str(&alloc::format!(" viewBox=\"0 0 {} {}\"", vw as i32, vh as i32));
+                    }
+                    out.push_str(&alloc::format!(" width=\"{rw}\" height=\"{rh}\""));
+                    if !attrs.contains_key("color") {
+                        out.push_str(&alloc::format!(" color=\"{color_hex}\""));
+                    }
+                }
+                if node.children.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    for &cid in &node.children {
+                        self.write_svg_node(cid, color_hex, None, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(canonical_tag);
+                    out.push('>');
+                }
+            }
+            NodeKind::Document => {}
+        }
     }
 
     pub fn title(&self) -> String {
@@ -401,11 +549,12 @@ fn is_void_tag(tag: &str) -> bool {
 }
 
 fn is_raw_text_tag(tag: &str) -> bool {
-    matches!(tag, "script" | "style" | "textarea" | "title")
+    matches!(tag, "script" | "style" | "textarea" | "title" | "noscript" | "template")
 }
 
 /// Fault-tolerant HTML5 tokenizer & tree builder (zero panics, UTF-8 safe).
-pub fn parse_html5(input: &str) -> DomTree {
+pub fn parse_html5(raw_input: &str) -> DomTree {
+    let input = raw_input.trim_start_matches('\u{FEFF}');
     let mut tree = DomTree::new();
     let mut stack: Vec<usize> = vec![0];
     let bytes = input.as_bytes();

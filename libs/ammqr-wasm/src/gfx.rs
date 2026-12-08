@@ -91,9 +91,9 @@ pub fn compute_blurred_backdrop(src: &[u8; FB_LEN], dst: &mut [u8; FB_LEN]) {
             let right_x = (x + R + 1).min(WIDTH - 1);
             let lo = row + left_x * 4;
             let ro = row + right_x * 4;
-            sr = sr + (src[ro] as u32) - (src[lo] as u32);
-            sg = sg + (src[ro + 1] as u32) - (src[lo + 1] as u32);
-            sb = sb + (src[ro + 2] as u32) - (src[lo + 2] as u32);
+            sr = (sr + (src[ro] as u32)).saturating_sub(src[lo] as u32);
+            sg = (sg + (src[ro + 1] as u32)).saturating_sub(src[lo + 1] as u32);
+            sb = (sb + (src[ro + 2] as u32)).saturating_sub(src[lo + 2] as u32);
         }
     }
 
@@ -121,9 +121,9 @@ pub fn compute_blurred_backdrop(src: &[u8; FB_LEN], dst: &mut [u8; FB_LEN]) {
             let bot_y = (y + R + 1).min(HEIGHT - 1);
             let to = top_y * WIDTH * 4 + col;
             let bo = bot_y * WIDTH * 4 + col;
-            sr = sr + (tmp[bo] as u32) - (tmp[to] as u32);
-            sg = sg + (tmp[bo + 1] as u32) - (tmp[to + 1] as u32);
-            sb = sb + (tmp[bo + 2] as u32) - (tmp[to + 2] as u32);
+            sr = (sr + (tmp[bo] as u32)).saturating_sub(tmp[to] as u32);
+            sg = (sg + (tmp[bo + 1] as u32)).saturating_sub(tmp[to + 1] as u32);
+            sb = (sb + (tmp[bo + 2] as u32)).saturating_sub(tmp[to + 2] as u32);
         }
     }
 }
