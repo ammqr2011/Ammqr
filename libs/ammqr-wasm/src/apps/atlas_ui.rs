@@ -765,22 +765,35 @@ impl AtlasAppState {
                     } else {
                         placeholder.clone()
                     };
-                    if sy >= clip_y0 && sy + *h <= clip_y1 {
-                        fill_rounded_rect(fb, sx, sy, *w, *h, *radius as f32, bg.to_u32(), bg.a);
-                        draw_rounded_border(fb, sx, sy, *w, *h, *radius as f32, if focused { accent } else { border.to_u32() }, 235);
-                        let col = if typed.is_empty() && !focused { 0x94A3B8 } else { color.to_u32() };
-                        text.draw_clipped(fb, FontKind::SansRegular, 12, sx + 10, sy + (*h - 14) / 2, (sx + *w - 8).min(clip_x1), &shown, col, 245);
+                    let vy0 = sy.max(clip_y0);
+                    let vy1 = (sy + *h).min(clip_y1);
+                    let vx0 = sx.max(clip_x0);
+                    let vx1 = (sx + *w).min(clip_x1);
+                    if vy1 > vy0 && vx1 > vx0 {
+                        if sy >= clip_y0 && sy + *h <= clip_y1 {
+                            fill_rounded_rect(fb, sx, sy, *w, *h, *radius as f32, bg.to_u32(), bg.a);
+                            draw_rounded_border(fb, sx, sy, *w, *h, *radius as f32, if focused { accent } else { border.to_u32() }, 235);
+                        } else {
+                            fill_rect_alpha(fb, vx0, vy0, vx1 - vx0, vy1 - vy0, bg.to_u32(), bg.a);
+                        }
+                        let ty = sy + (*h - 14) / 2;
+                        if ty >= clip_y0 && ty + 14 <= clip_y1 {
+                            let col = if typed.is_empty() && !focused { 0x94A3B8 } else { color.to_u32() };
+                            text.draw_clipped(fb, FontKind::SansRegular, 12, sx + 10, ty, (sx + *w - 8).min(clip_x1), &shown, col, 245);
+                        }
                     }
                 }
             }
         }
 
         // 3. Subtle Ladybird Vertical Scrollbar Thumb
-        if tab.content_height > vh + 12 {
-            let track_h = (vh - 12).max(24);
-            let thumb_h = ((vh as i64 * track_h as i64) / tab.content_height.max(1) as i64).clamp(28, track_h as i64) as i32;
+        if tab.content_height > vh + 12 && vh > 16 {
+            let track_h = (vh - 12).max(28);
+            let min_thumb = 24i64.min(track_h as i64);
+            let thumb_h = ((vh as i64 * track_h as i64) / tab.content_height.max(1) as i64)
+                .clamp(min_thumb, track_h as i64) as i32;
             let max_scroll = (tab.content_height - vh).max(1);
-            let thumb_y = vy + 6 + ((scroll as i64 * (track_h - thumb_h) as i64) / max_scroll as i64) as i32;
+            let thumb_y = vy + 6 + ((scroll as i64 * (track_h - thumb_h).max(0) as i64) / max_scroll as i64) as i32;
             fill_rounded_rect(fb, vx + vw - 9, thumb_y, 5, thumb_h, 2.5, 0x64748B, 120);
         }
 
@@ -836,9 +849,13 @@ impl AtlasAppState {
         let col_w = 620.min(vw - 56);
         let cx = vx + (vw - col_w) / 2;
         let mut y = vy + 28 - tab.scroll_y;
-        text.draw_clipped(fb, FontKind::SansSemiBold, 24, cx, y, cx + col_w, &art.title, pal.ink, 255);
+        if y >= vy && y <= vy + vh - 28 {
+            text.draw_clipped(fb, FontKind::SansSemiBold, 24, cx, y, cx + col_w, &art.title, pal.ink, 255);
+        }
         y += 38;
-        fill_rect_alpha(fb, cx, y, col_w, 1, pal.divider, 255);
+        if y >= vy && y <= vy + vh - 2 {
+            fill_rect_alpha(fb, cx, y, col_w, 1, pal.divider, 255);
+        }
         y += 18;
         for (is_h, txt) in &art.blocks {
             if y > vy + vh - 24 {
@@ -865,8 +882,10 @@ impl AtlasAppState {
                     }
                     line.push_str(word);
                 }
-                if !line.is_empty() && y >= vy + 4 && y <= vy + vh - 18 {
-                    text.draw_clipped(fb, FontKind::SansRegular, 13, cx, y, cx + col_w, &line, pal.sub, 245);
+                if !line.is_empty() {
+                    if y >= vy + 4 && y <= vy + vh - 18 {
+                        text.draw_clipped(fb, FontKind::SansRegular, 13, cx, y, cx + col_w, &line, pal.sub, 245);
+                    }
                     y += 28;
                 }
             }
