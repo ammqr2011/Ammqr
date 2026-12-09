@@ -203,7 +203,7 @@ export const TryLivePage: React.FC = () => {
     let frameCount = 0;
     let fpsWindowStart = performance.now();
 
-    fetch('/live/ammqr-web-live.wasm?v=13.0.0', { headers: { Range: 'bytes=0-63' } })
+    fetch('/live/ammqr-web-live.wasm?v=14.8.0', { headers: { Range: 'bytes=0-63' } })
       .then((r) => {
         if (alive) setRangeOk(r.status === 206);
       })
@@ -225,7 +225,7 @@ export const TryLivePage: React.FC = () => {
     async function boot() {
       const t0 = performance.now();
       try {
-        const resp = await fetch('/live/ammqr-web-live.wasm?v=13.0.0');
+        const resp = await fetch('/live/ammqr-web-live.wasm?v=14.8.0');
         if (!resp.ok) throw new Error('WASM fetch failed');
         const bytes = await resp.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -257,8 +257,45 @@ export const TryLivePage: React.FC = () => {
         let lastClockSyncMs = performance.now();
         let lastPersistMs = performance.now();
         let atlasFetchCtrl: AbortController | null = null;
+        let atlasAssetCtrl: AbortController | null = null;
         let assetInFlightCount = 0;
         let svgInFlightCount = 0;
+
+        const escapeHtmlSafe = (s: string) =>
+          s
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+
+        const rasterizeDataUriToRgba = async (
+          dataUri: string,
+          maxW = 960,
+          maxH = 640,
+        ): Promise<{ w: number; h: number; rgba: Uint8ClampedArray } | null> => {
+          const isSvg = dataUri.toLowerCase().startsWith('data:image/svg');
+          const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.decoding = 'async';
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('data:image decode error'));
+            el.src = dataUri;
+          });
+          const natW = imgEl.naturalWidth || imgEl.width || 48;
+          const natH = imgEl.naturalHeight || imgEl.height || 48;
+          const scale = Math.min(isSvg ? 2 : 1, maxW / Math.max(1, natW), maxH / Math.max(1, natH));
+          const iw = Math.max(8, Math.min(maxW, Math.round(natW * scale)));
+          const ih = Math.max(8, Math.min(maxH, Math.round(natH * scale)));
+          const off = document.createElement('canvas');
+          off.width = iw;
+          off.height = ih;
+          const octx = off.getContext('2d');
+          if (!octx) return null;
+          octx.clearRect(0, 0, iw, ih);
+          octx.drawImage(imgEl, 0, 0, iw, ih);
+          return { w: iw, h: ih, rgba: octx.getImageData(0, 0, iw, ih).data };
+        };
 
         // Matches `AtlasBrowserSettings::accept_lang_idx`: 0=Auto, 1=English (en-US), 2=Turkish (tr-TR), 3=German (de-DE)
         const langTagForAtlas = () => {
@@ -322,8 +359,22 @@ export const TryLivePage: React.FC = () => {
               el.onerror = () => reject(new Error('Image decode error'));
               el.src = objUrl;
             });
-            const natW = imgEl.naturalWidth || imgEl.width || 48;
-            const natH = imgEl.naturalHeight || imgEl.height || 48;
+            let natW = imgEl.naturalWidth || imgEl.width || 0;
+            let natH = imgEl.naturalHeight || imgEl.height || 0;
+            if (isSvg && (!natW || !natH)) {
+              try {
+                const svgTxt = await blob.text();
+                const vb = svgTxt.match(/viewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+                if (vb) {
+                  natW = Math.max(8, Math.round(parseFloat(vb[1]) || 48));
+                  natH = Math.max(8, Math.round(parseFloat(vb[2]) || 48));
+                }
+              } catch {
+                // Keep default
+              }
+            }
+            natW = natW || 48;
+            natH = natH || 48;
             const scale = Math.min(2, maxW / Math.max(1, natW), maxH / Math.max(1, natH));
             const effScale = isSvg ? scale : Math.min(1, scale);
             const iw = Math.max(8, Math.min(maxW, Math.round(natW * effScale)));
@@ -441,6 +492,8 @@ export const TryLivePage: React.FC = () => {
               const reqGen = ex.wasm_atlas_nav_gen?.() ?? 0;
               const reqLang = langTagForAtlas();
               atlasFetchCtrl?.abort();
+              atlasAssetCtrl?.abort();
+              atlasAssetCtrl = new AbortController();
               const ctrl = new AbortController();
               atlasFetchCtrl = ctrl;
               if (targetUrl.startsWith('atlas://search?') && ex.wasm_atlas_deliver_search) {
@@ -483,7 +536,7 @@ export const TryLivePage: React.FC = () => {
                     const finalUrl = String(data?.final_url || targetUrl);
                     const html = data?.ok
                       ? String(data.html || '')
-                      : `<html><head><title>Atlas Network Notice</title></head><body style="background:#FFFFFF;color:#0F172A;padding:36px;"><h1>Unable to load ${finalUrl}</h1><p>${String(data?.error || 'Network request failed')}</p></body></html>`;
+                      : `<html><head><title>Atlas Network Notice</title></head><body style="background:#FFFFFF;color:#0F172A;padding:36px;"><h1>Unable to load ${escapeHtmlSafe(finalUrl)}</h1><p>${escapeHtmlSafe(String(data?.error || 'Network request failed'))}</p></body></html>`;
                     const fb = enc.encode(finalUrl);
                     const hb = enc.encode(html);
                     const total = fb.length + hb.length;
@@ -532,9 +585,8 @@ export const TryLivePage: React.FC = () => {
                 const stillFresh = () => alive && (!ex.wasm_atlas_nav_gen || ex.wasm_atlas_nav_gen() === reqGen);
                 assetInFlightCount += 1;
                 if (kind === 2 && assetUrl.startsWith('data:image/')) {
-                  fetch(assetUrl)
-                    .then((r) => r.blob())
-                    .then((blob) => rasterizeBlobToRgba(blob, assetUrl.startsWith('data:image/svg')))
+                  // Decode data:image/* directly via HTMLImageElement (img-src data:, never violates strict connect-src 'self'!)
+                  rasterizeDataUriToRgba(assetUrl)
                     .then((dec) => {
                       if (!stillFresh() || !dec) return;
                       deliverRgbaToWasm(assetUrl, dec.w, dec.h, dec.rgba);
@@ -547,7 +599,9 @@ export const TryLivePage: React.FC = () => {
                     });
                   continue;
                 }
-                fetch(`/api/v1/atlas/asset?url=${encodeURIComponent(assetUrl)}`)
+                if (!atlasAssetCtrl) atlasAssetCtrl = new AbortController();
+                const assetSignal = atlasAssetCtrl.signal;
+                fetch(`/api/v1/atlas/asset?url=${encodeURIComponent(assetUrl)}`, { signal: assetSignal })
                   .then(async (r) => {
                     if (!stillFresh()) return;
                     if (!r.ok) {
@@ -632,7 +686,11 @@ export const TryLivePage: React.FC = () => {
                   if (!alive || !dec || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
                   deliverRgbaToWasm(svgKey, dec.w, dec.h, dec.rgba);
                 })
-                .catch(() => reportAssetErr(svgKey, 'inline SVG decode error'))
+                .catch(() => {
+                  if (alive && (!ex.wasm_atlas_nav_gen || ex.wasm_atlas_nav_gen() === reqGen)) {
+                    reportAssetErr(svgKey, 'inline SVG decode error');
+                  }
+                })
                 .finally(() => {
                   svgInFlightCount = Math.max(0, svgInFlightCount - 1);
                 });
@@ -680,7 +738,7 @@ export const TryLivePage: React.FC = () => {
     };
   }, [isMobileGuard]);
 
-  // Non-passive native wheel listener on canvas (ZERO console warnings, ZERO host page scroll leak!)
+  // Non-passive native wheel + Space-scroll capture guard on canvas (ZERO host page scroll leak!)
   useEffect(() => {
     const c = canvasRef.current;
     if (!c || isMobileGuard) return;
@@ -693,8 +751,30 @@ export const TryLivePage: React.FC = () => {
       const y = Math.round(((e.clientY - rect.top) * c.height) / rect.height);
       wasmRef.current.wasm_mouse_wheel(x, y, Math.round(e.deltaY));
     };
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      const ae = document.activeElement;
+      const isHostInput =
+        ae &&
+        (ae.tagName === 'INPUT' ||
+          ae.tagName === 'TEXTAREA' ||
+          ae.tagName === 'SELECT' ||
+          (ae as HTMLElement).isContentEditable);
+      if (isHostInput) return;
+      if (e.code === 'Space' && wasmRef.current) {
+        // Prevent outer webpage PageDown when Space is pressed for OS Quick Preview!
+        e.preventDefault();
+        if (ae !== c) {
+          c.focus({ preventScroll: true });
+          wasmRef.current.wasm_key_char(e.repeat ? 0xE020 : 32);
+        }
+      }
+    };
     c.addEventListener('wheel', onNativeWheel, { passive: false });
-    return () => c.removeEventListener('wheel', onNativeWheel);
+    window.addEventListener('keydown', onWindowKeyDown, { capture: true });
+    return () => {
+      c.removeEventListener('wheel', onNativeWheel);
+      window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
+    };
   }, [isMobileGuard]);
 
   // Synchronize Pointer Lock & Keyboard Lock states cleanly
@@ -818,6 +898,14 @@ export const TryLivePage: React.FC = () => {
       if (!e.repeat) wasmRef.current.wasm_key_char(0xE026);
       return;
     }
+    // Alt+F4 closes focused window; Alt+Arrow snaps/maximizes/restores focused window!
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (e.key === 'F4') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE031); return; }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE032); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE033); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE034); return; }
+      if (e.key === 'ArrowDown') { e.preventDefault(); if (!e.repeat) wasmRef.current.wasm_key_char(0xE035); return; }
+    }
 
     // Finder / Atlas / OS shortcuts (Unicode PUA 0xE000..=0xE0FF so international/Turkish letters NEVER collide!)
     if (mod) {
@@ -851,6 +939,11 @@ export const TryLivePage: React.FC = () => {
       if (low === 'z') {
         e.preventDefault();
         wasmRef.current.wasm_key_char(e.shiftKey ? 0xE018 : 0xE017);
+        return;
+      }
+      if (low === 'y') {
+        e.preventDefault();
+        wasmRef.current.wasm_key_char(0xE018);
         return;
       }
       if (e.shiftKey && (e.key === '.' || e.code === 'Period')) {
@@ -971,7 +1064,7 @@ export const TryLivePage: React.FC = () => {
     ensureWebAudio();
     wasmRef.current?.wasm_open_app?.(appId);
     canvasRef.current?.focus({ preventScroll: true });
-    canvasRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    stageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
   const toggleAtrium = () => {
@@ -1228,7 +1321,11 @@ export const TryLivePage: React.FC = () => {
                   if (!pointerLocked && canvasRef.current && wasmRef.current?.wasm_cursor_kind) {
                     const ck = wasmRef.current.wasm_cursor_kind();
                     canvasRef.current.style.cursor =
-                      ck === 1 ? 'ew-resize' : ck === 2 ? 'ns-resize' : ck === 3 ? 'nwse-resize' : 'default';
+                      ck === 1 ? 'ew-resize'
+                        : ck === 2 ? 'ns-resize'
+                        : ck === 3 ? 'nwse-resize'
+                        : ck === 4 ? 'nesw-resize'
+                        : 'default';
                   }
                 }}
                 onPointerUp={(e) => {
