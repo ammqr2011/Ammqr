@@ -116,14 +116,26 @@ impl DomTree {
         let Some(n) = self.nodes.get(nid) else { return };
         match &n.kind {
             NodeKind::Text(t) => {
-                if !out.is_empty() && !out.ends_with(' ') && !t.starts_with(' ') {
-                    out.push(' ');
-                }
                 out.push_str(t);
             }
-            NodeKind::Element { tag, .. } if matches!(tag.as_str(), "script" | "style" | "noscript") => {}
+            NodeKind::Element { tag, .. } if matches!(tag.as_str(), "script" | "style" | "noscript" | "template") => {}
             NodeKind::Element { tag, .. } if tag == "br" => out.push('\n'),
-            _ => {
+            NodeKind::Element { tag, .. } => {
+                let is_block = !matches!(
+                    tag.as_str(),
+                    "span" | "a" | "strong" | "b" | "em" | "i" | "u" | "s" | "small" | "mark" | "code" | "label" | "time" | "abbr" | "sup" | "sub" | "font"
+                );
+                if is_block && !out.is_empty() && !out.ends_with([' ', '\n']) {
+                    out.push(' ');
+                }
+                for &cid in &n.children {
+                    self.collect_text_rec(cid, out);
+                }
+                if is_block && !out.is_empty() && !out.ends_with([' ', '\n']) {
+                    out.push(' ');
+                }
+            }
+            NodeKind::Document => {
                 for &cid in &n.children {
                     self.collect_text_rec(cid, out);
                 }
@@ -286,6 +298,9 @@ impl DomTree {
                     if !attrs.contains_key("color") {
                         out.push_str(&alloc::format!(" color=\"{color_hex}\""));
                     }
+                    if !attrs.contains_key("fill") {
+                        out.push_str(&alloc::format!(" fill=\"{color_hex}\""));
+                    }
                 }
                 if node.children.is_empty() {
                     out.push_str("/>");
@@ -402,12 +417,53 @@ impl DomTree {
 
     /// Executes inline DOM JavaScript statements (e.g. `onclick="..."` or `<script>`) directly
     /// against this `atlas-web` `DomTree` (`getElementById(...).textContent = '...'`,
-    /// `.innerHTML = '...'`, `.classList.toggle/add/remove('...')`, `.style.display = '...'`).
+    /// `.innerHTML = '...'`, `.classList.toggle/add/remove('...')`, `.style.display = '...'`),
+    /// including resolving zero-arg helper functions (`toggleMobileMenu()`) declared in `<script>` tags!
     pub fn execute_inline_js(&mut self, js: &str) -> bool {
+        self.execute_inline_js_depth(js, 0)
+    }
+
+    fn execute_inline_js_depth(&mut self, js: &str, depth: u8) -> bool {
+        if depth > 2 {
+            return false;
+        }
         let mut mutated = false;
         for stmt in split_js_statements(js) {
             let s = stmt.trim();
             if s.is_empty() {
+                continue;
+            }
+            if !s.contains("getElementById(")
+                && let Some(fn_name) = s.strip_suffix("()")
+                && !fn_name.is_empty()
+                && fn_name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            {
+                let sig = alloc::format!("function {fn_name}(");
+                let scripts = self.collect_tag_raw_text("script");
+                for raw in scripts {
+                    if let Some(pos) = raw.find(&sig)
+                        && let Some(open_rel) = raw[pos..].find('{')
+                    {
+                        let body_start = pos + open_rel + 1;
+                        let mut d = 1i32;
+                        let mut end = body_start;
+                        let rb = raw.as_bytes();
+                        while end < rb.len() && d > 0 {
+                            if rb[end] == b'{' {
+                                d += 1;
+                            } else if rb[end] == b'}' {
+                                d -= 1;
+                                if d == 0 {
+                                    break;
+                                }
+                            }
+                            end += 1;
+                        }
+                        if end > body_start {
+                            mutated |= self.execute_inline_js_depth(&raw[body_start..end], depth + 1);
+                        }
+                    }
+                }
                 continue;
             }
             let Some(id_pos) = s.find("getElementById(") else {
@@ -449,6 +505,53 @@ impl DomTree {
             }
         }
         mutated
+    }
+
+    /// Formats a clean live DOM tree preview for Atlas DevTools `Elements` tab!
+    pub fn format_devtools_tree(&self, max_lines: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        self.dump_devtools_rec(0, 0, max_lines, &mut out);
+        out
+    }
+
+    fn dump_devtools_rec(&self, nid: usize, depth: usize, max_lines: usize, out: &mut Vec<String>) {
+        if out.len() >= max_lines {
+            return;
+        }
+        let Some(node) = self.nodes.get(nid) else { return };
+        let indent = "  ".repeat(depth.min(6));
+        match &node.kind {
+            NodeKind::Document => {
+                for &cid in &node.children {
+                    self.dump_devtools_rec(cid, 0, max_lines, out);
+                }
+            }
+            NodeKind::Element { tag, attrs, classes } => {
+                if matches!(tag.as_str(), "script" | "style" | "meta" | "link") {
+                    return;
+                }
+                let mut line = alloc::format!("{indent}<{tag}");
+                if let Some(eid) = attrs.get("id") {
+                    line.push_str(&alloc::format!(" id=\"{eid}\""));
+                }
+                if !classes.is_empty() {
+                    let preview_cls: Vec<&str> = classes.iter().take(3).map(String::as_str).collect();
+                    line.push_str(&alloc::format!(" class=\"{}\"", preview_cls.join(" ")));
+                }
+                line.push('>');
+                out.push(line);
+                for &cid in &node.children {
+                    self.dump_devtools_rec(cid, depth + 1, max_lines, out);
+                }
+            }
+            NodeKind::Text(t) => {
+                let tr = t.trim();
+                if !tr.is_empty() {
+                    let snippet: String = tr.chars().take(52).collect();
+                    out.push(alloc::format!("{indent}\"{snippet}\""));
+                }
+            }
+        }
     }
 
     fn import_children_from(&mut self, other: &DomTree, other_parent: usize, dst_parent: usize) {

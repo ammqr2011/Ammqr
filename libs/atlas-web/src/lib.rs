@@ -113,6 +113,10 @@ pub fn render_dom_tree(
                 }
             }
             "img" | "picture" => {
+                // Skip fallback `<img>` inside `<picture>` so we don't redundantly fetch both WebP and PNG!
+                if tag == "img" && dom.has_ancestor_tag(node.id, &["picture"]) {
+                    continue;
+                }
                 if let Some(resolved) = layout::resolve_image_src(dom, node.id, base_url) {
                     if is_known_tracker(&resolved) {
                         trackers_blocked += 1;
@@ -141,6 +145,18 @@ pub fn render_dom_tree(
 
     // 3. Layout + Display List generation (Ladybird BFC + IFC + Flex + Grid -> PaintList)
     let layout_res = layout::layout_and_paint(dom, &style_ctx, image_dims, base_url, vw);
+
+    // Also queue any `background-image: url(...)` discovered during layout!
+    for op in &layout_res.paint_ops {
+        if let PaintOp::DrawImage { resolved_url, .. } = op
+            && !resolved_url.is_empty()
+            && !resolved_url.starts_with("svg://")
+            && !is_known_tracker(resolved_url)
+            && !external_images.contains(resolved_url)
+        {
+            external_images.push(resolved_url.clone());
+        }
+    }
 
     WebRenderOutput {
         title: dom.title(),

@@ -1081,7 +1081,7 @@ fn layout_node(
             }
             // `<svg>` inline vector graphic element
             if tag == "svg" {
-                let max_sw = w.min(240).max(1);
+                let max_sw = w.clamp(1, 240);
                 let sw = attrs
                     .get("width")
                     .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
@@ -1514,7 +1514,7 @@ impl AtlasJsVm {
         if stmt.starts_with("setTimeout(")
             && let Some(bo) = stmt.find('{')
             && let Some(bc) = stmt.rfind('}')
-            && bo + 1 <= bc
+            && bo < bc
         {
             self.timers_fired += 1;
             let body = stmt[bo + 1..bc].to_string();
@@ -1526,7 +1526,7 @@ impl AtlasJsVm {
             && let Some(target_id) = extract_selector_id(stmt)
             && let Some(bo) = stmt.find('{')
             && let Some(bc) = stmt.rfind('}')
-            && bo + 1 <= bc
+            && bo < bc
         {
             self.click_handlers.insert(target_id, stmt[bo + 1..bc].to_string());
             return;
@@ -1835,8 +1835,6 @@ impl AtlasTab {
             &self.url,
             viewport_w,
         );
-        let (layout, _legacy_ch) = compute_layout(&self.dom, &self.css_rules, viewport_w);
-        self.layout = layout;
         self.content_height = web_render.content_height;
         self.web_render = web_render;
     }
@@ -2130,7 +2128,7 @@ impl AtlasBrowserEngine {
                 _ => {}
             }
         }
-        for u in css_urls.into_iter().take(12) {
+        for u in css_urls.into_iter().take(36) {
             self.pending_assets.push((0, u));
         }
         for u in img_urls.into_iter().take(64) {
@@ -2139,7 +2137,7 @@ impl AtlasBrowserEngine {
         for u in script_urls.into_iter().take(6) {
             self.pending_assets.push((2, u));
         }
-        for (k, xml) in inline_svgs.into_iter().take(48) {
+        for (k, xml) in inline_svgs.into_iter().take(128) {
             self.pending_inline_svgs.push((k, xml));
         }
     }
@@ -2166,7 +2164,7 @@ impl AtlasBrowserEngine {
             .cloned()
             .collect();
         for pair in new_svgs {
-            if self.pending_inline_svgs.len() < 48 {
+            if self.pending_inline_svgs.len() < 128 {
                 self.pending_inline_svgs.push(pair);
             }
         }
@@ -2194,13 +2192,15 @@ impl AtlasBrowserEngine {
     }
 
     pub fn deliver_live_error(&mut self, failed_url: &str, err_msg: &str) {
+        let esc_url = escape_html_minimal(failed_url);
+        let esc_err = escape_html_minimal(err_msg);
         let html = format!(
             "<!doctype html><html><head><title>Connection Notice</title><style>\
             body {{ background: #F8FAFC; color: #0F172A; padding: 48px 32px; }}\
             .card {{ max-width: 560px; margin: 0 auto; background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 14px; padding: 24px; }}\
             h2 {{ margin: 0 0 8px 0; font-size: 18px; }}\
             p {{ color: #475569; font-size: 13px; margin: 6px 0; }}\
-            </style></head><body><div class=\"card\"><h2>Unable to reach {failed_url}</h2><p>{err_msg}</p><p>Open DevTools (F12) &rarr; Render Doctor to inspect diagnostics.</p></div></body></html>"
+            </style></head><body><div class=\"card\"><h2>Unable to reach {esc_url}</h2><p>{esc_err}</p><p>Open DevTools (F12) &rarr; Render Doctor to inspect diagnostics.</p></div></body></html>"
         );
         self.deliver_live_response(failed_url, &html);
         let idx = self.target_tab_index();
@@ -2399,6 +2399,21 @@ impl AtlasBrowserEngine {
                 .filter(|b| b.text.to_lowercase().contains(&q))
                 .count()
     }
+}
+
+fn escape_html_minimal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn extract_catalog_cards_html(js_text: &str) -> String {

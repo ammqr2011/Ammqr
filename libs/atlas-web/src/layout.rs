@@ -57,14 +57,16 @@ pub fn estimate_text_width(text: &str, font_size: u16, bold: bool, mono: bool) -
     let fs = if mono || font_size >= 28 {
         font_size as f32
     } else {
-        (font_size as f32 * 1.05).max(11.0)
+        let scaled = (font_size as f32) * 1.05;
+        let rounded = (scaled + 0.5) as i32;
+        (if font_size <= 10 { rounded.max(11) } else { rounded.max(9) }) as f32
     };
     let scale = if mono {
         0.64
     } else if bold {
-        0.665
+        0.66
     } else {
-        0.615
+        0.63
     };
     let mut units = 0.0f32;
     for ch in text.chars() {
@@ -72,17 +74,18 @@ pub fn estimate_text_width(text: &str, font_size: u16, bold: bool, mono: bool) -
             units += 1.0;
         } else {
             units += match ch {
-                'i' | 'l' | 'I' | 'ı' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.45,
-                'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' => 0.68,
+                'i' | 'l' | 'I' | 'İ' | 'ı' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.46,
+                'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' => 0.66,
                 ' ' => 0.48,
-                '0'..='9' => 1.05,
-                'm' | 'w' | 'M' | 'W' | 'G' | 'O' | 'Q' => 1.46,
-                'A'..='Z' | 'Ç' | 'Ğ' | 'Ö' | 'Ş' | 'Ü' | 'İ' => 1.20,
-                _ => 0.99,
+                '0'..='9' => 1.15,
+                'm' | 'w' | 'M' | 'W' => 1.36,
+                'G' | 'O' | 'Q' | 'Ö' | 'Ü' | 'D' | 'H' | 'N' | 'U' => 1.20,
+                'A'..='Z' | 'Ç' | 'Ğ' | 'Ş' => 1.08,
+                _ => 0.98,
             };
         }
     }
-    ((units * fs * scale) as i32 + 2).max(1)
+    ((units * fs * scale) as i32 + 4).max(1)
 }
 
 /// Wraps text into crisp lines fitting `max_w`, returning `(lines, total_height)`.
@@ -181,9 +184,20 @@ pub fn layout_and_paint(
         .or(html_style)
         .unwrap_or_else(|| ComputedStyle::inherit_from(None));
 
-    let mut cur_y = root_style.pad_t;
-    let inner_x = root_style.pad_l;
-    let inner_w = (vw - root_style.pad_l - root_style.pad_r).max(160);
+    let mut cur_y = root_style.pad_t + root_style.mar_t;
+    let body_w = root_style
+        .width_px
+        .unwrap_or(vw)
+        .min(root_style.max_width_px.unwrap_or(vw))
+        .min(vw)
+        .max(160);
+    let body_x = if (root_style.margin_auto_x || (root_style.margin_auto_l && root_style.margin_auto_r)) && body_w < vw {
+        (vw - body_w) / 2
+    } else {
+        root_style.mar_l
+    };
+    let inner_x = body_x + root_style.pad_l;
+    let inner_w = (body_w - root_style.pad_l - root_style.pad_r).max(160);
 
     ctx.layout_children_flow(root_nid, &root_style, inner_x, &mut cur_y, inner_w, None);
 
@@ -348,15 +362,20 @@ impl<'a> LayoutCtx<'a> {
                     if itype == "checkbox" || itype == "radio" {
                         return 18.min(max_w.max(1));
                     }
-                    return st.width_px.unwrap_or(240).min(max_w);
+                    let size_w = node
+                        .attr("size")
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .map(|n| (n * 8).clamp(120, 520));
+                    return st.width_px.or(size_w).unwrap_or(240).min(max_w);
                 }
                 let pad_x = st.pad_l + st.pad_r;
-                let kids = self.visible_children(nid);
+                let raw_kids = self.visible_children(nid);
+                let kids = self.flatten_contents_children(&raw_kids, &st, 0);
                 if kids.is_empty() {
                     return pad_x;
                 }
                 if matches!(st.display, Display::Flex | Display::InlineFlex) && st.flex_dir == FlexDir::Row {
-                    let mut sum = pad_x + 4;
+                    let mut sum = pad_x + 6;
                     let mut count = 0i32;
                     for &cid in &kids {
                         let cw = self.measure_intrinsic_width(cid, &st, (max_w - pad_x).max(40));
@@ -370,13 +389,16 @@ impl<'a> LayoutCtx<'a> {
                     }
                     return sum.min(st.max_width_px.unwrap_or(max_w)).min(max_w);
                 }
-                // Check if children contain non-text form controls/images/flex wrappers (e.g. Google's `.a4bIc > textarea`)
+                // Check if children contain form controls/images/wrappers (e.g. Google's `.ds > .lsbb > input[type=submit]` or `.a4bIc > textarea`)
                 let mut child_max = 0i32;
                 let mut has_block_child = false;
                 for &cid in &kids {
                     if matches!(self.dom.nodes[cid].kind, NodeKind::Element { .. }) {
                         let ctag = self.dom.nodes[cid].tag().unwrap_or("");
-                        if matches!(ctag, "input" | "textarea" | "select" | "img" | "picture" | "svg" | "div" | "form") {
+                        if matches!(
+                            ctag,
+                            "input" | "textarea" | "select" | "img" | "picture" | "svg" | "div" | "form" | "span" | "label" | "button"
+                        ) {
                             has_block_child = true;
                             let cw = self.measure_intrinsic_width(cid, &st, (max_w - pad_x).max(40));
                             child_max = child_max.max(cw);
@@ -385,7 +407,13 @@ impl<'a> LayoutCtx<'a> {
                 }
                 let txt = self.dom.text_content(nid);
                 let disp = if st.text_upper { txt.to_uppercase() } else { txt };
-                let tw = estimate_text_width(&disp, st.font_size, st.font_weight >= 600, st.monospace);
+                // Account for bold child spans (`<span class="font-semibold">...</span>`) inside inline text containers!
+                let has_bold_child = st.font_weight >= 600
+                    || kids.iter().any(|&c| {
+                        matches!(self.dom.nodes[c].kind, NodeKind::Element { .. })
+                            && self.styles.compute_style(self.dom, c, Some(&st)).font_weight >= 600
+                    });
+                let tw = estimate_text_width(&disp, st.font_size, has_bold_child, st.monospace);
                 let has_icon = kids.iter().any(|&c| {
                     self.dom.nodes[c].data_lucide().is_some()
                         || matches!(self.dom.nodes[c].tag(), Some("img" | "svg" | "picture"))
@@ -396,7 +424,7 @@ impl<'a> LayoutCtx<'a> {
                 } else {
                     tw + icon_extra
                 };
-                (content_w + pad_x + 2)
+                (content_w + pad_x + 6)
                     .min(st.max_width_px.unwrap_or(max_w))
                     .min(max_w)
             }
@@ -415,10 +443,31 @@ impl<'a> LayoutCtx<'a> {
         if st.display == Display::None {
             return false;
         }
+        // Explicit `min-w-0` or `overflow-hidden` (`truncate`) containers MUST stay shrinkable!
+        if st.min_width_px == Some(0) || st.overflow_hidden {
+            return false;
+        }
         if st.flex_shrink == 0.0 || st.nowrap || matches!(node.tag(), Some("button" | "input" | "textarea")) {
             return true;
         }
         node.children.iter().any(|&c| self.has_non_shrinking_descendant(c, &st, depth + 1))
+    }
+
+    fn flatten_contents_children(&self, kids: &[usize], parent_st: &ComputedStyle, depth: u8) -> Vec<usize> {
+        let mut out = Vec::with_capacity(kids.len());
+        for &cid in kids {
+            if depth < 4
+                && matches!(self.dom.nodes[cid].kind, NodeKind::Element { .. })
+                && self.styles.compute_style(self.dom, cid, Some(parent_st)).display == Display::Contents
+            {
+                let sub = self.visible_children(cid);
+                let cst = self.styles.compute_style(self.dom, cid, Some(parent_st));
+                out.extend(self.flatten_contents_children(&sub, &cst, depth + 1));
+            } else {
+                out.push(cid);
+            }
+        }
+        out
     }
 
     fn compute_image_size(&self, nid: usize, st: &ComputedStyle, avail_w: i32) -> (i32, i32) {
@@ -454,10 +503,12 @@ impl<'a> LayoutCtx<'a> {
             aw.min(avail_w)
         } else if let Some((nw, _)) = nat {
             (nw as i32).min(avail_w)
+        } else if self.dom.has_ancestor_tag(nid, &["header", "nav", "button"]) {
+            24.min(avail_w)
         } else {
-            avail_w.min(480)
+            avail_w.min(112)
         };
-        w = w.clamp(20, avail_w.max(20));
+        w = w.clamp(16.min(avail_w.max(1)), avail_w.max(16));
 
         let mut h = if let Some(hpx) = st.height_px {
             hpx
@@ -467,24 +518,32 @@ impl<'a> LayoutCtx<'a> {
             ah
         } else if full_w {
             (w * 3 / 4).clamp(160, 380)
+        } else if self.dom.has_ancestor_tag(nid, &["header", "nav", "button"]) {
+            24
         } else {
-            (w * 2 / 3).clamp(48, 320)
+            (w * 2 / 3).clamp(32, 160)
         };
-        h = h.clamp(16, 460);
+        h = h.clamp(14, 460);
         (w, h)
     }
 
     fn visible_children(&self, nid: usize) -> Vec<usize> {
         let Some(node) = self.dom.nodes.get(nid) else { return Vec::new() };
+        // HTML5 `<details>` without `open` attribute only displays its `<summary>` child!
+        let closed_details = node.tag() == Some("details") && node.attr("open").is_none();
         node.children
             .iter()
             .copied()
             .filter(|&cid| match &self.dom.nodes[cid].kind {
-                NodeKind::Text(t) => !t.trim().is_empty(),
+                NodeKind::Text(t) => !closed_details && !t.trim().is_empty(),
                 NodeKind::Element { tag, .. } => {
-                    !matches!(tag.as_str(), "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template")
+                    if closed_details {
+                        tag == "summary"
+                    } else {
+                        !matches!(tag.as_str(), "head" | "script" | "style" | "meta" | "link" | "title" | "noscript" | "template")
+                    }
                 }
-                NodeKind::Document => true,
+                NodeKind::Document => !closed_details,
             })
             .collect()
     }
@@ -731,38 +790,94 @@ impl<'a> LayoutCtx<'a> {
             return;
         }
 
-        // Rich IFC: flow inline items (`<a>`, `<button>`, `<span>`, `<img>`, `<i data-lucide>`, text)
-        // side-by-side horizontally, wrapping cleanly onto next line box when `cur_x` overflows!
-        let run_op_start = self.paint.ops.len();
-        let run_hit_start = self.hits.len();
-        let run_start_y = *y;
+        // Rich IFC: recursively flow inline items (`<a>`, `<span>`, `<b>`, `<img>`, `<svg>`, `<i data-lucide>`, text)
+        // side-by-side in the SAME line box without boxing nested `<span><a>` into fixed rectangles!
+        let mut line_op_start = self.paint.ops.len();
+        let mut line_hit_start = self.hits.len();
         let mut cur_x = x;
-        let mut line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(20);
+        let mut line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(18);
         let max_x = x + w;
 
-        for &cid in run {
+        self.flow_inline_nodes(
+            run,
+            parent_st,
+            x,
+            y,
+            w,
+            max_x,
+            &mut cur_x,
+            &mut line_h,
+            &mut line_op_start,
+            &mut line_hit_start,
+            inherited_href,
+            0,
+        );
+
+        // Center the final line when `parent_st.text_align == TextAlign::Center` (e.g. Google `<center>` logo & buttons!)
+        if parent_st.text_align == TextAlign::Center && cur_x > x {
+            let used_w = (cur_x - x).max(0);
+            let dx = (w - used_w) / 2;
+            if dx > 2 {
+                shift_paint_ops_x(&mut self.paint.ops[line_op_start..], dx);
+                for h in &mut self.hits[line_hit_start..] {
+                    h.x += dx;
+                }
+            }
+        }
+        *y += line_h + 4;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flow_inline_nodes(
+        &mut self,
+        nodes: &[usize],
+        parent_st: &ComputedStyle,
+        x: i32,
+        y: &mut i32,
+        w: i32,
+        max_x: i32,
+        cur_x: &mut i32,
+        line_h: &mut i32,
+        line_op_start: &mut usize,
+        line_hit_start: &mut usize,
+        inherited_href: Option<&str>,
+        depth: u8,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        for &cid in nodes {
             let node = &self.dom.nodes[cid];
             match &node.kind {
                 NodeKind::Text(t) => {
                     let clean = collapse_whitespace(t);
                     if clean.is_empty() {
-                        if cur_x > x && t.chars().any(char::is_whitespace) {
-                            cur_x += 4;
+                        if *cur_x > x && t.chars().any(char::is_whitespace) {
+                            *cur_x += 4;
                         }
                         continue;
                     }
-                    if cur_x > x && t.starts_with(char::is_whitespace) {
-                        cur_x += 4;
+                    if *cur_x > x && t.starts_with(char::is_whitespace) {
+                        *cur_x += 4;
                     }
                     let disp = if parent_st.text_upper { clean.to_uppercase() } else { clean };
                     let bold = parent_st.font_weight >= 600;
                     let tw = estimate_text_width(&disp, parent_st.font_size, bold, parent_st.monospace);
-                    if cur_x > x && cur_x + tw > max_x && !parent_st.nowrap {
-                        *y += line_h + 4;
-                        cur_x = x;
+                    if *cur_x > x && *cur_x + tw > max_x && !parent_st.nowrap {
+                        if parent_st.text_align == TextAlign::Center {
+                            let dx = (w - (*cur_x - x).max(0)) / 2;
+                            if dx > 2 {
+                                shift_paint_ops_x(&mut self.paint.ops[*line_op_start..], dx);
+                                for h in &mut self.hits[*line_hit_start..] { h.x += dx; }
+                            }
+                        }
+                        *y += *line_h + 3;
+                        *cur_x = x;
+                        *line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(18);
+                        *line_op_start = self.paint.ops.len();
+                        *line_hit_start = self.hits.len();
                     }
-                    // Wrap line 1 to remaining space, and wrap any subsequent lines to FULL width `w`!
-                    let first_avail = (max_x - cur_x).max(40);
+                    let first_avail = (max_x - *cur_x).max(40);
                     let (lines, th) = wrap_text_lines_two_widths(
                         &disp,
                         first_avail,
@@ -773,14 +888,16 @@ impl<'a> LayoutCtx<'a> {
                         parent_st.line_height_x10,
                         parent_st.nowrap,
                     );
-                    let lh = if lines.is_empty() { 20 } else { th / (lines.len() as i32) };
+                    let lh = if lines.is_empty() { 18 } else { th / (lines.len() as i32) };
+                    let start_draw_x = *cur_x;
+                    let start_draw_y = *y;
                     for (li, ln) in lines.iter().enumerate() {
-                        let lx = if li == 0 { cur_x } else { x };
+                        let lx = if li == 0 { *cur_x } else { x };
                         let ly = *y + (li as i32) * lh;
                         self.paint.push(PaintOp::DrawText {
                             x: lx,
                             y: ly,
-                            max_w: (max_x - lx).max(24),
+                            max_w: (max_x - lx + 6).max(24),
                             text: ln.clone(),
                             color: parent_st.color,
                             font_size: parent_st.font_size,
@@ -790,24 +907,55 @@ impl<'a> LayoutCtx<'a> {
                             align: TextAlign::Left,
                         });
                     }
+                    if let Some(href) = inherited_href {
+                        let hw = if lines.len() <= 1 { tw } else { w };
+                        self.hits.push(HitTarget {
+                            kind: HitKind::Link,
+                            node_id: cid,
+                            dom_id: None,
+                            href: Some(href.to_string()),
+                            onclick: None,
+                            form_action: None,
+                            x: start_draw_x,
+                            y: start_draw_y,
+                            w: hw.max(12),
+                            h: th.max(16),
+                        });
+                    }
                     if lines.len() <= 1 {
                         let trailing = if t.ends_with(char::is_whitespace) { 4 } else { 0 };
-                        cur_x += tw + trailing;
-                        line_h = line_h.max(lh);
+                        *cur_x += tw + trailing;
+                        *line_h = (*line_h).max(lh);
                     } else {
                         *y += th - lh;
                         let last_w = lines
                             .last()
                             .map(|l| estimate_text_width(l, parent_st.font_size, bold, parent_st.monospace))
                             .unwrap_or(0);
-                        cur_x = x + last_w + 4;
-                        line_h = lh;
+                        *cur_x = x + last_w + if t.ends_with(char::is_whitespace) { 4 } else { 0 };
+                        *line_h = lh;
+                        *line_op_start = self.paint.ops.len();
+                        *line_hit_start = self.hits.len();
                     }
                 }
                 NodeKind::Element { tag, .. } => {
                     if tag == "br" {
-                        *y += line_h + 2;
-                        cur_x = x;
+                        if parent_st.text_align == TextAlign::Center && *cur_x > x {
+                            let dx = (w - (*cur_x - x).max(0)) / 2;
+                            if dx > 2 {
+                                shift_paint_ops_x(&mut self.paint.ops[*line_op_start..], dx);
+                                for h in &mut self.hits[*line_hit_start..] { h.x += dx; }
+                            }
+                        }
+                        if *cur_x > x {
+                            *y += *line_h + 2;
+                        } else {
+                            *y += 10;
+                        }
+                        *cur_x = x;
+                        *line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(16);
+                        *line_op_start = self.paint.ops.len();
+                        *line_hit_start = self.hits.len();
                         continue;
                     }
                     let st = self.styles.compute_style(self.dom, cid, Some(parent_st));
@@ -816,122 +964,108 @@ impl<'a> LayoutCtx<'a> {
                     }
                     if let Some(icon_name) = node.data_lucide() {
                         let sz = st.width_px.or(st.height_px).unwrap_or(15).clamp(12, 24);
-                        if cur_x > x && cur_x + sz > max_x {
-                            *y += line_h + 4;
-                            cur_x = x;
+                        if *cur_x > x && *cur_x + sz > max_x {
+                            *y += *line_h + 4;
+                            *cur_x = x;
+                            *line_op_start = self.paint.ops.len();
+                            *line_hit_start = self.hits.len();
                         }
                         self.paint.push(PaintOp::DrawLucideIcon {
-                            x: cur_x,
-                            y: *y + ((line_h - sz) / 2).max(0),
+                            x: *cur_x,
+                            y: *y + ((*line_h - sz) / 2).max(0),
                             size: sz,
                             name: icon_name.to_string(),
                             color: st.color,
                         });
-                        cur_x += sz + 6;
+                        *cur_x += sz + 5;
                         continue;
                     }
                     if tag == "img" || tag == "picture" {
                         let (iw, ih) = self.compute_image_size(cid, &st, w);
-                        if cur_x > x && cur_x + iw > max_x {
-                            *y += line_h + 6;
-                            cur_x = x;
+                        if *cur_x > x && *cur_x + iw > max_x {
+                            *y += *line_h + 6;
+                            *cur_x = x;
+                            *line_op_start = self.paint.ops.len();
+                            *line_hit_start = self.hits.len();
                         }
-                        self.emit_image(cid, &st, cur_x, *y, iw, ih, inherited_href);
-                        cur_x += iw + 8;
-                        line_h = line_h.max(ih);
+                        self.emit_image(cid, &st, parent_st, *cur_x, *y, iw, ih, inherited_href);
+                        *cur_x += iw + 6;
+                        *line_h = (*line_h).max(ih);
                         continue;
                     }
-                    // Pure inline text span (`<span class="text-mbaai-brand">AI</span>`, `<strong>...</strong>`)
-                    // Flows seamlessly right at `cur_x` with its own color/weight and ZERO spurious gaps or wraps!
-                    if st.display == Display::Inline
-                        && !st.has_visual_box()
-                        && st.pad_l == 0
-                        && st.pad_r == 0
-                        && tag != "a"
-                        && tag != "button"
-                        && self.dom.nodes[cid].children.iter().all(|&c| matches!(self.dom.nodes[c].kind, NodeKind::Text(_)))
-                    {
-                        let raw_span = self.dom.text_content(cid);
-                        if !raw_span.is_empty() {
-                            let disp = if st.text_upper { raw_span.to_uppercase() } else { raw_span };
-                            let bold = st.font_weight >= 600;
-                            let tw = estimate_text_width(&disp, st.font_size, bold, st.monospace);
-                            if cur_x > x && cur_x + tw > max_x && !st.nowrap {
-                                *y += line_h + 2;
-                                cur_x = x;
-                            }
-                            let first_avail = (max_x - cur_x).max(40);
-                            let (lines, th) = wrap_text_lines_two_widths(
-                                &disp,
-                                first_avail,
-                                w.max(40),
-                                st.font_size,
-                                bold,
-                                st.monospace,
-                                st.line_height_x10,
-                                st.nowrap,
-                            );
-                            let lh = if lines.is_empty() { 20 } else { th / (lines.len() as i32) };
-                            for (li, ln) in lines.iter().enumerate() {
-                                let lx = if li == 0 { cur_x } else { x };
-                                let ly = *y + (li as i32) * lh;
-                                self.paint.push(PaintOp::DrawText {
-                                    x: lx,
-                                    y: ly,
-                                    max_w: (max_x - lx).max(24),
-                                    text: ln.clone(),
-                                    color: st.color,
-                                    font_size: st.font_size,
-                                    bold,
-                                    monospace: st.monospace,
-                                    underline: st.underline,
-                                    align: TextAlign::Left,
-                                });
-                            }
-                            if lines.len() <= 1 {
-                                cur_x += tw + 2;
-                                line_h = line_h.max(lh);
-                            } else {
-                                *y += th - lh;
-                                let last_w = lines
-                                    .last()
-                                    .map(|l| estimate_text_width(l, st.font_size, bold, st.monospace))
-                                    .unwrap_or(0);
-                                cur_x = x + last_w + 4;
-                                line_h = lh;
-                            }
+                    if tag == "svg" {
+                        let (sw, sh) = parse_svg_dims(node, &st);
+                        if *cur_x > x && *cur_x + sw > max_x {
+                            *y += *line_h + 4;
+                            *cur_x = x;
+                            *line_op_start = self.paint.ops.len();
+                            *line_hit_start = self.hits.len();
+                        }
+                        let mut sy_svg = *y + ((*line_h - sh) / 2).max(0);
+                        self.layout_node(cid, parent_st, *cur_x, &mut sy_svg, sw, inherited_href);
+                        *cur_x += sw + 5;
+                        *line_h = (*line_h).max(sh);
+                        continue;
+                    }
+                    // Pure inline container (`<span>`, `<a>`, `<b>`, `<strong>`, `<em>`, `<small>`) without visual box/padding:
+                    if st.display == Display::Inline && !st.has_visual_box() && st.pad_l == 0 && st.pad_r == 0 && tag != "button" && tag != "input" {
+                        let child_href = if tag == "a" {
+                            node.attr("href").and_then(|h| {
+                                let ht = h.trim();
+                                if ht.starts_with('#') { Some(ht.to_string()) } else { resolve_url(self.base_url, ht) }
+                            })
+                        } else {
+                            inherited_href.map(ToString::to_string)
+                        };
+                        if st.mar_l > 0 {
+                            *cur_x += st.mar_l;
+                        }
+                        let kids_all: Vec<usize> = self.dom.nodes[cid].children.clone();
+                        self.flow_inline_nodes(
+                            &kids_all,
+                            &st,
+                            x,
+                            y,
+                            w,
+                            max_x,
+                            cur_x,
+                            line_h,
+                            line_op_start,
+                            line_hit_start,
+                            child_href.as_deref(),
+                            depth + 1,
+                        );
+                        if st.mar_r > 0 {
+                            *cur_x += st.mar_r;
                         }
                         continue;
                     }
-                    // Inline-block / inline-flex / styled `<a>` / `<button>` / nested `<span><a>`
+                    // Inline-block / inline-flex / styled button / input
                     let max_item_w = w.max(1);
                     let item_w = self.measure_intrinsic_width(cid, parent_st, max_item_w).clamp(12.min(max_item_w), max_item_w);
-                    if cur_x > x && cur_x + item_w > max_x {
-                        *y += line_h + 6;
-                        cur_x = x;
-                        line_h = 20;
+                    if *cur_x > x && *cur_x + item_w > max_x && !parent_st.nowrap {
+                        if parent_st.text_align == TextAlign::Center {
+                            let dx = (w - (*cur_x - x).max(0)) / 2;
+                            if dx > 2 {
+                                shift_paint_ops_x(&mut self.paint.ops[*line_op_start..], dx);
+                                for h in &mut self.hits[*line_hit_start..] { h.x += dx; }
+                            }
+                        }
+                        *y += *line_h + 6;
+                        *cur_x = x;
+                        *line_h = 18;
+                        *line_op_start = self.paint.ops.len();
+                        *line_hit_start = self.hits.len();
                     }
                     let mut item_y = *y;
-                    self.layout_node(cid, parent_st, cur_x, &mut item_y, item_w, inherited_href);
-                    let used_h = (item_y - *y).max(20);
-                    cur_x += item_w + st.mar_r + 6;
-                    line_h = line_h.max(used_h);
+                    self.layout_node(cid, parent_st, *cur_x, &mut item_y, item_w, inherited_href);
+                    let used_h = (item_y - *y).max(18);
+                    *cur_x += item_w + st.mar_r + 6;
+                    *line_h = (*line_h).max(used_h);
                 }
                 NodeKind::Document => {}
             }
         }
-        // Center single-line Rich IFC runs when `parent_st.text_align == TextAlign::Center` (e.g. Google `<center>` buttons!)
-        if parent_st.text_align == TextAlign::Center && *y == run_start_y && cur_x > x {
-            let used_w = (cur_x - x - 6).max(0);
-            let dx = (w - used_w) / 2;
-            if dx > 2 {
-                shift_paint_ops_x(&mut self.paint.ops[run_op_start..], dx);
-                for h in &mut self.hits[run_hit_start..] {
-                    h.x += dx;
-                }
-            }
-        }
-        *y += line_h + 4;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -939,6 +1073,7 @@ impl<'a> LayoutCtx<'a> {
         &mut self,
         nid: usize,
         st: &ComputedStyle,
+        parent_st: &ComputedStyle,
         x: i32,
         y: i32,
         w: i32,
@@ -962,12 +1097,19 @@ impl<'a> LayoutCtx<'a> {
             node
         };
         let alt = img_node.attr("alt").unwrap_or("").to_string();
+        let eff_rad = if st.border_radius > 0 {
+            st.border_radius
+        } else if parent_st.overflow_hidden && parent_st.border_radius > 0 {
+            parent_st.border_radius
+        } else {
+            0
+        };
         self.paint.push(PaintOp::DrawImage {
             x,
             y,
             w,
             h,
-            radius: st.border_radius.min(w / 2).min(h / 2),
+            radius: eff_rad.min(w / 2).min(h / 2),
             resolved_url: resolved,
             alt,
             object_cover: st.object_cover,
@@ -1100,27 +1242,30 @@ impl<'a> LayoutCtx<'a> {
                 }
                 if tag == "svg" {
                     let (sw, sh) = parse_svg_dims(node, &st);
-                    let sx_box = if st.margin_auto_x && sw < avail_w {
-                        x + (avail_w - sw) / 2
-                    } else if parent_st.text_align == TextAlign::Center && sw < avail_w {
+                    let sx_box = if (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) && sw < avail_w {
                         x + (avail_w - sw) / 2
                     } else {
                         x
                     };
-                    // Check if `<svg>` has complex vector paths (`<path>`, `<g>`, `<polygon>`, `<polyline>`, `<defs>`)
-                    let has_complex = node.children.iter().any(|&scid| {
-                        self.dom.nodes.get(scid).and_then(|n| n.tag()).is_some_and(|t| {
-                            matches!(t, "path" | "g" | "polygon" | "polyline" | "ellipse" | "defs" | "use")
-                        })
-                    });
-                    // Serialize standalone XML for pixel-perfect native rasterization (`svg://inline/<nid>`)!
-                    let svg_key = format!("svg://inline/{nid}");
+                    let svg_alt = node
+                        .attr("aria-label")
+                        .or_else(|| node.attr("title"))
+                        .unwrap_or("")
+                        .to_string();
+                    let has_complex = svg_has_complex_descendant(self.dom, nid, 0);
                     let col_hex = format!("#{:06X}", st.color.to_u32());
                     if has_complex {
                         let xml = self.dom.serialize_svg_standalone(nid, &col_hex, sw, sh);
-                        if !self.inline_svgs.iter().any(|(k, _)| k == &svg_key) && self.inline_svgs.len() < 48 {
-                            self.inline_svgs.push((svg_key.clone(), xml));
-                        }
+                        // Deduplicate identical SVGs so repeated GitHub/icon SVGs rasterize ONCE!
+                        let svg_key = if let Some((existing_k, _)) = self.inline_svgs.iter().find(|(_, existing_xml)| *existing_xml == xml) {
+                            existing_k.clone()
+                        } else {
+                            let k = format!("svg://inline/{nid}");
+                            if self.inline_svgs.len() < 128 {
+                                self.inline_svgs.push((k.clone(), xml));
+                            }
+                            k
+                        };
                         self.paint.push(PaintOp::DrawImage {
                             x: sx_box,
                             y: *y,
@@ -1128,9 +1273,23 @@ impl<'a> LayoutCtx<'a> {
                             h: sh,
                             radius: 0,
                             resolved_url: svg_key,
-                            alt: String::new(),
+                            alt: svg_alt,
                             object_cover: false,
                         });
+                        if let Some(href) = inherited_href {
+                            self.hits.push(HitTarget {
+                                kind: HitKind::Link,
+                                node_id: nid,
+                                dom_id: node.dom_id().map(ToString::to_string),
+                                href: Some(href.to_string()),
+                                onclick: node.attr("onclick").map(ToString::to_string),
+                                form_action: None,
+                                x: sx_box,
+                                y: *y,
+                                w: sw,
+                                h: sh,
+                            });
+                        }
                         if self.diagnostics.len() < 48 {
                             self.diagnostics.push(RenderDiagnostic {
                                 kind: String::from("InlineSVG"),
@@ -1143,6 +1302,7 @@ impl<'a> LayoutCtx<'a> {
                         *y += sh + 2;
                         return;
                     }
+                    let svg_key = format!("svg://inline/{nid}");
                     // Simple `<rect>`, `<circle>`, `<line>` primitives with viewBox + float coordinate scaling
                     let vb = node.attr("viewbox").or_else(|| node.attr("viewBox")).and_then(|v| {
                         let nums: Vec<f32> = v.split([' ', ',']).filter(|s| !s.is_empty()).filter_map(|s| s.parse::<f32>().ok()).collect();
@@ -1398,8 +1558,13 @@ impl<'a> LayoutCtx<'a> {
                     return;
                 }
 
-                // Compute box horizontal bounds (`width`, `max-width`, `mx-auto` centering!)
-                let mut box_w = if let Some(wpx) = st.width_px {
+                // Compute box horizontal bounds (`width`, `max-width`, `mx-auto` centering, flex-grow respect!)
+                let is_flex_grow_item = matches!(parent_st.display, Display::Flex | Display::InlineFlex)
+                    && parent_st.flex_dir == FlexDir::Row
+                    && st.flex_grow > 0.0;
+                let mut box_w = if is_flex_grow_item {
+                    avail_w
+                } else if let Some(wpx) = st.width_px {
                     wpx.min(avail_w)
                 } else if let Some(pct) = st.width_pct {
                     (((avail_w as f32) * pct / 100.0) as i32).min(avail_w)
@@ -1411,8 +1576,10 @@ impl<'a> LayoutCtx<'a> {
                 if let Some(mw) = st.max_width_px {
                     box_w = box_w.min(mw);
                 }
-                let bx = if st.margin_auto_x && box_w < avail_w {
+                let bx = if (st.margin_auto_x || (st.margin_auto_l && st.margin_auto_r) || parent_st.justify_items_center) && box_w < avail_w {
                     x + (avail_w - box_w) / 2
+                } else if st.margin_auto_l && !st.margin_auto_r && box_w < avail_w {
+                    x + (avail_w - box_w - st.mar_r).max(0)
                 } else {
                     x + st.mar_l
                 };
@@ -1434,12 +1601,12 @@ impl<'a> LayoutCtx<'a> {
                 if tag == "img" || tag == "picture" {
                     *y += st.mar_t;
                     let (iw, ih) = self.compute_image_size(nid, &st, box_w);
-                    let ix = if (st.margin_auto_x || parent_st.text_align == TextAlign::Center) && iw < avail_w {
+                    let ix = if (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) && iw < avail_w {
                         x + (avail_w - iw) / 2
                     } else {
                         bx
                     };
-                    self.emit_image(nid, &st, ix, *y, iw, ih, link_href.as_deref());
+                    self.emit_image(nid, &st, parent_st, ix, *y, iw, ih, link_href.as_deref());
                     *y += ih + st.mar_b;
                     return;
                 }
@@ -1526,6 +1693,11 @@ impl<'a> LayoutCtx<'a> {
                         .or_else(|| node.attr("value"))
                         .unwrap_or(if tag == "select" { "Select..." } else { "" })
                         .to_string();
+                    let input_border = if st.border_t == 0 && st.border_r == 0 && st.border_b == 0 && st.border_l == 0 {
+                        Rgba::TRANSPARENT
+                    } else {
+                        st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1))
+                    };
                     self.paint.push(PaintOp::DrawInput {
                         x: bx,
                         y: *y,
@@ -1535,7 +1707,7 @@ impl<'a> LayoutCtx<'a> {
                         field_key: fkey.clone(),
                         placeholder,
                         bg: st.bg.unwrap_or(Rgba::WHITE),
-                        border: st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1)),
+                        border: input_border,
                         color: st.color,
                     });
                     let form_act = find_enclosing_form_action(self.dom, nid, self.base_url);
@@ -1670,15 +1842,36 @@ impl<'a> LayoutCtx<'a> {
 
                 // Backfill box decorations cleanly BEFORE child paint ops!
                 let mut child_clip_insert_idx = deco_start_idx;
-                if need_bg {
+                let bg_img_resolved = st
+                    .bg_image_url
+                    .as_deref()
+                    .and_then(|u| if u.starts_with("data:image/") { Some(u.to_string()) } else { resolve_url(self.base_url, u) });
+                if need_bg || bg_img_resolved.is_some() {
                     let mut deco_ctx = PaintList::new();
                     core::mem::swap(&mut self.paint, &mut deco_ctx);
-                    self.emit_box_decorations(bx, start_y, box_w, total_h, &st);
+                    if need_bg {
+                        self.emit_box_decorations(bx, start_y, box_w, total_h, &st);
+                    }
+                    if let Some(bg_u) = bg_img_resolved {
+                        self.paint.push(PaintOp::DrawImage {
+                            x: bx,
+                            y: start_y,
+                            w: box_w,
+                            h: total_h,
+                            radius: st.border_radius.min(box_w / 2).min(total_h / 2),
+                            resolved_url: bg_u,
+                            alt: String::new(),
+                            object_cover: true,
+                        });
+                    }
                     let new_decos = core::mem::take(&mut self.paint.ops);
                     let deco_len = new_decos.len();
                     core::mem::swap(&mut self.paint, &mut deco_ctx);
-                    // Replace placeholder op at `deco_start_idx` with real decorations
-                    self.paint.ops.splice(deco_start_idx..=deco_start_idx, new_decos);
+                    if need_bg {
+                        self.paint.ops.splice(deco_start_idx..=deco_start_idx, new_decos);
+                    } else {
+                        self.paint.ops.splice(deco_start_idx..deco_start_idx, new_decos);
+                    }
                     child_clip_insert_idx = deco_start_idx + deco_len;
                 }
 
@@ -1729,15 +1922,28 @@ impl<'a> LayoutCtx<'a> {
                     } else {
                         bx + 14
                     };
+                    let op_s = self.paint.ops.len();
+                    let hit_s = self.hits.len();
                     let mut ay = if let Some(tp) = ast.top_pct {
                         start_y + round_i32((total_h.max(240) as f32) * tp / 100.0)
-                    } else if let Some(b_off) = ast.bottom {
-                        let est_h = (ast.pad_t + ast.pad_b + 86).min((total_h - 16).max(20));
-                        (start_y + total_h - b_off - est_h).max(start_y + 12)
+                    } else if ast.bottom.is_some() {
+                        start_y
                     } else {
                         start_y + ast.top.unwrap_or(12)
                     };
                     self.layout_node(acid, &st, ax, &mut ay, aw, link_href.as_deref());
+                    // Measure true rendered height for `bottom: N` absolute overlays and align accurately to bottom edge!
+                    if let Some(b_off) = ast.bottom {
+                        let actual_h = (ay - start_y).max(20);
+                        let target_y = (start_y + total_h - b_off - actual_h).max(start_y + 10);
+                        let dy = target_y - start_y;
+                        if dy > 0 {
+                            shift_paint_ops_y(&mut self.paint.ops[op_s..], dy);
+                            for h in &mut self.hits[hit_s..] {
+                                h.y += dy;
+                            }
+                        }
+                    }
                 }
 
                 // Wrap all child paint ops with `PushClip`/`PopClip` when `overflow: hidden`!
@@ -1805,8 +2011,9 @@ impl<'a> LayoutCtx<'a> {
         avail_w: i32,
         inherited_href: Option<&str>,
     ) {
-        let mut active: Vec<(usize, i32, bool, bool)> = Vec::new(); // (nid, measured_w, grows, no_shrink)
-        for &cid in kids {
+        let flat_kids = self.flatten_contents_children(kids, st, 0);
+        let mut active: Vec<(usize, i32, bool, bool, bool)> = Vec::new(); // (nid, measured_w, grows, no_shrink, auto_ml)
+        for &cid in &flat_kids {
             let child_st = match &self.dom.nodes[cid].kind {
                 NodeKind::Element { .. } => {
                     let cs = self.styles.compute_style(self.dom, cid, Some(st));
@@ -1819,20 +2026,22 @@ impl<'a> LayoutCtx<'a> {
                 NodeKind::Document => continue,
             };
             let grows = child_st.as_ref().is_some_and(|c| c.flex_grow > 0.0);
-            let no_shrink = child_st.as_ref().is_some_and(|c| c.flex_shrink == 0.0 || c.nowrap)
+            let no_shrink = child_st.as_ref().is_some_and(|c| c.flex_shrink == 0.0 || (c.nowrap && c.min_width_px != Some(0) && !c.overflow_hidden))
                 || self.has_non_shrinking_descendant(cid, st, 0);
+            let auto_ml = child_st.as_ref().is_some_and(|c| c.margin_auto_l && !c.margin_auto_r);
             let max_w_safe = avail_w.max(1);
             let min_w = child_st.as_ref().and_then(|c| c.width_px).unwrap_or(1).clamp(1, 16).min(max_w_safe);
             let iw = self.measure_intrinsic_width(cid, st, max_w_safe).clamp(min_w, max_w_safe);
-            active.push((cid, iw, grows, no_shrink));
+            active.push((cid, iw, grows, no_shrink, auto_ml));
         }
         if active.is_empty() {
             return;
         }
         let gap = st.gap_x.max(4);
         // Split into wrapped flex lines if `flex-wrap` or overflow!
-        let mut lines: Vec<Vec<(usize, i32, bool, bool)>> = Vec::new();
-        let mut cur_line: Vec<(usize, i32, bool, bool)> = Vec::new();
+        type FlexItem = (usize, i32, bool, bool, bool);
+        let mut lines: Vec<Vec<FlexItem>> = Vec::new();
+        let mut cur_line: Vec<FlexItem> = Vec::new();
         let mut cur_sum = 0i32;
 
         for item in active {
@@ -1891,20 +2100,30 @@ impl<'a> LayoutCtx<'a> {
 
             let used_w: i32 = line.iter().map(|it| it.1).sum::<i32>() + total_gaps;
             let free = (avail_w - used_w).max(0);
-            let (mut cx, extra_gap) = match st.justify {
-                Justify::Start => (x, 0),
-                Justify::Center => (x + free / 2, 0),
-                Justify::End => (x + free, 0),
-                Justify::SpaceBetween if count > 1 => (x, free / (count - 1)),
-                Justify::SpaceAround if count > 0 => (x + free / (count * 2), free / count),
-                _ => (x, 0),
+            let has_auto_ml = line.iter().any(|it| it.4);
+            let (mut cx, extra_gap) = if has_auto_ml {
+                (x, 0)
+            } else {
+                match st.justify {
+                    Justify::Start => (x, 0),
+                    Justify::Center => (x + free / 2, 0),
+                    Justify::End => (x + free, 0),
+                    Justify::SpaceBetween if count > 1 => (x, free / (count - 1)),
+                    Justify::SpaceAround if count > 0 => (x + free / (count * 2), free / count),
+                    _ => (x, 0),
+                }
             };
 
             let row_start_y = *y;
             let mut row_max_y = row_start_y;
             let mut child_spans: Vec<(usize, usize, usize, usize, i32)> = Vec::new(); // (op_s, op_e, hit_s, hit_e, child_h)
+            let mut consumed_auto_ml = false;
 
-            for (cid, cw, _, _) in line {
+            for (cid, cw, _, _, auto_ml) in line {
+                if auto_ml && !consumed_auto_ml && free > 0 {
+                    cx += free;
+                    consumed_auto_ml = true;
+                }
                 let op_start = self.paint.ops.len();
                 let hit_start = self.hits.len();
                 let mut cy = row_start_y;
@@ -1948,7 +2167,7 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
-    /// True CSS Grid Layout (`grid-cols-1..12`, `col-span-*`, `col-span-full`, `gap`).
+    /// True CSS Grid Layout (`grid-cols-1..12`, `col-span-*`, `col-span-full`, asymmetric tracks like `12.25rem minmax(0, 1fr)`, `gap`).
     fn layout_css_grid(
         &mut self,
         kids: &[usize],
@@ -1958,10 +2177,38 @@ impl<'a> LayoutCtx<'a> {
         avail_w: i32,
         inherited_href: Option<&str>,
     ) {
+        let flat_kids = self.flatten_contents_children(kids, st, 0);
         let cols = st.grid_cols.clamp(1, 12);
         let gx = st.gap_x;
         let gy = st.gap_y;
-        let col_w = ((avail_w - gx * ((cols as i32) - 1)) / (cols as i32)).max(40);
+
+        // Resolve exact per-column track widths (handles Wikipedia `12.25rem minmax(0, 1fr)` cleanly!)
+        let mut col_widths: Vec<i32> = Vec::with_capacity(cols);
+        if st.grid_col_tracks.len() == cols {
+            let total_gaps = gx * ((cols as i32) - 1).max(0);
+            let fixed_sum: i32 = st.grid_col_tracks.iter().filter(|(fx, _)| *fx > 0).map(|(fx, _)| *fx).sum();
+            let fr_sum: f32 = st.grid_col_tracks.iter().filter(|(fx, _)| *fx == 0).map(|(_, fr)| *fr).sum();
+            let rem_w = (avail_w - total_gaps - fixed_sum).max(60);
+            for &(fx, fr) in &st.grid_col_tracks {
+                if fx > 0 {
+                    col_widths.push(fx.min(avail_w / 2).max(40));
+                } else {
+                    let w_tr = ((rem_w as f32) * (fr / fr_sum.max(1.0))) as i32;
+                    col_widths.push(w_tr.max(60));
+                }
+            }
+        } else {
+            let col_w = ((avail_w - gx * ((cols as i32) - 1)) / (cols as i32)).max(40);
+            for _ in 0..cols {
+                col_widths.push(col_w);
+            }
+        }
+        let mut col_offsets: Vec<i32> = Vec::with_capacity(cols);
+        let mut acc_x = x;
+        for &cw in &col_widths {
+            col_offsets.push(acc_x);
+            acc_x += cw + gx;
+        }
 
         let mut cur_col = 0usize;
         let mut row_start_y = *y;
@@ -1984,7 +2231,7 @@ impl<'a> LayoutCtx<'a> {
             spans.clear();
         };
 
-        for &cid in kids {
+        for &cid in &flat_kids {
             let span = if matches!(self.dom.nodes[cid].kind, NodeKind::Element { .. }) {
                 let cs = self.styles.compute_style(self.dom, cid, Some(st));
                 if cs.display == Display::None || matches!(cs.position, Position::Fixed | Position::Absolute) {
@@ -2006,12 +2253,23 @@ impl<'a> LayoutCtx<'a> {
                 cur_col = 0;
             }
 
-            let cell_x = x + (cur_col as i32) * (col_w + gx);
-            let cell_w = (span as i32) * col_w + ((span as i32) - 1) * gx;
+            let cell_x = col_offsets[cur_col.min(cols - 1)];
+            let end_col = (cur_col + span).min(cols);
+            let cell_w: i32 = col_widths[cur_col.min(cols - 1)..end_col].iter().sum::<i32>()
+                + gx * ((end_col.saturating_sub(cur_col).saturating_sub(1)) as i32);
+            if st.divide_x && cur_col > 0 {
+                self.paint.push(PaintOp::BorderSide {
+                    x: cell_x - gx / 2,
+                    y: row_start_y + 2,
+                    w: 1,
+                    h: 28,
+                    color: st.border_color.unwrap_or(Rgba::rgb(0xE7E5E4)),
+                });
+            }
             let op_s = self.paint.ops.len();
             let hit_s = self.hits.len();
             let mut cy = row_start_y;
-            self.layout_node(cid, st, cell_x, &mut cy, cell_w, inherited_href);
+            self.layout_node(cid, st, cell_x, &mut cy, cell_w.max(40), inherited_href);
             row_spans.push((op_s, self.paint.ops.len(), hit_s, self.hits.len(), cy - row_start_y));
             if cy > row_max_y {
                 row_max_y = cy;
@@ -2135,6 +2393,26 @@ fn find_enclosing_form_action(dom: &DomTree, start_nid: usize, base_url: &str) -
         cur = n.parent;
     }
     None
+}
+
+fn svg_has_complex_descendant(dom: &DomTree, nid: usize, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Some(node) = dom.nodes.get(nid) else { return false };
+    for &scid in &node.children {
+        if let Some(sn) = dom.nodes.get(scid)
+            && let Some(t) = sn.tag()
+        {
+            if matches!(t, "path" | "g" | "polygon" | "polyline" | "ellipse" | "defs" | "use" | "symbol") {
+                return true;
+            }
+            if svg_has_complex_descendant(dom, scid, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn parse_simple_svg_color(s: &str) -> Option<Rgba> {

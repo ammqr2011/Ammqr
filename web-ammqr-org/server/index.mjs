@@ -1510,18 +1510,58 @@ function sniffAssetMimeFromBytes(buf, urlStr) {
   if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii').startsWith('GIF8')) {
     return 'image/gif';
   }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+    if (brand === 'avif' || brand === 'avis' || brand === 'mif1') {
+      return 'image/avif';
+    }
+  }
+  if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) {
+    return 'image/x-icon';
+  }
   const head = buf.subarray(0, Math.min(buf.length, 256)).toString('utf8').trimStart();
   if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
     return 'image/svg+xml';
   }
   const lowUrl = String(urlStr || '').toLowerCase().split('?')[0];
   if (lowUrl.endsWith('.svg')) return 'image/svg+xml';
+  if (lowUrl.endsWith('.avif')) return 'image/avif';
+  if (lowUrl.endsWith('.ico')) return 'image/x-icon';
   if (lowUrl.endsWith('.webp')) return 'image/webp';
   if (lowUrl.endsWith('.png')) return 'image/png';
   if (lowUrl.endsWith('.jpg') || lowUrl.endsWith('.jpeg')) return 'image/jpeg';
   if (lowUrl.endsWith('.css')) return 'text/css; charset=utf-8';
   if (lowUrl.endsWith('.js') || lowUrl.endsWith('.mjs')) return 'application/javascript';
   return '';
+}
+
+function resolveAtlasLangPair(rawLang) {
+  const s = String(rawLang || '').trim().toLowerCase();
+  if (s.startsWith('tr')) return { hl: 'tr', gl: 'TR' };
+  if (s.startsWith('de')) return { hl: 'de', gl: 'DE' };
+  if (s.startsWith('fr')) return { hl: 'fr', gl: 'FR' };
+  return { hl: 'en', gl: 'US' };
+}
+
+function normalizeAtlasFetchUrl(rawUrl, rawLang) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (/^(www\.)?google\.[a-z.]{2,}$/.test(host) && (u.pathname === '/' || u.pathname === '' || u.pathname === '/webhp' || u.pathname === '/search')) {
+      const { hl, gl } = resolveAtlasLangPair(rawLang);
+      if (!u.searchParams.has('hl')) u.searchParams.set('hl', hl);
+      if (!u.searchParams.has('gl')) u.searchParams.set('gl', gl);
+      if (!u.searchParams.has('pws')) u.searchParams.set('pws', '0');
+      if (u.pathname === '/' || u.pathname === '' || u.pathname === '/webhp') {
+        if (!u.searchParams.has('gbv')) u.searchParams.set('gbv', '1');
+        if (!u.searchParams.has('gws_rd')) u.searchParams.set('gws_rd', 'cr');
+      }
+      return u.toString();
+    }
+  } catch {
+    // Keep raw URL for assertPublicAtlasUrl validation
+  }
+  return rawUrl;
 }
 
 app.get('/api/v1/atlas/fetch', async (req, res) => {
@@ -1537,12 +1577,34 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
   const t0 = Date.now();
   try {
     const dnsMod = await import('node:dns');
-    let curUrl = rawUrl;
+    let curUrl = normalizeAtlasFetchUrl(rawUrl, req.query.lang);
     let redirects = 0;
+    const redirectCookies = new Map();
     while (redirects < 6) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
       if (!check.ok) {
         return res.status(403).json(check);
+      }
+      const parsedCur = new URL(curUrl);
+      const curHost = parsedCur.hostname.toLowerCase();
+      const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(curHost);
+      const isGoogle = /(^|\.)google\.[a-z.]{2,}$/i.test(curHost);
+      const reqHeaders = {
+        'User-Agent': isWikimedia
+          ? 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)'
+          : 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Chrome/134.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,text/css,application/json,*/*;q=0.8',
+        'Accept-Language': acceptLang,
+      };
+      const cookieParts = [];
+      if (isGoogle) {
+        cookieParts.push('CONSENT=YES+cb.20210720-07-p0.en+FX+410', 'SOCS=CAESHAgBEhJnd3NfMjAyNDAxMDFfMF9SQzEaAmVuIAEaBgiA_LyaBg');
+      }
+      for (const [ck, cv] of redirectCookies.entries()) {
+        cookieParts.push(`${ck}=${cv}`);
+      }
+      if (cookieParts.length > 0) {
+        reqHeaders['Cookie'] = cookieParts.join('; ');
       }
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 10000);
@@ -1551,17 +1613,23 @@ app.get('/api/v1/atlas/fetch', async (req, res) => {
           method: 'GET',
           redirect: 'manual',
           signal: ctrl.signal,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/1.0 Chrome/131.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,text/css,application/json,*/*;q=0.8',
-            'Accept-Language': acceptLang,
-          },
+          headers: reqHeaders,
         });
         if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+          const setCookies = typeof upstream.headers.getSetCookie === 'function'
+            ? upstream.headers.getSetCookie()
+            : (upstream.headers.get('set-cookie') ? [upstream.headers.get('set-cookie')] : []);
+          for (const sc of setCookies) {
+            const pair = String(sc || '').split(';')[0].trim();
+            const eq = pair.indexOf('=');
+            if (eq > 0) {
+              redirectCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+            }
+          }
           await upstream.body?.cancel?.().catch(() => {});
           const loc = upstream.headers.get('location');
           if (!loc) break;
-          curUrl = new URL(loc, curUrl).toString();
+          curUrl = normalizeAtlasFetchUrl(new URL(loc, curUrl).toString(), req.query.lang);
           redirects += 1;
           continue;
         }
@@ -1648,7 +1716,7 @@ app.post('/api/v1/atlas/fetch', async (req, res) => {
 // Atlas v3 SSRF-hardened Subresource Asset Proxy (Images/WebP/SVG / CSS / JSON / Fonts / Safe Sandboxed JS Data — NO raw JS execution on same origin, sandboxed CSP)
 const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/json', 'font/', 'application/javascript', 'text/javascript', 'application/x-javascript'];
 app.get('/api/v1/atlas/asset', async (req, res) => {
-  const rl = enforceRateLimit(`atlas-asset:${getClientIp(req)}`, 180, 60_000);
+  const rl = enforceRateLimit(`atlas-asset:${getClientIp(req)}`, 450, 60_000);
   if (rl.blocked) {
     return res.status(429).json({ ok: false, error: `Atlas asset rate limit exceeded. Retry in ${rl.retrySecs}s.` });
   }
@@ -1668,7 +1736,8 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 8000);
       try {
-        const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(new URL(curUrl).hostname);
+        const parsedAsset = new URL(curUrl);
+        const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(parsedAsset.hostname);
         const upstream = await fetch(curUrl, {
           method: 'GET',
           redirect: 'manual',
@@ -1677,7 +1746,8 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
             'User-Agent': isWikimedia
               ? 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)'
               : 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0 Chrome/134.0.0.0 Safari/537.36',
-            'Accept': 'image/avif,image/webp,image/png,image/svg+xml,image/*,text/css,application/javascript,*/*;q=0.8',
+            'Accept': 'image/webp,image/png,image/svg+xml,image/jpeg,image/*,text/css,application/javascript,*/*;q=0.8',
+            'Referer': `${parsedAsset.origin}/`,
             'Sec-GPC': '1',
           },
         });
@@ -1785,15 +1855,21 @@ app.get('/api/v1/atlas/search', async (req, res) => {
       clearTimeout(timer);
     }
     const html = await upstream.text();
-    const linkMatches = [...html.matchAll(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
-    const snipMatches = [...html.matchAll(/<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi)];
     const results = [];
-    for (let i = 0; i < linkMatches.length && results.length < 10; i++) {
-      const destUrl = unwrapDdgHref(linkMatches[i][1]);
+    // Parse each DuckDuckGo result block independently so attribute order & missing snippets never shift!
+    const blocks = html.split(/<div[^>]+class="[^"]*\bresult\b[^"]*"[^>]*>/i).slice(1);
+    for (const blk of blocks) {
+      if (results.length >= 10) break;
+      const aMatch =
+        blk.match(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i) ||
+        blk.match(/<a\b[^>]*href="([^"]+)"[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!aMatch) continue;
+      const destUrl = unwrapDdgHref(aMatch[1]);
       if (!destUrl) continue;
-      const title = decodeBasicHtmlEntities(linkMatches[i][2].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
-      const snippet = snipMatches[i]
-        ? decodeBasicHtmlEntities(snipMatches[i][1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
+      const title = decodeBasicHtmlEntities(aMatch[2].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      const snipMatch = blk.match(/<(?:a|div|span)\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i);
+      const snippet = snipMatch
+        ? decodeBasicHtmlEntities(snipMatch[1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
         : '';
       let domain = destUrl;
       try {
@@ -1805,15 +1881,55 @@ app.get('/api/v1/atlas/search', async (req, res) => {
         results.push({ title, url: destUrl, domain, snippet });
       }
     }
+    let engineName = 'DuckDuckGo';
+    // Fallback to DuckDuckGo Lite if HTML endpoint returned bot-anomaly page with 0 results
+    if (results.length === 0) {
+      try {
+        const ctrlLite = new AbortController();
+        const tLite = setTimeout(() => ctrlLite.abort(), 7000);
+        try {
+          const liteResp = await fetch(`https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`, {
+            method: 'GET',
+            redirect: 'follow',
+            signal: ctrlLite.signal,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+              'Accept-Language': acceptLang,
+            },
+          });
+          const liteHtml = await liteResp.text();
+          const liteLinks = [...liteHtml.matchAll(/<a\b[^>]*class=['"][^'"]*result-link[^'"]*['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi)];
+          const liteSnips = [...liteHtml.matchAll(/<td\b[^>]*class=['"][^'"]*result-snippet[^'"]*['"][^>]*>([\s\S]*?)<\/td>/gi)];
+          for (let i = 0; i < liteLinks.length && results.length < 10; i++) {
+            const destUrl = unwrapDdgHref(liteLinks[i][1]);
+            if (!destUrl) continue;
+            const title = decodeBasicHtmlEntities(liteLinks[i][2].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+            const snippet = liteSnips[i]
+              ? decodeBasicHtmlEntities(liteSnips[i][1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
+              : '';
+            let domain = destUrl;
+            try { domain = new URL(destUrl).hostname.replace(/^www\./, ''); } catch {}
+            if (title) results.push({ title, url: destUrl, domain, snippet });
+          }
+          if (results.length > 0) engineName = 'DuckDuckGo Lite';
+        } finally {
+          clearTimeout(tLite);
+        }
+      } catch {
+        // Ignore fallback error
+      }
+    }
     const payload = {
       ok: true,
       query: q,
-      engine: 'DuckDuckGo',
+      engine: engineName,
       elapsedMs: Date.now() - t0,
       results,
     };
-    if (atlasSearchCache.size > 128) atlasSearchCache.clear();
-    atlasSearchCache.set(cacheKey, { ts: Date.now(), payload });
+    if (results.length > 0) {
+      if (atlasSearchCache.size > 128) atlasSearchCache.clear();
+      atlasSearchCache.set(cacheKey, { ts: Date.now(), payload });
+    }
     return res.json(payload);
   } catch (err) {
     return res.status(502).json({ ok: false, query: q, engine: 'DuckDuckGo', results: [], error: String(err?.message || err) });

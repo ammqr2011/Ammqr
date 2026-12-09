@@ -111,10 +111,15 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub grid_cols: usize,
+    /// Optional explicit track list (`(fixed_px, fr_weight)`): e.g. `12.25rem minmax(0, 1fr)`.
+    pub grid_col_tracks: Vec<(i32, f32)>,
+    pub justify_items_center: bool,
     pub col_span: usize, // 0 = auto (1); 99 = full span (`col-span-full`)
     pub gap_x: i32,
     pub gap_y: i32,
     pub space_y: i32,
+    pub divide_x: bool,
+    pub divide_y: bool,
     pub position: Position,
     pub top: Option<i32>,
     pub right: Option<i32>,
@@ -140,7 +145,10 @@ pub struct ComputedStyle {
     pub mar_b: i32,
     pub mar_l: i32,
     pub margin_auto_x: bool,
+    pub margin_auto_l: bool,
+    pub margin_auto_r: bool,
     pub bg: Option<Rgba>,
+    pub bg_image_url: Option<String>,
     pub bg_gradient: Option<(Rgba, Rgba, bool)>,
     pub grad_dir_up: bool,
     pub grad_from: Option<Rgba>,
@@ -196,10 +204,14 @@ impl ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             grid_cols: 1,
+            grid_col_tracks: Vec::new(),
+            justify_items_center: false,
             col_span: 0,
             gap_x: 0,
             gap_y: 0,
             space_y: 0,
+            divide_x: false,
+            divide_y: false,
             position: Position::Static,
             top: None,
             right: None,
@@ -225,7 +237,10 @@ impl ComputedStyle {
             mar_b: 0,
             mar_l: 0,
             margin_auto_x: false,
+            margin_auto_l: false,
+            margin_auto_r: false,
             bg: None,
+            bg_image_url: None,
             bg_gradient: None,
             grad_dir_up: false,
             grad_from: None,
@@ -450,9 +465,9 @@ impl StyleContext {
                 i = (block_end + 1).min(n);
 
                 let low_hdr = header.to_ascii_lowercase();
-                if low_hdr.starts_with("@media") && eval_media_query(&low_hdr, self.viewport_w) {
-                    self.parse_block(inner);
-                } else if low_hdr.starts_with("@layer") {
+                if (low_hdr.starts_with("@media") && eval_media_query(&low_hdr, self.viewport_w))
+                    || low_hdr.starts_with("@layer")
+                {
                     self.parse_block(inner);
                 } else if low_hdr.starts_with("@supports") {
                     let c_hdr: String = low_hdr.chars().filter(|c| !c.is_whitespace()).collect();
@@ -480,13 +495,23 @@ impl StyleContext {
                 continue;
             }
 
-            for sel_item in sel_raw.split(',') {
+            for sel_item in split_top_level_commas(sel_raw) {
                 let s = sel_item.trim();
                 if s.is_empty() {
                     continue;
                 }
-                // Extract `:root` CSS custom properties
-                if s == ":root" || s == "html" {
+                // Extract CSS custom properties (`--*`) from `:root`, `html`, `body`, and light-mode theme selectors
+                let s_low = s.to_ascii_lowercase();
+                let is_var_host = s == ":root"
+                    || s == "html"
+                    || s == "body"
+                    || (!s_low.contains("dark")
+                        && !s_low.contains("night")
+                        && (s_low.starts_with(":root")
+                            || s_low.starts_with("html[")
+                            || s_low.starts_with("[data-color-mode=\"light\"")
+                            || s_low.starts_with("[data-theme=\"light\"")));
+                if is_var_host {
                     for (k, v) in &decls {
                         if k.starts_with("--") {
                             self.vars.insert(k.clone(), v.clone());
@@ -600,9 +625,11 @@ impl StyleContext {
             }
         }
 
-        // HTML `hidden` boolean attribute
+        // HTML `hidden` / `popover` attributes & closed `<dialog>`
         if let NodeKind::Element { attrs, .. } = &node.kind
-            && attrs.contains_key("hidden")
+            && (attrs.contains_key("hidden")
+                || attrs.contains_key("popover")
+                || (tag == "dialog" && !attrs.contains_key("open")))
         {
             st.display = Display::None;
         }
@@ -726,29 +753,39 @@ impl StyleContext {
             cls = rest.strip_prefix('!').unwrap_or(rest);
         }
 
+        // GitHub Primer / CSS-Module hashed hidden overlays & dropdown panels (`visuallyHidden__*`, `Dropdown__*`, `backdrop__*`)
+        if cls.starts_with("visuallyHidden__")
+            || cls.starts_with("Dropdown__")
+            || cls.starts_with("backdrop__")
+            || cls.starts_with("MobileAuthAction__")
+        {
+            st.display = Display::None;
+            return;
+        }
+
         // Display & visibility
         match cls {
-            "hidden" | "sr-only" => {
+            "hidden" | "sr-only" | "d-none" => {
                 st.display = Display::None;
                 return;
             }
-            "block" => {
+            "block" | "d-block" => {
                 st.display = Display::Block;
                 return;
             }
-            "inline" => {
+            "inline" | "d-inline" => {
                 st.display = Display::Inline;
                 return;
             }
-            "inline-block" => {
+            "inline-block" | "d-inline-block" => {
                 st.display = Display::InlineBlock;
                 return;
             }
-            "flex" => {
+            "flex" | "d-flex" => {
                 st.display = Display::Flex;
                 return;
             }
-            "inline-flex" => {
+            "inline-flex" | "d-inline-flex" => {
                 st.display = Display::InlineFlex;
                 return;
             }
@@ -835,15 +872,29 @@ impl StyleContext {
             "visually-hidden"
             | "screen-reader-text"
             | "skip-link"
+            | "show-on-focus"
+            | "HeaderMenu-dropdown"
             | "mw-jump-link"
+            | "mw-editsection"
             | "vector-dropdown-content"
             | "vector-dropdown-checkbox"
+            | "vector-unpinned-container"
+            | "vector-toc-toggle"
+            | "vector-toc-landmark"
+            | "vector-appearance-landmark"
+            | "vector-page-tools-landmark"
             | "vector-pinnable-header-toggle-button"
             | "vector-pinnable-header"
             | "vector-menu-heading"
             | "mw-aria-live-region"
             | "vector-dropdown-label-text" => {
                 st.display = Display::None;
+                return;
+            }
+            "vector-menu-tabs" | "vector-menu-content-list" => {
+                st.display = Display::Flex;
+                st.flex_dir = FlexDir::Row;
+                st.gap_x = 12;
                 return;
             }
             "fixed" => {
@@ -869,6 +920,28 @@ impl StyleContext {
             }
             "mx-auto" => {
                 st.margin_auto_x = true;
+                st.margin_auto_l = true;
+                st.margin_auto_r = true;
+                return;
+            }
+            "ml-auto" => {
+                st.margin_auto_l = true;
+                return;
+            }
+            "mr-auto" => {
+                st.margin_auto_r = true;
+                return;
+            }
+            "min-w-0" => {
+                st.min_width_px = Some(0);
+                return;
+            }
+            "divide-x" => {
+                st.divide_x = true;
+                return;
+            }
+            "divide-y" => {
+                st.divide_y = true;
                 return;
             }
             "w-full" | "w-screen" => {
@@ -924,8 +997,13 @@ impl StyleContext {
                 st.underline = false;
                 return;
             }
-            "whitespace-nowrap" | "truncate" => {
+            "whitespace-nowrap" => {
                 st.nowrap = true;
+                return;
+            }
+            "truncate" => {
+                st.nowrap = true;
+                st.overflow_hidden = true;
                 return;
             }
             "font-mono" => {
@@ -1121,7 +1199,23 @@ impl StyleContext {
                 st.line_height_x10 = 16;
                 return;
             }
+            "leading-loose" => {
+                st.line_height_x10 = 18;
+                return;
+            }
             _ => {}
+        }
+
+        // Parameterized Tailwind line-height (`leading-5..10`, `leading-[1.06]`)
+        if let Some(rest) = cls.strip_prefix("leading-") {
+            if let Some(inner) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                if let Ok(f) = inner.trim().parse::<f32>() {
+                    st.line_height_x10 = ((f * 10.0) as u16).clamp(10, 24);
+                }
+            } else if let Ok(n) = rest.parse::<u16>() {
+                st.line_height_x10 = ((n * 4 * 10) / st.font_size.max(12)).clamp(11, 24);
+            }
+            return;
         }
 
         // Prefix-parameterized Tailwind classes
@@ -1449,7 +1543,7 @@ fn apply_ua_defaults(st: &mut ComputedStyle, tag: &str, node: &DomNode) {
         }
         "body" => {
             st.display = Display::Block;
-            st.bg = Some(Rgba::WHITE);
+            st.bg = None; // Inherit `html` canvas background (e.g. `example.com`'s `light-dark(#eee, #222)`)
             st.color = Rgba::rgb(0x111827);
             st.font_size = 14;
             st.line_height_x10 = 15;
@@ -1626,15 +1720,20 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             "flex-end" | "end" => st.align_items = AlignItems::End,
             _ => st.align_items = AlignItems::Stretch,
         },
+        "justify-items" => {
+            st.justify_items_center = v == "center";
+        }
         "grid-template-columns" => {
             if let Some(r) = v.strip_prefix("repeat(") {
                 if let Some(num) = r.split(',').next().and_then(|s| s.trim().parse::<usize>().ok()) {
                     st.grid_cols = num.clamp(1, 12);
+                    st.grid_col_tracks.clear();
                 }
             } else {
-                let cnt = v.split_whitespace().count();
-                if cnt >= 1 {
-                    st.grid_cols = cnt.clamp(1, 12);
+                let tracks = parse_grid_tracks(v);
+                if !tracks.is_empty() {
+                    st.grid_cols = tracks.len().clamp(1, 12);
+                    st.grid_col_tracks = tracks;
                 }
             }
         }
@@ -1690,6 +1789,9 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             }
         }
         "background" | "background-color" => {
+            if let Some(u) = extract_css_url(v) {
+                st.bg_image_url = Some(u);
+            }
             if v.contains("linear-gradient") {
                 if let Some(grad) = parse_linear_gradient(v) {
                     st.bg_gradient = Some(grad);
@@ -1709,8 +1811,34 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             }
         }
         "background-image" => {
+            if let Some(u) = extract_css_url(v) {
+                st.bg_image_url = Some(u);
+            }
             if let Some(grad) = parse_linear_gradient(v) {
                 st.bg_gradient = Some(grad);
+            }
+        }
+        "font" => {
+            let low = v.to_ascii_lowercase();
+            if low.contains("bold") {
+                st.font_weight = 700;
+            }
+            if low.contains("mono") || low.contains("courier") || low.contains("consolas") {
+                st.monospace = true;
+            }
+            for tok in v.split_whitespace() {
+                if let Some((sz_tok, lh_tok)) = tok.split_once('/') {
+                    if let Some(px) = parse_length_px(sz_tok) {
+                        st.font_size = px.clamp(10, 48) as u16;
+                    }
+                    if let Ok(f) = lh_tok.parse::<f32>() {
+                        st.line_height_x10 = ((f * 10.0) as u16).clamp(10, 24);
+                    }
+                } else if let Some(px) = parse_length_px(tok)
+                    && px >= 8
+                {
+                    st.font_size = px.clamp(10, 48) as u16;
+                }
             }
         }
         "font-size" => {
@@ -1785,6 +1913,8 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             let parts: Vec<&str> = v.split_whitespace().collect();
             if parts.as_slice() == ["auto"] || (parts.len() >= 2 && parts[1] == "auto") {
                 st.margin_auto_x = true;
+                st.margin_auto_l = true;
+                st.margin_auto_r = true;
             }
             let nums: Vec<Option<i32>> = parts.iter().map(|p| parse_length_px(p)).collect();
             match nums.as_slice() {
@@ -1823,14 +1953,20 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
         "margin-bottom" => if let Some(px) = parse_length_px(v) { st.mar_b = px; },
         "margin-left" => {
             if v == "auto" {
-                st.margin_auto_x = true;
+                st.margin_auto_l = true;
+                if st.margin_auto_r {
+                    st.margin_auto_x = true;
+                }
             } else if let Some(px) = parse_length_px(v) {
                 st.mar_l = px;
             }
         }
         "margin-right" => {
             if v == "auto" {
-                st.margin_auto_x = true;
+                st.margin_auto_r = true;
+                if st.margin_auto_l {
+                    st.margin_auto_x = true;
+                }
             } else if let Some(px) = parse_length_px(v) {
                 st.mar_r = px;
             }
@@ -1912,8 +2048,8 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
         "box-shadow" => {
             st.shadow_level = if v == "none" { 0 } else { 2 };
         }
-        "overflow" => {
-            st.overflow_hidden = v.contains("hidden");
+        "overflow" | "overflow-x" | "overflow-y" => {
+            st.overflow_hidden = v.contains("hidden") || v.contains("clip");
         }
         "object-fit" => {
             st.object_cover = v == "cover";
@@ -1936,10 +2072,8 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
                 st.display = Display::None;
             }
         }
-        "clip-path" => {
-            if v.contains("inset(50%)") || v.contains("inset(100%)") {
-                st.display = Display::None;
-            }
+        "clip-path" if v.contains("inset(50%)") || v.contains("inset(100%)") => {
+            st.display = Display::None;
         }
         _ => {}
     }
@@ -1960,6 +2094,11 @@ fn parse_color_in_shorthand(v: &str) -> Option<Rgba> {
 }
 
 fn parse_linear_gradient(v: &str) -> Option<(Rgba, Rgba, bool)> {
+    // Reject decorative 1px repeating dot/grid-line patterns (`1px, transparent 1px`, e.g. `.hero-grid`)
+    let v_low = v.to_ascii_lowercase();
+    if v_low.contains("1px, transparent 1px") || v_low.contains("1px,transparent 1px") {
+        return None;
+    }
     let idx = v.find("linear-gradient(")?;
     let inner_start = idx + "linear-gradient(".len();
     let mut depth = 1i32;
@@ -2033,11 +2172,20 @@ pub fn parse_length_px(raw: &str) -> Option<i32> {
     if let Some(v) = s.strip_suffix("px") {
         return v.trim().parse::<f32>().ok().map(|f| f as i32);
     }
+    if let Some(v) = s.strip_suffix("pt") {
+        return v.trim().parse::<f32>().ok().map(|f| (f * 1.333) as i32);
+    }
     if let Some(v) = s.strip_suffix("rem") {
         return v.trim().parse::<f32>().ok().map(|f| (f * 16.0) as i32);
     }
     if let Some(v) = s.strip_suffix("em") {
         return v.trim().parse::<f32>().ok().map(|f| (f * 14.0) as i32);
+    }
+    if let Some(v) = s.strip_suffix("ch") {
+        return v.trim().parse::<f32>().ok().map(|f| (f * 8.0) as i32);
+    }
+    if let Some(v) = s.strip_suffix("vw") {
+        return v.trim().parse::<f32>().ok().map(|f| (f * 10.0) as i32);
     }
     if let Some(v) = s.strip_suffix("vh") {
         return v.trim().parse::<f32>().ok().map(|f| (f * 6.0) as i32);
@@ -2045,8 +2193,133 @@ pub fn parse_length_px(raw: &str) -> Option<i32> {
     None
 }
 
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth_paren = 0i32;
+    let mut depth_brack = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = (depth_paren - 1).max(0),
+            '[' => depth_brack += 1,
+            ']' => depth_brack = (depth_brack - 1).max(0),
+            ',' if depth_paren == 0 && depth_brack == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn parse_grid_tracks(v: &str) -> Vec<(i32, f32)> {
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (i, ch) in v.char_indices() {
+        if ch == '(' {
+            if start.is_none() {
+                start = Some(i);
+            }
+            depth += 1;
+        } else if ch == ')' {
+            depth = (depth - 1).max(0);
+        } else if ch.is_whitespace() && depth == 0 {
+            if let Some(s) = start.take() {
+                tokens.push(&v[s..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&v[s..]);
+    }
+    let mut out = Vec::new();
+    for tok in tokens {
+        let t = tok.trim();
+        if t.is_empty() || t.starts_with('[') {
+            continue;
+        }
+        if let Some(inner) = t.strip_prefix("minmax(").and_then(|r| r.strip_suffix(')')) {
+            let max_part = inner.split(',').nth(1).unwrap_or("1fr").trim();
+            if let Some(fr) = max_part.strip_suffix("fr").and_then(|s| s.trim().parse::<f32>().ok()) {
+                out.push((0, fr.max(0.25)));
+            } else if let Some(px) = parse_length_px(max_part) {
+                out.push((px.max(24), 0.0));
+            } else {
+                out.push((0, 1.0));
+            }
+        } else if let Some(fr) = t.strip_suffix("fr").and_then(|s| s.trim().parse::<f32>().ok()) {
+            out.push((0, fr.max(0.25)));
+        } else if let Some(px) = parse_length_px(t) {
+            out.push((px.max(24), 0.0));
+        } else {
+            out.push((0, 1.0));
+        }
+    }
+    out
+}
+
+fn extract_css_url(v: &str) -> Option<String> {
+    let idx = v.find("url(")?;
+    let rest = &v[idx + 4..];
+    let end = rest.find(')')?;
+    let raw = rest[..end].trim().trim_matches('"').trim_matches('\'').trim();
+    if raw.is_empty() { None } else { Some(raw.to_string()) }
+}
+
 pub fn parse_color(raw: &str) -> Option<Rgba> {
     let s = raw.trim().to_ascii_lowercase();
+    // CSS Color 5 `light-dark(<light>, <dark>)` — pick the light canvas value!
+    if let Some(inner) = s.strip_prefix("light-dark(").and_then(|x| x.strip_suffix(')'))
+        && let Some(first) = split_top_level_commas(inner).first()
+    {
+        return parse_color(first);
+    }
+    if let Some(inner) = s
+        .strip_prefix("hsla(")
+        .or_else(|| s.strip_prefix("hsl("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        let norm = inner.replace(['/', ','], " ");
+        let nums: Vec<f32> = norm
+            .split_whitespace()
+            .filter_map(|p| p.trim_end_matches(['%', 'd', 'e', 'g']).parse::<f32>().ok())
+            .collect();
+        if nums.len() >= 3 {
+            let h = ((nums[0] % 360.0) + 360.0) % 360.0;
+            let sat = (nums[1] / 100.0).clamp(0.0, 1.0);
+            let lum = (nums[2] / 100.0).clamp(0.0, 1.0);
+            let a = if nums.len() >= 4 {
+                if nums[3] <= 1.0 { (nums[3].clamp(0.0, 1.0) * 255.0) as u8 } else { nums[3].clamp(0.0, 255.0) as u8 }
+            } else {
+                255
+            };
+            let c = (1.0 - (2.0 * lum - 1.0).abs()) * sat;
+            let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+            let m = lum - c * 0.5;
+            let (r1, g1, b1) = match (h as i32) / 60 {
+                0 => (c, x, 0.0),
+                1 => (x, c, 0.0),
+                2 => (0.0, c, x),
+                3 => (0.0, x, c),
+                4 => (x, 0.0, c),
+                _ => (c, 0.0, x),
+            };
+            return Some(Rgba {
+                r: ((r1 + m).clamp(0.0, 1.0) * 255.0) as u8,
+                g: ((g1 + m).clamp(0.0, 1.0) * 255.0) as u8,
+                b: ((b1 + m).clamp(0.0, 1.0) * 255.0) as u8,
+                a,
+            });
+        }
+    }
     if s == "transparent" {
         return Some(Rgba::TRANSPARENT);
     }
@@ -2325,7 +2598,7 @@ fn parse_selector_chain(sel: &str) -> Option<(Vec<SelectorPart>, (u16, u16, u16)
             let mut rest = &raw_tok[br_start..];
             while let Some(s_idx) = rest.find('[') {
                 let after = &rest[s_idx + 1..];
-                let Some(e_idx) = after.find(']') else { return None };
+                let e_idx = after.find(']')?;
                 let inner = after[..e_idx].trim();
                 // Reject complex attribute operators (`~=`, `*=`, `^=`, `$=`, `|=`) cleanly
                 if inner.contains("~=") || inner.contains("*=") || inner.contains("^=") || inner.contains("$=") || inner.contains("|=") {
