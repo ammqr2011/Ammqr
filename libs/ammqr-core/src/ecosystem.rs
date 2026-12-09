@@ -861,11 +861,11 @@ pub struct TelemetrySample {
 impl Default for TelemetrySample {
     fn default() -> Self {
         Self {
-            os_version: String::from("4.2.0"),
+            os_version: String::from("1.0.0"),
             arch: String::from("x86_64"),
             cpu_model: String::from("x86_64-generic-v2"),
             gpu_pci: String::from("1af4:1050 (VirtIO-GPU)"),
-            resolution: String::from("1280x720@60Hz"),
+            resolution: String::from("2560x1440@144Hz"),
             boot_ms: 412,
             idle_ram_mib: 68,
             p95_frame_ms_tenths: 83, // 8.3 ms
@@ -1373,7 +1373,7 @@ impl Default for SettingsStore {
             tap_to_click: true,
 
             battery_pct: 88,
-            battery_history: [100, 99, 98, 96, 95, 93, 92, 91, 90, 89, 88, 88],
+            battery_history: [100, 95, 89, 82, 74, 66, 58, 69, 81, 93, 91, 88],
             low_power_mode: false,
             display_sleep_idx: 1,
             limit_charge_80: false,
@@ -1541,7 +1541,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "ssh_keys",
             label: "SSH Keys",
             subtitle: "Privacy & Security › Generate & Copy Ed25519 Keys",
-            keywords: "ssh key ed25519 sftp public private agent keychain",
+            keywords: "ssh key ed25519 sftp public private agent keychain anahtar gizlilik",
         },
         Entry {
             cat: SettingsCategory::SoftwareUpdate,
@@ -1549,7 +1549,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "beta_updates",
             label: "Beta Updates",
             subtitle: "Software Update › Off, Public Beta, Developer Beta",
-            keywords: "beta updates channel ota developer public vanguard",
+            keywords: "beta updates channel ota developer public vanguard yazılım güncelleme",
         },
         Entry {
             cat: SettingsCategory::Wifi,
@@ -1557,7 +1557,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "dns_servers",
             label: "DNS Servers & IP",
             subtitle: "Wi-Fi › Details › DHCP, Manual IP, DNS, Proxy",
-            keywords: "dns ip dhcp proxy wifi network servers 1.1.1.1",
+            keywords: "dns ip dhcp proxy wifi network servers 1.1.1.1 ağ bağlantı",
         },
         Entry {
             cat: SettingsCategory::Displays,
@@ -1565,7 +1565,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "display_scale",
             label: "Display Scaling & Refresh Rate",
             subtitle: "Displays › Larger Text, Default, More Space, Hz",
-            keywords: "scale resolution monitor display hz refresh night warmth arrangement",
+            keywords: "scale resolution monitor display hz refresh night warmth arrangement ekran parlaklık",
         },
         Entry {
             cat: SettingsCategory::PrivacySecurity,
@@ -1573,7 +1573,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "telemetry_pool",
             label: "Analytics & Telemetry Pool",
             subtitle: "Privacy & Security › Opt-In Open Telemetry Commons",
-            keywords: "telemetry analytics pool privacy payload anonymous beacon",
+            keywords: "telemetry analytics pool privacy payload anonymous beacon telemetri gizlilik",
         },
         Entry {
             cat: SettingsCategory::PrivacySecurity,
@@ -1581,7 +1581,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "firewall",
             label: "Firewall & Disk Encryption",
             subtitle: "Privacy & Security › Core Security Controls",
-            keywords: "firewall encryption disk security aegis lock",
+            keywords: "firewall encryption disk security aegis lock güvenlik duvarı şifreleme",
         },
         Entry {
             cat: SettingsCategory::PrivacySecurity,
@@ -1589,7 +1589,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "app_permissions",
             label: "App Permissions",
             subtitle: "Privacy & Security › Network, Files, Camera & Mic",
-            keywords: "permissions camera microphone files network sandbox",
+            keywords: "permissions camera microphone files network sandbox izinler kamera mikrofon",
         },
         Entry {
             cat: SettingsCategory::Appearance,
@@ -1597,15 +1597,15 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "dock_size",
             label: "Dock Size, Theme & Wallpaper",
             subtitle: "Appearance › Dark, Accent Color, Translucency",
-            keywords: "dock appearance theme dark obsidian accent wallpaper translucency",
+            keywords: "dock appearance theme dark obsidian accent wallpaper translucency görünüm tema duvar kağıdı",
         },
         Entry {
             cat: SettingsCategory::General,
             sub: SettingsSubpage::GeneralStorage,
             row: "storage",
-            label: "Storage & AQFS Optimization",
+            label: "Storage & Optimization",
             subtitle: "General › Storage › Deduplication & Trash",
-            keywords: "storage disk space trash optimize dedupe aqfs",
+            keywords: "storage disk space trash optimize dedupe aqfs depolama alan",
         },
         Entry {
             cat: SettingsCategory::General,
@@ -1613,7 +1613,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "blueprint",
             label: "System Recovery & Blueprint",
             subtitle: "General › Restore Snapshot or Environment Blueprint",
-            keywords: "blueprint recovery snapshot reset restore backup",
+            keywords: "blueprint recovery snapshot reset restore backup kurtarma yedek",
         },
         Entry {
             cat: SettingsCategory::General,
@@ -1621,7 +1621,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "about",
             label: "About This Device",
             subtitle: "General › Device Name, CPU, RAM, OS Version",
-            keywords: "about cpu ram version hardware device name",
+            keywords: "about cpu ram version hardware device name hakkında cihaz genel",
         },
         Entry {
             cat: SettingsCategory::Account,
@@ -1629,7 +1629,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "seals",
             label: "Achievements & Seals",
             subtitle: "Ammqr Account › 12 Metallic Engineering Seals",
-            keywords: "badges seals achievements account profile sync sign in",
+            keywords: "badges seals achievements account profile sync sign in mühür başarım hesap",
         },
         Entry {
             cat: SettingsCategory::Bluetooth,
@@ -1637,7 +1637,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "bluetooth",
             label: "Bluetooth Devices",
             subtitle: "Bluetooth › Headphones, Keyboard, Battery",
-            keywords: "bluetooth headphones keyboard mouse wireless pair",
+            keywords: "bluetooth headphones keyboard mouse wireless pair kulaklık cihaz",
         },
         Entry {
             cat: SettingsCategory::Sound,
@@ -1645,7 +1645,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "sound",
             label: "Sound Output & Microphone",
             subtitle: "Sound › Volume, Speakers, Input Meter",
-            keywords: "sound audio volume speaker mic microphone",
+            keywords: "sound audio volume speaker mic microphone ses hoparlör mikrofon",
         },
         Entry {
             cat: SettingsCategory::KeyboardMouse,
@@ -1653,7 +1653,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "shortcuts",
             label: "Keyboard & Mouse",
             subtitle: "Keyboard & Mouse › Layout, Scrolling, Shortcuts",
-            keywords: "keyboard mouse layout turkish shortcuts scroll tap",
+            keywords: "keyboard mouse layout turkish shortcuts scroll tap klavye fare kısayol",
         },
         Entry {
             cat: SettingsCategory::Power,
@@ -1661,7 +1661,7 @@ pub fn search_settings(query: &str) -> Vec<SettingsSearchHit> {
             row: "power",
             label: "Power & Battery",
             subtitle: "Power › Low Power Mode, Sleep, 80% Limit",
-            keywords: "power battery charge sleep low energy 80",
+            keywords: "power battery charge sleep low energy 80 güç pil şarj enerji",
         },
     ];
 

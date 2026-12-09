@@ -851,35 +851,59 @@ pub fn draw_file_icon(fb: &mut [u8; FB_LEN], x: i32, y: i32, accent: u32) {
     draw_file_icon_scaled(fb, x, y, 64, accent);
 }
 
-/// Draws a scalable Windows 11 Fluent Freeform folder icon:
-/// vibrant Cobalt-Sky (`#1D4ED8` -> `#0EA5E9`) back flap + translucent frosted acrylic white pocket + `1px` specular rim.
+/// Draws a scalable macOS/Fluent folder icon:
+/// `silver = true` renders brushed titanium-platinum (`Games`), `silver = false` renders rich Glacier Blue (`Projects`).
 pub fn draw_folder_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, silver: bool) {
-    let (back_top, back_mid, pocket, rim, glow) = if silver {
-        (0x38BDF8u32, 0x1D4ED8u32, 0xE0F2FEu32, 0xF8FAFCu32, 0x0EA5E9u32)
+    let (back_top, back_mid, pocket, sheen, rim, border) = if silver {
+        (0x94A3B8u32, 0x64748Bu32, 0xE2E8F0u32, 0xFFFFFFu32, 0xFFFFFFu32, 0x94A3B8u32)
     } else {
-        (0x0EA5E9u32, 0x1D4ED8u32, 0xD8F1FFu32, 0xFFFFFFu32, 0x06B6D4u32)
+        (0x38BDF8u32, 0x1D4ED8u32, 0xD8F1FFu32, 0xF0F9FFu32, 0xFFFFFFu32, 0x60A5FAu32)
     };
     let s = (sz as f32) / 64.0;
     let sc = |v: f32| (v * s).round() as i32;
     let r = (7.5 * s).max(4.0);
     let fy = y + ((sz - sc(52.0)) / 2).max(0);
-    // Soft tinted ambient drop shadow (zero dark box!)
-    fill_aa_circle(fb, (x + sz / 2) as f32, (fy + sc(45.0)) as f32, (sz as f32) * 0.38, glow, 38);
-    fill_rounded_rect(fb, x + sc(3.0), fy + sc(22.0), sc(58.0), sc(31.0), r, 0x040B1A, 92);
-    // Vibrant Cobalt-Sky back folder flap + rounded tab
+    // Clean neutral soft ambient drop shadow (zero colored glow bleed!)
+    fill_rounded_rect(fb, x + sc(2.0), fy + sc(22.0), sc(60.0), sc(31.0), r, 0x050912, 46);
+    // Back folder flap + rounded tab
     fill_rounded_rect(fb, x, fy + sc(3.0), sc(26.0), sc(15.0), (4.5 * s).max(2.5), back_top, 255);
     fill_rounded_rect(fb, x, fy + sc(8.0), sz, sc(41.0), r, back_mid, 255);
-    // Crisp white inner document page peeking between flaps
-    fill_rounded_rect(fb, x + sc(8.0), fy + sc(11.0), (sz - sc(16.0)).max(8), sc(16.0).max(5), (3.0 * s).max(1.5), 0xE2F1FF, 230);
-    // Translucent Fluent Frosted Acrylic front pocket refracting cobalt underneath
-    fill_rounded_rect(fb, x, fy + sc(16.0), sz, sc(35.0), r, pocket, 198);
-    fill_rounded_rect(fb, x + sc(2.0), fy + sc(17.0), (sz - sc(4.0)).max(8), sc(14.0).max(4), r * 0.65, 0xF0F9FF, 118);
-    // Sharp 1px glossy top edge reflection + sky-aqua acrylic rim
+    // Crisp white inner document sheet peeking between flaps
+    fill_rounded_rect(fb, x + sc(8.0), fy + sc(11.0), (sz - sc(16.0)).max(8), sc(14.0).max(5), (3.0 * s).max(1.5), 0xF8FAFC, 238);
+    // Translucent frosted front pocket
+    fill_rounded_rect(fb, x, fy + sc(16.0), sz, sc(35.0), r, pocket, 212);
+    fill_rounded_rect(fb, x + sc(2.0), fy + sc(17.0), (sz - sc(4.0)).max(8), sc(14.0).max(4), r * 0.65, sheen, 118);
+    // Crisp 1px top specular lip + clean border
     fill_rounded_rect(fb, x + sc(4.0), fy + sc(16.0), (sz - sc(8.0)).max(8), 2, 1.0, rim, 225);
-    draw_rounded_border(fb, x, fy + sc(16.0), sz, sc(35.0), r, 0x7DD3FC, 185);
+    draw_rounded_border(fb, x, fy + sc(16.0), sz, sc(35.0), r, border, 185);
 }
 
-/// Draws a scalable Tri-Mode folded-corner document icon (`Day` crisp porcelain sheet / `Night` obsidian glass).
+/// Helper: paints a folded triangular dog-ear crease in the top-right corner of a document icon.
+#[allow(clippy::too_many_arguments)]
+fn draw_doc_folded_ear(fb: &mut [u8; FB_LEN], fx: i32, fy: i32, fw: i32, ear: i32, fold_bg: u32, crease_col: u32) {
+    let ex0 = fx + fw - ear;
+    let ey0 = fy;
+    // Triangle fold (lower-left half of ear square)
+    for dy in 0..ear {
+        let py = ey0 + dy;
+        if py < 0 || py >= HEIGHT as i32 {
+            continue;
+        }
+        let span = (dy + 1).min(ear);
+        for dx in 0..span {
+            let px = ex0 + dx;
+            if px >= 0 && px < WIDTH as i32 {
+                let di = (py as usize * WIDTH + px as usize) * 4;
+                blend_px(fb, di, (fold_bg >> 16) & 0xFF, (fold_bg >> 8) & 0xFF, fold_bg & 0xFF, 235);
+            }
+        }
+    }
+    draw_aa_line(fb, ex0 as f32, ey0 as f32, (ex0 + ear - 1) as f32, (ey0 + ear - 1) as f32, 0.75, crease_col, 215);
+    draw_aa_line(fb, ex0 as f32, ey0 as f32, ex0 as f32, (ey0 + ear - 1) as f32, 0.7, crease_col, 175);
+    draw_aa_line(fb, ex0 as f32, (ey0 + ear - 1) as f32, (ex0 + ear - 1) as f32, (ey0 + ear - 1) as f32, 0.7, crease_col, 175);
+}
+
+/// Draws a scalable Tri-Mode folded-corner document icon (`Day` crisp porcelain sheet / `Night` frosted slate).
 pub fn draw_file_icon_scaled_themed(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32, is_light: bool) {
     let s = (sz as f32) / 64.0;
     let sc = |v: f32| (v * s).round() as i32;
@@ -887,16 +911,15 @@ pub fn draw_file_icon_scaled_themed(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i
     let fh = sc(56.0).max(32);
     let fx = x + (sz - fw) / 2;
     let fy = y + (sz - fh) / 2;
-    let r = (8.0 * s).max(4.0);
+    let r = (7.0 * s).max(3.5);
     let hdr_col = if accent == 0 { if is_light { 0x2563EB } else { 0x38BDF8 } } else { accent };
+    let ear = sc(13.0).max(7);
     if is_light {
-        fill_rounded_rect(fb, fx + 1, fy + 3, fw, fh, r, 0x0F172A, 38);
-        fill_rounded_rect(fb, fx, fy, fw, fh, r, 0xFFFFFF, 252);
+        fill_rounded_rect(fb, fx + 1, fy + 3, fw, fh, r, 0x0F172A, 34);
+        fill_rounded_rect(fb, fx, fy, fw, fh, r, 0xFFFFFF, 254);
         draw_rounded_border(fb, fx, fy, fw, fh, r, 0x94A3B8, 175);
-        let ear = sc(14.0).max(8);
-        fill_rounded_rect(fb, fx + fw - ear - 1, fy + 1, ear, ear, (3.5 * s).max(2.0), 0xE2E8F0, 235);
-        draw_aa_line(fb, (fx + fw - ear) as f32, (fy + ear) as f32, (fx + fw - 1) as f32, (fy + ear) as f32, 0.7, 0x94A3B8, 190);
-        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(16.0), (fw / 2).max(10), 3, 1.5, hdr_col, 245);
+        draw_doc_folded_ear(fb, fx, fy, fw, ear, 0xE2E8F0, 0x94A3B8);
+        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(16.0), (fw / 2).max(10), 3, 1.5, hdr_col, 248);
         fill_rounded_rect(fb, fx + sc(8.0), fy + sc(25.0), (fw - sc(16.0)).max(12), 2, 1.0, 0x475569, 210);
         fill_rounded_rect(fb, fx + sc(8.0), fy + sc(32.0), (fw - sc(22.0)).max(10), 2, 1.0, 0x64748B, 185);
         fill_rounded_rect(fb, fx + sc(8.0), fy + sc(39.0), (fw - sc(18.0)).max(10), 2, 1.0, 0x94A3B8, 170);
@@ -906,8 +929,7 @@ pub fn draw_file_icon_scaled_themed(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i
     }
 }
 
-/// Draws a scalable frosted-glass folded-corner document icon (`Design Notes.md`, code files)
-/// with 1px specular refraction rim and soft syntax/prose preview lines!
+/// Draws a scalable frosted-slate folded-corner document icon (`Design Notes.md`, code files).
 pub fn draw_file_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32) {
     let s = (sz as f32) / 64.0;
     let sc = |v: f32| (v * s).round() as i32;
@@ -915,43 +937,36 @@ pub fn draw_file_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, acc
     let fh = sc(56.0).max(32);
     let fx = x + (sz - fw) / 2;
     let fy = y + (sz - fh) / 2;
-    let r = (8.0 * s).max(4.0);
+    let r = (7.0 * s).max(3.5);
     let hdr_col = if accent == 0 { 0x38BDF8 } else { accent };
-    // Soft sapphire ambient drop shadow
-    fill_aa_circle(fb, (fx + fw / 2) as f32, (fy + fh - sc(8.0)) as f32, (fw as f32) * 0.56, 0x0EA5E9, 32);
-    fill_rounded_rect(fb, fx + 2, fy + 4, fw, fh, r, 0x030814, 118);
-    // Frosted sapphire-obsidian glass body + glossy top highlight sheen
-    fill_rounded_rect(fb, fx, fy, fw, fh, r, 0x101E36, 232);
-    fill_rounded_rect(fb, fx + 1, fy + 1, (fw - 2).max(8), fh / 2, r * 0.85, 0x38BDF8, 34);
-    draw_rounded_border(fb, fx, fy, fw, fh, r, 0xBAE6FD, 145);
-    // Folded frosted-glass dog-ear corner (top-right)
-    let ear = sc(14.0).max(8);
-    fill_rounded_rect(fb, fx + fw - ear - 1, fy + 1, ear, ear, (3.5 * s).max(2.0), 0x38BDF8, 92);
-    fill_rounded_rect(fb, fx + fw - ear, fy + 2, (ear - 2).max(4), (ear - 2).max(4), 2.0, 0xE0F2FE, 128);
-    draw_aa_line(fb, (fx + fw - ear) as f32, (fy + ear) as f32, (fx + fw - 1) as f32, (fy + ear) as f32, 0.7, 0x7DD3FC, 180);
-    // Crisp glowing accent title line + frosted prose preview lines
+    let ear = sc(13.0).max(7);
+    fill_rounded_rect(fb, fx + 1, fy + 3, fw, fh, r, 0x050912, 68);
+    fill_rounded_rect(fb, fx, fy, fw, fh, r, 0x162236, 242);
+    fill_rounded_rect(fb, fx + 1, fy + 1, (fw - 2).max(8), fh / 2, r * 0.85, 0x94A3B8, 22);
+    draw_rounded_border(fb, fx, fy, fw, fh, r, 0x94A3B8, 145);
+    draw_doc_folded_ear(fb, fx, fy, fw, ear, 0x334155, 0x94A3B8);
     fill_rounded_rect(fb, fx + sc(8.0), fy + sc(16.0), (fw / 2).max(10), 3, 1.5, hdr_col, 250);
-    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(25.0), (fw - sc(16.0)).max(12), 2, 1.0, 0xF0F9FF, 225);
-    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(32.0), (fw - sc(22.0)).max(10), 2, 1.0, 0xBAE6FD, 185);
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(25.0), (fw - sc(16.0)).max(12), 2, 1.0, 0xF1F5F9, 225);
+    fill_rounded_rect(fb, fx + sc(8.0), fy + sc(32.0), (fw - sc(22.0)).max(10), 2, 1.0, 0xCBD5E1, 185);
     fill_rounded_rect(fb, fx + sc(8.0), fy + sc(39.0), (fw - sc(18.0)).max(10), 2, 1.0, 0x94A3B8, 160);
     fill_rounded_rect(fb, fx + sc(8.0), fy + sc(45.0), (fw - sc(26.0)).max(8), 2, 1.0, 0x64748B, 140);
 }
 
-/// Draws a sleek translucent frosted circular glass shortcut badge (replaces crude white square arrow boxes!).
+/// Draws a sleek translucent frosted circular shortcut badge tucked cleanly in the bottom-left corner.
 pub fn draw_shortcut_arrow_badge(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32) {
-    let rad = ((sz as f32) * 0.145).clamp(6.5, 9.5);
-    let cx = x as f32 + rad + 2.0;
-    let cy = (y + sz) as f32 - rad - 2.0;
-    fill_aa_circle(fb, cx, cy + 1.0, rad + 1.2, 0x020612, 115);
-    fill_aa_circle(fb, cx, cy, rad, 0x0F223D, 218);
-    draw_ring_glow(fb, cx, cy, rad, 1.0, 0x7DD3FC, 195);
-    let d = rad * 0.42;
-    draw_aa_line(fb, cx - d, cy + d, cx + d, cy - d, 0.9, 0xF0F9FF, 245);
-    draw_aa_line(fb, cx + d - 3.2, cy - d, cx + d, cy - d, 0.85, 0xF0F9FF, 245);
-    draw_aa_line(fb, cx + d, cy - d, cx + d, cy - d + 3.2, 0.85, 0xF0F9FF, 245);
+    let rad = ((sz as f32) * 0.135).clamp(5.8, 8.2);
+    let cx = x as f32 + rad + 1.5;
+    let cy = (y + sz) as f32 - rad - 1.5;
+    fill_aa_circle(fb, cx, cy + 0.8, rad + 1.0, 0x050912, 72);
+    fill_aa_circle(fb, cx, cy, rad, 0xF8FAFC, 242);
+    draw_ring_glow(fb, cx, cy, rad, 0.9, 0x64748B, 180);
+    let d = rad * 0.40;
+    draw_aa_line(fb, cx - d, cy + d, cx + d, cy - d, 0.85, 0x0F172A, 245);
+    draw_aa_line(fb, cx + d - 2.8, cy - d, cx + d, cy - d, 0.8, 0x0F172A, 245);
+    draw_aa_line(fb, cx + d, cy - d, cx + d, cy - d + 2.8, 0.8, 0x0F172A, 245);
 }
 
-/// Draws a vibrant freeform Windows 11 Fluent 4-pane glass icon for Windows `.exe` apps (zero dull grey box!).
+/// Draws a bespoke 86%-scale WinRAR / Windows `.exe` belted 3-band archive package icon!
 pub fn draw_win_exe_icon(
     fb: &mut [u8; FB_LEN],
     x: i32,
@@ -960,23 +975,40 @@ pub fn draw_win_exe_icon(
     _accent: u32,
     is_shortcut: bool,
 ) {
-    let cx = x as f32 + sz as f32 * 0.5;
-    let cy = y as f32 + sz as f32 * 0.5;
-    fill_aa_circle(fb, cx, cy + sz as f32 * 0.08, sz as f32 * 0.36, 0x05142B, 64);
-    fill_aa_circle(fb, cx, cy, sz as f32 * 0.32, 0x0EA5E9, 34);
-
-    let gap = (sz / 14).max(2);
-    let pane = ((sz as f32) * 0.32).round().max(4.0) as i32;
-    let grid_w = pane * 2 + gap;
-    let gx = x + (sz - grid_w) / 2;
-    let gy = y + (sz - grid_w) / 2;
-    let pr = (pane as f32 * 0.22).max(2.0);
-    fill_rounded_rect(fb, gx, gy, pane, pane, pr, 0x38BDF8, 250);
-    fill_rounded_rect(fb, gx + pane + gap, gy, pane, pane, pr, 0x0EA5E9, 250);
-    fill_rounded_rect(fb, gx, gy + pane + gap, pane, pane, pr, 0x2563EB, 250);
-    fill_rounded_rect(fb, gx + pane + gap, gy + pane + gap, pane, pane, pr, 0x1D4ED8, 250);
-    draw_rounded_border(fb, gx, gy, pane, pane, pr, 0xFFFFFF, 120);
-    draw_rounded_border(fb, gx + pane + gap, gy, pane, pane, pr, 0xE0F2FE, 110);
+    let s = (sz as f32) / 52.0;
+    let bw = (42.0 * s).round().max(16.0) as i32;
+    let bh = (12.0 * s).round().max(5.0) as i32;
+    let gap = (2.0 * s).round().max(1.0) as i32;
+    let total_h = bh * 3 + gap * 2;
+    let bx = x + (sz - bw) / 2;
+    let by = y + (sz - total_h) / 2;
+    let r = (3.5 * s).max(2.0);
+    // Clean neutral soft drop shadow
+    fill_rounded_rect(fb, bx + 1, by + 3, bw, total_h, r * 1.4, 0x050912, 54);
+    // 3 stacked rich jewel-toned archive volumes (Violet, Sapphire, Emerald)
+    let bands = [
+        (0x7C3AEDu32, 0xA78BFAu32),
+        (0x2563EBu32, 0x60A5FAu32),
+        (0x059669u32, 0x34D399u32),
+    ];
+    for (i, &(base, hi)) in bands.iter().enumerate() {
+        let ry = by + (i as i32) * (bh + gap);
+        fill_rounded_rect(fb, bx, ry, bw, bh, r, base, 255);
+        fill_rounded_rect(fb, bx + 2, ry + 1, (bw - 4).max(4), (bh / 3).max(2), r * 0.6, hi, 115);
+        // Spine paper edge on right
+        fill_rounded_rect(fb, bx + bw - (6.0 * s).max(3.0) as i32, ry + 2, (4.0 * s).max(2.0) as i32, (bh - 4).max(2), 1.0, 0xF8FAFC, 210);
+        draw_rounded_border(fb, bx, ry, bw, bh, r, 0xFFFFFF, 72);
+    }
+    // Vertical metallic leather/gold compression belt + buckle centered across all 3 volumes
+    let strap_w = (9.0 * s).round().max(4.0) as i32;
+    let sx = x + (sz - strap_w) / 2;
+    fill_rounded_rect(fb, sx, by - 1, strap_w, total_h + 2, 2.0, 0xB45309, 255);
+    fill_rounded_rect(fb, sx + 1, by, (strap_w - 2).max(2), total_h, 1.5, 0xF59E0B, 255);
+    let bkl_h = (11.0 * s).round().max(5.0) as i32;
+    let bkl_y = by + (total_h - bkl_h) / 2;
+    fill_rounded_rect(fb, sx - 2, bkl_y, strap_w + 4, bkl_h, 2.2, 0xFDE68A, 255);
+    draw_rounded_border(fb, sx - 2, bkl_y, strap_w + 4, bkl_h, 2.2, 0x92400E, 210);
+    fill_rounded_rect(fb, sx + 1, bkl_y + 3, (strap_w - 2).max(2), (bkl_h - 6).max(2), 1.0, 0x1E293B, 220);
 
     if is_shortcut {
         draw_shortcut_arrow_badge(fb, x, y, sz);
@@ -1160,11 +1192,7 @@ pub fn blit_squircle_icon(
         .any(|&(px, py)| atlas[((ty0 + py) * ICON_ATLAS_W + (tx0 + px)) * 4 + 3] > 80);
 
         if populated {
-            // Subtle neutral ambient drop shadow beneath floating icon silhouette (zero cyan tint leak in Day/Rose/Lime!)
-            if dst_sz >= 28 {
-                fill_aa_circle(fb, cx, cy + szf * 0.09, szf * 0.35, 0x050A14, 42);
-            }
-
+            // NOTE: Atlas PNGs already carry soft drop shadows; avoid double-dark halo mud!
             let max_s = (ICON_TILE - 1) as f32;
             for py in y0..y1 {
                 let pfy = py as f32 + 0.5;
@@ -1234,188 +1262,296 @@ pub fn blit_squircle_icon(
         }
     }
 
-    // 2. Freeform Windows 11 Fluent Layered Acrylic Procedural Fallback (ZERO dark grey squircle boxes!)
+    // 2. Harmonized Chromatic macOS-Sequoia Vector Icon Suite (`40/48` unified safe-area grid, ZERO placeholder diamonds!)
     let sc = (szf / 48.0).max(0.32);
     let sw = (1.15 * sc).clamp(0.75, 2.0);
-    let cobalt = 0x1D4ED8u32;
+    let sq = (40.0 * sc).round().max(12.0) as i32;
+    let sqx = (cx - sq as f32 * 0.5).round() as i32;
+    let sqy = (cy - sq as f32 * 0.5).round() as i32;
+    let sqr = (9.2 * sc).max(3.2);
+    let cobalt = 0x2563EBu32;
     let sky = 0x0EA5E9u32;
-    let cyan = 0x06B6D4u32;
     let aqua = 0x2DD4BFu32;
-    let frost = 0xF0F9FFu32;
     let white = 0xFFFFFFu32;
 
-    // Soft colored ambient glow floating behind every freeform silhouette
-    fill_aa_circle(fb, cx, cy + 3.0 * sc, 18.0 * sc, 0x071836, 62);
-    fill_aa_circle(fb, cx, cy + 1.5 * sc, 15.0 * sc, sky, 28);
+    // Single subtle neutral ambient contact shadow (ZERO cyan halo leak!)
+    if dst_sz >= 22 {
+        fill_rounded_rect(fb, sqx + 1, sqy + (2.5 * sc).round().max(1.0) as i32, sq, sq, sqr, 0x050912, 34);
+    }
 
     match icon_idx {
-        // 0: Terminal — deep midnight-cobalt console plate + glowing aqua top tab + turquoise `>_`
+        // 0: Terminal (handled above by `draw_terminal_fluent_icon`, fallback kept clean)
         0 => {
-            let w = (40.0 * sc).round().max(12.0) as i32;
-            let h = (34.0 * sc).round().max(10.0) as i32;
-            let x = (cx - w as f32 * 0.5).round() as i32;
-            let y = (cy - h as f32 * 0.5).round() as i32;
-            let rad = (6.0 * sc).max(2.5);
-            fill_rounded_rect(fb, x, y, w, h, rad, 0x0C1A3A, 248);
-            fill_rounded_rect(fb, x, y, w, (9.0 * sc).max(3.0) as i32, rad, 0x2563EB, 248);
-            fill_rounded_rect(fb, x, y, (w * 34) / 100, (9.0 * sc).max(3.0) as i32, rad, aqua, 255);
-            draw_rounded_border(fb, x, y, w, h, rad, 0x38BDF8, 175);
-            draw_aa_line(fb, cx - 12.0 * sc, cy - 2.0 * sc, cx - 5.0 * sc, cy + 3.0 * sc, sw * 1.4, aqua, 255);
-            draw_aa_line(fb, cx - 5.0 * sc, cy + 3.0 * sc, cx - 12.0 * sc, cy + 8.0 * sc, sw * 1.4, aqua, 255);
-            draw_aa_line(fb, cx - 1.0 * sc, cy + 8.0 * sc, cx + 8.0 * sc, cy + 8.0 * sc, sw * 1.35, 0x38BDF8, 255);
+            draw_terminal_fluent_icon(fb, dst_x, dst_y, dst_sz);
         }
-        // 1: Files — freeform cobalt-sky folder silhouette + tilted frosted acrylic white front pocket
+        // 1: Files — Glacier Blue sculpted folder
         1 => {
             draw_folder_icon_scaled(fb, dst_x + (2.0 * sc) as i32, dst_y + (2.0 * sc) as i32, (dst_sz - (4.0 * sc) as i32).max(10), false);
         }
-        // 2 & 19: Settings — Windows 11 soft 6-lobe cobalt-cyan Fluent gear + frosted glass center lens
+        // 2 & 19: Settings — Brushed Titanium-Slate squircle + machined 8-tooth silver precision gear
         2 | 19 => {
-            for k in 0..6 {
-                let ang = (k as f32) * (std::f32::consts::TAU / 6.0) - std::f32::consts::FRAC_PI_2;
-                let lx = cx + ang.cos() * 14.5 * sc;
-                let ly = cy + ang.sin() * 14.5 * sc;
-                let lobe_col = if k == 0 || k == 1 || k == 5 { sky } else { cobalt };
-                fill_aa_circle(fb, lx, ly, 6.2 * sc, lobe_col, 252);
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x64748B, 0x334155, 255, 0xE2E8F0, 120);
+            for k in 0..8 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 8.0);
+                let x0g = cx + ang.cos() * 7.5 * sc;
+                let y0g = cy + ang.sin() * 7.5 * sc;
+                let x1g = cx + ang.cos() * 13.6 * sc;
+                let y1g = cy + ang.sin() * 13.6 * sc;
+                draw_aa_line(fb, x0g, y0g, x1g, y1g, (2.2 * sc).max(1.1), 0xE2E8F0, 252);
             }
-            fill_aa_circle(fb, cx, cy, 15.2 * sc, cobalt, 255);
-            fill_aa_circle(fb, cx, cy - 2.0 * sc, 13.5 * sc, sky, 175);
-            fill_aa_circle(fb, cx, cy, 9.2 * sc, frost, 215);
-            fill_aa_circle(fb, cx, cy, 7.0 * sc, 0x1E3A5F, 240);
-            fill_aa_circle(fb, cx, cy, 5.2 * sc, frost, 245);
-            draw_rounded_border(fb, (cx - 9.2 * sc) as i32, (cy - 9.2 * sc) as i32, (18.4 * sc) as i32, (18.4 * sc) as i32, 9.2 * sc, white, 215);
+            fill_aa_circle(fb, cx, cy, 10.6 * sc, 0xCBD5E1, 255);
+            fill_aa_circle(fb, cx, cy - 0.8 * sc, 9.6 * sc, 0xF8FAFC, 215);
+            fill_aa_circle(fb, cx, cy, 5.4 * sc, 0x334155, 255);
+            draw_ring_glow(fb, cx, cy, 5.6 * sc, 1.1 * sc, 0x94A3B8, 220);
         }
-        // 3: Store — frosted acrylic shopping bag with luminous sky-turquoise arched handle
+        // 3: Store — Rich Royal Cobalt shopping bag + smooth arched handle + centered Ammqr diamond
         3 => {
-            let hw = (16.0 * sc).round().max(6.0) as i32;
-            let hh = (16.0 * sc).round().max(6.0) as i32;
-            draw_rounded_border(fb, (cx - hw as f32 * 0.5) as i32, (cy - 18.0 * sc) as i32, hw, hh, hw as f32 * 0.5, aqua, 255);
-            let bw = (32.0 * sc).round().max(10.0) as i32;
-            let bh = (28.0 * sc).round().max(10.0) as i32;
-            let bx = (cx - bw as f32 * 0.5) as i32;
-            let by = (cy - 8.5 * sc) as i32;
-            let br = (6.0 * sc).max(2.5);
-            fill_rounded_rect(fb, bx, by, bw, bh, br, sky, 225);
-            fill_rounded_rect(fb, bx + 1, by + 1, bw - 2, bh - 2, br, frost, 178);
-            fill_rounded_rect(fb, bx + 3, by + 1, (bw - 6).max(4), 2, 1.0, white, 235);
-            draw_rounded_border(fb, bx, by, bw, bh, br, 0xBAE6FD, 200);
-            // Refracted cobalt-aqua inner loop visible through acrylic glass
-            draw_rounded_border(fb, (cx - 7.5 * sc) as i32, (cy - 4.5 * sc) as i32, (15.0 * sc) as i32, (14.0 * sc) as i32, 7.0 * sc, cobalt, 235);
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x3B82F6, 0x1D4ED8, 255, 0x93C5FD, 155);
+            // Smooth thick white arched bag handle
+            let hw = (14.0 * sc).round().max(6.0) as i32;
+            let hy = (cy - 13.5 * sc).round() as i32;
+            let hx = (cx - hw as f32 * 0.5).round() as i32;
+            draw_rounded_border(fb, hx, hy, hw, (12.0 * sc).round().max(5.0) as i32, hw as f32 * 0.5, white, 245);
+            // Crisp translucent front pocket + white Ammqr diamond emblem
+            let bw = (26.0 * sc).round().max(9.0) as i32;
+            let bh = (21.0 * sc).round().max(8.0) as i32;
+            let bx = (cx - bw as f32 * 0.5).round() as i32;
+            let by = (cy - 6.0 * sc).round() as i32;
+            fill_rounded_rect(fb, bx, by, bw, bh, (4.5 * sc).max(2.0), 0xFFFFFF, 54);
+            draw_rounded_border(fb, bx, by, bw, bh, (4.5 * sc).max(2.0), white, 210);
+            draw_sym_diamond(fb, cx, cy + 4.5 * sc, 5.2 * sc, white, 255);
         }
-        // 4, 5, 18: Activity — translucent turquoise-sky acrylic square + glowing white ECG pulse
+        // 4, 5, 18: Activity — Deep Carbon-Emerald squircle + glowing Emerald ECG pulse
         4 | 5 | 18 => {
-            let s = (38.0 * sc).round().max(12.0) as i32;
-            let x = (cx - s as f32 * 0.5) as i32;
-            let y = (cy - s as f32 * 0.5) as i32;
-            let rad = (7.5 * sc).max(3.0);
-            fill_rounded_rect(fb, x, y, s, s, rad, cyan, 235);
-            fill_rounded_rect(fb, x + 2, y + 2, s - 4, s / 2, rad * 0.8, frost, 105);
-            draw_rounded_border(fb, x, y, s, s, rad, white, 195);
-            draw_aa_line(fb, cx - 17.0 * sc, cy, cx - 7.0 * sc, cy, sw * 1.25, white, 255);
-            draw_aa_line(fb, cx - 7.0 * sc, cy, cx - 3.0 * sc, cy - 12.0 * sc, sw * 1.35, white, 255);
-            draw_aa_line(fb, cx - 3.0 * sc, cy - 12.0 * sc, cx + 3.0 * sc, cy + 11.0 * sc, sw * 1.35, white, 255);
-            draw_aa_line(fb, cx + 3.0 * sc, cy + 11.0 * sc, cx + 7.5 * sc, cy, sw * 1.25, white, 255);
-            draw_aa_line(fb, cx + 7.5 * sc, cy, cx + 17.0 * sc, cy, sw * 1.25, white, 255);
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x0F2922, 0x071412, 255, 0x34D399, 145);
+            draw_aa_line(fb, cx - 16.0 * sc, cy, cx - 6.8 * sc, cy, sw * 1.25, 0x34D399, 255);
+            draw_aa_line(fb, cx - 6.8 * sc, cy, cx - 2.8 * sc, cy - 11.2 * sc, sw * 1.35, 0x6EE7B7, 255);
+            draw_aa_line(fb, cx - 2.8 * sc, cy - 11.2 * sc, cx + 2.8 * sc, cy + 10.5 * sc, sw * 1.35, 0x34D399, 255);
+            draw_aa_line(fb, cx + 2.8 * sc, cy + 10.5 * sc, cx + 7.0 * sc, cy, sw * 1.25, 0x34D399, 255);
+            draw_aa_line(fb, cx + 7.0 * sc, cy, cx + 16.0 * sc, cy, sw * 1.25, 0x10B981, 240);
         }
-        // 7: Notes — frosted ice-white sheet + electric aqua-cyan top bar
-        7 => {
-            let nw = (32.0 * sc).round().max(11.0) as i32;
-            let nh = (38.0 * sc).round().max(12.0) as i32;
-            let nx = (cx - nw as f32 * 0.5) as i32;
-            let ny = (cy - nh as f32 * 0.5) as i32;
-            let rad = (6.0 * sc).max(2.5);
-            fill_rounded_rect(fb, nx, ny, nw, nh, rad, frost, 248);
-            fill_rounded_rect(fb, nx, ny, nw, (10.5 * sc).max(4.0) as i32, rad, cyan, 255);
-            fill_rounded_rect(fb, nx + 2, ny + 1, (nw - 4).max(4), 2, 1.0, white, 210);
-            draw_rounded_border(fb, nx, ny, nw, nh, rad, 0xBAE6FD, 185);
-            for ly in [1.0f32, 6.0, 11.0] {
-                draw_aa_line(fb, cx - 9.0 * sc, cy + ly * sc, cx + 9.0 * sc, cy + ly * sc, sw * 0.85, 0x94A3B8, 215);
+        // 6: Atrium (`Applications`) — Frosted Graphite/Glass squircle with vibrant 3x3 chromatic app grid
+        6 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x1E293B, 0x0F172A, 255, 0x94A3B8, 150);
+            let cols = [
+                0x38BDF8u32, 0xF43F5E, 0xF59E0B,
+                0x34D399,    0x8B5CF6, 0x0EA5E9,
+                0xFB923C,    0x10B981, 0x60A5FA,
+            ];
+            let dot = (6.5 * sc).round().max(3.0) as i32;
+            let step = (9.5 * sc).round().max(4.0) as i32;
+            let gx0 = (cx - step as f32 - dot as f32 * 0.5).round() as i32;
+            let gy0 = (cy - step as f32 - dot as f32 * 0.5).round() as i32;
+            for (i, &c) in cols.iter().enumerate() {
+                let gx = gx0 + (i as i32 % 3) * step;
+                let gy = gy0 + (i as i32 / 3) * step;
+                fill_rounded_rect(fb, gx, gy, dot, dot, (2.0 * sc).max(1.0), c, 252);
             }
         }
-        // 8: Calculator — frosted slate-blue body + crisp white keys + electric cobalt `=` pill
+        // 7: Notes — Warm Ivory Sheet + Rich Amber-Gold Header + Day-Safe Slate Rim (NEVER dissolves on Day!)
+        7 => {
+            fill_rounded_rect(fb, sqx, sqy, sq, sq, sqr, 0xFFFDF7, 255);
+            let hdr_h = (11.5 * sc).round().max(4.0) as i32;
+            fill_rounded_rect(fb, sqx, sqy, sq, hdr_h, sqr, 0xF59E0B, 255);
+            fill_rect_alpha(fb, sqx, sqy + hdr_h - (3.0 * sc).max(1.0) as i32, sq, (3.0 * sc).max(1.0) as i32, 0xD97706, 255);
+            draw_rounded_border(fb, sqx, sqy, sq, sq, sqr, 0x94A3B8, 175);
+            for ly in [1.0f32, 6.2, 11.4] {
+                let rw = if ly > 10.0 { 14.0 } else { 22.0 };
+                draw_aa_line(fb, cx - 11.0 * sc, cy + ly * sc, cx - 11.0 * sc + rw * sc, cy + ly * sc, sw * 0.9, 0x94A3B8, 225);
+            }
+        }
+        // 8: Calculator — Anodized Carbon Graphite squircle + crisp display + warm Orange operator keys
         8 => {
-            let cw = (30.0 * sc).round().max(10.0) as i32;
-            let ch = (38.0 * sc).round().max(12.0) as i32;
-            let x = (cx - cw as f32 * 0.5) as i32;
-            let y = (cy - ch as f32 * 0.5) as i32;
-            let rad = (6.0 * sc).max(2.5);
-            fill_rounded_rect(fb, x, y, cw, ch, rad, 0xCBD5E1, 240);
-            draw_rounded_border(fb, x, y, cw, ch, rad, white, 200);
-            fill_rounded_rect(fb, x + (4.0 * sc) as i32, y + (4.0 * sc) as i32, (cw - (8.0 * sc) as i32).max(4), (8.0 * sc).max(3.0) as i32, 2.5, frost, 255);
-            let ks = (6.0 * sc).round().max(3.0) as i32;
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x334155, 0x0F172A, 255, 0x94A3B8, 145);
+            let pad = (5.0 * sc).round().max(2.0) as i32;
+            fill_rounded_rect(fb, sqx + pad, sqy + pad, (sq - pad * 2).max(6), (8.0 * sc).round().max(3.0) as i32, 2.5, 0x475569, 255);
+            let ks = (6.8 * sc).round().max(3.0) as i32;
+            let kg = (2.8 * sc).round().max(1.0) as i32;
             for r_i in 0..3 {
                 for c_i in 0..3 {
-                    let kx = x + (4.0 * sc) as i32 + c_i * (ks + (2.0 * sc) as i32);
-                    let ky = y + (14.5 * sc) as i32 + r_i * (ks + (2.0 * sc) as i32);
-                    let col = if c_i == 2 && r_i >= 1 { cobalt } else if r_i == 0 { 0x334155 } else { white };
-                    fill_rounded_rect(fb, kx, ky, ks, ks, 1.8, col, 250);
+                    let kx = sqx + pad + c_i * (ks + kg);
+                    let ky = sqy + pad + (10.5 * sc).round().max(4.0) as i32 + r_i * (ks + kg);
+                    let col = if c_i == 2 { 0xF97316 } else if r_i == 0 { 0x94A3B8 } else { 0xE2E8F0 };
+                    fill_rounded_rect(fb, kx, ky, ks, ks, 2.0, col, 252);
                 }
             }
         }
-        // 10 & 21: Preview — overlapping turquoise & cobalt cards + translucent frosted glass magnifier lens
+        // 9: Clock (`Chronos`) — Sculpted Obsidian Watch Case + Pure Porcelain Dial + 12 Batons + Coral Second Hand!
+        9 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x1E293B, 0x0B1120, 255, 0x94A3B8, 155);
+            let dr = 15.2 * sc;
+            fill_aa_circle(fb, cx, cy, dr, 0xF8FAFC, 255);
+            draw_ring_glow(fb, cx, cy, dr, 1.0 * sc, 0xCBD5E1, 210);
+            for k in 0..12 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 12.0) - std::f32::consts::FRAC_PI_2;
+                let r_in = if k % 3 == 0 { 10.6 * sc } else { 12.0 * sc };
+                let r_out = 13.6 * sc;
+                draw_aa_line(
+                    fb,
+                    cx + ang.cos() * r_in,
+                    cy + ang.sin() * r_in,
+                    cx + ang.cos() * r_out,
+                    cy + ang.sin() * r_out,
+                    if k % 3 == 0 { sw * 0.95 } else { sw * 0.65 },
+                    0x334155,
+                    235,
+                );
+            }
+            // Classic watchmaker 10:10 hands + warm coral-orange sweeping second hand
+            draw_aa_line(fb, cx, cy, cx - 6.2 * sc, cy - 3.8 * sc, sw * 1.45, 0x0F172A, 255);
+            draw_aa_line(fb, cx, cy, cx + 7.8 * sc, cy - 6.8 * sc, sw * 1.15, 0x0F172A, 255);
+            draw_aa_line(fb, cx, cy, cx + 2.5 * sc, cy + 10.5 * sc, sw * 0.72, 0xF97316, 255);
+            fill_aa_circle(fb, cx, cy, (2.0 * sc).max(1.2), 0xF97316, 255);
+        }
+        // 10 & 21: Preview — Crisp Sunset Photo Frame + Overlapping Frosted Optical Magnifier Loupe
         10 | 21 => {
-            fill_rounded_rect(fb, (cx - 17.0 * sc) as i32, (cy - 12.0 * sc) as i32, (20.0 * sc) as i32, (24.0 * sc) as i32, 4.5 * sc, aqua, 245);
-            fill_rounded_rect(fb, (cx - 11.0 * sc) as i32, (cy - 16.0 * sc) as i32, (22.0 * sc) as i32, (28.0 * sc) as i32, 4.5 * sc, cobalt, 248);
-            draw_aa_line(fb, cx + 7.5 * sc, cy + 7.5 * sc, cx + 17.0 * sc, cy + 17.0 * sc, sw * 2.2, 0xCBD5E1, 250);
-            fill_aa_circle(fb, cx + 1.5 * sc, cy - 1.5 * sc, 11.5 * sc, frost, 195);
-            fill_aa_circle(fb, cx - 2.0 * sc, cy - 5.0 * sc, 4.2 * sc, white, 215);
-            draw_rounded_border(fb, (cx - 10.0 * sc) as i32, (cy - 13.0 * sc) as i32, (23.0 * sc) as i32, (23.0 * sc) as i32, 11.5 * sc, white, 235);
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x38BDF8, 0x1E3A8A, 255, 0xBAE6FD, 155);
+            // Warm golden sun & layered mountain ridge
+            fill_aa_circle(fb, cx - 7.5 * sc, cy - 7.5 * sc, 4.5 * sc, 0xFDE047, 250);
+            fill_rounded_rect(fb, sqx + 2, (cy + 5.0 * sc) as i32, sq - 4, (sqy + sq - (cy + 5.0 * sc) as i32 - 2).max(4), 4.0 * sc, 0x0F172A, 210);
+            // Crisp optical loupe lens + diagonal handle
+            draw_aa_line(fb, cx + 6.5 * sc, cy + 6.5 * sc, cx + 14.5 * sc, cy + 14.5 * sc, sw * 2.1, 0xE2E8F0, 255);
+            fill_aa_circle(fb, cx + 2.0 * sc, cy + 1.0 * sc, 9.2 * sc, 0xF0F9FF, 168);
+            draw_ring_glow(fb, cx + 2.0 * sc, cy + 1.0 * sc, 9.2 * sc, 1.4 * sc, white, 248);
         }
-        // 11: Reminders — frosted acrylic card + glowing aqua-sky checkmark badge bottom-right
+        // 11: Reminders — Pure Porcelain Squircle + Coral/Amber/Emerald Dots + Emerald Check Badge
         11 => {
-            let rw = (30.0 * sc).round().max(10.0) as i32;
-            let rh = (34.0 * sc).round().max(11.0) as i32;
-            let rx = (cx - rw as f32 * 0.5 - 2.0 * sc) as i32;
-            let ry = (cy - rh as f32 * 0.5) as i32;
-            fill_rounded_rect(fb, rx, ry, rw, rh, 5.5 * sc, frost, 198);
-            draw_rounded_border(fb, rx, ry, rw, rh, 5.5 * sc, white, 200);
-            for ly in [-8.0f32, -1.0, 6.0] {
-                draw_aa_line(fb, rx as f32 + 10.0 * sc, cy + ly * sc, rx as f32 + rw as f32 - 6.0 * sc, cy + ly * sc, sw * 0.9, white, 210);
+            fill_rounded_rect(fb, sqx, sqy, sq, sq, sqr, 0xFFFFFF, 255);
+            draw_rounded_border(fb, sqx, sqy, sq, sq, sqr, 0x94A3B8, 175);
+            let rows = [(-9.0f32, 0xF43F5Eu32), (0.0, 0xF59E0B), (9.0, 0x10B981)];
+            for &(ly, col) in &rows {
+                fill_aa_circle(fb, cx - 10.5 * sc, cy + ly * sc, 3.0 * sc, col, 255);
+                draw_aa_line(fb, cx - 4.5 * sc, cy + ly * sc, cx + 12.0 * sc, cy + ly * sc, sw * 1.05, 0x64748B, 225);
             }
-            fill_aa_circle(fb, cx + 10.5 * sc, cy + 9.5 * sc, 9.5 * sc, aqua, 252);
-            draw_rounded_border(fb, (cx + 1.0 * sc) as i32, (cy) as i32, (19.0 * sc) as i32, (19.0 * sc) as i32, 9.5 * sc, white, 225);
-            draw_aa_line(fb, cx + 6.5 * sc, cy + 9.5 * sc, cx + 9.5 * sc, cy + 12.8 * sc, sw * 1.15, white, 255);
-            draw_aa_line(fb, cx + 9.5 * sc, cy + 12.8 * sc, cx + 14.8 * sc, cy + 6.5 * sc, sw * 1.15, white, 255);
         }
-        // 12 & 13: Code — floating `<` (electric cobalt-sky) & `>` (frosted crystal acrylic), ZERO box!
+        // 12 & 13: Code — Deep Midnight-Indigo Squircle + Luminous Cyan `<` / White `/` / Violet `>` (Day-Safe!)
         12 | 13 => {
-            let bw = (sw * 3.1).clamp(1.8, 5.0);
-            draw_aa_line(fb, cx - 4.0 * sc, cy - 11.5 * sc, cx - 15.5 * sc, cy, bw, sky, 255);
-            draw_aa_line(fb, cx - 15.5 * sc, cy, cx - 4.0 * sc, cy + 11.5 * sc, bw, cobalt, 255);
-            draw_aa_line(fb, cx + 4.0 * sc, cy - 11.5 * sc, cx + 15.5 * sc, cy, bw, frost, 232);
-            draw_aa_line(fb, cx + 15.5 * sc, cy, cx + 4.0 * sc, cy + 11.5 * sc, bw, 0xBAE6FD, 225);
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x312E81, 0x1E1B4B, 255, 0x818CF8, 155);
+            let bw = (sw * 1.9).clamp(1.2, 3.2);
+            draw_aa_line(fb, cx - 6.0 * sc, cy - 8.5 * sc, cx - 13.5 * sc, cy, bw, 0x38BDF8, 255);
+            draw_aa_line(fb, cx - 13.5 * sc, cy, cx - 6.0 * sc, cy + 8.5 * sc, bw, 0x38BDF8, 255);
+            draw_aa_line(fb, cx + 2.6 * sc, cy - 10.0 * sc, cx - 2.6 * sc, cy + 10.0 * sc, bw * 0.85, 0xF8FAFC, 235);
+            draw_aa_line(fb, cx + 6.0 * sc, cy - 8.5 * sc, cx + 13.5 * sc, cy, bw, 0xA78BFA, 255);
+            draw_aa_line(fb, cx + 13.5 * sc, cy, cx + 6.0 * sc, cy + 8.5 * sc, bw, 0xA78BFA, 255);
         }
-        // 20: Atlas — vibrant cobalt-turquoise circular compass + frosted outer ring + glowing needle
-        20 => {
-            fill_aa_circle(fb, cx, cy, 19.0 * sc, frost, 228);
-            fill_aa_circle(fb, cx, cy, 15.0 * sc, sky, 255);
-            fill_aa_circle(fb, cx - 3.5 * sc, cy - 3.5 * sc, 11.5 * sc, aqua, 155);
-            draw_rounded_border(fb, (cx - 19.0 * sc) as i32, (cy - 19.0 * sc) as i32, (38.0 * sc) as i32, (38.0 * sc) as i32, 19.0 * sc, white, 225);
-            draw_aa_line(fb, cx, cy, cx + 8.5 * sc, cy - 8.5 * sc, sw * 1.8, cobalt, 255);
-            draw_aa_line(fb, cx, cy, cx - 8.0 * sc, cy + 8.0 * sc, sw * 1.8, white, 255);
-            fill_aa_circle(fb, cx, cy, (2.4 * sc).max(1.3), white, 255);
-        }
-        // 23: Music — indigo-cyan radiant disc + frosted glass center waveform badge
-        23 => {
-            fill_aa_circle(fb, cx, cy, 19.0 * sc, 0x4F46E5, 255);
-            fill_aa_circle(fb, cx + 4.0 * sc, cy - 5.0 * sc, 14.0 * sc, aqua, 175);
-            fill_aa_circle(fb, cx - 5.0 * sc, cy + 5.0 * sc, 12.0 * sc, sky, 170);
-            fill_aa_circle(fb, cx, cy, 9.8 * sc, frost, 215);
-            draw_rounded_border(fb, (cx - 9.8 * sc) as i32, (cy - 9.8 * sc) as i32, (19.6 * sc) as i32, (19.6 * sc) as i32, 9.8 * sc, white, 220);
-            for (bi, &hp) in [2.5f32, 5.2, 3.4, 6.2, 3.8, 5.0, 2.5].iter().enumerate() {
-                let bx = cx - 6.0 * sc + (bi as f32) * 2.0 * sc;
-                draw_aa_line(fb, bx, cy - hp * sc, bx, cy + hp * sc, (0.75 * sc).max(0.6), 0x1E3A8A, 240);
+        // 14: Inspector (`HexLab`) — Deep Slate-Teal Squircle with crisp Hex Matrix bars
+        14 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x134E4A, 0x0F172A, 255, 0x2DD4BF, 150);
+            for r_i in 0..3 {
+                let ry = cy - 9.0 * sc + (r_i as f32) * 9.0 * sc;
+                draw_aa_line(fb, cx - 12.0 * sc, ry, cx - 3.0 * sc, ry, sw * 1.4, aqua, 252);
+                draw_aa_line(fb, cx + 2.0 * sc, ry, cx + 12.0 * sc, ry, sw * 1.4, if r_i == 1 { 0xF59E0B } else { 0xE2E8F0 }, 240);
             }
         }
-        // All other auxiliary tools: crisp translucent cobalt-aqua glass badge (zero muddy dark grey!)
+        // 15: Requests (`ApiBench`) — Deep Indigo-Amber Squircle + Bi-Directional HTTP Arrows
+        15 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x1E3A8A, 0x0F172A, 255, 0x60A5FA, 150);
+            draw_aa_line(fb, cx - 11.0 * sc, cy - 5.0 * sc, cx + 11.0 * sc, cy - 5.0 * sc, sw * 1.4, 0x38BDF8, 255);
+            draw_aa_line(fb, cx + 6.0 * sc, cy - 10.0 * sc, cx + 11.0 * sc, cy - 5.0 * sc, sw * 1.4, 0x38BDF8, 255);
+            draw_aa_line(fb, cx + 6.0 * sc, cy, cx + 11.0 * sc, cy - 5.0 * sc, sw * 1.4, 0x38BDF8, 255);
+            draw_aa_line(fb, cx + 11.0 * sc, cy + 6.0 * sc, cx - 11.0 * sc, cy + 6.0 * sc, sw * 1.4, 0x34D399, 255);
+            draw_aa_line(fb, cx - 6.0 * sc, cy + 1.0 * sc, cx - 11.0 * sc, cy + 6.0 * sc, sw * 1.4, 0x34D399, 255);
+            draw_aa_line(fb, cx - 6.0 * sc, cy + 11.0 * sc, cx - 11.0 * sc, cy + 6.0 * sc, sw * 1.4, 0x34D399, 255);
+        }
+        // 16: Tables (`SqlVault`) — Crisp Emerald-Teal Header Bar + Pure Porcelain 3×3 Data Sheet Grid!
+        16 => {
+            fill_rounded_rect(fb, sqx, sqy, sq, sq, sqr, 0xFFFFFF, 255);
+            let hdr_h = (11.5 * sc).round().max(4.0) as i32;
+            fill_rounded_rect(fb, sqx, sqy, sq, hdr_h, sqr, 0x10B981, 255);
+            fill_rect_alpha(fb, sqx, sqy + hdr_h - (3.0 * sc).max(1.0) as i32, sq, (3.0 * sc).max(1.0) as i32, 0x059669, 255);
+            // Soft mint accent highlight row
+            fill_rect_alpha(fb, sqx + 2, sqy + hdr_h + (8.0 * sc) as i32, sq - 4, (8.0 * sc).max(3.0) as i32, 0xD1FAE5, 220);
+            // Crisp 3x3 grid dividers
+            for g in [1, 2] {
+                let gx = sqx + (sq * g) / 3;
+                fill_rect_alpha(fb, gx, sqy + hdr_h, 1, (sq - hdr_h - 2).max(4), 0xCBD5E1, 225);
+                let gy = sqy + hdr_h + ((sq - hdr_h) * g) / 3;
+                fill_rect_alpha(fb, sqx + 2, gy, (sq - 4).max(4), 1, 0xCBD5E1, 225);
+            }
+            draw_rounded_border(fb, sqx, sqy, sq, sq, sqr, 0x059669, 175);
+        }
+        // 17: Passwords (`Keyring`) — Deep Obsidian Vault Squircle + Sculpted Gold Key
+        17 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x1E293B, 0x0F172A, 255, 0xF59E0B, 145);
+            draw_ring_glow(fb, cx - 6.0 * sc, cy, 6.0 * sc, 1.8 * sc, 0xFBBF24, 255);
+            draw_aa_line(fb, cx, cy, cx + 13.0 * sc, cy, sw * 1.6, 0xFBBF24, 255);
+            draw_aa_line(fb, cx + 8.0 * sc, cy, cx + 8.0 * sc, cy + 5.0 * sc, sw * 1.4, 0xF59E0B, 255);
+            draw_aa_line(fb, cx + 12.0 * sc, cy, cx + 12.0 * sc, cy + 4.0 * sc, sw * 1.4, 0xF59E0B, 255);
+        }
+        // 20: Atlas — Machined Silver Outer Bezel + Cerulean Dial + Cardinal Ticks + Coral/White Tapered Needle!
+        20 => {
+            fill_aa_circle(fb, cx, cy, 19.4 * sc, 0xE2E8F0, 255);
+            draw_ring_glow(fb, cx, cy, 19.4 * sc, 1.1 * sc, 0x64748B, 170);
+            fill_aa_circle(fb, cx, cy, 16.0 * sc, cobalt, 255);
+            fill_aa_circle(fb, cx - 3.0 * sc, cy - 3.0 * sc, 12.2 * sc, sky, 175);
+            for k in 0..4 {
+                let ang = (k as f32) * std::f32::consts::FRAC_PI_2;
+                draw_aa_line(
+                    fb,
+                    cx + ang.cos() * 11.5 * sc,
+                    cy + ang.sin() * 11.5 * sc,
+                    cx + ang.cos() * 14.5 * sc,
+                    cy + ang.sin() * 14.5 * sc,
+                    sw * 0.85,
+                    white,
+                    215,
+                );
+            }
+            // Tapered coral-red north tip & pure-white south tip
+            draw_aa_line(fb, cx, cy, cx + 9.2 * sc, cy - 9.2 * sc, sw * 2.1, 0xEF4444, 255);
+            draw_aa_line(fb, cx, cy, cx + 10.2 * sc, cy - 10.2 * sc, sw * 1.0, 0xFCA5A5, 240);
+            draw_aa_line(fb, cx, cy, cx - 9.2 * sc, cy + 9.2 * sc, sw * 2.1, white, 255);
+            fill_aa_circle(fb, cx, cy, (2.5 * sc).max(1.4), 0xE2E8F0, 255);
+        }
+        // 22: Canvas (`CanvasStudio`) — Warm Studio Linen Squircle + 4 Vivid Pigment Wells + Diagonal Stylus!
+        22 => {
+            fill_rounded_rect(fb, sqx, sqy, sq, sq, sqr, 0xFFFBEB, 255);
+            draw_rounded_border(fb, sqx, sqy, sq, sq, sqr, 0x94A3B8, 175);
+            let wells = [
+                (-9.5f32, -8.5f32, 0xF43F5Eu32),
+                (-0.5f32, -11.0f32, 0xF59E0B),
+                (-11.0f32, 1.5f32, 0x10B981),
+                (-4.5f32, 9.5f32, 0x8B5CF6),
+            ];
+            for &(ox, oy, col) in &wells {
+                fill_aa_circle(fb, cx + ox * sc, cy + oy * sc, 4.2 * sc, col, 255);
+            }
+            // Diagonal brushed-graphite studio stylus with rose tip
+            draw_aa_line(fb, cx + 12.5 * sc, cy - 11.5 * sc, cx + 2.5 * sc, cy + 5.5 * sc, sw * 2.4, 0x334155, 255);
+            draw_aa_line(fb, cx + 2.5 * sc, cy + 5.5 * sc, cx - 0.5 * sc, cy + 10.5 * sc, sw * 1.4, 0xF43F5E, 255);
+        }
+        // 23: Music (`SonataAudio`) — Vibrant Crimson-Rose Gradient Squircle + Crisp Pure-White Soundwaves!
+        23 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0xFB7185, 0xBE123C, 255, 0xFDA4AF, 165);
+            for (bi, &hp) in [3.5f32, 8.0, 5.2, 11.0, 6.8, 9.0, 4.0].iter().enumerate() {
+                let bx = cx - 10.5 * sc + (bi as f32) * 3.5 * sc;
+                draw_aa_line(fb, bx, cy - hp * sc, bx, cy + hp * sc, (1.15 * sc).max(0.75), white, 252);
+            }
+        }
+        // 24: Disks (`DiskCraft`) — Brushed Anodized Aluminum NVMe Drive Enclosure + Emerald LED
+        24 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x94A3B8, 0x475569, 255, 0xE2E8F0, 155);
+            fill_rounded_rect(fb, sqx + (5.0 * sc) as i32, (cy + 5.0 * sc) as i32, sq - (10.0 * sc) as i32, (8.0 * sc).max(4.0) as i32, 2.5, 0x1E293B, 240);
+            fill_aa_circle(fb, cx + 9.0 * sc, cy + 9.0 * sc, 2.2 * sc, 0x34D399, 255);
+        }
+        // 25: Clipboard (`ClipVault`) — Warm Slate Clipboard + Metallic Top Clip + Ruled Paper
+        25 => {
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0x475569, 0x1E293B, 255, 0xCBD5E1, 145);
+            fill_rounded_rect(fb, sqx + (6.0 * sc) as i32, sqy + (8.0 * sc) as i32, sq - (12.0 * sc) as i32, sq - (13.0 * sc) as i32, 3.5 * sc, 0xF8FAFC, 252);
+            fill_rounded_rect(fb, (cx - 7.0 * sc) as i32, sqy + (3.0 * sc) as i32, (14.0 * sc) as i32, (6.0 * sc).max(3.0) as i32, 2.5, 0xF59E0B, 255);
+            for ly in [0.0f32, 5.5, 10.5] {
+                draw_aa_line(fb, cx - 8.0 * sc, cy + ly * sc, cx + 8.0 * sc, cy + ly * sc, sw * 0.85, 0x94A3B8, 220);
+            }
+        }
+        // 26 & fallback: Archive (`ArchiveBox`) — Warm Amber-Bronze Parcel Squircle + Metallic Zipper Seam
         _ => {
-            let s = (34.0 * sc).round().max(11.0) as i32;
-            let x = (cx - s as f32 * 0.5) as i32;
-            let y = (cy - s as f32 * 0.5) as i32;
-            let rad = (8.0 * sc).max(3.0);
-            fill_rounded_rect(fb, x, y, s, s, rad, cobalt, 238);
-            fill_rounded_rect(fb, x + 2, y + 2, s - 4, s / 2, rad * 0.8, frost, 110);
-            draw_rounded_border(fb, x, y, s, s, rad, 0x7DD3FC, 200);
-            draw_sym_diamond(fb, cx, cy, 7.0 * sc, white, 245);
+            draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, 0xF59E0B, 0xB45309, 255, 0xFDE68A, 155);
+            fill_rect_alpha(fb, (cx - 2.0 * sc) as i32, sqy + 2, (4.0 * sc).max(2.0) as i32, sq - 4, 0x451A03, 185);
+            for zi in 0..5 {
+                let zy = sqy + (6.0 * sc) as i32 + (zi as f32 * 6.2 * sc) as i32;
+                let off = if zi % 2 == 0 { -2.5 } else { 0.5 };
+                fill_rect_alpha(fb, (cx + off * sc) as i32, zy, (3.0 * sc).max(2.0) as i32, 2, 0xFEF3C7, 240);
+            }
         }
     }
 }
@@ -1424,44 +1560,56 @@ pub fn blit_squircle_icon(
 // 1.5px Monochrome SF Symbols / Segoe Fluent Line Icon Library (`v3.8.0-fluent`)
 // ============================================================================
 
-/// Clean `1.5px` monochrome Wi-Fi arc symbol (optically centered on `cy`).
+/// Clean `1.4px` SF-Symbol 3-arc Wi-Fi glyph (`11px` tall, optically centered on `cy`).
 pub fn draw_sym_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
-    let base_y = cy + 3.2;
-    fill_aa_circle(fb, cx, base_y, 1.35, rgb, alpha);
-    for (rad, a) in [(4.2f32, alpha), (7.4f32, (alpha as u32 * 85 / 100) as u8)] {
+    let base_y = cy + 4.4;
+    fill_aa_circle(fb, cx, base_y, 1.3, rgb, alpha);
+    for (rad, a) in [
+        (3.6f32, alpha),
+        (6.4f32, (alpha as u32 * 92 / 100) as u8),
+        (9.2f32, (alpha as u32 * 82 / 100) as u8),
+    ] {
         let mut prev = None;
-        for step in 0..=8 {
-            let ang = -std::f32::consts::PI * 0.78 + (step as f32 / 8.0) * (std::f32::consts::PI * 0.56);
+        for step in 0..=10 {
+            let ang = -std::f32::consts::PI * 0.76 + (step as f32 / 10.0) * (std::f32::consts::PI * 0.52);
             let px = cx + ang.cos() * rad;
             let py = base_y + ang.sin() * rad;
             if let Some((lx, ly)) = prev {
-                draw_aa_line(fb, lx, ly, px, py, 0.78, rgb, a);
+                draw_aa_line(fb, lx, ly, px, py, 0.72, rgb, a);
             }
             prev = Some((px, py));
         }
     }
 }
 
-/// Clean `1.5px` monochrome Wi-Fi Off symbol with diagonal slash.
+/// Clean `1.4px` monochrome Wi-Fi Off symbol with diagonal slash.
 pub fn draw_sym_wifi_off(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_wifi(fb, cx, cy, rgb, (alpha as u32 * 45 / 100) as u8);
-    draw_aa_line(fb, cx - 6.0, cy - 5.0, cx + 6.0, cy + 5.0, 0.88, rgb, alpha);
+    draw_aa_line(fb, cx - 6.0, cy - 5.0, cx + 6.0, cy + 5.0, 0.82, rgb, alpha);
 }
 
-/// Clean `1.5px` monochrome speaker + sound waves symbol.
+/// Clean `1.4px` SF-Symbol filled speaker + smooth curved sound arcs (zero jagged `<` chevrons!).
 pub fn draw_sym_sound(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
-    // Speaker cone outline
-    draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 3.2, cy - 2.0, 0.78, rgb, alpha);
-    draw_aa_line(fb, cx - 6.0, cy + 2.0, cx - 3.2, cy + 2.0, 0.78, rgb, alpha);
-    draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 6.0, cy + 2.0, 0.78, rgb, alpha);
-    draw_aa_line(fb, cx - 3.2, cy - 2.0, cx + 0.5, cy - 5.2, 0.78, rgb, alpha);
-    draw_aa_line(fb, cx - 3.2, cy + 2.0, cx + 0.5, cy + 5.2, 0.78, rgb, alpha);
-    draw_aa_line(fb, cx + 0.5, cy - 5.2, cx + 0.5, cy + 5.2, 0.78, rgb, alpha);
-    // Sound arcs
-    draw_aa_line(fb, cx + 3.0, cy - 2.5, cx + 4.0, cy, 0.75, rgb, alpha);
-    draw_aa_line(fb, cx + 4.0, cy, cx + 3.0, cy + 2.5, 0.75, rgb, alpha);
-    draw_aa_line(fb, cx + 5.2, cy - 4.4, cx + 6.6, cy, 0.72, rgb, (alpha as u32 * 80 / 100) as u8);
-    draw_aa_line(fb, cx + 6.6, cy, cx + 5.2, cy + 4.4, 0.72, rgb, (alpha as u32 * 80 / 100) as u8);
+    // Solid crisp speaker silhouette
+    fill_rounded_rect(fb, (cx - 6.2).round() as i32, (cy - 2.2).round() as i32, 4, 5, 1.0, rgb, alpha);
+    for dy in -5i32..=5 {
+        let frac = 1.0 - (dy.abs() as f32) / 5.4;
+        let x0 = cx - 3.2 + (1.0 - frac) * 3.2;
+        draw_aa_line(fb, x0, cy + dy as f32, cx + 0.3, cy + dy as f32, 0.7, rgb, alpha);
+    }
+    // Smooth 6-segment circular sound waves
+    for (rad, a) in [(3.6f32, alpha), (6.4f32, (alpha as u32 * 82 / 100) as u8)] {
+        let mut prev = None;
+        for step in 0..=6 {
+            let ang = -0.68 + (step as f32 / 6.0) * 1.36;
+            let px = cx + 0.6 + ang.cos() * rad;
+            let py = cy + ang.sin() * rad;
+            if let Some((lx, ly)) = prev {
+                draw_aa_line(fb, lx, ly, px, py, 0.72, rgb, a);
+            }
+            prev = Some((px, py));
+        }
+    }
 }
 
 /// Clean `1.5px` monochrome muted speaker symbol with crisp `x` / slash.
@@ -1505,20 +1653,30 @@ pub fn draw_sym_media_pause(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, a
     fill_rounded_rect(fb, (cx + 1.5) as i32, (cy - 5.0) as i32, 3, 10, 1.0, rgb, alpha);
 }
 
-/// Clean `1.5px` monochrome battery outline with proportional monochrome charge fill.
+/// Clean `1.4px` SF-Symbol battery with rounded cap & semantic low-charge warning colors.
 pub fn draw_sym_battery(fb: &mut [u8; FB_LEN], x: i32, y: i32, pct: u8, rgb: u32, alpha: u8) {
-    draw_rounded_border(fb, x, y, 21, 11, 2.8, rgb, alpha);
-    fill_rect_alpha(fb, x + 21, y + 3, 2, 5, rgb, (alpha as u32 * 85 / 100) as u8);
+    draw_rounded_border(fb, x, y, 21, 11, 3.0, rgb, (alpha as u32 * 86 / 100) as u8);
+    fill_rounded_rect(fb, x + 21, y + 3, 2, 5, 1.0, rgb, (alpha as u32 * 78 / 100) as u8);
     let fill_w = (((15 * (pct.min(100) as i32)) + 50) / 100).clamp(2, 15);
-    fill_rounded_rect(fb, x + 3, y + 3, fill_w, 5, 1.2, rgb, alpha);
+    let fill_col = if pct <= 15 {
+        0xEF4444
+    } else if pct <= 25 {
+        0xF59E0B
+    } else {
+        rgb
+    };
+    fill_rounded_rect(fb, x + 3, y + 3, fill_w, 5, 1.4, fill_col, alpha);
 }
 
-/// Clean `1.5px` monochrome macOS Control Center dual toggle sliders symbol.
+/// Razor-sharp `1.3px` dual-rail Control Center sliders glyph (zero muddy 1x-DPI blobs!).
 pub fn draw_sym_sliders(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
-    draw_rounded_border(fb, x, y + 1, 14, 5, 2.5, rgb, alpha);
-    fill_aa_circle(fb, (x + 11) as f32, (y + 3) as f32 + 0.5, 2.2, rgb, alpha);
-    draw_rounded_border(fb, x, y + 8, 14, 5, 2.5, rgb, alpha);
-    fill_aa_circle(fb, (x + 3) as f32, (y + 10) as f32 + 0.5, 2.2, rgb, alpha);
+    let xf = x as f32;
+    let y1 = y as f32 + 3.5;
+    let y2 = y as f32 + 10.0;
+    draw_aa_line(fb, xf + 1.0, y1, xf + 13.0, y1, 0.72, rgb, (alpha as u32 * 78 / 100) as u8);
+    fill_aa_circle(fb, xf + 10.2, y1, 2.5, rgb, alpha);
+    draw_aa_line(fb, xf + 1.0, y2, xf + 13.0, y2, 0.72, rgb, (alpha as u32 * 78 / 100) as u8);
+    fill_aa_circle(fb, xf + 3.8, y2, 2.5, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome left chevron `<`.
@@ -1608,7 +1766,9 @@ pub fn draw_sym_trash_scaled(
         );
     }
     draw_aa_line(fb, cx - 6.0 * s, cy - 4.2 * s, cx + 6.0 * s, cy - 4.2 * s, sw, rgb, alpha);
-    draw_aa_line(fb, cx - 2.2 * s, cy - 6.2 * s, cx + 2.2 * s, cy - 6.2 * s, sw, rgb, alpha);
+    draw_aa_line(fb, cx - 2.2 * s, cy - 6.0 * s, cx + 2.2 * s, cy - 6.0 * s, sw, rgb, alpha);
+    draw_aa_line(fb, cx - 2.2 * s, cy - 6.0 * s, cx - 2.2 * s, cy - 4.2 * s, sw, rgb, alpha);
+    draw_aa_line(fb, cx + 2.2 * s, cy - 6.0 * s, cx + 2.2 * s, cy - 4.2 * s, sw, rgb, alpha);
     draw_rounded_border(
         fb,
         (cx - 4.6 * s) as i32,
@@ -1621,6 +1781,82 @@ pub fn draw_sym_trash_scaled(
     );
     draw_aa_line(fb, cx - 1.6 * s, cy - 1.2 * s, cx - 1.6 * s, cy + 4.2 * s, sw * 0.88, rgb, alpha);
     draw_aa_line(fb, cx + 1.6 * s, cy - 1.2 * s, cx + 1.6 * s, cy + 4.2 * s, sw * 0.88, rgb, alpha);
+}
+
+/// Sculpted macOS-grade frosted-titanium Dock Trash basket (replaces sterile 1px wireframe!).
+pub fn draw_dock_trash_icon(fb: &mut [u8; FB_LEN], ix: i32, iy: i32, sz: i32, has_items: bool, is_light: bool) {
+    let szf = sz as f32;
+    let cx = ix as f32 + szf * 0.5;
+    let cy = iy as f32 + szf * 0.5;
+    let sc = (szf / 48.0).max(0.45);
+    let sq = (40.0 * sc).round().max(16.0) as i32;
+    let sqx = (cx - sq as f32 * 0.5).round() as i32;
+    let sqy = (cy - sq as f32 * 0.5).round() as i32;
+    let sqr = (9.2 * sc).max(4.0);
+    // Clean neutral contact shadow + frosted titanium squircle backdrop
+    fill_rounded_rect(fb, sqx + 1, sqy + (2.5 * sc).round().max(1.0) as i32, sq, sq, sqr, 0x050912, if is_light { 30 } else { 48 });
+    let (top_c, bot_c, bdr_c) = if is_light {
+        (0xF1F5F9u32, 0xCBD5E1u32, 0x94A3B8u32)
+    } else {
+        (0x334155u32, 0x1E293Bu32, 0x94A3B8u32)
+    };
+    draw_glass_panel_specular(fb, sqx, sqy, sq, sq, sqr, top_c, bot_c, 250, bdr_c, 165);
+    // Optional crumpled white paper sheets peeking inside basket when non-empty
+    let rim_y = cy - 9.0 * sc;
+    if has_items {
+        fill_aa_circle(fb, cx - 4.2 * sc, rim_y + 2.5 * sc, 5.2 * sc, 0xFFFFFF, 235);
+        fill_aa_circle(fb, cx + 3.8 * sc, rim_y + 1.8 * sc, 4.8 * sc, 0xE2E8F0, 235);
+        fill_aa_circle(fb, cx, rim_y + 3.2 * sc, 4.5 * sc, 0xF8FAFC, 240);
+    }
+    // Tapered translucent metallic basket silhouette
+    let top_w = 11.5 * sc;
+    let bot_w = 8.4 * sc;
+    let top_y = (rim_y + 1.5 * sc).round() as i32;
+    let bot_y = (cy + 13.5 * sc).round() as i32;
+    let span_y = (bot_y - top_y).max(1) as f32;
+    let (body_c, rib_c, rim_c) = if is_light {
+        (0x94A3B8u32, 0x475569u32, 0x64748Bu32)
+    } else {
+        (0x94A3B8u32, 0xE2E8F0u32, 0xCBD5E1u32)
+    };
+    for py in top_y..=bot_y {
+        if py < 0 || py >= HEIGHT as i32 {
+            continue;
+        }
+        let t = (py - top_y) as f32 / span_y;
+        let hw = top_w + (bot_w - top_w) * t;
+        let x0 = (cx - hw).round() as i32;
+        let x1 = (cx + hw).round() as i32;
+        fill_rect_alpha(fb, x0, py, (x1 - x0).max(1), 1, body_c, if is_light { 170 } else { 112 });
+    }
+    // Sculpted side edges, bottom base, and metallic top oval rim
+    draw_aa_line(fb, cx - top_w, top_y as f32, cx - bot_w, bot_y as f32, (1.1 * sc).max(0.75), rim_c, 230);
+    draw_aa_line(fb, cx + top_w, top_y as f32, cx + bot_w, bot_y as f32, (1.1 * sc).max(0.75), rim_c, 230);
+    draw_aa_line(fb, cx - bot_w, bot_y as f32, cx + bot_w, bot_y as f32, (1.1 * sc).max(0.75), rim_c, 230);
+    // 3 vertical mesh ribs tapering neatly inside the basket
+    for &f in &[-0.45f32, 0.0, 0.45] {
+        draw_aa_line(
+            fb,
+            cx + top_w * f,
+            (top_y + 3) as f32,
+            cx + bot_w * f,
+            (bot_y - 2) as f32,
+            (0.85 * sc).max(0.65),
+            rib_c,
+            185,
+        );
+    }
+    // Crisp brushed metallic top lip
+    fill_rounded_rect(
+        fb,
+        (cx - top_w - 1.5 * sc).round() as i32,
+        (rim_y - 0.5 * sc).round() as i32,
+        ((top_w + 1.5 * sc) * 2.0).round() as i32,
+        (3.4 * sc).round().max(2.0) as i32,
+        1.7 * sc,
+        if is_light { 0x64748B } else { 0xCBD5E1 },
+        245,
+    );
 }
 
 /// Clean `1.5px` monochrome Trash can outline symbol.
@@ -1930,7 +2166,7 @@ pub fn draw_sym_diamond(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u3
     fill_aa_circle(fb, cx, cy, (r * 0.34).max(1.2), rgb, alpha);
 }
 
-/// Ribbon-less Theme-Harmonized Precision Engineering Seal (`0..12`).
+/// Ribbon-less True Metallic Precision Engineering Seal (`0..12`: Gold, Silver, Titanium!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sym_signet_seal_themed(
     fb: &mut [u8; FB_LEN],
@@ -1940,52 +2176,72 @@ pub fn draw_sym_signet_seal_themed(
     variant: u8,
     metal_rgb: u32,
     unlocked: bool,
-    accent_rgb: u32,
+    _accent_rgb: u32,
     is_light: bool,
 ) {
     let d = (r * 2.0).round() as i32;
     let ox = (cx - r).round() as i32;
     let oy = (cy - r).round() as i32;
+    // Detect metallic tier from true RGB (Gold = warm amber-gold, Silver = cool white-platinum, Titanium = gunmetal blue-steel)
+    let is_gold = ((metal_rgb >> 16) & 0xFF) > 0xC8 && (metal_rgb & 0xFF) < 0x80;
+    let is_silver = ((metal_rgb >> 16) & 0xFF) > 0xC0 && (metal_rgb & 0xFF) > 0xC0;
+
     if unlocked {
-        // Brushed platinum outer ring + deep theme-harmonious enamel interior + accent sheen
-        fill_aa_circle(fb, cx, cy, r, if is_light { 0xE2E8F0 } else { 0xCBD5E1 }, 250);
-        fill_aa_circle(fb, cx, cy, (r - 2.6).max(4.0), if is_light { 0x1E293B } else { 0x111827 }, 255);
-        fill_aa_circle(fb, cx, cy - r * 0.16, (r * 0.72).max(3.0), metal_rgb, 92);
-        draw_rounded_border(fb, ox, oy, d, d, r, 0xF8FAFC, 215);
-        let ir = (r - 3.0).max(4.0);
-        let id = (ir * 2.0).round() as i32;
-        draw_rounded_border(fb, (cx - ir).round() as i32, (cy - ir).round() as i32, id, id, ir, accent_rgb, 175);
+        // Soft ground contact shadow
+        fill_aa_circle(fb, cx, cy + 1.5, r + 0.6, 0x000000, if is_light { 34 } else { 85 });
+        let (bezel_col, enamel_col, sheen_col, rim_hi, crest_col) = if is_gold {
+            (0xE2B54B, 0x261B0A, 0xF59E0B, 0xFEF3C7, 0xFDE68A)
+        } else if is_silver {
+            (0xCBD5E1, 0x1A2332, 0x94A3B8, 0xFFFFFF, 0xF8FAFC)
+        } else {
+            (0x7C93B0, 0x121A26, 0x64748B, 0xCBD5E1, 0xDCE7F5)
+        };
+        // Sculpted metallic outer bezel + deep enamel core + metallic top gleam + inner fillet ring
+        fill_aa_circle(fb, cx, cy, r, bezel_col, 255);
+        fill_aa_circle(fb, cx, cy, (r - 2.6).max(4.0), enamel_col, 255);
+        fill_aa_circle(fb, cx, cy - r * 0.22, (r * 0.62).max(3.0), sheen_col, if is_gold { 58 } else { 44 });
+        draw_ring_glow(fb, cx, cy, r - 0.6, 1.1, rim_hi, 210);
+        draw_ring_glow(fb, cx, cy, (r - 3.2).max(3.5), 1.0, bezel_col, 195);
+        let _ = (ox, oy, d, crest_col);
     } else if is_light {
         fill_aa_circle(fb, cx, cy, r, 0xE2E8F0, 235);
-        draw_rounded_border(fb, ox, oy, d, d, r, 0x94A3B8, 120);
+        draw_ring_glow(fb, cx, cy, r - 0.6, 1.0, 0x94A3B8, 130);
     } else {
-        fill_aa_circle(fb, cx, cy, r, 0x1A1F2B, 220);
-        draw_rounded_border(fb, ox, oy, d, d, r, 0x94A3B8, 48);
+        fill_aa_circle(fb, cx, cy, r, 0x1A1F2B, 225);
+        draw_ring_glow(fb, cx, cy, r - 0.6, 1.0, 0x64748B, 68);
     }
 
-    let ink = if unlocked { 0xF8FAFC } else if is_light { 0x64748B } else { 0x7C889B };
-    let a: u8 = if unlocked { 250 } else { 165 };
-    let s = r * 0.48;
+    let ink = if unlocked {
+        if is_gold { 0xFDE68A } else if is_silver { 0xF8FAFC } else { 0xD8E5F4 }
+    } else if is_light {
+        0x64748B
+    } else {
+        0x7C889B
+    };
+    let a: u8 = if unlocked { 252 } else { 165 };
+    let s = r * 0.46;
     match variant % 12 {
         0 => {
-            // First Light: 4-point star + sun core
+            // First Light: 4-point star + radiant core
             draw_aa_line(fb, cx, cy - s, cx, cy + s, 0.9, ink, a);
             draw_aa_line(fb, cx - s, cy, cx + s, cy, 0.9, ink, a);
-            draw_aa_line(fb, cx - s * 0.55, cy - s * 0.55, cx + s * 0.55, cy + s * 0.55, 0.72, ink, a);
-            draw_aa_line(fb, cx + s * 0.55, cy - s * 0.55, cx - s * 0.55, cy + s * 0.55, 0.72, ink, a);
-            fill_aa_circle(fb, cx, cy, s * 0.28, ink, a);
+            draw_aa_line(fb, cx - s * 0.56, cy - s * 0.56, cx + s * 0.56, cy + s * 0.56, 0.75, ink, a);
+            draw_aa_line(fb, cx + s * 0.56, cy - s * 0.56, cx - s * 0.56, cy + s * 0.56, 0.75, ink, a);
+            fill_aa_circle(fb, cx, cy, s * 0.26, ink, a);
         }
         1 => {
-            // Bare-Metal Sovereign: octagonal monolith diamond + inner pillar
+            // Bare-Metal Sovereign: monolith diamond + inner pillar
             draw_sym_diamond(fb, cx, cy, s, ink, a);
-            draw_aa_line(fb, cx, cy - s * 0.65, cx, cy + s * 0.65, 0.85, ink, a);
+            draw_aa_line(fb, cx, cy - s * 0.68, cx, cy + s * 0.68, 0.85, ink, a);
         }
         2 => {
-            // Alchemist: inverted geometric triangles (transmutation crest)
-            draw_aa_line(fb, cx, cy - s, cx + s * 0.88, cy + s * 0.55, 0.85, ink, a);
-            draw_aa_line(fb, cx + s * 0.88, cy + s * 0.55, cx - s * 0.88, cy + s * 0.55, 0.85, ink, a);
-            draw_aa_line(fb, cx - s * 0.88, cy + s * 0.55, cx, cy - s, 0.85, ink, a);
-            draw_aa_line(fb, cx - s * 0.65, cy - s * 0.15, cx + s * 0.65, cy - s * 0.15, 0.75, ink, a);
+            // Alchemist: authentic dual upright + inverted transmutation triangles
+            draw_aa_line(fb, cx, cy - s * 0.95, cx + s * 0.84, cy + s * 0.55, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.84, cy + s * 0.55, cx - s * 0.84, cy + s * 0.55, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.84, cy + s * 0.55, cx, cy - s * 0.95, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.62, cy - s * 0.34, cx + s * 0.62, cy - s * 0.34, 0.75, ink, a);
+            draw_aa_line(fb, cx - s * 0.62, cy - s * 0.34, cx, cy + s * 0.78, 0.75, ink, a);
+            draw_aa_line(fb, cx + s * 0.62, cy - s * 0.34, cx, cy + s * 0.78, 0.75, ink, a);
         }
         3 => {
             // Bridge Builder: Roman arch span + keystone
@@ -1993,7 +2249,7 @@ pub fn draw_sym_signet_seal_themed(
             draw_aa_line(fb, cx - s * 0.85, cy + s * 0.55, cx - s * 0.5, cy - s * 0.45, 0.85, ink, a);
             draw_aa_line(fb, cx - s * 0.5, cy - s * 0.45, cx + s * 0.5, cy - s * 0.45, 0.85, ink, a);
             draw_aa_line(fb, cx + s * 0.5, cy - s * 0.45, cx + s * 0.85, cy + s * 0.55, 0.85, ink, a);
-            draw_aa_line(fb, cx, cy - s * 0.45, cx, cy + s * 0.55, 0.75, ink, a);
+            draw_aa_line(fb, cx, cy - s * 0.45, cx, cy + s * 0.55, 0.78, ink, a);
         }
         4 => {
             // Timekeeper: geometric hourglass
@@ -2003,29 +2259,32 @@ pub fn draw_sym_signet_seal_themed(
             draw_aa_line(fb, cx + s * 0.7, cy - s * 0.8, cx - s * 0.7, cy + s * 0.8, 0.85, ink, a);
         }
         5 => {
-            // Remote Navigator: compass rose / orbital meridian
-            draw_rounded_border(fb, (cx - s * 0.85) as i32, (cy - s * 0.85) as i32, (s * 1.7) as i32, (s * 1.7) as i32, s * 0.85, ink, a);
+            // Remote Navigator: crisp centered orbital compass meridian
+            draw_ring_glow(fb, cx, cy, s * 0.82, 1.0, ink, a);
             draw_aa_line(fb, cx - s, cy, cx + s, cy, 0.78, ink, a);
             draw_aa_line(fb, cx, cy - s, cx, cy + s, 0.78, ink, a);
             fill_aa_circle(fb, cx + s * 0.42, cy - s * 0.42, 1.8, ink, a);
         }
         6 => {
-            // Artisan: twin chiselled cube prism
-            draw_aa_line(fb, cx, cy - s, cx + s * 0.85, cy - s * 0.4, 0.85, ink, a);
-            draw_aa_line(fb, cx + s * 0.85, cy - s * 0.4, cx + s * 0.85, cy + s * 0.5, 0.85, ink, a);
-            draw_aa_line(fb, cx + s * 0.85, cy + s * 0.5, cx, cy + s, 0.85, ink, a);
-            draw_aa_line(fb, cx, cy + s, cx - s * 0.85, cy + s * 0.5, 0.85, ink, a);
-            draw_aa_line(fb, cx - s * 0.85, cy + s * 0.5, cx - s * 0.85, cy - s * 0.4, 0.85, ink, a);
-            draw_aa_line(fb, cx - s * 0.85, cy - s * 0.4, cx, cy - s, 0.85, ink, a);
-            draw_aa_line(fb, cx, cy, cx, cy + s, 0.75, ink, a);
+            // Artisan: complete 3D isometric cube prism (outer hex + all 3 inner Y-ridges!)
+            draw_aa_line(fb, cx, cy - s, cx + s * 0.85, cy - s * 0.42, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.85, cy - s * 0.42, cx + s * 0.85, cy + s * 0.48, 0.85, ink, a);
+            draw_aa_line(fb, cx + s * 0.85, cy + s * 0.48, cx, cy + s, 0.85, ink, a);
+            draw_aa_line(fb, cx, cy + s, cx - s * 0.85, cy + s * 0.48, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.85, cy + s * 0.48, cx - s * 0.85, cy - s * 0.42, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.85, cy - s * 0.42, cx, cy - s, 0.85, ink, a);
+            draw_aa_line(fb, cx - s * 0.85, cy - s * 0.42, cx, cy + 0.4, 0.78, ink, a);
+            draw_aa_line(fb, cx + s * 0.85, cy - s * 0.42, cx, cy + 0.4, 0.78, ink, a);
+            draw_aa_line(fb, cx, cy + 0.4, cx, cy + s, 0.78, ink, a);
         }
         7 => {
-            // Lean Purist: minimalist razor feather / concentric pure circle
-            draw_rounded_border(fb, (cx - s * 0.72) as i32, (cy - s * 0.72) as i32, (s * 1.44) as i32, (s * 1.44) as i32, s * 0.72, ink, a);
-            draw_aa_line(fb, cx - s * 0.45, cy + s * 0.45, cx + s * 0.45, cy - s * 0.45, 0.9, ink, a);
+            // Lean Purist: minimalist concentric precision rings + pure core (zero prohibited-sign look!)
+            draw_ring_glow(fb, cx, cy, s * 0.84, 1.05, ink, a);
+            draw_ring_glow(fb, cx, cy, s * 0.44, 0.9, ink, a);
+            fill_aa_circle(fb, cx, cy, s * 0.16, ink, a);
         }
         8 => {
-            // Iron Stability: classical Roman shield + vertical bar
+            // Iron Stability: classical Roman shield + vertical spine
             draw_aa_line(fb, cx - s * 0.75, cy - s * 0.7, cx + s * 0.75, cy - s * 0.7, 0.9, ink, a);
             draw_aa_line(fb, cx - s * 0.75, cy - s * 0.7, cx - s * 0.65, cy + s * 0.2, 0.85, ink, a);
             draw_aa_line(fb, cx + s * 0.75, cy - s * 0.7, cx + s * 0.65, cy + s * 0.2, 0.85, ink, a);
@@ -2057,7 +2316,7 @@ pub fn draw_sym_signet_seal_themed(
     }
 }
 
-/// Centered Theme-Harmonized Circular Emblem for `Settings -> Software Update`.
+/// Centered Theme-Harmonized Circular Emblem for `Settings -> Software Update` (with proportional arc & status badge!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_software_update_emblem_themed(
     fb: &mut [u8; FB_LEN],
@@ -2070,22 +2329,22 @@ pub fn draw_software_update_emblem_themed(
     is_light: bool,
 ) {
     // Soft ambient elevation shadow
-    fill_aa_circle(fb, cx, cy + 2.0, r + 1.5, 0x000000, if is_light { 28 } else { 85 });
-    // Sleek brushed metallic bezel + mode-harmonious core + active accent halo
-    fill_aa_circle(fb, cx, cy, r, if is_light { 0xFFFFFF } else { 0x1E2430 }, 252);
-    fill_aa_circle(fb, cx, cy, r * 0.84, if is_light { 0xF1F5F9 } else { 0x111620 }, 255);
-    draw_ring_glow(fb, cx, cy, r * 0.86, 1.8, accent, 210);
-    // Crisp high-res 48-segment anti-aliased refresh arc
-    let ar = r * 0.44;
+    fill_aa_circle(fb, cx, cy + 2.0, r + 1.0, 0x000000, if is_light { 24 } else { 78 });
+    // Brushed frosted medallion + subtle accent glow ring
+    fill_aa_circle(fb, cx, cy, r, if is_light { 0xFFFFFF } else { 0x1E2532 }, 252);
+    fill_aa_circle(fb, cx, cy, r * 0.85, if is_light { 0xF4F7FB } else { 0x121823 }, 255);
+    draw_ring_glow(fb, cx, cy, r * 0.86, 1.5, accent, 190);
+    // Clean proportional orbital refresh arc (40 segments, matched arrow color & subtle wings!)
+    let ar = r * 0.42;
     let base_ang = if spinning {
         ((tick_ms % 900) as f32 / 900.0) * std::f32::consts::TAU
     } else {
-        0.0
+        -0.45
     };
-    let start_a = base_ang - 0.55;
-    let sweep = 4.95;
-    let segs = 48usize;
-    let arrow_col = if is_light { 0x0F172A } else { 0xF8FAFC };
+    let start_a = base_ang;
+    let sweep = 4.75;
+    let segs = 40usize;
+    let arc_col = if spinning { accent } else if is_light { 0x0F172A } else { 0xF8FAFC };
     for i in 0..segs {
         let t0 = start_a + (i as f32 / segs as f32) * sweep;
         let t1 = start_a + ((i + 1) as f32 / segs as f32) * sweep;
@@ -2095,9 +2354,9 @@ pub fn draw_software_update_emblem_themed(
             cy + t0.sin() * ar,
             cx + t1.cos() * ar,
             cy + t1.sin() * ar,
-            1.8,
-            arrow_col,
-            248,
+            1.35,
+            arc_col,
+            242,
         );
     }
     let tip_a = start_a + sweep;
@@ -2107,25 +2366,59 @@ pub fn draw_software_update_emblem_themed(
     let tang_y = tip_a.cos();
     let norm_x = tip_a.cos();
     let norm_y = tip_a.sin();
-    let back_x = tx - tang_x * 5.8;
-    let back_y = ty - tang_y * 5.8;
-    let w1x = back_x + norm_x * 4.2;
-    let w1y = back_y + norm_y * 4.2;
-    let w2x = back_x - norm_x * 4.2;
-    let w2y = back_y - norm_y * 4.2;
-    draw_aa_line(fb, tx, ty, w1x, w1y, 1.8, accent, 255);
-    draw_aa_line(fb, tx, ty, w2x, w2y, 1.8, accent, 255);
+    let back_x = tx - tang_x * 4.4;
+    let back_y = ty - tang_y * 4.4;
+    draw_aa_line(fb, tx, ty, back_x + norm_x * 3.1, back_y + norm_y * 3.1, 1.35, arc_col, 248);
+    draw_aa_line(fb, tx, ty, back_x - norm_x * 3.1, back_y - norm_y * 3.1, 1.35, arc_col, 248);
+    // Subtle emerald verified check badge on lower-right rim when idle
+    if !spinning {
+        let bx = cx + r * 0.66;
+        let by = cy + r * 0.66;
+        fill_aa_circle(fb, bx, by, 8.5, if is_light { 0xFFFFFF } else { 0x161D2A }, 255);
+        fill_aa_circle(fb, bx, by, 6.8, 0x22C55E, 255);
+        draw_aa_line(fb, bx - 3.0, by + 0.3, bx - 0.8, by + 2.6, 1.15, 0xFFFFFF, 255);
+        draw_aa_line(fb, bx - 0.8, by + 2.6, bx + 3.2, by - 2.2, 1.15, 0xFFFFFF, 255);
+    }
 }
 
-/// Crisp vector magnifying glass search glyph.
+/// Crisp Bluetooth device medallion glyph (`0=Headphones, 1=Keyboard, 2=Mouse, 3=Speaker`).
+#[allow(dead_code)]
+pub fn draw_sym_bt_device(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, dev_kind: u8, rgb: u32, alpha: u8) {
+    match dev_kind {
+        0 => {
+            // Studio Headphones: curved headband arch + twin earcups
+            let r = 5.4f32;
+            for s in 0..10 {
+                let a0 = std::f32::consts::PI + (s as f32 / 10.0) * std::f32::consts::PI;
+                let a1 = std::f32::consts::PI + ((s + 1) as f32 / 10.0) * std::f32::consts::PI;
+                draw_aa_line(fb, cx + a0.cos() * r, cy + a0.sin() * r, cx + a1.cos() * r, cy + a1.sin() * r, 0.95, rgb, alpha);
+            }
+            fill_rounded_rect(fb, (cx - 6.8).round() as i32, (cy - 0.5).round() as i32, 3, 6, 1.4, rgb, alpha);
+            fill_rounded_rect(fb, (cx + 4.0).round() as i32, (cy - 0.5).round() as i32, 3, 6, 1.4, rgb, alpha);
+        }
+        1 => draw_sym_keyboard(fb, cx, cy, rgb, alpha),
+        2 => {
+            // Precision Mouse: sleek rounded body + scroll wheel tick
+            draw_rounded_border(fb, (cx - 4.0).round() as i32, (cy - 6.0).round() as i32, 8, 12, 4.0, rgb, alpha);
+            draw_aa_line(fb, cx, cy - 3.6, cx, cy - 1.2, 0.95, rgb, alpha);
+        }
+        _ => {
+            // Wireless Speaker: rounded cabinet + twin driver circles
+            draw_rounded_border(fb, (cx - 4.5).round() as i32, (cy - 6.0).round() as i32, 9, 12, 2.2, rgb, alpha);
+            fill_aa_circle(fb, cx, cy - 2.6, 1.2, rgb, alpha);
+            draw_ring_glow(fb, cx, cy + 2.2, 2.2, 0.9, rgb, alpha);
+        }
+    }
+}
+
+/// Crisp anti-aliased `1.4px` SF-Symbol magnifying glass search glyph (matched ring & handle weight!).
 pub fn draw_icon_search(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
-    let x0 = (cx - r) as i32;
-    let y0 = (cy - r) as i32;
-    let d = (r * 2.0) as i32;
-    draw_rounded_border(fb, x0, y0, d, d, r, rgb, alpha);
+    let lx = cx - 0.8;
+    let ly = cy - 0.8;
+    draw_ring_glow(fb, lx, ly, r, 1.35, rgb, alpha);
     let h0 = r * 0.72;
-    let h1 = r * 1.48;
-    draw_aa_line(fb, cx + h0, cy + h0, cx + h1, cy + h1, 1.15, rgb, alpha);
+    let h1 = r * 1.46;
+    draw_aa_line(fb, lx + h0, ly + h0, lx + h1, ly + h1, 0.82, rgb, alpha);
 }
 
 /// Crisp 16x13 vector folder glyph for sidebars and list rows.
@@ -2683,9 +2976,8 @@ pub fn blit_genie_window(
     }
 }
 
-/// Renders the signature launch-film **Windows 11 Fluent `Terminal` (`cmd`)** icon at 4x AA quality:
-/// deep midnight-sapphire rounded glass body, bright electric-cyan -> azure (`#00E5FF -> #0A84FF`)
-/// top titlebar strip with crisp `- □ ×` micro window glyphs, and glowing turquoise `>_` prompt!
+/// Renders a harmonized `40/48` carbon-obsidian macOS-Sequoia Terminal squircle icon:
+/// zero neon aura bleed, zero illegible `-ox` micro smear, crisp luminous emerald `>` + white `_` prompt!
 pub fn draw_terminal_fluent_icon(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, dst_sz: i32) {
     if dst_sz < 10 {
         return;
@@ -2694,84 +2986,43 @@ pub fn draw_terminal_fluent_icon(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, 
     let cx = dst_x as f32 + szf * 0.5;
     let cy = dst_y as f32 + szf * 0.5;
     let sc = (szf / 48.0).max(0.28);
-    let w = (42.0 * sc).round().max(10.0) as i32;
-    let h = (36.0 * sc).round().max(9.0) as i32;
-    let x = (cx - w as f32 * 0.5).round() as i32;
-    let y = (cy - h as f32 * 0.5).round() as i32;
-    let rad = (7.0 * sc).max(2.5);
-    let bar_h = (10.5 * sc).round().max(3.0) as i32;
+    let sq = (40.0 * sc).round().max(12.0) as i32;
+    let x = (cx - sq as f32 * 0.5).round() as i32;
+    let y = (cy - sq as f32 * 0.5).round() as i32;
+    let rad = (9.2 * sc).max(3.2);
+    let bar_h = (9.5 * sc).round().max(3.0) as i32;
 
-    // Soft sapphire ambient bloom beneath floating Terminal glass plate
-    fill_aa_circle(fb, cx, cy + 3.0 * sc, 20.0 * sc, 0x031126, 78);
-    fill_aa_circle(fb, cx, cy + 1.5 * sc, 17.0 * sc, 0x00E5FF, 34);
-
-    // Deep midnight-sapphire gradient glass body
-    draw_glass_panel_specular(fb, x, y, w, h, rad, 0x0B1A34, 0x060D1D, 248, 0x38BDF8, 195);
-
-    // Electric-cyan -> azure top window header strip (`#00E5FF` -> `#0A84FF`)
-    let x0 = x.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let y1 = (y + bar_h).min(HEIGHT as i32).max(0) as usize;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let w_div = (w - 1).max(1) as f32;
-    for py in y0..y1 {
-        let pfy = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
-        for px in x0..x1 {
-            let pfx = px as f32 + 0.5;
-            let d = rounded_rect_sdf(pfx, pfy, cx, cy, hx, hy, rad);
-            if d < 0.65 {
-                let t = ((px as i32 - x) as f32 / w_div).clamp(0.0, 1.0);
-                // Bright electric cyan tab on left (`0..36%`) smoothly transitioning into azure cobalt
-                let (sr, sg, sb) = if t < 0.36 {
-                    let u = t / 0.36;
-                    ((0.0 + 36.0 * u) as u32, (238.0 - 12.0 * u) as u32, 255u32)
-                } else {
-                    let u = (t - 0.36) / 0.64;
-                    ((14.0 + 24.0 * u) as u32, (165.0 - 52.0 * u) as u32, (245.0 - 18.0 * u) as u32)
-                };
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                blend_px(fb, row + px * 4, sr, sg, sb, (cov * 246.0) as u32);
-            }
-        }
-    }
-    // Glossy 1px top highlight along header
-    fill_rect_alpha(fb, x + (rad as i32).min(w / 3), y + 1, (w - 2 * (rad as i32).min(w / 3)).max(4), 1, 0xE0F2FE, 210);
-
-    // Crisp `- □ ×` micro window symbols on top-right of titlebar strip
-    if dst_sz >= 26 {
-        let my = y as f32 + bar_h as f32 * 0.54;
-        let rx = (x + w) as f32;
-        let ms = (sc * 0.92).max(0.5);
-        // Minimize `-`
-        draw_aa_line(fb, rx - 18.5 * ms, my, rx - 15.0 * ms, my, 0.7 * ms, 0xE0F2FE, 235);
-        // Maximize `□`
-        let bx = (rx - 12.5 * ms).round() as i32;
-        let by = (my - 1.9 * ms).round() as i32;
-        let bs = (3.8 * ms).round().max(3.0) as i32;
-        draw_rounded_border(fb, bx, by, bs, bs, 0.8, 0xE0F2FE, 235);
-        // Close `×`
-        draw_aa_line(fb, rx - 6.8 * ms, my - 1.8 * ms, rx - 3.6 * ms, my + 1.8 * ms, 0.7 * ms, 0xF0F9FF, 245);
-        draw_aa_line(fb, rx - 3.6 * ms, my - 1.8 * ms, rx - 6.8 * ms, my + 1.8 * ms, 0.7 * ms, 0xF0F9FF, 245);
+    // Clean neutral ambient contact shadow (ZERO neon cyan halo leak!)
+    if dst_sz >= 22 {
+        fill_rounded_rect(fb, x + 1, y + (2.5 * sc).round().max(1.0) as i32, sq, sq, rad, 0x050912, 38);
     }
 
-    // Glowing turquoise `>_` prompt with subtle bloom aura
-    let sw = (1.6 * sc).clamp(0.85, 2.8);
-    let gx0 = x as f32 + 9.0 * sc;
-    let gx1 = x as f32 + 17.5 * sc;
-    let gy0 = y as f32 + 16.0 * sc;
-    let gy_mid = y as f32 + 21.8 * sc;
-    let gy1 = y as f32 + 27.6 * sc;
-    // Soft bloom pass
-    draw_aa_line(fb, gx0, gy0, gx1, gy_mid, sw * 2.1, 0x00F0FF, 68);
-    draw_aa_line(fb, gx1, gy_mid, gx0, gy1, sw * 2.1, 0x00F0FF, 68);
-    draw_aa_line(fb, gx1 + 3.2 * sc, gy1, gx1 + 13.5 * sc, gy1, sw * 2.1, 0x00F0FF, 72);
-    // Crisp bright foreground strokes
-    draw_aa_line(fb, gx0, gy0, gx1, gy_mid, sw, 0xF0F9FF, 255);
-    draw_aa_line(fb, gx1, gy_mid, gx0, gy1, sw, 0xE0F2FE, 255);
-    draw_aa_line(fb, gx1 + 3.2 * sc, gy1, gx1 + 13.5 * sc, gy1, sw, 0x2DD4BF, 255);
+    // Deep carbon-obsidian squircle body with brushed titanium bevel
+    draw_glass_panel_specular(fb, x, y, sq, sq, rad, 0x1E293B, 0x0B0F19, 255, 0x94A3B8, 145);
+
+    // Subtle graphite header bar + hairline divider
+    fill_rounded_rect(fb, x + 1, y + 1, (sq - 2).max(4), bar_h, (rad - 1.0).max(2.0), 0x334155, 215);
+    fill_rect_alpha(fb, x + 1, y + bar_h, (sq - 2).max(4), 1, 0xFFFFFF, 26);
+
+    // Crisp subtle muted traffic dots ONLY when large enough to stay razor sharp (`dst_sz >= 36`)
+    if dst_sz >= 36 {
+        let dy = y as f32 + bar_h as f32 * 0.54;
+        let dr = (1.55 * sc).clamp(1.1, 2.2);
+        fill_aa_circle(fb, x as f32 + 6.5 * sc, dy, dr, 0xFB7185, 230);
+        fill_aa_circle(fb, x as f32 + 11.2 * sc, dy, dr, 0xFBBF24, 230);
+        fill_aa_circle(fb, x as f32 + 15.9 * sc, dy, dr, 0x34D399, 230);
+    }
+
+    // Razor-sharp luminous emerald `>` + pure-white `_` prompt
+    let sw = (1.65 * sc).clamp(0.85, 2.6);
+    let gx0 = x as f32 + 8.5 * sc;
+    let gx1 = x as f32 + 16.5 * sc;
+    let gy0 = y as f32 + 17.0 * sc;
+    let gy_mid = y as f32 + 22.8 * sc;
+    let gy1 = y as f32 + 28.6 * sc;
+    draw_aa_line(fb, gx0, gy0, gx1, gy_mid, sw, 0x34D399, 255);
+    draw_aa_line(fb, gx1, gy_mid, gx0, gy1, sw, 0x34D399, 255);
+    draw_aa_line(fb, gx1 + 3.0 * sc, gy1, gx1 + 12.8 * sc, gy1, sw, 0xF8FAFC, 255);
 }
 
 /// Renders a multi-stop vertical gradient glass card with Bayer dithering and `1px` diagonal

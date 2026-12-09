@@ -77,9 +77,9 @@ impl DesktopIconSize {
 
     pub fn cell_dims(self) -> (i32, i32) {
         match self {
-            Self::Small => (86, 82),
-            Self::Medium => (102, 96),
-            Self::Large => (118, 112),
+            Self::Small => (88, 86),
+            Self::Medium => (104, 102),
+            Self::Large => (120, 116),
         }
     }
 }
@@ -131,7 +131,7 @@ pub struct DesktopWorkspace {
 
 const GRID_ORIGIN_X: i32 = 22;
 const GRID_ORIGIN_Y: i32 = 46;
-const GRID_MAX_Y: i32 = 608;
+const GRID_MAX_Y: i32 = 590;
 
 impl DesktopWorkspace {
     pub fn new_empty() -> Self {

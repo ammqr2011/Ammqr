@@ -1803,9 +1803,8 @@ impl SettingsAppState {
             let mid_x = sx + slot_w / 2;
             let meta = id.meta();
             let unlocked = self.achievements.is_unlocked(*id);
-            let mcol = Self::seal_metal_rgb(meta.metal, pal);
             if y + 66 >= y0 + 22 && y + 66 <= y1 - 22 {
-                draw_sym_signet_seal_themed(fb, mid_x as f32, (y + 66) as f32, 21.0, *id as u8, mcol, unlocked, pal.accent, pal.is_light);
+                draw_sym_signet_seal_themed(fb, mid_x as f32, (y + 66) as f32, 21.0, *id as u8, Self::seal_true_metal_rgb(meta.metal), unlocked, pal.accent, pal.is_light);
             }
             let short_name = match id {
                 SealId::BareMetalSovereign => "Bare-Metal",
@@ -1898,7 +1897,7 @@ impl SettingsAppState {
                 y1,
             );
             if y + 34 >= y0 + 18 && y + 34 <= y1 - 18 {
-                draw_sym_signet_seal_themed(fb, (x + 28) as f32, (y + 34) as f32, 17.0, *id as u8, mcol, unlocked, pal.accent, pal.is_light);
+                draw_sym_signet_seal_themed(fb, (x + 28) as f32, (y + 34) as f32, 17.0, *id as u8, Self::seal_true_metal_rgb(meta.metal), unlocked, pal.accent, pal.is_light);
             }
             text.draw_clipped(fb, FontKind::SansSemiBold, 11, x + 54, y + 16, x + card_w - 8, meta.name, if unlocked { pal.ink_primary } else { pal.ink_secondary }, 250);
             text.draw_clipped(fb, FontKind::SansRegular, 10, x + 54, y + 34, x + card_w - 8, meta.latin, if unlocked { mcol } else { pal.ink_tertiary }, 225);
@@ -1915,6 +1914,15 @@ impl SettingsAppState {
         Self::draw_card(fb, cx, fy, cw, 38, y0, y1, pal);
         let detail = format!("{} ({}) — {}", sel_meta.name, sel_meta.latin, sel_meta.criterion);
         text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 14, fy + 12, cx + cw - 14, &detail, pal.ink_secondary, 240);
+    }
+
+    /// True physical metal tiers for the seal medallion itself (Gold / Silver / Titanium).
+    fn seal_true_metal_rgb(m: SealMetal) -> u32 {
+        match m {
+            SealMetal::Gold => 0xE2B54B,
+            SealMetal::Silver => 0xD4D7DD,
+            SealMetal::Titanium => 0x9EA5B0,
+        }
     }
 
     fn seal_metal_rgb(m: SealMetal, pal: &ThemePalette) -> u32 {
