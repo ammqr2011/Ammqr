@@ -25,26 +25,24 @@ use ammqr_core::ssh_netfs::{
 };
 
 use crate::gfx::{
-    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, blit_squircle_icon, draw_aa_line, draw_checkbox,
-    draw_file_icon_scaled, draw_folder_icon_scaled, draw_icon_file_sm, draw_icon_folder_sm,
-    draw_icon_search, draw_progress_pie, draw_rounded_border, draw_soft_shadow, draw_sym_apps,
-    draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_clock_sm,
-    draw_sym_columns, draw_sym_desktop, draw_sym_doc, draw_sym_download, draw_sym_drive,
-    draw_sym_eject, draw_sym_gallery, draw_sym_grid, draw_sym_list, draw_sym_server,
-    draw_sym_shield, draw_sym_smart_folder, draw_sym_spinner, draw_sym_trash, draw_win_exe_icon,
-    fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
+    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, blit_squircle_icon, draw_aa_line, draw_checkbox_themed,
+    draw_file_icon_scaled_themed, draw_folder_icon_scaled, draw_icon_file_sm, draw_icon_folder_sm,
+    draw_icon_search, draw_progress_pie, draw_rounded_border, draw_soft_shadow, draw_subtle_shadow,
+    draw_sym_apps, draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right,
+    draw_sym_clock_sm, draw_sym_columns, draw_sym_desktop, draw_sym_doc, draw_sym_download,
+    draw_sym_drive, draw_sym_eject, draw_sym_gallery, draw_sym_grid, draw_sym_list,
+    draw_sym_server, draw_sym_shield, draw_sym_smart_folder, draw_sym_spinner, draw_sym_trash,
+    draw_win_exe_icon, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
+    fill_vibrancy_glass_left_rounded,
 };
 use crate::text::{FontKind, TextEngine};
-use crate::widgets::{
-    AZURE, BLOCK_BG, CRIMSON, DEEP_BG, DIM, INK, MUTED, VERDIGRIS, accent_fg, draw_neutral_btn,
-    draw_pill_btn,
-};
+use crate::theme::ThemePalette;
+use crate::widgets::{AZURE, CRIMSON, VERDIGRIS, draw_neutral_btn_themed, draw_pill_btn};
 
-const SIDEBAR_W: i32 = 186;
-const TOOLBAR_H: i32 = 44;
+const SIDEBAR_W: i32 = 188;
+const TOOLBAR_H: i32 = 48;
 const TABBAR_H: i32 = 28;
 const PATHBAR_H: i32 = 26;
-const SIDEBAR_TINT: u32 = 0x16161A;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneSource {
@@ -249,14 +247,7 @@ pub struct FilesAction {
     pub copy_clipboard: Option<String>,
 }
 
-#[derive(Clone)]
-pub enum FilesPreservedArt {
-    SquircleIcon { x: i32, y: i32, sz: i32, r: f32, slot: usize },
-    ImageThumb { name: String, accent: u32, rot: u16, x: i32, y: i32, w: i32, h: i32, r: f32 },
-}
-
 pub struct FilesAppState {
-    pub preserved_art: std::cell::RefCell<Vec<FilesPreservedArt>>,
     pub engine: FilesEngine,
     pub netfs: NetFsDaemon,
     pub remote_node_map: BTreeMap<NodeId, (u32, String)>, // NodeId -> (mount_id, remote_path)
@@ -265,10 +256,11 @@ pub struct FilesAppState {
     pub ui_tick_ms: u32,
     pub tabs: Vec<FilesTab>,
     pub active_tab: usize,
-    // Collapsible Sidebar Sections
+    // Collapsible & Scrollable Sidebar Sections
     pub fav_open: bool,
     pub loc_open: bool,
     pub tags_open: bool,
+    pub sidebar_scroll: i32,
     // Search Bar (expands scope bar ONLY when active/non-empty)
     pub search_focused: bool,
     pub search_query: String,
@@ -278,6 +270,11 @@ pub struct FilesAppState {
     pub rename_stem_buf: String,
     pub rename_ext: String,
     pub rename_select_all: bool,
+    pub batch_rename_field: u8,
+    // Cached exact breadcrumb hitboxes & live slider drag
+    pub path_crumbs: std::cell::RefCell<Vec<(i32, i32, NodeId)>>,
+    pub dragging_icon_slider: bool,
+    pub last_rename_box: std::cell::RefCell<Option<(i32, i32, i32, i32)>>,
     // Popovers & Overlays
     pub ctx_menu: FilesContextMenu,
     pub overlay: Option<FilesOverlay>,
@@ -303,7 +300,6 @@ impl FilesAppState {
         let engine = FilesEngine::new_seeded();
         let init_tab = FilesTab::new(engine.applications_id, engine.documents_id);
         Self {
-            preserved_art: std::cell::RefCell::new(Vec::new()),
             engine,
             netfs: NetFsDaemon::new_seeded(),
             remote_node_map: BTreeMap::new(),
@@ -315,6 +311,7 @@ impl FilesAppState {
             fav_open: true,
             loc_open: true,
             tags_open: true,
+            sidebar_scroll: 0,
             search_focused: false,
             search_query: String::new(),
             search_scope: SearchScope::Everywhere,
@@ -322,6 +319,10 @@ impl FilesAppState {
             rename_stem_buf: String::new(),
             rename_ext: String::new(),
             rename_select_all: false,
+            batch_rename_field: 0,
+            path_crumbs: std::cell::RefCell::new(Vec::new()),
+            dragging_icon_slider: false,
+            last_rename_box: std::cell::RefCell::new(None),
             ctx_menu: FilesContextMenu {
                 open: false,
                 x: 0,
@@ -344,6 +345,28 @@ impl FilesAppState {
             mouse_x: 0,
             mouse_y: 0,
         }
+    }
+
+    pub fn dismiss_transient_popups(&mut self) {
+        self.ctx_menu.open = false;
+        self.ctx_menu.quick_actions_open = false;
+        self.transfers_popover_open = false;
+        self.history_popover_open = false;
+        self.overlay = None;
+        self.closing_preview = None;
+        self.drag = None;
+        self.marquee_start = None;
+        self.marquee_cur = None;
+        self.dragging_icon_slider = false;
+        self.renaming_node = None;
+        self.rename_select_all = false;
+    }
+
+    fn close_popovers_for_modal(&mut self) {
+        self.ctx_menu.open = false;
+        self.ctx_menu.quick_actions_open = false;
+        self.transfers_popover_open = false;
+        self.history_popover_open = false;
     }
 
     pub fn cur_tab(&self) -> &FilesTab {
@@ -402,6 +425,7 @@ impl FilesAppState {
     }
 
     pub fn open_space_preview_for(&mut self, nid: NodeId) {
+        self.close_popovers_for_modal();
         self.closing_preview = None;
         self.space_preview_anim = 0.0;
         self.overlay = Some(FilesOverlay::SpacePreview {
@@ -428,6 +452,7 @@ impl FilesAppState {
     }
 
     pub fn open_connect_server(&mut self) {
+        self.close_popovers_for_modal();
         self.overlay = Some(FilesOverlay::ConnectServer {
             url_input: "sftp://root@5.175.201.185/srv".into(),
             list_tab: 0,
@@ -726,6 +751,8 @@ impl FilesAppState {
 
     pub fn open_batch_rename(&mut self, ids: Vec<NodeId>) {
         if ids.len() >= 2 {
+            self.close_popovers_for_modal();
+            self.batch_rename_field = 0;
             self.overlay = Some(FilesOverlay::BatchRename {
                 ids,
                 mode_idx: 0,
@@ -764,7 +791,7 @@ impl FilesAppState {
         }
     }
 
-    pub fn on_mouse_wheel(&mut self, delta_y: i32) {
+    pub fn on_mouse_wheel(&mut self, rx: i32, _ry: i32, ww: i32, wh: i32, delta_y: i32) {
         if self.overlay.is_some() || self.ctx_menu.open {
             return;
         }
@@ -772,20 +799,51 @@ impl FilesAppState {
         if step == 0 {
             return;
         }
-        let ap = self.cur_tab().active_pane;
+        // Scroll sidebar when pointer is over the left vibrancy rail
+        if rx < SIDEBAR_W {
+            let max_sb = (self.sidebar_content_height() - (wh - 58)).max(0);
+            self.sidebar_scroll = (self.sidebar_scroll + (step as i32) * 28).clamp(0, max_sb);
+            return;
+        }
+        let main_w = ww - SIDEBAR_W - 2;
+        let mx = rx - (SIDEBAR_W + 1);
+        let target_pane = if self.cur_tab().dual_pane {
+            let half_w = (main_w - 1) / 2;
+            if mx < half_w { 0 } else { 1 }
+        } else {
+            self.cur_tab().active_pane
+        };
         let mode = self.cur_tab().view_mode;
-        let item_count = self.pane_items(ap).len();
-        let pane = &mut self.cur_tab_mut().panes[ap];
+        let item_count = self.pane_items(target_pane).len();
+        let pane = &mut self.cur_tab_mut().panes[target_pane];
         let max_scroll = match mode {
-            FilesViewMode::Icons => item_count / 3,
-            FilesViewMode::List => item_count.saturating_sub(1),
-            FilesViewMode::Columns | FilesViewMode::Gallery => item_count.saturating_sub(1),
+            FilesViewMode::Icons => item_count / 2,
+            FilesViewMode::List | FilesViewMode::Columns | FilesViewMode::Gallery => {
+                item_count.saturating_sub(1)
+            }
         };
         if step > 0 {
             pane.scroll_row = (pane.scroll_row + 1).min(max_scroll);
         } else {
             pane.scroll_row = pane.scroll_row.saturating_sub(1);
         }
+    }
+
+    fn sidebar_content_height(&self) -> i32 {
+        let mut h = 18; // Favorites header
+        if self.fav_open {
+            h += 6 * 27 + (self.engine.smart_folders.len() as i32) * 27;
+        }
+        h += 8 + 18; // Locations header
+        if self.loc_open {
+            h += (self.engine.locations.len() as i32) * 27;
+        }
+        h += 10 + 27; // Dedicated Trash row
+        h += 8 + 20; // Tags header
+        if self.tags_open {
+            h += 24;
+        }
+        h + 12
     }
 
     pub fn tick(&mut self, dt_ms: u32) {
@@ -897,6 +955,44 @@ impl FilesAppState {
         self.has_floating_popup() || self.closing_preview.is_some()
     }
 
+    fn toolbar_metrics(&self, main_w: i32) -> (i32, i32, i32, i32, i32, i32) {
+        let search_w = 144;
+        let search_x = main_w - search_w - 14;
+        let seg_w = 112;
+        let seg_x = search_x - seg_w - 10;
+        let btn_srv_x = seg_x - 36;
+        let btn_dual_x = btn_srv_x - 30;
+        let btn_tab_x = btn_dual_x - 30;
+        (btn_tab_x, btn_dual_x, btn_srv_x, seg_x, search_x, search_w)
+    }
+
+    fn trash_empty_btn_x(&self, main_w: i32) -> i32 {
+        let (btn_tab_x, _, _, _, _, _) = self.toolbar_metrics(main_w);
+        134.min(btn_tab_x - 76).max(112)
+    }
+
+    fn pane_has_ro_banner(&self, pane_idx: usize) -> bool {
+        let fid = self.active_folder_id(pane_idx);
+        self.engine
+            .locations
+            .iter()
+            .any(|l| l.read_only && l.root_node == fid && l.protection_notice.is_some())
+    }
+
+    fn active_free_bytes(&self, pane_idx: usize) -> u64 {
+        let fid = self.active_folder_id(pane_idx);
+        let chain = self.engine.path_chain(fid);
+        let root = chain.first().map(|(id, _)| *id).unwrap_or(self.engine.root_id);
+        let loc = self
+            .engine
+            .locations
+            .iter()
+            .find(|l| l.root_node == root || l.root_node == fid)
+            .or_else(|| self.engine.locations.first());
+        loc.map(|l| l.total_bytes.saturating_sub(l.used_bytes))
+            .unwrap_or(48_200_000_000)
+    }
+
     pub fn is_toolbar_draggable_area(&self, rx: i32, ry: i32, ww: i32) -> bool {
         if ry > TOOLBAR_H {
             return false;
@@ -905,27 +1001,25 @@ impl FilesAppState {
         if rx > 74 && rx < SIDEBAR_W {
             return true;
         }
-        if rx < SIDEBAR_W + 64 {
+        if rx < SIDEBAR_W + 70 {
             return false;
         }
         let main_w = ww - SIDEBAR_W - 2;
         let mx = rx - (SIDEBAR_W + 1);
-        let search_w = 136;
-        let search_x = main_w - search_w - 14;
-        let seg_w = 112;
-        let seg_x = search_x - seg_w - 12;
+        let (btn_tab_x, _, _, _, _, _) = self.toolbar_metrics(main_w);
         let right_controls_start = if self.engine.active_jobs_progress().is_some() {
-            seg_x - 36
+            btn_tab_x - 32
         } else {
-            seg_x - 6
+            btn_tab_x - 6
         };
         if mx >= right_controls_start {
             return false;
         }
-        if self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id)
-            && (110..=212).contains(&mx)
-        {
-            return false;
+        if self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id) {
+            let ex = self.trash_empty_btn_x(main_w);
+            if (ex..=ex + 66).contains(&mx) {
+                return false;
+            }
         }
         true
     }
@@ -941,29 +1035,37 @@ impl FilesAppState {
         y
     }
 
-    // =========================================================================
-    // RENDERING — MACOS SEQUOIA FINDER + MARTA/TRANSMIT
-    // =========================================================================
-
-    /// Re-blits crisp original-color Fluent app icons & photo thumbnails after Glacier Light remapping!
-    pub fn redraw_light_true_color_art(
-        &self,
-        fb: &mut [u8; FB_LEN],
-        atlas: &[u8; ICON_ATLAS_LEN],
-        atlas_ready: bool,
-    ) {
-        for item in self.preserved_art.borrow().iter() {
-            match item {
-                FilesPreservedArt::SquircleIcon { x, y, sz, r, slot } => {
-                    fill_rounded_rect(fb, *x, *y, *sz, *sz, *r, 0xFFFFFF, 255);
-                    blit_squircle_icon(fb, *x, *y, *sz, *r, atlas, *slot, atlas_ready, 0xFFFFFF, 0);
-                }
-                FilesPreservedArt::ImageThumb { name, accent, rot, x, y, w, h, r } => {
-                    draw_image_artwork(fb, name, *accent, *rot, *x, *y, *w, *h, *r);
-                }
+    fn truncate_ellipsis(
+        text: &mut TextEngine,
+        font: FontKind,
+        size: u16,
+        s: &str,
+        max_w: i32,
+    ) -> String {
+        if max_w <= 12 || text.measure(font, size, s) <= max_w {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            let mut cand = out.clone();
+            cand.push(ch);
+            cand.push('…');
+            if text.measure(font, size, &cand) > max_w {
+                break;
             }
+            out.push(ch);
+        }
+        if out.is_empty() {
+            "…".into()
+        } else {
+            out.push('…');
+            out
         }
     }
+
+    // =========================================================================
+    // RENDERING — NATIVE TRI-MODE (`Day` / `Night` / `Midnight`) FILES STUDIO
+    // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -977,40 +1079,46 @@ impl FilesAppState {
         wy: i32,
         ww: i32,
         wh: i32,
-        acc: u32,
-        acc_hi: u32,
+        pal: &ThemePalette,
     ) {
-        self.preserved_art.borrow_mut().clear();
-        let p_fg = accent_fg(acc);
+        *self.last_rename_box.borrow_mut() = None;
 
-        // 1. Full-Height Translucent Frosted Sidebar (`rgba(22, 22, 26, 0.78)`)
-        fill_vibrancy_glass(fb, blur, wx, wy, SIDEBAR_W, wh, 14.0, SIDEBAR_TINT, 206, 0xFFFFFF, 16);
-        fill_rect_alpha(fb, wx + SIDEBAR_W, wy + 1, 1, wh - 2, 0xFFFFFF, 16);
+        // 1. Single-pass left-rounded frosted vibrancy sidebar (`pal.sidebar_bg`, zero double-alpha seam!)
+        fill_vibrancy_glass_left_rounded(
+            fb,
+            blur,
+            wx,
+            wy,
+            SIDEBAR_W,
+            wh,
+            pal.radius,
+            pal.sidebar_bg,
+            pal.sidebar_alpha,
+        );
+        fill_rect_alpha(fb, wx + SIDEBAR_W, wy + 1, 1, wh - 2, pal.divider, pal.divider_alpha);
 
-        // Traffic lights inset 14px top-left inside full-height sidebar
-        fill_aa_circle(fb, (wx + 22) as f32, (wy + 21) as f32, 6.0, 0xFF5F56, 255);
-        fill_aa_circle(fb, (wx + 42) as f32, (wy + 21) as f32, 6.0, 0xFFBD2E, 255);
-        fill_aa_circle(fb, (wx + 62) as f32, (wy + 21) as f32, 6.0, 0x27C93F, 255);
+        // Subtle app brand title right of interactive traffic lights (matching Settings chrome 1:1!)
+        text.draw(fb, FontKind::SansSemiBold, 13, wx + 82, wy + 15, "Files", pal.ink_primary, 248);
 
-        self.draw_sidebar(fb, text, wx, wy, wh, acc);
+        self.draw_sidebar(fb, text, wx, wy, wh, pal);
 
         let main_x = wx + SIDEBAR_W + 1;
         let main_w = ww - SIDEBAR_W - 2;
 
-        // 2. Ultra-Clean Top Toolbar (`44px`): `< >` + Active Folder Title | Right: [Progress Pie] [4 Views] [Search]
-        self.draw_toolbar(fb, text, main_x, wy, main_w, acc, p_fg);
+        // 2. Unified `48px` Top Toolbar (`< >` + Active Folder Title + Quick Power Buttons + 4-Mode View Switcher + Search)
+        self.draw_toolbar(fb, text, main_x, wy, main_w, pal);
 
         let mut cur_y = wy + TOOLBAR_H;
 
         // 3. Ghost Tab Bar — STRICTLY HIDDEN when 1 tab open!
         if self.tabs.len() > 1 {
-            self.draw_tab_bar(fb, text, main_x, cur_y, main_w, acc);
+            self.draw_tab_bar(fb, text, main_x, cur_y, main_w, pal);
             cur_y += TABBAR_H;
         }
 
         // 4. Contextual Search Scope Strip — ONLY visible while searching!
         if self.search_focused || !self.search_query.is_empty() {
-            self.draw_search_scope_bar(fb, text, main_x, cur_y, main_w, acc, p_fg);
+            self.draw_search_scope_bar(fb, text, main_x, cur_y, main_w, pal);
             cur_y += 30;
         }
 
@@ -1019,30 +1127,56 @@ impl FilesAppState {
         let tab = self.cur_tab();
         if tab.dual_pane {
             let half_w = (main_w - 1) / 2;
-            self.draw_pane(fb, text, atlas, atlas_ready, 0, main_x, cur_y, half_w, stage_h, acc, acc_hi, true);
-            fill_rect_alpha(fb, main_x + half_w, cur_y, 1, stage_h, 0xFFFFFF, 22);
-            self.draw_pane(fb, text, atlas, atlas_ready, 1, main_x + half_w + 1, cur_y, main_w - half_w - 1, stage_h, acc, acc_hi, true);
+            self.draw_pane(fb, text, atlas, atlas_ready, 0, main_x, cur_y, half_w, stage_h, pal, true);
+            fill_rect_alpha(fb, main_x + half_w, cur_y, 1, stage_h, pal.divider, pal.divider_alpha);
+            self.draw_pane(
+                fb,
+                text,
+                atlas,
+                atlas_ready,
+                1,
+                main_x + half_w + 1,
+                cur_y,
+                main_w - half_w - 1,
+                stage_h,
+                pal,
+                true,
+            );
         } else {
-            self.draw_pane(fb, text, atlas, atlas_ready, tab.active_pane, main_x, cur_y, main_w, stage_h, acc, acc_hi, false);
+            self.draw_pane(
+                fb,
+                text,
+                atlas,
+                atlas_ready,
+                tab.active_pane,
+                main_x,
+                cur_y,
+                main_w,
+                stage_h,
+                pal,
+                false,
+            );
         }
 
-        // 6. Interactive `26px` Bottom Path Bar & Status Bar
-        self.draw_path_bar(fb, text, main_x, wy + wh - PATHBAR_H, main_w, acc);
+        // 6. Interactive `26px` Bottom Path Bar & Status Bar + Live Icon Size Slider
+        self.draw_path_bar(fb, text, main_x, wy + wh - PATHBAR_H, main_w, pal);
 
-        // 7. Rubber-band Marquee Selection Box
+        // 7. Rubber-band Marquee Selection Box (clamped strictly to stage bounds)
         if let (Some((sx, sy)), Some((cx, cy))) = (self.marquee_start, self.marquee_cur) {
-            let rx = sx.min(cx);
-            let ry = sy.min(cy);
-            let rw = (sx - cx).abs();
-            let rh = (sy - cy).abs();
+            let x0 = sx.min(cx).clamp(main_x + 2, main_x + main_w - 2);
+            let y0 = sy.min(cy).clamp(cur_y + 2, wy + wh - PATHBAR_H - 2);
+            let x1 = sx.max(cx).clamp(main_x + 2, main_x + main_w - 2);
+            let y1 = sy.max(cy).clamp(cur_y + 2, wy + wh - PATHBAR_H - 2);
+            let rw = x1 - x0;
+            let rh = y1 - y0;
             if rw > 4 && rh > 4 {
-                fill_rounded_rect(fb, rx, ry, rw, rh, 4.0, acc, 34);
-                draw_rounded_border(fb, rx, ry, rw, rh, 4.0, acc, 165);
+                fill_rounded_rect(fb, x0, y0, rw, rh, 5.0, pal.accent, if pal.is_light { 36 } else { 44 });
+                draw_rounded_border(fb, x0, y0, rw, rh, 5.0, pal.accent, 185);
             }
         }
     }
 
-    /// Renders floating popovers, right-click context menu (+ Quick Actions cascade),
+    /// Renders floating popovers, drag ghost badge, right-click context menu (+ Quick Actions cascade),
     /// and centered modal overlays ABOVE all sibling windows in `Desktop::render`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_popups_and_overlays(
@@ -1055,31 +1189,52 @@ impl FilesAppState {
         wx: i32,
         wy: i32,
         ww: i32,
-        acc: u32,
-        acc_hi: u32,
+        pal: &ThemePalette,
     ) {
-        let p_fg = accent_fg(acc);
         let main_x = wx + SIDEBAR_W + 1;
         let main_w = ww - SIDEBAR_W - 2;
 
+        // Floating Drag Ghost Pill while dragging file(s)
+        if let Some(ref dg) = self.drag
+            && dg.moved
+        {
+            let count = dg.node_ids.len();
+            let label = if count == 1 {
+                self.engine
+                    .nodes
+                    .get(&dg.node_ids[0])
+                    .map(|n| format!("Move “{}”", n.name))
+                    .unwrap_or_else(|| "Moving 1 item".into())
+            } else {
+                format!("Moving {count} items")
+            };
+            let short = Self::truncate_ellipsis(text, FontKind::SansSemiBold, 11, &label, 176);
+            let pw = (text.measure(FontKind::SansSemiBold, 11, &short) + 22).clamp(90, 200);
+            let gx = (self.mouse_x + 14).clamp(10, WIDTH as i32 - pw - 10);
+            let gy = (self.mouse_y + 12).clamp(36, HEIGHT as i32 - 36);
+            draw_subtle_shadow(fb, gx, gy, pw, 26, 13.0, 10, 4, 88.0);
+            fill_rounded_rect(fb, gx, gy, pw, 26, 13.0, pal.accent, 242);
+            text.draw(fb, FontKind::SansSemiBold, 11, gx + 11, gy + 6, &short, pal.ink_on_accent, 255);
+        }
+
         // 8. Anchored Popovers (Transfers Progress Pie Card / Back History Dropdown)
         if self.transfers_popover_open {
-            self.draw_transfers_popover(fb, blur, text, main_x + main_w - 296, wy + TOOLBAR_H + 4, acc);
+            self.draw_transfers_popover(fb, blur, text, main_x + main_w - 296, wy + TOOLBAR_H + 4, pal);
         }
         if self.history_popover_open {
-            self.draw_history_popover(fb, blur, text, main_x + 12, wy + TOOLBAR_H + 4);
+            self.draw_history_popover(fb, blur, text, main_x + 12, wy + TOOLBAR_H + 4, pal);
         }
 
         // 9. Right-Click Context Menu & Context-Sensitive `Quick Actions ›` Cascade Submenu
         if self.ctx_menu.open {
-            self.draw_context_menu(fb, blur, text, acc, p_fg);
+            self.draw_context_menu(fb, blur, text, pal);
         }
 
         // 10. Floating Overlays (Animated Space Preview / Batch Rename / Previous Versions / Connect to Server / Conflict / Safe Eject / Get Info)
         if let Some(ref ov) = self.overlay {
-            self.draw_overlay(fb, blur, text, atlas, atlas_ready, ov, self.space_preview_anim, acc, acc_hi, p_fg);
+            self.draw_overlay(fb, blur, text, atlas, atlas_ready, ov, self.space_preview_anim, pal);
         } else if let Some((ref ov, anim_t)) = self.closing_preview {
-            self.draw_overlay(fb, blur, text, atlas, atlas_ready, ov, anim_t, acc, acc_hi, p_fg);
+            self.draw_overlay(fb, blur, text, atlas, atlas_ready, ov, anim_t, pal);
         }
     }
 
@@ -1090,144 +1245,207 @@ impl FilesAppState {
         wx: i32,
         wy: i32,
         wh: i32,
-        acc: u32,
+        pal: &ThemePalette,
     ) {
         let active_src = &self.cur_tab().active().source;
-        let mut sy = wy + 48;
-        let max_y = wy + wh - 12;
+        let min_y = wy + 46;
+        let max_y = wy + wh - 10;
+        let mut sy = wy + 52 - self.sidebar_scroll;
 
-        // Group 1: Favorites
-        text.draw(fb, FontKind::SansSemiBold, 10, wx + 16, sy, "Favorites", DIM, 235);
+        let draw_sec_hdr = |fb: &mut [u8; FB_LEN], text: &mut TextEngine, y: i32, title: &str, open: bool, extra: Option<&str>| {
+            if y < min_y || y + 16 > max_y {
+                return;
+            }
+            let hov = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (y - 2..=y + 16).contains(&self.mouse_y);
+            let col = if hov { pal.ink_secondary } else { pal.ink_tertiary };
+            text.draw(fb, FontKind::SansSemiBold, 10, wx + 16, y, title, col, 240);
+            if let Some(ex) = extra {
+                let tw = text.measure(FontKind::SansSemiBold, 10, title);
+                text.draw_clipped(fb, FontKind::SansMedium, 10, wx + 24 + tw, y, wx + SIDEBAR_W - 28, ex, pal.accent, 235);
+            }
+            if open {
+                draw_sym_chevron_down(fb, (wx + SIDEBAR_W - 18) as f32, (y + 6) as f32, col, 210);
+            } else {
+                draw_sym_chevron_right(fb, (wx + SIDEBAR_W - 18) as f32, (y + 6) as f32, col, 210);
+            }
+        };
+
+        // Group 1: Favorites (pure navigation; Trash moved cleanly below Locations!)
+        draw_sec_hdr(fb, text, sy, "Favorites", self.fav_open, None);
         sy += 18;
         if self.fav_open {
-            let favs: [(&str, PaneSource, u8); 7] = [
+            let favs: [(&str, PaneSource, u8); 6] = [
                 ("Recents", PaneSource::Recents, 0),
                 ("Applications", PaneSource::Folder(self.engine.applications_id), 1),
                 ("Desktop", PaneSource::Folder(self.engine.desktop_id), 2),
                 ("Documents", PaneSource::Folder(self.engine.documents_id), 3),
                 ("Downloads", PaneSource::Folder(self.engine.downloads_id), 4),
                 ("Pictures", PaneSource::Folder(self.engine.pictures_id), 5),
-                ("Trash", PaneSource::Folder(self.engine.trash_id), 6),
             ];
             for (lbl, src, sym) in favs {
-                if sy + 26 > max_y {
-                    break;
+                if sy >= min_y && sy + 26 <= max_y {
+                    let active = *active_src == src;
+                    let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
+                    if active {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
+                    } else if hovered {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
+                    }
+                    let ic = if active { pal.accent } else { pal.ink_secondary };
+                    let cx = (wx + 26) as f32;
+                    let cy = (sy + 13) as f32;
+                    match sym {
+                        0 => draw_sym_clock_sm(fb, cx, cy, ic, 245),
+                        1 => draw_sym_apps(fb, cx, cy, ic, 245),
+                        2 => draw_sym_desktop(fb, cx, cy, ic, 245),
+                        3 => draw_sym_doc(fb, cx, cy, ic, 245),
+                        4 => draw_sym_download(fb, cx, cy, ic, 245),
+                        _ => draw_sym_gallery(fb, wx + 20, sy + 7, ic, 245),
+                    }
+                    text.draw_clipped(
+                        fb,
+                        if active { FontKind::SansSemiBold } else { FontKind::SansMedium },
+                        12,
+                        wx + 42,
+                        sy + 6,
+                        wx + SIDEBAR_W - 14,
+                        lbl,
+                        if active { pal.ink_primary } else { pal.ink_secondary },
+                        250,
+                    );
                 }
-                let active = *active_src == src;
-                if active {
-                    fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 7.0, 0xFFFFFF, 22);
-                }
-                let ic = if active { INK } else { 0x98989F };
-                let cx = (wx + 26) as f32;
-                let cy = (sy + 13) as f32;
-                match sym {
-                    0 => draw_sym_clock_sm(fb, cx, cy, ic, 240),
-                    1 => draw_sym_apps(fb, cx, cy, ic, 240),
-                    2 => draw_sym_desktop(fb, cx, cy, ic, 240),
-                    3 => draw_sym_doc(fb, cx, cy, ic, 240),
-                    4 => draw_sym_download(fb, cx, cy, ic, 240),
-                    5 => draw_sym_gallery(fb, wx + 20, sy + 7, ic, 240),
-                    _ => draw_sym_trash(fb, cx, cy, ic, 240),
-                }
-                text.draw_clipped(
-                    fb,
-                    if active { FontKind::SansSemiBold } else { FontKind::SansRegular },
-                    12,
-                    wx + 42,
-                    sy + 6,
-                    wx + SIDEBAR_W - 14,
-                    lbl,
-                    if active { INK } else { MUTED },
-                    if active { 252 } else { 232 },
-                );
                 sy += 27;
             }
             // Pinned Smart Folders right under Favorites
             for sf in &self.engine.smart_folders {
-                if sy + 26 > max_y {
-                    break;
+                if sy >= min_y && sy + 26 <= max_y {
+                    let active = *active_src == PaneSource::SmartFolder(sf.id);
+                    let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
+                    if active {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
+                    } else if hovered {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
+                    }
+                    draw_sym_smart_folder(fb, (wx + 26) as f32, (sy + 13) as f32, if active { pal.accent } else { pal.ink_secondary }, 245);
+                    let sname = Self::truncate_ellipsis(text, if active { FontKind::SansSemiBold } else { FontKind::SansMedium }, 12, &sf.name, SIDEBAR_W - 56);
+                    text.draw_clipped(
+                        fb,
+                        if active { FontKind::SansSemiBold } else { FontKind::SansMedium },
+                        12,
+                        wx + 42,
+                        sy + 6,
+                        wx + SIDEBAR_W - 14,
+                        &sname,
+                        if active { pal.ink_primary } else { pal.ink_secondary },
+                        245,
+                    );
                 }
-                let active = *active_src == PaneSource::SmartFolder(sf.id);
-                if active {
-                    fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 7.0, 0xFFFFFF, 22);
-                }
-                draw_sym_smart_folder(fb, (wx + 26) as f32, (sy + 13) as f32, if active { INK } else { 0x98989F }, 240);
-                text.draw_clipped(
-                    fb,
-                    if active { FontKind::SansSemiBold } else { FontKind::SansRegular },
-                    12,
-                    wx + 42,
-                    sy + 6,
-                    wx + SIDEBAR_W - 14,
-                    &sf.name,
-                    if active { INK } else { MUTED },
-                    236,
-                );
                 sy += 27;
             }
         }
 
         // Group 2: Locations (System disk + hover bar, USB, Disk Images, Remote SFTP/SMB with `⏏`)
         sy += 8;
-        if sy + 20 <= max_y {
-            text.draw(fb, FontKind::SansSemiBold, 10, wx + 16, sy, "Locations", DIM, 235);
-            sy += 18;
-        }
+        draw_sec_hdr(fb, text, sy, "Locations", self.loc_open, None);
+        sy += 18;
         if self.loc_open {
             for loc in &self.engine.locations {
-                if sy + 28 > max_y {
-                    break;
-                }
-                let active = *active_src == PaneSource::Folder(loc.root_node);
-                let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
-                if active {
-                    fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 7.0, 0xFFFFFF, 22);
-                }
-                let ic = if active { INK } else { 0x98989F };
-                match loc.kind {
-                    LocationKind::RemoteServer => draw_sym_server(fb, (wx + 26) as f32, (sy + 13) as f32, ic, 240),
-                    _ => draw_sym_drive(fb, (wx + 26) as f32, (sy + 13) as f32, ic, 240),
-                }
-                let name_max = if loc.ejectable { wx + SIDEBAR_W - 34 } else { wx + SIDEBAR_W - 14 };
-                text.draw_clipped(
-                    fb,
-                    if active { FontKind::SansSemiBold } else { FontKind::SansRegular },
-                    12,
-                    wx + 42,
-                    sy + 6,
-                    name_max,
-                    &loc.name,
-                    if active { INK } else { MUTED },
-                    240,
-                );
-                if loc.ejectable {
-                    draw_sym_eject(fb, (wx + SIDEBAR_W - 22) as f32, (sy + 13) as f32, MUTED, 230);
-                } else if hovered && loc.total_bytes > 0 {
-                    // Subtle capacity bar on hover over System Disk!
-                    let bw = SIDEBAR_W - 56;
-                    let fill_w = (((bw as u64) * loc.used_bytes) / loc.total_bytes).clamp(4, bw as u64) as i32;
-                    fill_rounded_rect(fb, wx + 42, sy + 22, bw, 2, 1.0, 0x2E2E36, 255);
-                    fill_rounded_rect(fb, wx + 42, sy + 22, fill_w, 2, 1.0, acc, 235);
+                if sy >= min_y && sy + 26 <= max_y {
+                    let active = *active_src == PaneSource::Folder(loc.root_node);
+                    let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
+                    if active {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
+                    } else if hovered {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
+                    }
+                    let ic = if active { pal.accent } else { pal.ink_secondary };
+                    match loc.kind {
+                        LocationKind::RemoteServer => draw_sym_server(fb, (wx + 26) as f32, (sy + 13) as f32, ic, 245),
+                        _ => draw_sym_drive(fb, (wx + 26) as f32, (sy + 13) as f32, ic, 245),
+                    }
+                    let name_max = if loc.ejectable { wx + SIDEBAR_W - 36 } else { wx + SIDEBAR_W - 14 };
+                    let lname = Self::truncate_ellipsis(text, if active { FontKind::SansSemiBold } else { FontKind::SansMedium }, 12, &loc.name, name_max - (wx + 42));
+                    text.draw_clipped(
+                        fb,
+                        if active { FontKind::SansSemiBold } else { FontKind::SansMedium },
+                        12,
+                        wx + 42,
+                        sy + 6,
+                        name_max,
+                        &lname,
+                        if active { pal.ink_primary } else { pal.ink_secondary },
+                        245,
+                    );
+                    if loc.ejectable {
+                        let ej_hov = hovered && self.mouse_x >= wx + SIDEBAR_W - 34;
+                        if ej_hov {
+                            fill_rounded_rect(fb, wx + SIDEBAR_W - 32, sy + 4, 18, 18, 5.0, pal.pill_bg, 235);
+                        }
+                        draw_sym_eject(fb, (wx + SIDEBAR_W - 23) as f32, (sy + 13) as f32, if ej_hov { pal.status_red } else { pal.ink_secondary }, 240);
+                    } else if hovered && loc.total_bytes > 0 {
+                        let bw = SIDEBAR_W - 56;
+                        let fill_w = (((bw as u64) * loc.used_bytes) / loc.total_bytes).clamp(4, bw as u64) as i32;
+                        fill_rounded_rect(fb, wx + 42, sy + 22, bw, 2, 1.0, pal.control_track, 255);
+                        fill_rounded_rect(fb, wx + 42, sy + 22, fill_w, 2, 1.0, pal.accent, 235);
+                    }
                 }
                 sy += 27;
             }
         }
 
-        // Group 3: Tags (7 minimalist pastel dots)
+        // Dedicated Trash section separated cleanly from Favorites
+        sy += 4;
+        if sy >= min_y && sy < max_y {
+            fill_rect_alpha(fb, wx + 16, sy, SIDEBAR_W - 32, 1, pal.divider, pal.divider_alpha);
+        }
+        sy += 6;
+        if sy >= min_y && sy + 26 <= max_y {
+            let trash_src = PaneSource::Folder(self.engine.trash_id);
+            let active = *active_src == trash_src;
+            let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
+            if active {
+                fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
+            } else if hovered {
+                fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
+            }
+            let trash_count = self.engine.children_sorted(self.engine.trash_id, SortColumn::Name, true).len();
+            draw_sym_trash(fb, (wx + 26) as f32, (sy + 13) as f32, if active { pal.accent } else { pal.ink_secondary }, 245);
+            text.draw(fb, if active { FontKind::SansSemiBold } else { FontKind::SansMedium }, 12, wx + 42, sy + 6, "Trash", if active { pal.ink_primary } else { pal.ink_secondary }, 250);
+            if trash_count > 0 {
+                let cnt_s = format!("{trash_count}");
+                let cw = text.measure(FontKind::SansSemiBold, 10, &cnt_s);
+                fill_rounded_rect(fb, wx + SIDEBAR_W - 24 - cw, sy + 6, cw + 10, 14, 7.0, pal.pill_bg, 235);
+                text.draw(fb, FontKind::SansSemiBold, 10, wx + SIDEBAR_W - 19 - cw, sy + 7, &cnt_s, pal.ink_secondary, 235);
+            }
+        }
+        sy += 27;
+
+        // Group 3: Tags (7 minimalist pastel dots with live hover name feedback!)
         sy += 8;
-        if sy + 36 <= max_y {
-            text.draw(fb, FontKind::SansSemiBold, 10, wx + 16, sy, "Tags", DIM, 235);
-            sy += 20;
-            if self.tags_open {
-                // Render all 7 clean pastel tag dots in a compact single row OR selectable pills when tall
-                for (ti, &col) in TAG_COLORS.iter().enumerate() {
-                    let tx = wx + 22 + (ti as i32) * 22;
-                    let active = *active_src == PaneSource::Tag(ti);
-                    if active {
-                        draw_rounded_border(fb, tx - 7, sy - 7, 14, 14, 7.0, INK, 220);
+        let mut hovered_tag_lbl: Option<&str> = None;
+        if self.tags_open {
+            let dot_y = sy + 20;
+            if (dot_y - 10..=dot_y + 10).contains(&self.mouse_y) {
+                for (ti, name) in TAG_NAMES.iter().enumerate() {
+                    let tx = wx + 22 + (ti as i32) * 23;
+                    if (tx - 9..=tx + 9).contains(&self.mouse_x) {
+                        hovered_tag_lbl = Some(*name);
+                        break;
                     }
-                    fill_aa_circle(fb, tx as f32, sy as f32, 4.6, col, 245);
                 }
+            }
+        }
+        draw_sec_hdr(fb, text, sy, "Tags", self.tags_open, hovered_tag_lbl);
+        sy += 20;
+        if self.tags_open && sy - 7 >= min_y && sy + 9 <= max_y {
+            for (ti, &col) in TAG_COLORS.iter().enumerate() {
+                let tx = wx + 22 + (ti as i32) * 23;
+                let active = *active_src == PaneSource::Tag(ti);
+                let hov = (tx - 9..=tx + 9).contains(&self.mouse_x) && (sy - 9..=sy + 9).contains(&self.mouse_y);
+                if active || hov {
+                    draw_rounded_border(fb, tx - 8, sy - 8, 16, 16, 8.0, if active { pal.accent } else { pal.ink_secondary }, if active { 235 } else { 145 });
+                }
+                fill_aa_circle(fb, tx as f32, sy as f32, 4.8, col, 250);
             }
         }
     }
@@ -1240,88 +1458,141 @@ impl FilesAppState {
         mx: i32,
         wy: i32,
         mw: i32,
-        acc: u32,
-        _p_fg: u32,
+        pal: &ThemePalette,
     ) {
-        fill_rect_alpha(fb, mx, wy + TOOLBAR_H, mw, 1, 0xFFFFFF, 16);
+        fill_rect_alpha(fb, mx, wy + TOOLBAR_H, mw, 1, pal.divider, pal.divider_alpha);
         let tab = self.cur_tab();
         let pane = tab.active();
 
-        // `< >` History Arrows
-        draw_sym_chevron_left(fb, (mx + 20) as f32, (wy + 22) as f32, if pane.back_stack.is_empty() { DIM } else { INK }, 235);
-        draw_sym_chevron_right(fb, (mx + 42) as f32, (wy + 22) as f32, if pane.forward_stack.is_empty() { DIM } else { INK }, 235);
+        // `< >` History Arrow Pills (matching Settings back-button tactility!)
+        let can_back = !pane.back_stack.is_empty();
+        let can_fwd = !pane.forward_stack.is_empty();
+        let back_hov = can_back && (mx + 12..=mx + 38).contains(&self.mouse_x) && (wy + 11..=wy + 37).contains(&self.mouse_y);
+        let fwd_hov = can_fwd && (mx + 42..=mx + 68).contains(&self.mouse_x) && (wy + 11..=wy + 37).contains(&self.mouse_y);
+        fill_rounded_rect(fb, mx + 12, wy + 11, 26, 26, 7.0, if back_hov { pal.card_hover } else { pal.pill_bg }, if can_back { 220 } else { 120 });
+        draw_rounded_border(fb, mx + 12, wy + 11, 26, 26, 7.0, pal.card_border, if can_back { pal.card_border_alpha } else { 14 });
+        draw_sym_chevron_left(fb, (mx + 25) as f32, (wy + 24) as f32, if can_back { pal.ink_primary } else { pal.ink_tertiary }, if can_back { 245 } else { 140 });
+
+        fill_rounded_rect(fb, mx + 42, wy + 11, 26, 26, 7.0, if fwd_hov { pal.card_hover } else { pal.pill_bg }, if can_fwd { 220 } else { 120 });
+        draw_rounded_border(fb, mx + 42, wy + 11, 26, 26, 7.0, pal.card_border, if can_fwd { pal.card_border_alpha } else { 14 });
+        draw_sym_chevron_right(fb, (mx + 55) as f32, (wy + 24) as f32, if can_fwd { pal.ink_primary } else { pal.ink_tertiary }, if can_fwd { 245 } else { 140 });
+
+        let (rel_tab_x, rel_dual_x, rel_srv_x, rel_seg_x, rel_search_x, search_w) = self.toolbar_metrics(mw);
+        let btn_tab_x = mx + rel_tab_x;
+        let btn_dual_x = mx + rel_dual_x;
+        let btn_srv_x = mx + rel_srv_x;
+        let seg_x = mx + rel_seg_x;
+        let search_x = mx + rel_search_x;
+        let seg_w = 112;
 
         // Bold 15px Active Folder Title
         let title = self.source_title(&pane.source);
         let in_trash = pane.source == PaneSource::Folder(self.engine.trash_id);
-        let seg_w = 112;
-        let search_w = 136;
-        let search_x = mx + mw - search_w - 14;
-        let seg_x = search_x - seg_w - 12;
-        let title_max = seg_x - if in_trash { 86 } else { 36 };
-        text.draw_clipped(fb, FontKind::SansSemiBold, 15, mx + 62, wy + 13, title_max, &title, INK, 255);
+        let title_max = if in_trash {
+            mx + self.trash_empty_btn_x(mw) - 8
+        } else {
+            btn_tab_x - if self.engine.active_jobs_progress().is_some() { 38 } else { 14 }
+        };
+        let trunc_title = Self::truncate_ellipsis(text, FontKind::SansSemiBold, 15, &title, (title_max - (mx + 78)).max(44));
+        text.draw_clipped(fb, FontKind::SansSemiBold, 15, mx + 78, wy + 15, title_max, &trunc_title, pal.ink_primary, 255);
 
-        // Inside Trash ONLY: single clean `Empty` secondary button
+        // Inside Trash ONLY: single clean `Empty` secondary button with exact synchronized bounds
         if in_trash {
-            let tw = text.measure(FontKind::SansSemiBold, 15, &title).min(120);
-            draw_neutral_btn(fb, text, mx + 62 + tw + 14, wy + 9, 62, 26, "Empty", false);
+            let ex = mx + self.trash_empty_btn_x(mw);
+            let hov = (ex..=ex + 64).contains(&self.mouse_x) && (wy + 11..=wy + 37).contains(&self.mouse_y);
+            draw_neutral_btn_themed(fb, text, pal, ex, wy + 11, 64, 26, "Empty", hov);
         }
 
         // Minimal `18px` Circular Progress Pie ONLY when background jobs are active!
         if let Some(pct) = self.engine.active_jobs_progress() {
-            let px = (seg_x - 20) as f32;
-            let py = (wy + 22) as f32;
-            draw_progress_pie(fb, px, py, 9.0, pct, acc);
+            let px = (btn_tab_x - 18) as f32;
+            let py = (wy + 24) as f32;
+            draw_progress_pie(fb, px, py, 9.0, pct, pal.accent);
         }
 
+        // Discoverable Power-Action Icon Buttons (`New Tab +` | `Dual Pane ◫` | `Connect to Server`)
+        let tab_hov = (btn_tab_x..=btn_tab_x + 26).contains(&self.mouse_x) && (wy + 12..=wy + 36).contains(&self.mouse_y);
+        fill_rounded_rect(fb, btn_tab_x, wy + 12, 26, 24, 7.0, if tab_hov { pal.card_hover } else { pal.pill_bg }, 230);
+        draw_rounded_border(fb, btn_tab_x, wy + 12, 26, 24, 7.0, pal.card_border, pal.card_border_alpha);
+        draw_aa_line(fb, (btn_tab_x + 9) as f32, (wy + 24) as f32, (btn_tab_x + 17) as f32, (wy + 24) as f32, 0.9, pal.ink_primary, 235);
+        draw_aa_line(fb, (btn_tab_x + 13) as f32, (wy + 20) as f32, (btn_tab_x + 13) as f32, (wy + 28) as f32, 0.9, pal.ink_primary, 235);
+
+        let dual_hov = (btn_dual_x..=btn_dual_x + 26).contains(&self.mouse_x) && (wy + 12..=wy + 36).contains(&self.mouse_y);
+        let dual_on = tab.dual_pane;
+        fill_rounded_rect(fb, btn_dual_x, wy + 12, 26, 24, 7.0, if dual_on { pal.accent } else if dual_hov { pal.card_hover } else { pal.pill_bg }, 238);
+        draw_rounded_border(fb, btn_dual_x, wy + 12, 26, 24, 7.0, if dual_on { pal.accent } else { pal.card_border }, if dual_on { 200 } else { pal.card_border_alpha });
+        let dual_ic = if dual_on { pal.ink_on_accent } else { pal.ink_primary };
+        draw_rounded_border(fb, btn_dual_x + 6, wy + 18, 14, 12, 2.5, dual_ic, 235);
+        fill_rect_alpha(fb, btn_dual_x + 13, wy + 18, 1, 12, dual_ic, 235);
+
+        let srv_hov = (btn_srv_x..=btn_srv_x + 26).contains(&self.mouse_x) && (wy + 12..=wy + 36).contains(&self.mouse_y);
+        fill_rounded_rect(fb, btn_srv_x, wy + 12, 26, 24, 7.0, if srv_hov { pal.card_hover } else { pal.pill_bg }, 230);
+        draw_rounded_border(fb, btn_srv_x, wy + 12, 26, 24, 7.0, pal.card_border, pal.card_border_alpha);
+        draw_sym_server(fb, (btn_srv_x + 13) as f32, (wy + 24) as f32, pal.ink_primary, 235);
+
         // 4-Mode View Switcher Segment (`Icons` | `List` | `Columns` | `Gallery`)
-        fill_rounded_rect(fb, seg_x, wy + 10, seg_w, 24, 7.0, 0x202028, 235);
-        draw_rounded_border(fb, seg_x, wy + 10, seg_w, 24, 7.0, 0xFFFFFF, 16);
+        fill_rounded_rect(fb, seg_x, wy + 12, seg_w, 24, 7.0, pal.input_bg, 242);
+        draw_rounded_border(fb, seg_x, wy + 12, seg_w, 24, 7.0, pal.card_border, pal.card_border_alpha);
         let active_m = match tab.view_mode {
             FilesViewMode::Icons => 0,
             FilesViewMode::List => 1,
             FilesViewMode::Columns => 2,
             FilesViewMode::Gallery => 3,
         };
-        fill_rounded_rect(fb, seg_x + 2 + active_m * 27, wy + 12, 26, 20, 5.0, 0x353540, 250);
-        draw_sym_grid(fb, seg_x + 9, wy + 16, if active_m == 0 { INK } else { MUTED }, 240);
-        draw_sym_list(fb, seg_x + 36, wy + 16, if active_m == 1 { INK } else { MUTED }, 240);
-        draw_sym_columns(fb, seg_x + 63, wy + 16, if active_m == 2 { INK } else { MUTED }, 240);
-        draw_sym_gallery(fb, seg_x + 90, wy + 16, if active_m == 3 { INK } else { MUTED }, 240);
+        if (seg_x..=seg_x + seg_w).contains(&self.mouse_x) && (wy + 12..=wy + 36).contains(&self.mouse_y) {
+            let hm = ((self.mouse_x - seg_x) / 28).clamp(0, 3);
+            if hm != active_m {
+                fill_rounded_rect(fb, seg_x + 2 + hm * 27, wy + 14, 26, 20, 5.0, pal.card_hover, 180);
+            }
+        }
+        fill_rounded_rect(fb, seg_x + 2 + active_m * 27, wy + 14, 26, 20, 5.0, pal.pill_active_bg, 252);
+        draw_rounded_border(fb, seg_x + 2 + active_m * 27, wy + 14, 26, 20, 5.0, pal.card_border, pal.card_border_alpha);
+        draw_sym_grid(fb, seg_x + 9, wy + 18, if active_m == 0 { pal.ink_primary } else { pal.ink_secondary }, 245);
+        draw_sym_list(fb, seg_x + 36, wy + 18, if active_m == 1 { pal.ink_primary } else { pal.ink_secondary }, 245);
+        draw_sym_columns(fb, seg_x + 63, wy + 18, if active_m == 2 { pal.ink_primary } else { pal.ink_secondary }, 245);
+        draw_sym_gallery(fb, seg_x + 90, wy + 18, if active_m == 3 { pal.ink_primary } else { pal.ink_secondary }, 245);
 
-        // Expandable Clean Search Input Box
-        fill_rounded_rect(fb, search_x, wy + 10, search_w, 24, 7.0, 0x202028, 235);
+        // Expandable Clean Search Input Box (with blinking caret!)
+        fill_rounded_rect(fb, search_x, wy + 12, search_w, 24, 7.0, pal.input_bg, 244);
         draw_rounded_border(
             fb,
             search_x,
-            wy + 10,
+            wy + 12,
             search_w,
             24,
             7.0,
-            if self.search_focused { acc } else { 0xFFFFFF },
-            if self.search_focused { 120 } else { 18 },
+            if self.search_focused { pal.accent } else { pal.card_border },
+            if self.search_focused { 195 } else { pal.card_border_alpha },
         );
-        draw_icon_search(fb, (search_x + 13) as f32, (wy + 21) as f32, 3.8, MUTED, 225);
+        draw_icon_search(fb, (search_x + 13) as f32, (wy + 23) as f32, 3.8, pal.ink_secondary, 230);
         if self.search_query.is_empty() {
-            text.draw(fb, FontKind::SansRegular, 11, search_x + 25, wy + 15, "Search", DIM, 225);
+            text.draw(fb, FontKind::SansRegular, 11, search_x + 25, wy + 17, "Search", pal.ink_tertiary, 225);
+            if self.search_focused && (self.ui_tick_ms / 480).is_multiple_of(2) {
+                fill_rect_alpha(fb, search_x + 25, wy + 17, 1, 13, pal.accent, 245);
+            }
         } else {
             text.draw_clipped(
                 fb,
                 FontKind::SansRegular,
                 11,
                 search_x + 24,
-                wy + 15,
-                search_x + search_w - 20,
+                wy + 17,
+                search_x + search_w - 22,
                 &self.search_query,
-                INK,
-                250,
+                pal.ink_primary,
+                252,
             );
+            if self.search_focused && (self.ui_tick_ms / 480).is_multiple_of(2) {
+                let qw = text.measure(FontKind::SansRegular, 11, &self.search_query);
+                let cx = (search_x + 25 + qw).min(search_x + search_w - 22);
+                fill_rect_alpha(fb, cx, wy + 17, 1, 13, pal.accent, 245);
+            }
             // Crisp clickable `×` clear button inside Search box
             let cx = (search_x + search_w - 11) as f32;
-            let cy = (wy + 22) as f32;
-            fill_aa_circle(fb, cx, cy, 6.0, 0x3A3A46, 230);
-            draw_aa_line(fb, cx - 2.4, cy - 2.4, cx + 2.4, cy + 2.4, 0.75, INK, 230);
-            draw_aa_line(fb, cx + 2.4, cy - 2.4, cx - 2.4, cy + 2.4, 0.75, INK, 230);
+            let cy = (wy + 24) as f32;
+            fill_aa_circle(fb, cx, cy, 6.0, pal.pill_bg, 245);
+            draw_aa_line(fb, cx - 2.3, cy - 2.3, cx + 2.3, cy + 2.3, 0.8, pal.ink_secondary, 240);
+            draw_aa_line(fb, cx + 2.3, cy - 2.3, cx - 2.3, cy + 2.3, 0.8, pal.ink_secondary, 240);
         }
     }
 
@@ -1332,44 +1603,62 @@ impl FilesAppState {
         mx: i32,
         ty: i32,
         mw: i32,
-        _acc: u32,
+        pal: &ThemePalette,
     ) {
-        fill_rect_alpha(fb, mx, ty, mw, TABBAR_H, 0x121216, 230);
-        fill_rect_alpha(fb, mx, ty + TABBAR_H - 1, mw, 1, 0xFFFFFF, 14);
+        fill_rect_alpha(fb, mx, ty, mw, TABBAR_H, pal.sidebar_bg, if pal.is_light { 215 } else { 225 });
+        fill_rect_alpha(fb, mx, ty + TABBAR_H - 1, mw, 1, pal.divider, pal.divider_alpha);
         let n = self.tabs.len().max(1) as i32;
-        let tw = ((mw - 32) / n).clamp(90, 220);
+        let avail = (mw - 34).max(48);
+        let tw = (avail / n).clamp(48, 220).min(avail / n);
         for (i, t) in self.tabs.iter().enumerate() {
             let tx = mx + (i as i32) * tw;
             let active = i == self.active_tab;
+            let hovered = (tx..tx + tw).contains(&self.mouse_x) && (ty..ty + TABBAR_H).contains(&self.mouse_y);
             if active {
-                fill_rect_alpha(fb, tx, ty, tw, TABBAR_H - 1, 0x24242C, 245);
+                fill_rect_alpha(fb, tx, ty, tw, TABBAR_H - 1, pal.card_bg, 250);
+                fill_rect_alpha(fb, tx, ty, tw, 2, pal.accent, 225);
+            } else if hovered {
+                fill_rect_alpha(fb, tx, ty, tw, TABBAR_H - 1, pal.card_hover, 185);
             }
             if i > 0 {
-                fill_rect_alpha(fb, tx, ty + 4, 1, TABBAR_H - 9, 0xFFFFFF, 16);
+                fill_rect_alpha(fb, tx, ty + 4, 1, TABBAR_H - 9, pal.divider, pal.divider_alpha);
             }
             let lbl = self.source_title(&t.active().source);
-            let lw = text.measure(FontKind::SansRegular, 11, &lbl).min(tw - 30);
+            let font = if active { FontKind::SansSemiBold } else { FontKind::SansRegular };
+            let short = Self::truncate_ellipsis(text, font, 11, &lbl, (tw - 30).max(20));
+            let lw = text.measure(font, 11, &short).min(tw - 26);
             text.draw_clipped(
                 fb,
-                if active { FontKind::SansSemiBold } else { FontKind::SansRegular },
+                font,
                 11,
-                tx + (tw - lw) / 2,
+                tx + ((tw - lw) / 2).max(6),
                 ty + 7,
                 tx + tw - 22,
-                &lbl,
-                if active { INK } else { MUTED },
-                if active { 250 } else { 220 },
+                &short,
+                if active { pal.ink_primary } else { pal.ink_secondary },
+                if active { 252 } else { 225 },
             );
-            // Subtle close `×` on active tab
-            if active {
-                draw_aa_line(fb, (tx + tw - 16) as f32, (ty + 10) as f32, (tx + tw - 10) as f32, (ty + 16) as f32, 0.75, MUTED, 210);
-                draw_aa_line(fb, (tx + tw - 10) as f32, (ty + 10) as f32, (tx + tw - 16) as f32, (ty + 16) as f32, 0.75, MUTED, 210);
+            // Subtle close `×` on active OR hovered tab!
+            if active || hovered {
+                let cx = tx + tw - 13;
+                let cy = ty + 14;
+                let close_hov = hovered && self.mouse_x >= tx + tw - 22;
+                if close_hov {
+                    fill_aa_circle(fb, cx as f32, cy as f32, 6.5, pal.pill_bg, 240);
+                }
+                let xcol = if close_hov { pal.ink_primary } else { pal.ink_secondary };
+                draw_aa_line(fb, (cx - 3) as f32, (cy - 3) as f32, (cx + 3) as f32, (cy + 3) as f32, 0.8, xcol, 230);
+                draw_aa_line(fb, (cx + 3) as f32, (cy - 3) as f32, (cx - 3) as f32, (cy + 3) as f32, 0.8, xcol, 230);
             }
         }
         // Subtle `+` new tab button at far right
-        let px = mx + mw - 20;
-        draw_aa_line(fb, (px - 4) as f32, (ty + 14) as f32, (px + 4) as f32, (ty + 14) as f32, 0.85, MUTED, 225);
-        draw_aa_line(fb, px as f32, (ty + 10) as f32, px as f32, (ty + 18) as f32, 0.85, MUTED, 225);
+        let px = mx + mw - 18;
+        let plus_hov = (mx + mw - 30..=mx + mw - 4).contains(&self.mouse_x) && (ty..ty + TABBAR_H).contains(&self.mouse_y);
+        if plus_hov {
+            fill_rounded_rect(fb, px - 9, ty + 5, 18, 18, 5.0, pal.card_hover, 230);
+        }
+        draw_aa_line(fb, (px - 4) as f32, (ty + 14) as f32, (px + 4) as f32, (ty + 14) as f32, 0.9, pal.ink_secondary, 240);
+        draw_aa_line(fb, px as f32, (ty + 10) as f32, px as f32, (ty + 18) as f32, 0.9, pal.ink_secondary, 240);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1380,33 +1669,45 @@ impl FilesAppState {
         mx: i32,
         sy: i32,
         mw: i32,
-        acc: u32,
-        p_fg: u32,
+        pal: &ThemePalette,
     ) {
-        fill_rect_alpha(fb, mx, sy, mw, 30, 0x16161C, 236);
-        fill_rect_alpha(fb, mx, sy + 29, mw, 1, 0xFFFFFF, 14);
-        text.draw(fb, FontKind::SansRegular, 11, mx + 14, sy + 8, "Search:", MUTED, 230);
+        fill_rect_alpha(fb, mx, sy, mw, 30, pal.sidebar_bg, if pal.is_light { 215 } else { 232 });
+        fill_rect_alpha(fb, mx, sy + 29, mw, 1, pal.divider, pal.divider_alpha);
+        text.draw(fb, FontKind::SansMedium, 11, mx + 14, sy + 8, "Search:", pal.ink_secondary, 235);
 
         let cur_name = self.source_title(&self.cur_tab().active().source);
         let pills = [
-            ("Everywhere", self.search_scope == SearchScope::Everywhere, 76),
-            (cur_name.as_str(), self.search_scope == SearchScope::CurrentFolder, 98),
+            ("Everywhere", self.search_scope == SearchScope::Everywhere, 78),
+            (cur_name.as_str(), self.search_scope == SearchScope::CurrentFolder, 104),
         ];
         let mut px = mx + 64;
         for (lbl, act, pw) in pills {
             if act {
-                fill_rounded_rect(fb, px, sy + 4, pw, 21, 6.0, acc, 235);
+                fill_rounded_rect(fb, px, sy + 4, pw, 22, 6.0, pal.accent, 242);
             } else {
-                fill_rounded_rect(fb, px, sy + 4, pw, 21, 6.0, 0x262630, 220);
+                fill_rounded_rect(fb, px, sy + 4, pw, 22, 6.0, pal.pill_bg, 230);
+                draw_rounded_border(fb, px, sy + 4, pw, 22, 6.0, pal.card_border, pal.card_border_alpha);
             }
-            let lw = text.measure(FontKind::SansSemiBold, 11, lbl).min(pw - 12);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 11, px + (pw - lw) / 2, sy + 8, px + pw - 6, lbl, if act { p_fg } else { MUTED }, 248);
+            let short = Self::truncate_ellipsis(text, FontKind::SansSemiBold, 11, lbl, pw - 12);
+            let lw = text.measure(FontKind::SansSemiBold, 11, &short).min(pw - 10);
+            text.draw_clipped(
+                fb,
+                FontKind::SansSemiBold,
+                11,
+                px + (pw - lw) / 2,
+                sy + 8,
+                px + pw - 5,
+                &short,
+                if act { pal.ink_on_accent } else { pal.ink_primary },
+                250,
+            );
             px += pw + 8;
         }
 
         // Right clean `Save` button -> pins live Smart Folder to Sidebar!
         if !self.search_query.trim().is_empty() {
-            draw_neutral_btn(fb, text, mx + mw - 66, sy + 4, 54, 21, "Save", false);
+            let hov = (mx + mw - 66..=mx + mw - 12).contains(&self.mouse_x) && (sy + 4..=sy + 26).contains(&self.mouse_y);
+            draw_neutral_btn_themed(fb, text, pal, mx + mw - 66, sy + 4, 54, 22, "Save", hov);
         }
     }
 
@@ -1422,23 +1723,41 @@ impl FilesAppState {
         py: i32,
         pw: i32,
         ph: i32,
-        acc: u32,
-        acc_hi: u32,
+        pal: &ThemePalette,
         show_dual_header: bool,
     ) {
         let tab = self.cur_tab();
-        let is_active = tab.active_pane == pane_idx;
+        let is_active = !show_dual_header || tab.active_pane == pane_idx;
         let mut y0 = py;
         let mut h0 = ph;
 
         if show_dual_header {
-            fill_rect_alpha(fb, px, py, pw, 24, if is_active { 0x1D1D25 } else { 0x15151A }, 235);
+            fill_rect_alpha(
+                fb,
+                px,
+                py,
+                pw,
+                24,
+                if is_active { pal.card_bg } else { pal.sidebar_bg },
+                238,
+            );
             if is_active {
-                fill_rect_alpha(fb, px, py, pw, 2, acc, 220);
+                fill_rect_alpha(fb, px, py, pw, 2, pal.accent, 235);
             }
             let title = self.source_title(&tab.panes[pane_idx].source);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 11, px + 12, py + 6, px + pw - 12, &title, if is_active { INK } else { MUTED }, 245);
-            fill_rect_alpha(fb, px, py + 23, pw, 1, 0xFFFFFF, 14);
+            let short = Self::truncate_ellipsis(text, FontKind::SansSemiBold, 11, &title, pw - 24);
+            text.draw_clipped(
+                fb,
+                FontKind::SansSemiBold,
+                11,
+                px + 12,
+                py + 6,
+                px + pw - 12,
+                &short,
+                if is_active { pal.ink_primary } else { pal.ink_secondary },
+                248,
+            );
+            fill_rect_alpha(fb, px, py + 23, pw, 1, pal.divider, pal.divider_alpha);
             y0 += 24;
             h0 -= 24;
         }
@@ -1448,29 +1767,78 @@ impl FilesAppState {
         if let Some(loc) = self.engine.locations.iter().find(|l| l.read_only && l.root_node == fid)
             && let Some(ref notice) = loc.protection_notice
         {
-            fill_rect_alpha(fb, px, y0, pw, 26, 0x2B2216, 235);
-            text.draw_clipped(fb, FontKind::SansRegular, 11, px + 14, y0 + 6, px + pw - 14, notice, 0xFFD60A, 240);
+            fill_rect_alpha(
+                fb,
+                px,
+                y0,
+                pw,
+                26,
+                if pal.is_light { 0xFEF3C7 } else { 0x2B2216 },
+                242,
+            );
+            fill_rect_alpha(fb, px, y0 + 25, pw, 1, pal.status_amber, 90);
+            text.draw_clipped(
+                fb,
+                FontKind::SansMedium,
+                11,
+                px + 14,
+                y0 + 6,
+                px + pw - 14,
+                notice,
+                if pal.is_light { 0x92400E } else { 0xFFD60A },
+                250,
+            );
             y0 += 26;
             h0 -= 26;
         }
 
         match tab.view_mode {
-            FilesViewMode::Icons => self.draw_icons_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, acc),
-            FilesViewMode::List => self.draw_list_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, acc),
-            FilesViewMode::Columns => self.draw_miller_columns_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, acc, acc_hi),
-            FilesViewMode::Gallery => self.draw_gallery_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, acc, acc_hi),
+            FilesViewMode::Icons => {
+                self.draw_icons_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, pal, is_active);
+            }
+            FilesViewMode::List => {
+                self.draw_list_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, pal, is_active);
+            }
+            FilesViewMode::Columns => {
+                self.draw_miller_columns_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, pal, is_active);
+            }
+            FilesViewMode::Gallery => {
+                self.draw_gallery_view(fb, text, atlas, atlas_ready, pane_idx, px, y0, pw, h0, pal, is_active);
+            }
         }
 
         // Non-blocking lightweight loading indicator when refreshing a remote directory (never blocks UI!)
         if self.loading_dir_ms > 0 && self.remote_node_map.contains_key(&fid) {
-            let bw = 128;
+            let bw = 132;
             let bx = px + pw - bw - 14;
             let by = y0 + 10;
-            fill_rounded_rect(fb, bx, by, bw, 24, 12.0, 0x1E1E26, 232);
-            draw_rounded_border(fb, bx, by, bw, 24, 12.0, 0xFFFFFF, 18);
-            draw_sym_spinner(fb, (bx + 14) as f32, (by + 12) as f32, 5.5, self.netfs.now_ms, acc);
-            text.draw(fb, FontKind::SansRegular, 10, bx + 26, by + 6, "Syncing remote...", MUTED, 235);
+            fill_rounded_rect(fb, bx, by, bw, 24, 12.0, pal.card_bg, 240);
+            draw_rounded_border(fb, bx, by, bw, 24, 12.0, pal.card_border, pal.card_border_alpha);
+            draw_sym_spinner(fb, (bx + 14) as f32, (by + 12) as f32, 5.5, self.netfs.now_ms, pal.accent);
+            text.draw(fb, FontKind::SansMedium, 10, bx + 26, by + 6, "Syncing remote...", pal.ink_secondary, 240);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scrollbar(
+        fb: &mut [u8; FB_LEN],
+        x: i32,
+        y: i32,
+        h: i32,
+        scroll: usize,
+        visible: usize,
+        total: usize,
+        pal: &ThemePalette,
+    ) {
+        if total <= visible || h < 28 {
+            return;
+        }
+        let thumb_h = ((h * visible as i32) / total.max(1) as i32).clamp(22, h - 8);
+        let max_scroll = total.saturating_sub(visible).max(1);
+        let frac = (scroll.min(max_scroll) as f32) / (max_scroll as f32);
+        let thumb_y = y + ((h - thumb_h) as f32 * frac).round() as i32;
+        fill_rounded_rect(fb, x, y, 4, h, 2.0, pal.control_track, if pal.is_light { 120 } else { 95 });
+        fill_rounded_rect(fb, x, thumb_y, 4, thumb_h, 2.0, pal.ink_tertiary, 185);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1485,7 +1853,8 @@ impl FilesAppState {
         py: i32,
         pw: i32,
         ph: i32,
-        acc: u32,
+        pal: &ThemePalette,
+        is_active: bool,
     ) {
         let items = self.pane_items(pane_idx);
         let pane = &self.cur_tab().panes[pane_idx];
@@ -1498,7 +1867,7 @@ impl FilesAppState {
                 "No Files"
             };
             let mw = text.measure(FontKind::SansRegular, 14, msg);
-            text.draw(fb, FontKind::SansRegular, 14, px + (pw - mw) / 2, py + ph / 2 - 8, msg, 0x71717A, 235);
+            text.draw(fb, FontKind::SansRegular, 14, px + (pw - mw) / 2, py + ph / 2 - 8, msg, pal.ink_tertiary, 235);
             return;
         }
 
@@ -1507,6 +1876,8 @@ impl FilesAppState {
         let cell_h = ic_sz + 48;
         let cols = ((pw - 24) / cell_w).max(2);
         let actual_cell_w = (pw - 24) / cols;
+        let visible_rows = ((ph - 16) / cell_h).max(1) as usize;
+        let total_rows = items.len().div_ceil(cols as usize);
         let skip_items = pane.scroll_row.saturating_mul(cols as usize);
 
         for (ei, &nid) in items.iter().skip(skip_items).enumerate() {
@@ -1521,63 +1892,67 @@ impl FilesAppState {
                 break;
             }
             let selected = pane.selected_ids.contains(&nid);
+            let hovered = (cx + 6..=cx + actual_cell_w - 6).contains(&self.mouse_x)
+                && (cy - 4..=cy + cell_h - 12).contains(&self.mouse_y);
             if selected {
-                fill_rounded_rect(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, acc, 42);
+                if is_active {
+                    fill_rounded_rect(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
+                    draw_rounded_border(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.accent, if pal.is_light { 165 } else { 135 });
+                } else {
+                    fill_rounded_rect(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.pill_bg, 210);
+                    draw_rounded_border(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.card_border, pal.card_border_alpha);
+                }
+            } else if hovered {
+                fill_rounded_rect(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.card_hover, 165);
             }
             let ix = cx + (actual_cell_w - ic_sz) / 2;
-            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, ix, cy + 4, ic_sz, acc);
+            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, ix, cy + 4, ic_sz, pal);
+            if node.hidden {
+                // Subtle translucent veil over hidden dotfiles so they read clearly as hidden
+                fill_rounded_rect(fb, ix - 2, cy + 2, ic_sz + 4, ic_sz + 4, 10.0, pal.window_bg, 96);
+            }
 
-            // Inline stem-only rename box (with macOS select-all highlight + blinking caret!)
+            // Inline stem-only rename box (themed with select-all highlight + blinking caret!)
             let label_y = cy + ic_sz + 12;
             if self.renaming_node == Some(nid) {
                 let shown = format!("{}{}", self.rename_stem_buf, self.rename_ext);
-                let text_w = text.measure(FontKind::SansRegular, 11, &shown);
+                let text_w = text.measure(FontKind::SansMedium, 11, &shown);
                 let bw = (text_w + 18).clamp((actual_cell_w - 10).max(96), actual_cell_w + 26);
                 let bx = (cx + (actual_cell_w - bw) / 2).clamp(px + 6, px + pw - bw - 6);
-                fill_rounded_rect(fb, bx, label_y - 3, bw, 22, 5.0, 0x101016, 252);
-                draw_rounded_border(fb, bx, label_y - 3, bw, 22, 5.0, acc, 235);
-                let stem_w = text.measure(FontKind::SansRegular, 11, &self.rename_stem_buf).min(bw - 12);
+                *self.last_rename_box.borrow_mut() = Some((bx, label_y - 3, bw, 22));
+                fill_rounded_rect(fb, bx, label_y - 3, bw, 22, 6.0, pal.card_bg, 254);
+                draw_rounded_border(fb, bx, label_y - 3, bw, 22, 6.0, pal.accent, 240);
+                let stem_w = text.measure(FontKind::SansMedium, 11, &self.rename_stem_buf).min(bw - 12);
                 if self.rename_select_all && !self.rename_stem_buf.is_empty() {
-                    fill_rounded_rect(fb, bx + 4, label_y - 1, (stem_w + 4).min(bw - 8), 18, 3.0, acc, 110);
+                    fill_rounded_rect(fb, bx + 4, label_y - 1, (stem_w + 4).min(bw - 8), 18, 3.5, pal.accent, if pal.is_light { 75 } else { 115 });
                 }
-                text.draw_clipped(fb, FontKind::SansRegular, 11, bx + 6, label_y + 1, bx + bw - 6, &shown, INK, 255);
+                text.draw_clipped(fb, FontKind::SansMedium, 11, bx + 6, label_y + 1, bx + bw - 6, &shown, pal.ink_primary, 255);
                 if !self.rename_select_all && (self.ui_tick_ms / 500).is_multiple_of(2) {
                     let caret_x = (bx + 6 + stem_w).min(bx + bw - 6);
-                    fill_rect_alpha(fb, caret_x, label_y, 1, 14, acc, 255);
+                    fill_rect_alpha(fb, caret_x, label_y, 1, 14, pal.accent, 255);
                 }
             } else {
                 let tag_w = self.tag_dots_width(node.tags);
                 let max_lw = (actual_cell_w - 14 - tag_w).max(48);
-                let full_w = text.measure(FontKind::SansRegular, 12, &node.name);
-                let display_name = if full_w <= max_lw {
-                    node.name.clone()
-                } else {
-                    let mut truncated = String::new();
-                    for ch in node.name.chars() {
-                        let cand = format!("{truncated}{ch}…");
-                        if text.measure(FontKind::SansRegular, 12, &cand) > max_lw {
-                            break;
-                        }
-                        truncated.push(ch);
-                    }
-                    format!("{truncated}…")
-                };
-                let lw = text.measure(FontKind::SansRegular, 12, &display_name).min(max_lw);
+                let display_name = Self::truncate_ellipsis(text, FontKind::SansMedium, 12, &node.name, max_lw);
+                let lw = text.measure(FontKind::SansMedium, 12, &display_name).min(max_lw);
                 let start_x = cx + (actual_cell_w - (lw + tag_w)) / 2;
                 self.draw_stacked_tags(fb, start_x, label_y + 7, node.tags);
                 text.draw_clipped(
                     fb,
-                    FontKind::SansRegular,
+                    FontKind::SansMedium,
                     12,
                     start_x + tag_w,
                     label_y,
                     cx + actual_cell_w - 4,
                     &display_name,
-                    if node.hidden { MUTED } else { INK },
-                    246,
+                    if node.hidden { pal.ink_tertiary } else { pal.ink_primary },
+                    if node.hidden { 195 } else { 250 },
                 );
             }
         }
+
+        Self::draw_scrollbar(fb, px + pw - 7, py + 8, ph - 16, pane.scroll_row, visible_rows, total_rows, pal);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1592,7 +1967,8 @@ impl FilesAppState {
         py: i32,
         pw: i32,
         ph: i32,
-        acc: u32,
+        pal: &ThemePalette,
+        is_active: bool,
     ) {
         let pane = &self.cur_tab().panes[pane_idx];
         let rows = if pane_idx == self.cur_tab().active_pane && !self.search_query.trim().is_empty() {
@@ -1644,34 +2020,45 @@ impl FilesAppState {
         if rows.is_empty() {
             let msg = if pane.source == PaneSource::Folder(self.engine.trash_id) {
                 "Trash is Empty"
+            } else if !self.search_query.is_empty() {
+                "No Results"
             } else {
                 "No Files"
             };
             let mw = text.measure(FontKind::SansRegular, 14, msg);
-            text.draw(fb, FontKind::SansRegular, 14, px + (pw - mw) / 2, py + ph / 2 - 8, msg, 0x71717A, 235);
+            text.draw(fb, FontKind::SansRegular, 14, px + (pw - mw) / 2, py + ph / 2 - 8, msg, pal.ink_tertiary, 235);
             return;
         }
 
-        // Clickable Sortable Column Headers (`Name` | `Date Modified` | `Size` | `Kind`)
-        let col_kind_x = px + pw - 96;
-        let col_size_x = px + pw - 166;
-        let col_date_x = px + pw - 278;
-        let show_kind = pw >= 480;
-        let show_date = pw >= 360;
+        // Clickable Sortable Column Headers (`Name` | `Date Modified` | `Size` | `Kind`) — clean breakpoints for Dual-Pane!
+        let show_kind = pw >= 560;
+        let show_date = pw >= 440;
+        let col_kind_x = px + pw - 104;
+        let col_size_x = if show_kind { px + pw - 178 } else { px + pw - 82 };
+        let col_date_x = col_size_x - 114;
 
         let draw_hdr = |fb: &mut [u8; FB_LEN], text: &mut TextEngine, x: i32, lbl: &str, col: SortColumn| {
             let active = pane.sort_col == col;
-            text.draw(fb, FontKind::SansRegular, 11, x, py + 7, lbl, if active { INK } else { DIM }, 230);
+            text.draw(
+                fb,
+                if active { FontKind::SansSemiBold } else { FontKind::SansMedium },
+                11,
+                x,
+                py + 7,
+                lbl,
+                if active { pal.ink_primary } else { pal.ink_tertiary },
+                240,
+            );
             if active {
-                let lw = text.measure(FontKind::SansRegular, 11, lbl);
+                let lw = text.measure(FontKind::SansSemiBold, 11, lbl);
                 let cx = (x + lw + 8) as f32;
                 let cy = (py + 12) as f32;
                 if pane.sort_asc {
-                    draw_aa_line(fb, cx - 3.0, cy + 1.5, cx, cy - 1.5, 0.75, INK, 220);
-                    draw_aa_line(fb, cx, cy - 1.5, cx + 3.0, cy + 1.5, 0.75, INK, 220);
+                    draw_aa_line(fb, cx - 3.0, cy + 1.5, cx, cy - 1.5, 0.85, pal.accent, 235);
+                    draw_aa_line(fb, cx, cy - 1.5, cx + 3.0, cy + 1.5, 0.85, pal.accent, 235);
                 } else {
-                    draw_aa_line(fb, cx - 3.0, cy - 1.5, cx, cy + 1.5, 0.75, INK, 220);
-                    draw_aa_line(fb, cx, cy + 1.5, cx + 3.0, cy - 1.5, 0.75, INK, 220);
+                    draw_aa_line(fb, cx - 3.0, cy - 1.5, cx, cy + 1.5, 0.85, pal.accent, 235);
+                    draw_aa_line(fb, cx, cy + 1.5, cx + 3.0, cy - 1.5, 0.85, pal.accent, 235);
                 }
             }
         };
@@ -1680,11 +2067,11 @@ impl FilesAppState {
         if show_date {
             draw_hdr(fb, text, col_date_x, "Date Modified", SortColumn::DateModified);
         }
-        draw_hdr(fb, text, if show_kind { col_size_x } else { px + pw - 74 }, "Size", SortColumn::Size);
+        draw_hdr(fb, text, col_size_x, "Size", SortColumn::Size);
         if show_kind {
             draw_hdr(fb, text, col_kind_x, "Kind", SortColumn::Kind);
         }
-        fill_rect_alpha(fb, px + 10, py + 24, pw - 20, 1, 0xFFFFFF, 14);
+        fill_rect_alpha(fb, px + 10, py + 24, pw - 20, 1, pal.divider, pal.divider_alpha);
 
         // Virtualized O(visible_rows) row slice!
         let row_h = 30;
@@ -1693,63 +2080,86 @@ impl FilesAppState {
         for (vi, r) in rows.iter().skip(start).take(max_rows).enumerate() {
             let ry = py + 28 + (vi as i32) * row_h;
             let sel = pane.selected_ids.contains(&r.node_id);
+            let hov = (px + 8..=px + pw - 12).contains(&self.mouse_x) && (ry..=ry + row_h - 2).contains(&self.mouse_y);
             if sel {
-                fill_rounded_rect(fb, px + 8, ry, pw - 16, row_h - 2, 7.0, acc, 44);
+                if is_active {
+                    fill_rounded_rect(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
+                    draw_rounded_border(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.accent, if pal.is_light { 150 } else { 120 });
+                } else {
+                    fill_rounded_rect(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.pill_bg, 210);
+                }
+            } else if hov {
+                fill_rounded_rect(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.card_hover, 175);
             } else if vi % 2 == 1 {
-                fill_rounded_rect(fb, px + 8, ry, pw - 16, row_h - 2, 7.0, 0xFFFFFF, 6);
+                fill_rounded_rect(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.card_bg, if pal.is_light { 140 } else { 85 });
             }
             let indent = (r.depth as i32) * 16;
             let ix = px + 26 + indent;
 
-            // Inline Folder Disclosure Arrow (`›` collapsed / `⌄` expanded) & Real Mini Preview Icons!
             if r.is_dir {
                 if r.expanded {
-                    draw_sym_chevron_down(fb, (ix - 10) as f32, (ry + 14) as f32, MUTED, 230);
+                    draw_sym_chevron_down(fb, (ix - 10) as f32, (ry + 14) as f32, pal.ink_secondary, 235);
                 } else {
-                    draw_sym_chevron_right(fb, (ix - 10) as f32, (ry + 14) as f32, MUTED, 230);
+                    draw_sym_chevron_right(fb, (ix - 10) as f32, (ry + 14) as f32, pal.ink_secondary, 235);
                 }
-                draw_icon_folder_sm(fb, ix, ry + 8, 0x5E81AC, 240);
+                draw_icon_folder_sm(fb, ix, ry + 8, 0x3B82F6, 245);
             } else if r.is_win_exe {
-                draw_win_exe_icon(fb, ix - 1, ry + 5, 18, acc, false);
+                draw_win_exe_icon(fb, ix - 1, ry + 5, 18, pal.accent, false);
             } else if let Some(slot) = r.icon_slot {
                 blit_squircle_icon(fb, ix - 1, ry + 5, 18, 4.5, atlas, slot, atlas_ready, 0xFFFFFF, 26);
             } else if let Some(node) = self.engine.nodes.get(&r.node_id) {
-                self.draw_node_mini_icon(fb, node, ix - 1, ry + 5, 19, acc);
+                self.draw_node_mini_icon(fb, node, ix - 1, ry + 5, 19, pal);
             } else if r.name.ends_with(".png") || r.name.ends_with(".jpg") || r.name.ends_with(".webp") {
-                draw_image_artwork(fb, &r.name, acc, 0, ix - 1, ry + 5, 19, 19, 4.0);
+                draw_image_artwork(fb, &r.name, pal.accent, 0, ix - 1, ry + 5, 19, 19, 4.0);
             } else {
-                draw_icon_file_sm(fb, ix + 1, ry + 7, MUTED, 230);
+                draw_icon_file_sm(fb, ix + 1, ry + 7, pal.ink_secondary, 235);
             }
 
-            let name_max = if show_date { col_date_x - 14 } else { px + pw - 86 };
+            let name_max = if show_date { col_date_x - 14 } else { col_size_x - 14 };
             if self.renaming_node == Some(r.node_id) {
                 let bw = (name_max - ix - 22).max(120);
-                fill_rounded_rect(fb, ix + 22, ry + 4, bw, 20, 4.0, 0x101016, 252);
-                draw_rounded_border(fb, ix + 22, ry + 4, bw, 20, 4.0, acc, 235);
+                *self.last_rename_box.borrow_mut() = Some((ix + 22, ry + 4, bw, 20));
+                fill_rounded_rect(fb, ix + 22, ry + 4, bw, 20, 5.0, pal.card_bg, 254);
+                draw_rounded_border(fb, ix + 22, ry + 4, bw, 20, 5.0, pal.accent, 240);
                 let shown = format!("{}{}", self.rename_stem_buf, self.rename_ext);
-                let stem_w = text.measure(FontKind::SansRegular, 12, &self.rename_stem_buf).min(bw - 10);
+                let stem_w = text.measure(FontKind::SansMedium, 12, &self.rename_stem_buf).min(bw - 10);
                 if self.rename_select_all && !self.rename_stem_buf.is_empty() {
-                    fill_rounded_rect(fb, ix + 25, ry + 6, (stem_w + 4).min(bw - 6), 16, 3.0, acc, 110);
+                    fill_rounded_rect(fb, ix + 25, ry + 6, (stem_w + 4).min(bw - 6), 16, 3.0, pal.accent, if pal.is_light { 75 } else { 115 });
                 }
-                text.draw_clipped(fb, FontKind::SansRegular, 12, ix + 26, ry + 7, name_max - 4, &shown, INK, 255);
+                text.draw_clipped(fb, FontKind::SansMedium, 12, ix + 26, ry + 7, name_max - 4, &shown, pal.ink_primary, 255);
                 if !self.rename_select_all && (self.ui_tick_ms / 500).is_multiple_of(2) {
                     let caret_x = (ix + 26 + stem_w).min(ix + 22 + bw - 5);
-                    fill_rect_alpha(fb, caret_x, ry + 7, 1, 14, acc, 255);
+                    fill_rect_alpha(fb, caret_x, ry + 7, 1, 14, pal.accent, 255);
                 }
             } else {
-                text.draw_clipped(fb, FontKind::SansRegular, 12, ix + 24, ry + 7, name_max - 24, &r.name, if r.hidden { MUTED } else { INK }, 248);
-                let nw = text.measure(FontKind::SansRegular, 12, &r.name).min((name_max - ix - 48).max(20));
+                let tag_w = self.tag_dots_width(r.tags);
+                let max_name_w = (name_max - (ix + 24) - tag_w - 6).max(32);
+                let shown = Self::truncate_ellipsis(text, FontKind::SansMedium, 12, &r.name, max_name_w);
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansMedium,
+                    12,
+                    ix + 24,
+                    ry + 7,
+                    name_max - tag_w,
+                    &shown,
+                    if r.hidden { pal.ink_tertiary } else { pal.ink_primary },
+                    if r.hidden { 195 } else { 250 },
+                );
+                let nw = text.measure(FontKind::SansMedium, 12, &shown).min(max_name_w);
                 self.draw_stacked_tags(fb, ix + 28 + nw, ry + 14, r.tags);
             }
 
             if show_date {
-                text.draw(fb, FontKind::SansRegular, 11, col_date_x, ry + 8, &r.modified_label, MUTED, 215);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, col_date_x, ry + 8, col_size_x - 8, &r.modified_label, pal.ink_secondary, 225);
             }
-            text.draw(fb, FontKind::SansRegular, 11, if show_kind { col_size_x } else { px + pw - 74 }, ry + 8, &r.size_label, MUTED, 215);
+            text.draw_clipped(fb, FontKind::SansRegular, 11, col_size_x, ry + 8, if show_kind { col_kind_x - 8 } else { px + pw - 16 }, &r.size_label, pal.ink_secondary, 225);
             if show_kind {
-                text.draw_clipped(fb, FontKind::SansRegular, 11, col_kind_x, ry + 8, px + pw - 14, r.kind_label, DIM, 215);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, col_kind_x, ry + 8, px + pw - 16, r.kind_label, pal.ink_tertiary, 225);
             }
         }
+
+        Self::draw_scrollbar(fb, px + pw - 7, py + 28, ph - 34, start, max_rows, rows.len(), pal);
     }
 
     /// Signature macOS Finder **Miller Columns (`Cmd+3`)** with multi-column hierarchy & Live Preview Column!
@@ -1765,98 +2175,84 @@ impl FilesAppState {
         py: i32,
         pw: i32,
         ph: i32,
-        acc: u32,
-        _acc_hi: u32,
+        pal: &ThemePalette,
+        is_active: bool,
     ) {
         let pane = &self.cur_tab().panes[pane_idx];
-        let active_folder = self.active_folder_id(pane_idx);
-        let chain = self.engine.path_chain(active_folder);
-
-        // Determine up to 3 hierarchy columns + 1 rightmost Live Preview Column (`>= 200px`)
         let preview_w = (pw / 3).clamp(186, 240);
         let cols_total_w = pw - preview_w;
-        let num_cols = if cols_total_w >= 420 { 3 } else { 2 };
-        let col_w = cols_total_w / num_cols;
+        let max_r = ((ph - 12) / 28).max(1) as usize;
 
-        // Build column folder IDs: show the deepest `num_cols` ancestor folders leading into `active_folder`
-        let mut col_folders: Vec<(NodeId, Option<NodeId>)> = Vec::new();
-        let chain_len = chain.len();
-        let start_idx = chain_len.saturating_sub(num_cols as usize);
-        for i in start_idx..chain_len {
-            let fid = chain[i].0;
-            let next_sel = if i + 1 < chain_len {
-                Some(chain[i + 1].0)
+        // Flat single column for virtual sources (`Recents`, `Tag`, `SmartFolder`, `Trash`) or active Search!
+        let is_virtual = !matches!(pane.source, PaneSource::Folder(fid) if fid != self.engine.trash_id)
+            || (pane_idx == self.cur_tab().active_pane && !self.search_query.trim().is_empty());
+
+        if is_virtual {
+            let items = self.pane_items(pane_idx);
+            let start = pane.scroll_row.min(items.len().saturating_sub(1));
+            if items.is_empty() {
+                let msg = if pane.source == PaneSource::Folder(self.engine.trash_id) {
+                    "Trash is Empty"
+                } else {
+                    "No Files"
+                };
+                let mw = text.measure(FontKind::SansRegular, 13, msg);
+                text.draw(fb, FontKind::SansRegular, 13, px + (cols_total_w - mw) / 2, py + ph / 2 - 8, msg, pal.ink_tertiary, 235);
             } else {
-                pane.primary_selected()
-            };
-            col_folders.push((fid, next_sel));
-        }
-
-        for (ci, (fid, hl_id)) in col_folders.iter().enumerate() {
-            let cx = px + (ci as i32) * col_w;
-            if ci > 0 {
-                fill_rect_alpha(fb, cx, py, 1, ph, 0xFFFFFF, 16);
+                for (ri, &cid) in items.iter().skip(start).take(max_r).enumerate() {
+                    let Some(n) = self.engine.nodes.get(&cid) else { continue; };
+                    let ry = py + 8 + (ri as i32) * 28;
+                    let is_hl = pane.selected_ids.contains(&cid);
+                    self.draw_miller_row(fb, text, atlas, atlas_ready, n, px, ry, cols_total_w - 8, is_hl, true, is_active, pal);
+                }
+                Self::draw_scrollbar(fb, px + cols_total_w - 7, py + 8, ph - 16, start, max_r, items.len(), pal);
             }
-            let children = self.engine.children_sorted(*fid, pane.sort_col, pane.sort_asc);
-            let max_r = ((ph - 12) / 28).max(1) as usize;
-            for (ri, &cid) in children.iter().take(max_r).enumerate() {
-                let Some(n) = self.engine.nodes.get(&cid) else {
-                    continue;
+        } else {
+            let active_folder = self.active_folder_id(pane_idx);
+            let chain = self.engine.path_chain(active_folder);
+            let num_cols = if cols_total_w >= 420 { 3 } else { 2 };
+            let col_w = cols_total_w / num_cols;
+
+            let mut col_folders: Vec<(NodeId, Option<NodeId>)> = Vec::new();
+            let chain_len = chain.len();
+            let start_idx = chain_len.saturating_sub(num_cols as usize);
+            for i in start_idx..chain_len {
+                let fid = chain[i].0;
+                let next_sel = if i + 1 < chain_len {
+                    Some(chain[i + 1].0)
+                } else {
+                    pane.primary_selected()
                 };
-                let ry = py + 8 + (ri as i32) * 28;
-                let is_hl = *hl_id == Some(cid);
+                col_folders.push((fid, next_sel));
+            }
+
+            for (ci, (fid, hl_id)) in col_folders.iter().enumerate() {
+                let cx = px + (ci as i32) * col_w;
+                if ci > 0 {
+                    fill_rect_alpha(fb, cx, py, 1, ph, pal.divider, pal.divider_alpha);
+                }
                 let is_leaf_col = ci + 1 == col_folders.len();
-                if is_hl {
-                    fill_rounded_rect(
-                        fb,
-                        cx + 6,
-                        ry,
-                        col_w - 12,
-                        25,
-                        6.0,
-                        if is_leaf_col { acc } else { 0xFFFFFF },
-                        if is_leaf_col { 52 } else { 20 },
-                    );
+                let children = self.engine.children_sorted(*fid, pane.sort_col, pane.sort_asc);
+                let start = if is_leaf_col { pane.scroll_row.min(children.len().saturating_sub(1)) } else { 0 };
+                for (ri, &cid) in children.iter().skip(start).take(max_r).enumerate() {
+                    let Some(n) = self.engine.nodes.get(&cid) else { continue; };
+                    let ry = py + 8 + (ri as i32) * 28;
+                    let is_hl = if is_leaf_col {
+                        pane.selected_ids.contains(&cid)
+                    } else {
+                        *hl_id == Some(cid)
+                    };
+                    self.draw_miller_row(fb, text, atlas, atlas_ready, n, cx, ry, col_w - if is_leaf_col { 6 } else { 0 }, is_hl, is_leaf_col, is_active, pal);
                 }
-                if n.is_dir() {
-                    draw_icon_folder_sm(fb, cx + 14, ry + 6, 0x5E81AC, 240);
-                } else if n.is_win_exe {
-                    draw_win_exe_icon(fb, cx + 13, ry + 4, 17, acc, false);
-                } else if let Some(slot) = n.icon_slot {
-                    blit_squircle_icon(fb, cx + 13, ry + 4, 17, 4.0, atlas, slot, atlas_ready, 0xFFFFFF, 26);
-                } else {
-                    self.draw_node_mini_icon(fb, n, cx + 13, ry + 4, 18, acc);
-                }
-                let right_pad = if n.is_dir() {
-                    22
-                } else if n.tags != 0 {
-                    20 + self.tag_dots_width(n.tags)
-                } else {
-                    14
-                };
-                text.draw_clipped(
-                    fb,
-                    if is_hl { FontKind::SansSemiBold } else { FontKind::SansRegular },
-                    12,
-                    cx + 36,
-                    ry + 5,
-                    cx + col_w - right_pad,
-                    &n.name,
-                    INK,
-                    if is_hl { 255 } else { 235 },
-                );
-                if n.is_dir() {
-                    draw_sym_chevron_right(fb, (cx + col_w - 14) as f32, (ry + 12) as f32, if is_hl { INK } else { DIM }, 220);
-                } else if n.tags != 0 {
-                    let tw = self.tag_dots_width(n.tags);
-                    self.draw_stacked_tags(fb, cx + col_w - 12 - tw, ry + 12, n.tags);
+                if is_leaf_col {
+                    Self::draw_scrollbar(fb, cx + col_w - 6, py + 8, ph - 16, start, max_r, children.len(), pal);
                 }
             }
         }
 
         // Rightmost Live Preview & Quick Info Column (macOS Signature!)
         let prx = px + cols_total_w;
-        fill_rect_alpha(fb, prx, py, 1, ph, 0xFFFFFF, 16);
+        fill_rect_alpha(fb, prx, py, 1, ph, pal.divider, pal.divider_alpha);
         let preview_id = pane
             .primary_selected()
             .or_else(|| self.pane_items(pane_idx).first().copied());
@@ -1866,19 +2262,22 @@ impl FilesAppState {
             let thumb_sz = 92;
             let tx = prx + (preview_w - thumb_sz) / 2;
             let ty = py + 24;
-            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, tx, ty, thumb_sz, acc);
+            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, tx, ty, thumb_sz, pal);
 
-            let nw = text.measure(FontKind::SansSemiBold, 14, &node.name).min(preview_w - 24);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 14, prx + (preview_w - nw) / 2, ty + thumb_sz + 16, prx + preview_w - 12, &node.name, INK, 252);
+            let short_name = Self::truncate_ellipsis(text, FontKind::SansSemiBold, 14, &node.name, preview_w - 24);
+            let nw = text.measure(FontKind::SansSemiBold, 14, &short_name).min(preview_w - 24);
+            text.draw_clipped(fb, FontKind::SansSemiBold, 14, prx + (preview_w - nw) / 2, ty + thumb_sz + 16, prx + preview_w - 12, &short_name, pal.ink_primary, 255);
             let sub = format!("{}  ·  {}", node.kind.label(), node.format_size());
-            let sw = text.measure(FontKind::SansRegular, 11, &sub).min(preview_w - 24);
-            text.draw_clipped(fb, FontKind::SansRegular, 11, prx + (preview_w - sw) / 2, ty + thumb_sz + 36, prx + preview_w - 12, &sub, MUTED, 225);
+            let short_sub = Self::truncate_ellipsis(text, FontKind::SansRegular, 11, &sub, preview_w - 24);
+            let sw = text.measure(FontKind::SansRegular, 11, &short_sub).min(preview_w - 24);
+            text.draw_clipped(fb, FontKind::SansRegular, 11, prx + (preview_w - sw) / 2, ty + thumb_sz + 36, prx + preview_w - 12, &short_sub, pal.ink_secondary, 235);
 
-            fill_rect_alpha(fb, prx + 18, ty + thumb_sz + 62, preview_w - 36, 1, 0xFFFFFF, 14);
+            fill_rect_alpha(fb, prx + 18, ty + thumb_sz + 62, preview_w - 36, 1, pal.divider, pal.divider_alpha);
             let info_y = ty + thumb_sz + 74;
+            let sz_str = node.format_size();
             let info = [
                 ("Modified", node.modified_label.as_str()),
-                ("Size", &node.format_size()),
+                ("Size", sz_str.as_str()),
                 ("Versions", if node.versions.is_empty() { "Current" } else { "Snapshots ready" }),
             ];
             for (ii, (k, v)) in info.iter().enumerate() {
@@ -1886,16 +2285,96 @@ impl FilesAppState {
                 if iy + 20 > py + ph - 52 {
                     break;
                 }
-                text.draw(fb, FontKind::SansRegular, 11, prx + 18, iy, k, DIM, 225);
-                let vw = text.measure(FontKind::SansRegular, 11, v);
-                text.draw_clipped(fb, FontKind::SansRegular, 11, (prx + preview_w - 18 - vw).max(prx + 86), iy, prx + preview_w - 16, v, MUTED, 235);
+                text.draw(fb, FontKind::SansRegular, 11, prx + 18, iy, k, pal.ink_tertiary, 230);
+                let vw = text.measure(FontKind::SansMedium, 11, v);
+                text.draw_clipped(fb, FontKind::SansMedium, 11, (prx + preview_w - 18 - vw).max(prx + 86), iy, prx + preview_w - 16, v, pal.ink_secondary, 240);
             }
-            // Subtle single Quick Action button at bottom of Preview Column
-            draw_neutral_btn(fb, text, prx + 20, py + ph - 44, preview_w - 40, 28, "Preview (Space)", false);
+            let btn_hov = (prx + 20..=prx + preview_w - 20).contains(&self.mouse_x) && (py + ph - 44..=py + ph - 16).contains(&self.mouse_y);
+            draw_neutral_btn_themed(fb, text, pal, prx + 20, py + ph - 44, preview_w - 40, 28, "Preview (Space)", btn_hov);
         }
     }
 
-    /// **Gallery View (`Cmd+4`)**: High-res preview stage above + smooth horizontal filmstrip below!
+    #[allow(clippy::too_many_arguments)]
+    fn draw_miller_row(
+        &self,
+        fb: &mut [u8; FB_LEN],
+        text: &mut TextEngine,
+        atlas: &[u8; ICON_ATLAS_LEN],
+        atlas_ready: bool,
+        n: &FileNode,
+        cx: i32,
+        ry: i32,
+        col_w: i32,
+        is_hl: bool,
+        is_leaf_col: bool,
+        is_active: bool,
+        pal: &ThemePalette,
+    ) {
+        let hov = (cx + 6..=cx + col_w - 6).contains(&self.mouse_x) && (ry..=ry + 25).contains(&self.mouse_y);
+        if is_hl {
+            if is_leaf_col && is_active {
+                fill_rounded_rect(fb, cx + 6, ry, col_w - 12, 25, 6.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
+                draw_rounded_border(fb, cx + 6, ry, col_w - 12, 25, 6.0, pal.accent, 145);
+            } else {
+                fill_rounded_rect(fb, cx + 6, ry, col_w - 12, 25, 6.0, pal.pill_bg, 220);
+            }
+        } else if hov {
+            fill_rounded_rect(fb, cx + 6, ry, col_w - 12, 25, 6.0, pal.card_hover, 175);
+        }
+        if n.is_dir() {
+            draw_icon_folder_sm(fb, cx + 14, ry + 6, 0x3B82F6, 245);
+        } else if n.is_win_exe {
+            draw_win_exe_icon(fb, cx + 13, ry + 4, 17, pal.accent, false);
+        } else if let Some(slot) = n.icon_slot {
+            blit_squircle_icon(fb, cx + 13, ry + 4, 17, 4.0, atlas, slot, atlas_ready, 0xFFFFFF, 26);
+        } else {
+            self.draw_node_mini_icon(fb, n, cx + 13, ry + 4, 18, pal);
+        }
+        if is_leaf_col && self.renaming_node == Some(n.id) {
+            let bw = (col_w - 46).max(60);
+            *self.last_rename_box.borrow_mut() = Some((cx + 34, ry + 3, bw, 19));
+            fill_rounded_rect(fb, cx + 34, ry + 3, bw, 19, 4.0, pal.card_bg, 254);
+            draw_rounded_border(fb, cx + 34, ry + 3, bw, 19, 4.0, pal.accent, 240);
+            let shown = format!("{}{}", self.rename_stem_buf, self.rename_ext);
+            let stem_w = text.measure(FontKind::SansMedium, 11, &self.rename_stem_buf).min(bw - 8);
+            if self.rename_select_all && !self.rename_stem_buf.is_empty() {
+                fill_rounded_rect(fb, cx + 36, ry + 5, (stem_w + 4).min(bw - 4), 15, 2.5, pal.accent, if pal.is_light { 75 } else { 115 });
+            }
+            text.draw_clipped(fb, FontKind::SansMedium, 11, cx + 38, ry + 6, cx + 34 + bw - 4, &shown, pal.ink_primary, 255);
+            if !self.rename_select_all && (self.ui_tick_ms / 500).is_multiple_of(2) {
+                fill_rect_alpha(fb, (cx + 38 + stem_w).min(cx + 34 + bw - 4), ry + 6, 1, 13, pal.accent, 255);
+            }
+            return;
+        }
+        let right_pad = if n.is_dir() {
+            22
+        } else if n.tags != 0 {
+            18 + self.tag_dots_width(n.tags)
+        } else {
+            12
+        };
+        let font = if is_hl { FontKind::SansSemiBold } else { FontKind::SansMedium };
+        let short = Self::truncate_ellipsis(text, font, 12, &n.name, (col_w - 36 - right_pad).max(24));
+        text.draw_clipped(
+            fb,
+            font,
+            12,
+            cx + 36,
+            ry + 5,
+            cx + col_w - right_pad,
+            &short,
+            if n.hidden { pal.ink_tertiary } else { pal.ink_primary },
+            if n.hidden { 190 } else { 250 },
+        );
+        if n.is_dir() {
+            draw_sym_chevron_right(fb, (cx + col_w - 14) as f32, (ry + 12) as f32, if is_hl { pal.ink_primary } else { pal.ink_tertiary }, 225);
+        } else if n.tags != 0 {
+            let tw = self.tag_dots_width(n.tags);
+            self.draw_stacked_tags(fb, cx + col_w - 12 - tw, ry + 12, n.tags);
+        }
+    }
+
+    /// **Gallery View (`Cmd+4`)**: High-res preview stage above + scrollable horizontal filmstrip below!
     #[allow(clippy::too_many_arguments)]
     fn draw_gallery_view(
         &self,
@@ -1908,59 +2387,90 @@ impl FilesAppState {
         py: i32,
         pw: i32,
         ph: i32,
-        acc: u32,
-        _acc_hi: u32,
+        pal: &ThemePalette,
+        is_active: bool,
     ) {
         let items = self.pane_items(pane_idx);
         let pane = &self.cur_tab().panes[pane_idx];
         if items.is_empty() {
-            let msg = "No Files";
+            let msg = if pane.source == PaneSource::Folder(self.engine.trash_id) {
+                "Trash is Empty"
+            } else {
+                "No Files"
+            };
             let mw = text.measure(FontKind::SansRegular, 14, msg);
-            text.draw(fb, FontKind::SansRegular, 14, px + (pw - mw) / 2, py + ph / 2 - 8, msg, 0x71717A, 235);
+            text.draw(fb, FontKind::SansRegular, 14, px + (pw - mw) / 2, py + ph / 2 - 8, msg, pal.ink_tertiary, 235);
             return;
         }
         let sel_id = pane.primary_selected().unwrap_or(items[0]);
         let strip_h = 92;
-        let stage_h = (ph - strip_h - 12).max(120);
+        let max_card_h = (ph - strip_h - 46).max(68);
+        let card_h = max_card_h.min(280);
 
-        // Top Stage: Large Crisp Preview Card
+        // Top Stage: Large Crisp Preview Card (zero caption overlap with filmstrip!)
         if let Some(node) = self.engine.nodes.get(&sel_id) {
             let card_w = (pw - 48).min(540);
-            let card_h = (stage_h - 44).max(96);
             let cx = px + (pw - card_w) / 2;
-            let cy = py + 14;
-            fill_rounded_rect(fb, cx, cy, card_w, card_h, 12.0, DEEP_BG, 240);
-            draw_rounded_border(fb, cx, cy, card_w, card_h, 12.0, 0xFFFFFF, 18);
+            let cy = py + 12;
+            fill_rounded_rect(fb, cx, cy, card_w, card_h, 12.0, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, cx, cy, card_w, card_h, 12.0, pal.card_border, pal.card_border_alpha);
 
-            let th_sz = (card_h - 36).clamp(64, 150);
-            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, cx + (card_w - th_sz) / 2, cy + (card_h - th_sz) / 2, th_sz, acc);
+            let th_sz = (card_h - 32).clamp(52, 152);
+            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, cx + (card_w - th_sz) / 2, cy + (card_h - th_sz) / 2, th_sz, pal);
 
-            let meta = format!("{}  ·  {}  ·  {}", node.name, node.format_size(), node.modified_label);
-            let mw = text.measure(FontKind::SansRegular, 12, &meta).min(pw - 32);
-            text.draw_clipped(fb, FontKind::SansRegular, 12, px + (pw - mw) / 2, cy + card_h + 10, px + pw - 16, &meta, INK, 245);
+            let cap_y = cy + card_h + 8;
+            if self.renaming_node == Some(sel_id) {
+                let shown = format!("{}{}", self.rename_stem_buf, self.rename_ext);
+                let bw = (text.measure(FontKind::SansMedium, 12, &shown) + 24).clamp(140, 300);
+                let bx = px + (pw - bw) / 2;
+                *self.last_rename_box.borrow_mut() = Some((bx, cap_y - 2, bw, 22));
+                fill_rounded_rect(fb, bx, cap_y - 2, bw, 22, 6.0, pal.card_bg, 254);
+                draw_rounded_border(fb, bx, cap_y - 2, bw, 22, 6.0, pal.accent, 240);
+                text.draw_clipped(fb, FontKind::SansMedium, 12, bx + 8, cap_y + 2, bx + bw - 8, &shown, pal.ink_primary, 255);
+            } else {
+                let meta = format!("{}  ·  {}  ·  {}", node.name, node.format_size(), node.modified_label);
+                let short = Self::truncate_ellipsis(text, FontKind::SansMedium, 12, &meta, pw - 36);
+                let mw = text.measure(FontKind::SansMedium, 12, &short).min(pw - 32);
+                text.draw_clipped(fb, FontKind::SansMedium, 12, px + (pw - mw) / 2, cap_y, px + pw - 16, &short, pal.ink_primary, 248);
+            }
         }
 
-        // Bottom Horizontal Filmstrip
+        // Bottom Scrollable Horizontal Filmstrip
         let sy = py + ph - strip_h;
-        fill_rect_alpha(fb, px + 12, sy, pw - 24, 1, 0xFFFFFF, 16);
+        fill_rect_alpha(fb, px + 12, sy, pw - 24, 1, pal.divider, pal.divider_alpha);
         let tile_w = 78;
-        let max_tiles = ((pw - 24) / (tile_w + 8)).max(1) as usize;
-        for (i, &nid) in items.iter().take(max_tiles).enumerate() {
-            let Some(node) = self.engine.nodes.get(&nid) else {
-                continue;
-            };
+        let max_tiles = ((pw - 28) / (tile_w + 8)).max(1) as usize;
+        let start = pane.scroll_row.min(items.len().saturating_sub(max_tiles));
+        for (i, &nid) in items.iter().skip(start).take(max_tiles).enumerate() {
+            let Some(node) = self.engine.nodes.get(&nid) else { continue; };
             let tx = px + 14 + (i as i32) * (tile_w + 8);
             let ty = sy + 10;
             let act = nid == sel_id;
-            fill_rounded_rect(fb, tx, ty, tile_w, 72, 9.0, if act { acc } else { BLOCK_BG }, if act { 36 } else { 225 });
-            draw_rounded_border(fb, tx, ty, tile_w, 72, 9.0, if act { acc } else { 0xFFFFFF }, if act { 180 } else { 16 });
-            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, tx + 17, ty + 8, 44, acc);
-            let lw = text.measure(FontKind::SansRegular, 10, &node.name).min(tile_w - 8);
-            text.draw_clipped(fb, FontKind::SansRegular, 10, tx + (tile_w - lw) / 2, ty + 55, tx + tile_w - 4, &node.name, if act { INK } else { MUTED }, 240);
+            let hov = (tx..=tx + tile_w).contains(&self.mouse_x) && (ty..=ty + 72).contains(&self.mouse_y);
+            let tile_fill = if act {
+                if is_active { pal.accent_soft } else { pal.pill_bg }
+            } else if hov {
+                pal.card_hover
+            } else {
+                pal.card_bg
+            };
+            fill_rounded_rect(fb, tx, ty, tile_w, 72, 9.0, tile_fill, if act { pal.accent_soft_alpha.saturating_add(24) } else { pal.card_alpha });
+            draw_rounded_border(fb, tx, ty, tile_w, 72, 9.0, if act && is_active { pal.accent } else { pal.card_border }, if act { 200 } else { pal.card_border_alpha });
+            self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, tx + 17, ty + 8, 44, pal);
+            let short = Self::truncate_ellipsis(text, FontKind::SansMedium, 10, &node.name, tile_w - 10);
+            let lw = text.measure(FontKind::SansMedium, 10, &short).min(tile_w - 8);
+            text.draw_clipped(fb, FontKind::SansMedium, 10, tx + (tile_w - lw) / 2, ty + 55, tx + tile_w - 4, &short, if act { pal.ink_primary } else { pal.ink_secondary }, 245);
+        }
+        // Subtle overflow chevron indicators on scrollable filmstrip
+        if start > 0 {
+            draw_sym_chevron_left(fb, (px + 7) as f32, (sy + 46) as f32, pal.ink_secondary, 220);
+        }
+        if start + max_tiles < items.len() {
+            draw_sym_chevron_right(fb, (px + pw - 8) as f32, (sy + 46) as f32, pal.ink_secondary, 220);
         }
     }
 
-    /// Draws rich miniature thumbnails (images w/ rotation, PDF page, code snippet, font `Aa`, audio waves, disc, folder).
+    /// Draws rich Tri-Mode miniature thumbnails (images w/ rotation, PDF page, code snippet, font `Aa`, audio waves, disc, tactile zipper archive, folder).
     #[allow(clippy::too_many_arguments)]
     fn draw_node_thumbnail(
         &self,
@@ -1972,131 +2482,152 @@ impl FilesAppState {
         x: i32,
         y: i32,
         sz: i32,
-        acc: u32,
+        pal: &ThemePalette,
     ) {
         let r = (sz as f32 * 0.16).clamp(5.0, 14.0);
+        let sheet_bg = if pal.is_light { 0xFFFFFF } else { pal.card_bg };
+        let sheet_rim = pal.card_border;
+        let sheet_rim_a = if pal.is_light { 185 } else { pal.card_border_alpha.max(36) };
         match node.kind {
             FileKind::Folder => {
                 draw_folder_icon_scaled(fb, x, y, sz, false);
             }
             FileKind::App => {
                 if node.is_win_exe {
-                    draw_win_exe_icon(fb, x, y, sz, acc, false);
+                    draw_win_exe_icon(fb, x, y, sz, pal.accent, false);
                 } else {
                     let slot = node.icon_slot.unwrap_or(1);
-                    self.preserved_art.borrow_mut().push(FilesPreservedArt::SquircleIcon { x, y, sz, r: (sz as f32) * 0.22, slot });
                     blit_squircle_icon(fb, x, y, sz, (sz as f32) * 0.22, atlas, slot, atlas_ready, 0xFFFFFF, 34);
                 }
             }
             FileKind::Image => {
-                // Real unique per-image miniature photo preview as the file's OWN icon!
-                self.preserved_art.borrow_mut().push(FilesPreservedArt::ImageThumb { name: node.name.clone(), accent: node.image_accent, rot: node.image_rotation_deg, x, y, w: sz, h: sz, r });
                 draw_image_artwork(fb, &node.name, node.image_accent, node.image_rotation_deg, x, y, sz, sz, r);
             }
             FileKind::Pdf => {
-                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0x22222A, 250);
-                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0xFFFFFF, 28);
-                fill_rounded_rect(fb, x + sz / 5, y + sz / 5, (sz * 6) / 10, (sz / 8).max(4), 2.0, CRIMSON, 180);
+                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, sheet_bg, 252);
+                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, sheet_rim, sheet_rim_a);
+                fill_rounded_rect(fb, x + sz / 5, y + sz / 5, (sz * 6) / 10, (sz / 6).max(6), 2.5, CRIMSON, 225);
                 for li in 0..3 {
-                    fill_rect_alpha(fb, x + sz / 5, y + (sz * 46) / 100 + li * (sz / 8).max(5), (sz * 5) / 10, 2, 0xC8C8D2, 160);
+                    fill_rect_alpha(fb, x + sz / 5, y + (sz * 48) / 100 + li * (sz / 8).max(5), (sz * 5) / 10, 2, pal.ink_tertiary, 190);
                 }
             }
             FileKind::Code => {
-                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0x161820, 250);
-                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0xFFFFFF, 24);
-                let lines = [(0x0A84FF, 45), (0x30D158, 55), (0xE5E5EA, 38), (0xBF5AF2, 48)];
+                let code_bg = if pal.is_light { 0x1E293B } else { 0x141925 };
+                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, code_bg, 252);
+                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, sheet_rim, sheet_rim_a);
+                let lines = [(0x38BDF8, 45), (0x34D399, 55), (0xE2E8F0, 38), (0xC084FC, 48)];
                 for (li, (c, pct)) in lines.iter().enumerate() {
-                    fill_rect_alpha(fb, x + sz / 5, y + sz / 4 + (li as i32) * (sz / 7).max(5), (sz * pct) / 100, 2, *c, 220);
+                    fill_rect_alpha(fb, x + sz / 5, y + sz / 4 + (li as i32) * (sz / 7).max(5), (sz * pct) / 100, 2, *c, 235);
                 }
             }
             FileKind::Font => {
-                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0x1F1F27, 250);
-                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0xFFFFFF, 26);
+                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, sheet_bg, 252);
+                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, sheet_rim, sheet_rim_a);
                 let fsz = (sz / 3).clamp(12, 26) as u16;
                 let aw = text.measure(FontKind::SansSemiBold, fsz, "Aa");
-                text.draw(fb, FontKind::SansSemiBold, fsz, x + (sz - aw) / 2, y + (sz - fsz as i32) / 2, "Aa", INK, 245);
+                text.draw(fb, FontKind::SansSemiBold, fsz, x + (sz - aw) / 2, y + (sz - fsz as i32) / 2, "Aa", pal.ink_primary, 248);
             }
             FileKind::Audio => {
-                fill_rounded_rect(fb, x, y, sz, sz, r, 0x1C1C24, 250);
-                draw_rounded_border(fb, x, y, sz, sz, r, 0xFFFFFF, 24);
+                fill_rounded_rect(fb, x, y, sz, sz, r, sheet_bg, 252);
+                draw_rounded_border(fb, x, y, sz, sz, r, sheet_rim, sheet_rim_a);
                 let heights = [30, 62, 85, 50, 72, 36];
                 let bw = (sz / 12).max(2);
                 let gap = (sz / 9).max(4);
                 let start_x = x + (sz - gap * 5 - bw) / 2;
                 for (bi, &hp) in heights.iter().enumerate() {
                     let bh = ((sz * hp) / 160).max(4);
-                    fill_rounded_rect(fb, start_x + (bi as i32) * gap, y + (sz - bh) / 2, bw, bh, 1.5, acc, 225);
+                    fill_rounded_rect(fb, start_x + (bi as i32) * gap, y + (sz - bh) / 2, bw, bh, 1.5, pal.accent, 235);
                 }
             }
             FileKind::DiskImage => {
-                fill_rounded_rect(fb, x + 2, y + 2, sz - 4, sz - 4, (sz as f32) * 0.5, 0x24242E, 245);
-                draw_rounded_border(fb, x + 2, y + 2, sz - 4, sz - 4, (sz as f32) * 0.5, 0xFFFFFF, 34);
+                let disc_bg = if pal.is_light { 0xE2E8F0 } else { 0x262B38 };
+                fill_rounded_rect(fb, x + 2, y + 2, sz - 4, sz - 4, (sz as f32) * 0.5, disc_bg, 250);
+                draw_rounded_border(fb, x + 2, y + 2, sz - 4, sz - 4, (sz as f32) * 0.5, sheet_rim, sheet_rim_a);
                 let ir = (sz / 3).max(10);
-                draw_rounded_border(fb, x + (sz - ir) / 2, y + (sz - ir) / 2, ir, ir, (ir as f32) * 0.5, MUTED, 190);
+                fill_rounded_rect(fb, x + (sz - ir) / 2, y + (sz - ir) / 2, ir, ir, (ir as f32) * 0.5, pal.window_bg, 240);
+                draw_rounded_border(fb, x + (sz - ir) / 2, y + (sz - ir) / 2, ir, ir, (ir as f32) * 0.5, pal.ink_tertiary, 195);
             }
             FileKind::Archive => {
-                fill_rounded_rect(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0x22222B, 250);
-                draw_rounded_border(fb, x + sz / 10, y, (sz * 8) / 10, sz, r * 0.7, 0xFFFFFF, 26);
-                let zx = x + sz / 2 - 2;
-                for zi in 0..5 {
-                    fill_rect_alpha(fb, zx + if zi % 2 == 0 { -2 } else { 2 }, y + 8 + zi * ((sz - 16) / 5).max(4), 4, 2, MUTED, 220);
+                // Sculpted tactile archive box with metallic zipper seam + pull tab + amber badge!
+                let ax = x + sz / 10;
+                let aw = (sz * 8) / 10;
+                fill_rounded_rect(fb, ax, y, aw, sz, r * 0.72, sheet_bg, 252);
+                draw_rounded_border(fb, ax, y, aw, sz, r * 0.72, sheet_rim, sheet_rim_a);
+                let band_h = (sz / 5).max(8);
+                fill_rounded_rect(fb, ax + 4, y + sz - band_h - 4, aw - 8, band_h, 3.0, pal.status_amber, if pal.is_light { 210 } else { 195 });
+                let zx = x + sz / 2;
+                let teeth_end = y + sz - band_h - 10;
+                fill_rect_alpha(fb, zx - 1, y + 5, 2, (teeth_end - (y + 5)).max(4), pal.divider, 190);
+                let step = (sz / 10).max(4);
+                let mut ty = y + 6;
+                let mut left = true;
+                while ty < teeth_end - 4 {
+                    fill_rect_alpha(fb, if left { zx - 4 } else { zx + 1 }, ty, 3, 2, pal.ink_secondary, 225);
+                    left = !left;
+                    ty += step;
                 }
+                // Metallic zipper slider pull tab
+                fill_rounded_rect(fb, zx - 4, (teeth_end - 4).max(y + 10), 8, 9, 2.5, pal.ink_secondary, 240);
+                fill_rounded_rect(fb, zx - 2, (teeth_end - 1).max(y + 13), 4, 3, 1.0, sheet_bg, 240);
             }
             FileKind::Binary if node.is_win_exe => {
-                draw_win_exe_icon(fb, x, y, sz, acc, false);
+                draw_win_exe_icon(fb, x, y, sz, pal.accent, false);
             }
             _ => {
-                draw_file_icon_scaled(fb, x, y, sz, MUTED);
+                draw_file_icon_scaled_themed(fb, x, y, sz, pal.accent, pal.is_light);
             }
         }
     }
 
-    /// Compact `18–20px` per-file-type mini icon for `List` and `Miller Columns` views:
-    /// renders the image's ACTUAL miniature preview thumbnail instead of a generic file icon!
-    fn draw_node_mini_icon(&self, fb: &mut [u8; FB_LEN], node: &FileNode, x: i32, y: i32, sz: i32, acc: u32) {
+    /// Compact `18–20px` per-file-type mini icon for `List` and `Miller Columns` views.
+    fn draw_node_mini_icon(&self, fb: &mut [u8; FB_LEN], node: &FileNode, x: i32, y: i32, sz: i32, pal: &ThemePalette) {
+        let bg = if pal.is_light { 0xFFFFFF } else { pal.card_bg };
+        let rim = pal.card_border;
+        let rim_a = if pal.is_light { 175 } else { pal.card_border_alpha.max(32) };
         match node.kind {
             FileKind::Image => {
                 draw_image_artwork(fb, &node.name, node.image_accent, node.image_rotation_deg, x, y, sz, sz, 4.0);
             }
             FileKind::Pdf => {
-                fill_rounded_rect(fb, x + 2, y, sz - 4, sz, 3.0, 0x262630, 248);
-                draw_rounded_border(fb, x + 2, y, sz - 4, sz, 3.0, 0xFFFFFF, 26);
-                fill_rect_alpha(fb, x + 4, y + 4, sz - 8, 3, CRIMSON, 215);
-                fill_rect_alpha(fb, x + 4, y + 10, sz - 9, 2, 0xD0D0DC, 170);
-                fill_rect_alpha(fb, x + 4, y + 14, sz - 11, 2, 0xD0D0DC, 140);
+                fill_rounded_rect(fb, x + 2, y, sz - 4, sz, 3.0, bg, 250);
+                draw_rounded_border(fb, x + 2, y, sz - 4, sz, 3.0, rim, rim_a);
+                fill_rect_alpha(fb, x + 4, y + 4, sz - 8, 3, CRIMSON, 225);
+                fill_rect_alpha(fb, x + 4, y + 10, sz - 9, 2, pal.ink_tertiary, 185);
+                fill_rect_alpha(fb, x + 4, y + 14, sz - 11, 2, pal.ink_tertiary, 150);
             }
             FileKind::Code => {
-                fill_rounded_rect(fb, x + 1, y, sz - 2, sz, 3.5, 0x161A22, 248);
-                draw_rounded_border(fb, x + 1, y, sz - 2, sz, 3.5, 0xFFFFFF, 24);
-                fill_rect_alpha(fb, x + 4, y + 5, 7, 2, 0x0A84FF, 235);
-                fill_rect_alpha(fb, x + 4, y + 9, 10, 2, 0x30D158, 225);
-                fill_rect_alpha(fb, x + 4, y + 13, 8, 2, 0xBF5AF2, 220);
+                fill_rounded_rect(fb, x + 1, y, sz - 2, sz, 3.5, 0x161E2E, 250);
+                draw_rounded_border(fb, x + 1, y, sz - 2, sz, 3.5, rim, rim_a);
+                fill_rect_alpha(fb, x + 4, y + 5, 7, 2, 0x38BDF8, 240);
+                fill_rect_alpha(fb, x + 4, y + 9, 10, 2, 0x34D399, 235);
+                fill_rect_alpha(fb, x + 4, y + 13, 8, 2, 0xC084FC, 230);
             }
             FileKind::Archive => {
-                fill_rounded_rect(fb, x + 2, y, sz - 4, sz, 3.0, 0x24242E, 248);
-                draw_rounded_border(fb, x + 2, y, sz - 4, sz, 3.0, 0xFFFFFF, 26);
-                fill_rect_alpha(fb, x + sz / 2 - 1, y + 3, 2, sz - 6, 0xFF9F0A, 220);
+                fill_rounded_rect(fb, x + 2, y, sz - 4, sz, 3.0, bg, 250);
+                draw_rounded_border(fb, x + 2, y, sz - 4, sz, 3.0, rim, rim_a);
+                fill_rect_alpha(fb, x + sz / 2 - 1, y + 3, 2, sz - 8, pal.ink_secondary, 220);
+                fill_rect_alpha(fb, x + 4, y + sz - 5, sz - 8, 3, pal.status_amber, 235);
             }
             FileKind::Audio => {
-                fill_rounded_rect(fb, x, y, sz, sz, 4.0, 0x1E1E28, 248);
-                draw_rounded_border(fb, x, y, sz, sz, 4.0, 0xFFFFFF, 24);
+                fill_rounded_rect(fb, x, y, sz, sz, 4.0, bg, 250);
+                draw_rounded_border(fb, x, y, sz, sz, 4.0, rim, rim_a);
                 for (i, h) in [5, 11, 8, 12, 6].iter().enumerate() {
-                    fill_rect_alpha(fb, x + 3 + (i as i32) * 3, y + (sz - h) / 2, 2, *h, acc, 235);
+                    fill_rect_alpha(fb, x + 3 + (i as i32) * 3, y + (sz - h) / 2, 2, *h, pal.accent, 240);
                 }
             }
             FileKind::DiskImage => {
-                fill_rounded_rect(fb, x + 1, y + 1, sz - 2, sz - 2, (sz as f32) * 0.5, 0x282834, 245);
-                draw_rounded_border(fb, x + 1, y + 1, sz - 2, sz - 2, (sz as f32) * 0.5, 0xFFFFFF, 34);
-                fill_aa_circle(fb, (x + sz / 2) as f32, (y + sz / 2) as f32, 2.5, DEEP_BG, 250);
+                fill_rounded_rect(fb, x + 1, y + 1, sz - 2, sz - 2, (sz as f32) * 0.5, bg, 248);
+                draw_rounded_border(fb, x + 1, y + 1, sz - 2, sz - 2, (sz as f32) * 0.5, rim, rim_a);
+                fill_aa_circle(fb, (x + sz / 2) as f32, (y + sz / 2) as f32, 2.5, pal.window_bg, 250);
             }
             FileKind::Font => {
-                fill_rounded_rect(fb, x + 1, y, sz - 2, sz, 3.5, 0x22222C, 248);
-                draw_rounded_border(fb, x + 1, y, sz - 2, sz, 3.5, 0xFFFFFF, 26);
-                fill_rect_alpha(fb, x + 5, y + 5, sz - 10, 2, INK, 220);
-                fill_rect_alpha(fb, x + sz / 2 - 1, y + 7, 2, sz - 11, INK, 220);
+                fill_rounded_rect(fb, x + 1, y, sz - 2, sz, 3.5, bg, 250);
+                draw_rounded_border(fb, x + 1, y, sz - 2, sz, 3.5, rim, rim_a);
+                fill_rect_alpha(fb, x + 5, y + 5, sz - 10, 2, pal.ink_primary, 225);
+                fill_rect_alpha(fb, x + sz / 2 - 1, y + 7, 2, sz - 11, pal.ink_primary, 225);
             }
             _ => {
-                draw_icon_file_sm(fb, x + 2, y + 2, MUTED, 230);
+                draw_icon_file_sm(fb, x + 2, y + 2, pal.ink_secondary, 235);
             }
         }
     }
@@ -2113,56 +2644,94 @@ impl FilesAppState {
         let mut drawn = 0i32;
         for (ti, &col) in TAG_COLORS.iter().enumerate() {
             if (tags & (1u8 << ti)) != 0 && drawn < 3 {
-                fill_aa_circle(fb, (x + 4 + drawn * 5) as f32, cy as f32, 3.6, col, 245);
+                fill_aa_circle(fb, (x + 4 + drawn * 5) as f32, cy as f32, 3.6, col, 248);
                 drawn += 1;
             }
         }
     }
 
-    fn draw_path_bar(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, mx: i32, py: i32, mw: i32, acc: u32) {
-        fill_rect_alpha(fb, mx, py, mw, 1, 0xFFFFFF, 14);
+    fn draw_path_bar(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, mx: i32, py: i32, mw: i32, pal: &ThemePalette) {
+        fill_rect_alpha(fb, mx, py, mw, PATHBAR_H, pal.sidebar_bg, if pal.is_light { 195 } else { 200 });
+        fill_rect_alpha(fb, mx, py, mw, 1, pal.divider, pal.divider_alpha);
         let tab = self.cur_tab();
         let pane = tab.active();
 
-        // Left Interactive Breadcrumbs (`Ammqr HD › Users › mohamed › Documents`)
+        // Right Status (`X items · real free space`) + Continuous Icon Size Slider in Icon View
+        let count = self.pane_items(tab.active_pane).len();
+        let sel_n = pane.selected_ids.len();
+        let free_str = format_bytes_human(self.active_free_bytes(tab.active_pane));
+        let status = if sel_n > 0 {
+            format!("{sel_n} of {count} selected  ·  {free_str} available")
+        } else {
+            format!("{count} item{}  ·  {free_str} available", if count == 1 { "" } else { "s" })
+        };
+        let sw = text.measure(FontKind::SansRegular, 11, &status);
+        let right_pad = if tab.view_mode == FilesViewMode::Icons { 102 } else { 14 };
+        let status_x = mx + mw - sw - right_pad;
+
+        // Left Interactive Breadcrumbs with cached exact hit rects (ZERO click drift + ZERO collision with status!)
+        let mut crumbs = self.path_crumbs.borrow_mut();
+        crumbs.clear();
         let mut cx = mx + 12;
+        let max_x = (status_x - 16).max(mx + 64);
         match pane.source {
             PaneSource::Folder(fid) => {
                 let chain = self.engine.path_chain(fid);
-                let max_x = mx + mw - 180;
-                for (i, (_, name)) in chain.iter().enumerate() {
+                for (i, (cid, name)) in chain.iter().enumerate() {
                     if i > 0 {
-                        text.draw(fb, FontKind::SansRegular, 10, cx, py + 7, "›", DIM, 210);
+                        if cx + 11 > max_x {
+                            break;
+                        }
+                        text.draw(fb, FontKind::SansRegular, 10, cx, py + 7, "›", pal.ink_tertiary, 220);
                         cx += 11;
                     }
                     let is_last = i + 1 == chain.len();
-                    let nw = text.measure(FontKind::SansRegular, 11, name);
+                    let nw = text.measure(if is_last { FontKind::SansMedium } else { FontKind::SansRegular }, 11, name);
                     if cx + nw > max_x {
+                        let short = Self::truncate_ellipsis(text, FontKind::SansMedium, 11, name, (max_x - cx).max(20));
+                        let short_w = text.measure(FontKind::SansMedium, 11, &short);
+                        text.draw_clipped(fb, FontKind::SansMedium, 11, cx, py + 6, max_x, &short, if is_last { pal.ink_primary } else { pal.ink_secondary }, 240);
+                        crumbs.push((cx - mx, cx - mx + short_w, *cid));
                         break;
                     }
-                    text.draw(fb, FontKind::SansRegular, 11, cx, py + 6, name, if is_last { INK } else { MUTED }, 225);
+                    let hov = !is_last && (cx - 3..=cx + nw + 3).contains(&self.mouse_x) && (py..=py + PATHBAR_H).contains(&self.mouse_y);
+                    if hov {
+                        fill_rounded_rect(fb, cx - 4, py + 4, nw + 8, 18, 5.0, pal.card_hover, 220);
+                    }
+                    text.draw(
+                        fb,
+                        if is_last { FontKind::SansMedium } else { FontKind::SansRegular },
+                        11,
+                        cx,
+                        py + 6,
+                        name,
+                        if is_last || hov { pal.ink_primary } else { pal.ink_secondary },
+                        if is_last { 250 } else { 230 },
+                    );
+                    crumbs.push((cx - mx, cx - mx + nw, *cid));
                     cx += nw + 6;
                 }
             }
             _ => {
                 let lbl = self.source_title(&pane.source);
-                text.draw(fb, FontKind::SansRegular, 11, cx, py + 6, &lbl, MUTED, 225);
+                text.draw_clipped(fb, FontKind::SansMedium, 11, cx, py + 6, max_x, &lbl, pal.ink_secondary, 235);
             }
         }
+        drop(crumbs);
 
-        // Right Status (`8 items · 48.2 GB available`) + Compact Icon Size Slider in Icon View
-        let count = self.pane_items(tab.active_pane).len();
-        let status = format!("{count} item{}  ·  48.2 GB available", if count == 1 { "" } else { "s" });
-        let sw = text.measure(FontKind::SansRegular, 11, &status);
-        let right_pad = if tab.view_mode == FilesViewMode::Icons { 88 } else { 14 };
-        text.draw(fb, FontKind::SansRegular, 11, mx + mw - sw - right_pad, py + 6, &status, DIM, 225);
+        text.draw(fb, FontKind::SansRegular, 11, status_x, py + 6, &status, pal.ink_tertiary, 235);
 
         if tab.view_mode == FilesViewMode::Icons {
-            let sx = mx + mw - 74;
-            fill_rounded_rect(fb, sx, py + 11, 58, 3, 1.5, 0x2E2E38, 255);
-            let frac = ((pane.icon_px - 48).clamp(0, 48) * 58) / 48;
-            fill_rounded_rect(fb, sx, py + 11, frac.max(6), 3, 1.5, acc, 220);
-            fill_aa_circle(fb, (sx + frac) as f32, (py + 12) as f32, 4.5, INK, 245);
+            let sx = mx + mw - 84;
+            let track_w = 68;
+            fill_rounded_rect(fb, sx, py + 11, track_w, 4, 2.0, pal.control_track, 255);
+            let frac = ((pane.icon_px - 48).clamp(0, 48) * track_w) / 48;
+            if frac > 0 {
+                fill_rounded_rect(fb, sx, py + 11, frac.max(4), 4, 2.0, pal.accent, 240);
+            }
+            let kx = (sx + frac).clamp(sx + 4, sx + track_w - 4) as f32;
+            fill_aa_circle(fb, kx, (py + 13) as f32, 6.2, if pal.is_light { 0xFFFFFF } else { pal.ink_primary }, 255);
+            draw_rounded_border(fb, (kx - 6.0) as i32, py + 7, 12, 12, 6.0, pal.card_border, pal.card_border_alpha.max(120));
         }
     }
 
@@ -2173,15 +2742,15 @@ impl FilesAppState {
         text: &mut TextEngine,
         px: i32,
         py: i32,
-        acc: u32,
+        pal: &ThemePalette,
     ) {
         let pw = 282;
         let ph = 128;
         draw_soft_shadow(fb, px, py, pw, ph, 12.0);
-        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 12.0, 0x1A1A22, 244, 0xFFFFFF, 26);
-        text.draw(fb, FontKind::SansSemiBold, 12, px + 14, py + 12, "File Transfers", INK, 250);
+        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 12.0, pal.window_bg, 246, pal.border, pal.border_alpha);
+        text.draw(fb, FontKind::SansSemiBold, 12, px + 14, py + 12, "File Transfers", pal.ink_primary, 252);
         if let Some(job) = self.engine.jobs.iter().rev().find(|j| !j.cancelled) {
-            text.draw_clipped(fb, FontKind::SansRegular, 12, px + 14, py + 36, px + pw - 14, &job.label, INK, 240);
+            text.draw_clipped(fb, FontKind::SansMedium, 12, px + 14, py + 36, px + pw - 14, &job.label, pal.ink_primary, 245);
             let pct = job.progress_pct();
             let meta = if job.done {
                 "Completed".to_string()
@@ -2190,13 +2759,15 @@ impl FilesAppState {
             } else {
                 format!("{} MB/s  ·  {}s remaining", job.speed_mbs, job.eta_secs())
             };
-            text.draw(fb, FontKind::SansRegular, 11, px + 14, py + 54, &meta, MUTED, 225);
-            fill_rounded_rect(fb, px + 14, py + 76, pw - 28, 4, 2.0, 0x2C2C36, 255);
-            fill_rounded_rect(fb, px + 14, py + 76, ((pw - 28) * pct as i32) / 100, 4, 2.0, acc, 250);
-            draw_neutral_btn(fb, text, px + 14, py + 92, 82, 24, if job.paused { "Resume" } else { "Pause" }, false);
-            draw_neutral_btn(fb, text, px + 104, py + 92, 82, 24, "Cancel", false);
+            text.draw(fb, FontKind::SansRegular, 11, px + 14, py + 54, &meta, pal.ink_secondary, 230);
+            fill_rounded_rect(fb, px + 14, py + 76, pw - 28, 4, 2.0, pal.control_track, 255);
+            fill_rounded_rect(fb, px + 14, py + 76, ((pw - 28) * pct as i32) / 100, 4, 2.0, pal.accent, 250);
+            let p_hov = (px + 14..=px + 96).contains(&self.mouse_x) && (py + 92..=py + 116).contains(&self.mouse_y);
+            let c_hov = (px + 104..=px + 186).contains(&self.mouse_x) && (py + 92..=py + 116).contains(&self.mouse_y);
+            draw_neutral_btn_themed(fb, text, pal, px + 14, py + 92, 82, 24, if job.paused { "Resume" } else { "Pause" }, p_hov);
+            draw_neutral_btn_themed(fb, text, pal, px + 104, py + 92, 82, 24, "Cancel", c_hov);
         } else {
-            text.draw(fb, FontKind::SansRegular, 12, px + 14, py + 52, "No active transfers", MUTED, 225);
+            text.draw(fb, FontKind::SansRegular, 12, px + 14, py + 52, "No active transfers", pal.ink_secondary, 230);
         }
     }
 
@@ -2207,19 +2778,35 @@ impl FilesAppState {
         text: &mut TextEngine,
         px: i32,
         py: i32,
+        pal: &ThemePalette,
     ) {
         let back = &self.cur_tab().active().back_stack;
         let rows = back.len().clamp(1, 5);
-        let pw = 186;
+        let pw = 190;
         let ph = 14 + (rows as i32) * 26;
         draw_soft_shadow(fb, px, py, pw, ph, 10.0);
-        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 10.0, 0x1A1A22, 244, 0xFFFFFF, 26);
+        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 10.0, pal.window_bg, 246, pal.border, pal.border_alpha);
         if back.is_empty() {
-            text.draw(fb, FontKind::SansRegular, 11, px + 12, py + 12, "No history", MUTED, 220);
+            text.draw(fb, FontKind::SansRegular, 11, px + 12, py + 12, "No history", pal.ink_secondary, 225);
         } else {
             for (i, src) in back.iter().rev().take(5).enumerate() {
+                let ry = py + 7 + (i as i32) * 26;
+                let hov = (px + 6..=px + pw - 6).contains(&self.mouse_x) && (ry..=ry + 24).contains(&self.mouse_y);
+                if hov {
+                    fill_rounded_rect(fb, px + 6, ry, pw - 12, 24, 6.0, pal.accent, 236);
+                }
                 let lbl = self.source_title(src);
-                text.draw_clipped(fb, FontKind::SansRegular, 12, px + 12, py + 8 + (i as i32) * 26, px + pw - 12, &lbl, INK, 240);
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansMedium,
+                    12,
+                    px + 12,
+                    ry + 5,
+                    px + pw - 12,
+                    &lbl,
+                    if hov { pal.ink_on_accent } else { pal.ink_primary },
+                    248,
+                );
             }
         }
     }
@@ -2229,29 +2816,28 @@ impl FilesAppState {
         fb: &mut [u8; FB_LEN],
         blur: &[u8; FB_LEN],
         text: &mut TextEngine,
-        acc: u32,
-        p_fg: u32,
+        pal: &ThemePalette,
     ) {
         let mx = self.ctx_menu.x;
         let my = self.ctx_menu.y;
-        let mw = 216;
+        let mw = 224;
         let is_item = self.ctx_menu.target_node.is_some();
-        let mh = if is_item { 276 } else { 196 };
+        let mh = if is_item { 312 } else { 198 };
 
         draw_soft_shadow(fb, mx, my, mw, mh, 12.0);
-        fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 12.0, 0x1C1C23, 246, 0xFFFFFF, 28);
+        fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 12.0, pal.window_bg, 246, pal.border, pal.border_alpha);
 
         let rmy = self.mouse_y - my;
         let in_x = (mx + 6..=mx + mw - 6).contains(&self.mouse_x);
 
         let draw_row = |fb: &mut [u8; FB_LEN], text: &mut TextEngine, ry: i32, lbl: &str, right: &str, col: u32, hov: bool| {
             if hov {
-                fill_rounded_rect(fb, mx + 6, my + ry, mw - 12, 24, 6.0, acc, 232);
+                fill_rounded_rect(fb, mx + 6, my + ry, mw - 12, 24, 6.0, pal.accent, 238);
             }
-            text.draw(fb, FontKind::SansRegular, 12, mx + 14, my + ry + 5, lbl, if hov { p_fg } else { col }, 250);
+            text.draw(fb, FontKind::SansMedium, 12, mx + 14, my + ry + 5, lbl, if hov { pal.ink_on_accent } else { col }, 252);
             if !right.is_empty() {
-                let rw = text.measure(FontKind::SansRegular, 11, right);
-                text.draw(fb, FontKind::SansRegular, 11, mx + mw - rw - 12, my + ry + 5, right, if hov { p_fg } else { MUTED }, 225);
+                let rw = text.measure(FontKind::SansRegular, 10, right);
+                text.draw(fb, FontKind::SansRegular, 10, mx + mw - rw - 12, my + ry + 6, right, if hov { pal.ink_on_accent } else { pal.ink_tertiary }, 230);
             }
         };
 
@@ -2260,68 +2846,87 @@ impl FilesAppState {
             let multi_n = self.cur_tab().active().selected_ids.len();
             let rename_lbl = if multi_n >= 2 { format!("Rename {multi_n} Items...") } else { "Rename".into() };
 
-            draw_row(fb, text, 8, "Open", "", INK, in_x && (8..=32).contains(&rmy));
+            // Safe macOS ordering: Open & Preview first, actions in middle, destructive Move to Trash isolated at bottom!
+            draw_row(fb, text, 8, "Open", "", pal.ink_primary, in_x && (8..=32).contains(&rmy));
+            draw_row(fb, text, 34, "Preview", "Space", pal.ink_primary, in_x && (34..=58).contains(&rmy));
+            fill_rect_alpha(fb, mx + 12, my + 62, mw - 24, 1, pal.divider, pal.divider_alpha);
+            draw_row(fb, text, 66, "Get Info", "", pal.ink_primary, in_x && (66..=90).contains(&rmy));
+            draw_row(fb, text, 92, &rename_lbl, "", pal.ink_primary, in_x && (92..=116).contains(&rmy));
+            draw_row(fb, text, 118, "Compress", "", pal.ink_primary, in_x && (118..=142).contains(&rmy));
+            draw_row(fb, text, 144, "Duplicate", "", pal.ink_primary, in_x && (144..=168).contains(&rmy));
+            draw_row(fb, text, 170, "Quick Actions", "›", pal.ink_primary, (in_x && (170..=194).contains(&rmy)) || self.ctx_menu.quick_actions_open);
+            draw_row(fb, text, 196, "Previous Versions...", "", pal.ink_primary, in_x && (196..=220).contains(&rmy));
+            fill_rect_alpha(fb, mx + 12, my + 225, mw - 24, 1, pal.divider, pal.divider_alpha);
             draw_row(
                 fb,
                 text,
-                34,
+                230,
                 if in_trash { "Put Back" } else { "Move to Trash" },
                 "",
-                if in_trash { INK } else { CRIMSON },
-                in_x && (34..=58).contains(&rmy),
+                if in_trash { pal.ink_primary } else { pal.status_red },
+                in_x && (230..=254).contains(&rmy),
             );
-            fill_rect_alpha(fb, mx + 12, my + 62, mw - 24, 1, 0xFFFFFF, 16);
-            draw_row(fb, text, 66, "Get Info", "", INK, in_x && (66..=90).contains(&rmy));
-            draw_row(fb, text, 92, &rename_lbl, "", INK, in_x && (92..=116).contains(&rmy));
-            draw_row(fb, text, 118, "Compress", "", INK, in_x && (118..=142).contains(&rmy));
-            draw_row(fb, text, 144, "Duplicate", "", INK, in_x && (144..=168).contains(&rmy));
-            draw_row(fb, text, 170, "Quick Actions", "›", INK, in_x && (170..=194).contains(&rmy) || self.ctx_menu.quick_actions_open);
-            draw_row(fb, text, 196, "Previous Versions...", "", INK, in_x && (196..=220).contains(&rmy));
-            fill_rect_alpha(fb, mx + 12, my + 226, mw - 24, 1, 0xFFFFFF, 16);
+            fill_rect_alpha(fb, mx + 12, my + 259, mw - 24, 1, pal.divider, pal.divider_alpha);
 
-            // Bottom 7 Pastel Tag Dots (click any dot to toggle AQFS xattr!)
-            text.draw(fb, FontKind::SansRegular, 10, mx + 14, my + 234, "Tags", DIM, 225);
+            // Bottom 7 Pastel Tag Dots with hover tag label!
+            let mut hov_tag: Option<&str> = None;
+            let ty = my + 292;
+            if (ty - 10..=ty + 10).contains(&self.mouse_y) {
+                for (ti, name) in TAG_NAMES.iter().enumerate() {
+                    let tx = mx + 24 + (ti as i32) * 28;
+                    if (tx - 11..=tx + 11).contains(&self.mouse_x) {
+                        hov_tag = Some(*name);
+                        break;
+                    }
+                }
+            }
+            text.draw(fb, FontKind::SansSemiBold, 10, mx + 14, my + 266, "Tags", pal.ink_tertiary, 230);
+            if let Some(tn) = hov_tag {
+                let tw = text.measure(FontKind::SansMedium, 10, tn);
+                text.draw(fb, FontKind::SansMedium, 10, mx + mw - 14 - tw, my + 266, tn, pal.accent, 240);
+            }
             let node_tags = self.engine.nodes.get(&nid).map(|n| n.tags).unwrap_or(0);
             for (ti, &col) in TAG_COLORS.iter().enumerate() {
-                let tx = mx + 22 + (ti as i32) * 26;
-                let ty = my + 258;
-                if (node_tags & (1u8 << ti)) != 0 {
-                    draw_rounded_border(fb, tx - 8, ty - 8, 16, 16, 8.0, INK, 230);
+                let tx = mx + 24 + (ti as i32) * 28;
+                let has = (node_tags & (1u8 << ti)) != 0;
+                let hov = (tx - 11..=tx + 11).contains(&self.mouse_x) && (ty - 10..=ty + 10).contains(&self.mouse_y);
+                if has || hov {
+                    draw_rounded_border(fb, tx - 8, ty - 8, 16, 16, 8.0, if has { pal.ink_primary } else { pal.accent }, 235);
                 }
-                fill_aa_circle(fb, tx as f32, ty as f32, 5.5, col, 248);
+                fill_aa_circle(fb, tx as f32, ty as f32, 5.5, col, 250);
             }
 
-            // Context-Aware `Quick Actions ›` Submenu!
+            // Context-Aware `Quick Actions ›` Submenu (clamped cleanly above Dock!)
             if self.ctx_menu.quick_actions_open {
                 let actions = self.quick_action_items(nid);
-                let sx = if mx + mw + 188 < 1272 { mx + mw + 4 } else { mx - 188 };
-                let sy = my + 166;
-                let sw = 184;
+                let sw = 188;
                 let sh = 12 + (actions.len() as i32) * 26;
+                let sx = if mx + mw + sw + 8 < WIDTH as i32 { mx + mw + 4 } else { mx - sw - 4 };
+                let sy = (my + 166).clamp(36, HEIGHT as i32 - sh - 86);
                 draw_soft_shadow(fb, sx, sy, sw, sh, 10.0);
-                fill_vibrancy_glass(fb, blur, sx, sy, sw, sh, 10.0, 0x1C1C23, 248, 0xFFFFFF, 28);
+                fill_vibrancy_glass(fb, blur, sx, sy, sw, sh, 10.0, pal.window_bg, 248, pal.border, pal.border_alpha);
                 let s_in_x = (sx + 6..=sx + sw - 6).contains(&self.mouse_x);
                 for (ai, albl) in actions.iter().enumerate() {
                     let ary = 6 + (ai as i32) * 26;
                     let hov = s_in_x && (sy + ary..=sy + ary + 24).contains(&self.mouse_y);
                     if hov {
-                        fill_rounded_rect(fb, sx + 6, sy + ary, sw - 12, 24, 6.0, acc, 232);
+                        fill_rounded_rect(fb, sx + 6, sy + ary, sw - 12, 24, 6.0, pal.accent, 238);
                     }
-                    text.draw(fb, FontKind::SansRegular, 12, sx + 14, sy + ary + 5, albl, if hov { p_fg } else { INK }, 250);
+                    text.draw(fb, FontKind::SansMedium, 12, sx + 14, sy + ary + 5, albl, if hov { pal.ink_on_accent } else { pal.ink_primary }, 252);
                 }
             }
         } else {
             // Empty canvas context menu
-            draw_row(fb, text, 8, "New Folder", "", INK, in_x && (8..=32).contains(&rmy));
+            draw_row(fb, text, 8, "New Folder", "", pal.ink_primary, in_x && (8..=32).contains(&rmy));
             let dual_lbl = if self.cur_tab().dual_pane { "Single Pane" } else { "Dual Pane" };
-            draw_row(fb, text, 34, dual_lbl, "Cmd+D", INK, in_x && (34..=58).contains(&rmy));
-            draw_row(fb, text, 60, "New Tab", "Cmd+T", INK, in_x && (60..=84).contains(&rmy));
-            draw_row(fb, text, 86, "Connect to Server...", "Cmd+K", INK, in_x && (86..=110).contains(&rmy));
-            fill_rect_alpha(fb, mx + 12, my + 114, mw - 24, 1, 0xFFFFFF, 16);
-            draw_row(fb, text, 118, "New Terminal at Folder", "", INK, in_x && (118..=142).contains(&rmy));
+            draw_row(fb, text, 34, dual_lbl, "Cmd+D", pal.ink_primary, in_x && (34..=58).contains(&rmy));
+            draw_row(fb, text, 60, "New Tab", "Cmd+T", pal.ink_primary, in_x && (60..=84).contains(&rmy));
+            draw_row(fb, text, 86, "Connect to Server...", "Cmd+K", pal.ink_primary, in_x && (86..=110).contains(&rmy));
+            fill_rect_alpha(fb, mx + 12, my + 114, mw - 24, 1, pal.divider, pal.divider_alpha);
+            draw_row(fb, text, 118, "New Terminal at Folder", "", pal.ink_primary, in_x && (118..=142).contains(&rmy));
             let hid_lbl = if self.engine.show_hidden { "Hide Hidden Files" } else { "Show Hidden Files" };
-            draw_row(fb, text, 144, hid_lbl, "", INK, in_x && (144..=168).contains(&rmy));
-            draw_row(fb, text, 170, "Optimize Storage", "", INK, in_x && (170..=192).contains(&rmy));
+            draw_row(fb, text, 144, hid_lbl, "", pal.ink_primary, in_x && (144..=168).contains(&rmy));
+            draw_row(fb, text, 170, "Optimize Storage", "", pal.ink_primary, in_x && (170..=192).contains(&rmy));
         }
     }
 
@@ -2351,6 +2956,52 @@ impl FilesAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_wrapped_lines(
+        fb: &mut [u8; FB_LEN],
+        text: &mut TextEngine,
+        bx: i32,
+        mut cy: i32,
+        bw: i32,
+        max_y: i32,
+        raw: &str,
+        pal: &ThemePalette,
+    ) {
+        let max_w = (bw - 44).max(120);
+        for (li, line) in raw.lines().enumerate() {
+            if cy + 20 > max_y {
+                break;
+            }
+            if line.trim().is_empty() {
+                cy += 10;
+                continue;
+            }
+            let (font, fsz, col, line_step) = if li == 0 {
+                (FontKind::SansSemiBold, 15, pal.ink_primary, 26)
+            } else {
+                (FontKind::SansRegular, 13, pal.ink_secondary, 21)
+            };
+            let mut buf = String::new();
+            for word in line.split_whitespace() {
+                let cand = if buf.is_empty() { word.to_string() } else { format!("{buf} {word}") };
+                if text.measure(font, fsz, &cand) > max_w && !buf.is_empty() {
+                    if cy + line_step > max_y {
+                        break;
+                    }
+                    text.draw_clipped(fb, font, fsz, bx + 22, cy, bx + bw - 22, &buf, col, 248);
+                    cy += line_step;
+                    buf = word.to_string();
+                } else {
+                    buf = cand;
+                }
+            }
+            if !buf.is_empty() && cy + 16 <= max_y {
+                text.draw_clipped(fb, font, fsz, bx + 22, cy, bx + bw - 22, &buf, col, 248);
+                cy += line_step;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_overlay(
         &self,
         fb: &mut [u8; FB_LEN],
@@ -2360,16 +3011,19 @@ impl FilesAppState {
         atlas_ready: bool,
         ov: &FilesOverlay,
         preview_anim: f32,
-        acc: u32,
-        acc_hi: u32,
-        p_fg: u32,
+        pal: &ThemePalette,
     ) {
+        let acc = pal.accent;
+        let acc_hi = pal.accent_hi;
+        let p_fg = pal.ink_on_accent;
+        let scrim_col = if pal.is_light { 0x0F172A } else { 0x030712 };
+        let scrim_a: u8 = if pal.is_light { 58 } else { 108 };
+
         match ov {
             FilesOverlay::SpacePreview { node_id, zoom_pct, pdf_page, audio_playing, audio_pct } => {
                 let Some(node) = self.engine.nodes.get(node_id) else {
                     return;
                 };
-                // Smooth macOS Quick Look spring-zoom & sapphire glass fade-in/out!
                 let t = preview_anim.clamp(0.02, 1.0);
                 let inv = 1.0 - t;
                 let ease = (1.0 - inv * inv * inv)
@@ -2379,162 +3033,217 @@ impl FilesAppState {
                 let ph = ((400.0 * sc).round() as i32).max(180);
                 let px = 640 - pw / 2;
                 let py = 348 - ph / 2 + ((1.0 - ease.min(1.0)) * 22.0).round() as i32;
-                let dim_a = (t * 116.0).round().clamp(0.0, 128.0) as u8;
-                let glass_a = (t * 244.0).round().clamp(16.0, 246.0) as u8;
-                let rim_a = (t * 155.0).round().clamp(0.0, 185.0) as u8;
+                let dim_a = (t * (scrim_a as f32)).round().clamp(0.0, 128.0) as u8;
+                let glass_a = (t * 248.0).round().clamp(16.0, 248.0) as u8;
 
-                // Atmospheric sapphire backdrop veil
-                fill_rect_alpha(fb, 0, 0, 1280, 720, 0x030814, dim_a);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, dim_a);
                 draw_soft_shadow(fb, px, py, pw, ph, 16.0);
-                fill_vibrancy_glass(fb, blur, px, py, pw, ph, 16.0, 0x0D1524, glass_a, 0x7DD3FC, rim_a);
-                if t > 0.25 {
-                    draw_rounded_border(fb, px, py, pw, ph, 16.0, 0x38BDF8, (t * 145.0) as u8);
-                }
+                fill_vibrancy_glass(fb, blur, px, py, pw, ph, 16.0, pal.window_bg, glass_a, pal.border, pal.border_alpha);
                 if t < 0.22 {
                     return;
                 }
 
-                // Slim Header: Crisp Close `×` left + Filename + `Open in Preview` top-right (NEVER says "QuickPeek"!)
+                // Slim Header: Crisp Close `×` left + Filename + `Open in Preview` top-right
                 let close_cx = (px + 22) as f32;
                 let close_cy = (py + 22) as f32;
-                fill_aa_circle(fb, close_cx, close_cy, 8.0, 0x1E293B, glass_a);
-                draw_aa_line(fb, close_cx - 3.0, close_cy - 3.0, close_cx + 3.0, close_cy + 3.0, 0.85, 0xCBD5E1, glass_a);
-                draw_aa_line(fb, close_cx + 3.0, close_cy - 3.0, close_cx - 3.0, close_cy + 3.0, 0.85, 0xCBD5E1, glass_a);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 14, px + 38, py + 14, px + pw - 154, &node.name, INK, glass_a);
+                let close_hov = (px + 12..=px + 32).contains(&self.mouse_x) && (py + 12..=py + 32).contains(&self.mouse_y);
+                fill_aa_circle(fb, close_cx, close_cy, 9.0, if close_hov { pal.card_hover } else { pal.pill_bg }, glass_a);
+                draw_aa_line(fb, close_cx - 3.0, close_cy - 3.0, close_cx + 3.0, close_cy + 3.0, 0.9, pal.ink_primary, glass_a);
+                draw_aa_line(fb, close_cx + 3.0, close_cy - 3.0, close_cx - 3.0, close_cy + 3.0, 0.9, pal.ink_primary, glass_a);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 14, px + 38, py + 14, px + pw - 154, &node.name, pal.ink_primary, glass_a);
                 draw_pill_btn(fb, text, px + pw - 138, py + 9, 124, 26, "Open in Preview", acc, p_fg, None);
-                fill_rect_alpha(fb, px + 1, py + 44, pw - 2, 1, 0x7DD3FC, (t * 36.0) as u8);
+                fill_rect_alpha(fb, px + 1, py + 44, pw - 2, 1, pal.divider, pal.divider_alpha);
 
                 let (bx, by, bw, bh) = (px + 16, py + 56, pw - 32, ph - 72);
-                fill_rounded_rect(fb, bx, by, bw, bh, 12.0, 0x08101E, glass_a);
-                draw_rounded_border(fb, bx, by, bw, bh, 12.0, 0x38BDF8, (t * 68.0) as u8);
+                fill_rounded_rect(fb, bx, by, bw, bh, 12.0, pal.card_bg, glass_a);
+                draw_rounded_border(fb, bx, by, bw, bh, 12.0, pal.card_border, pal.card_border_alpha);
 
                 match node.kind {
                     FileKind::Image => {
-                        // Crisp wide high-detail preview matching the file's unique thumbnail 1-to-1!
                         let img_w = ((320 * (*zoom_pct as i32)) / 100).clamp(180, bw - 36);
                         let img_h = ((216 * (*zoom_pct as i32)) / 100).clamp(124, bh - 62);
                         let ix = bx + (bw - img_w) / 2;
                         let iy = by + (bh - 46 - img_h) / 2 + 4;
                         draw_image_artwork(fb, &node.name, node.image_accent, node.image_rotation_deg, ix, iy, img_w, img_h, 10.0);
-                        // Subtle bottom zoom strip
-                        draw_neutral_btn(fb, text, bx + bw / 2 - 78, by + bh - 36, 36, 24, "-", false);
+                        let m_hov = (bx + bw / 2 - 78..=bx + bw / 2 - 42).contains(&self.mouse_x) && (by + bh - 36..=by + bh - 12).contains(&self.mouse_y);
+                        let p_hov = (bx + bw / 2 + 42..=bx + bw / 2 + 78).contains(&self.mouse_x) && (by + bh - 36..=by + bh - 12).contains(&self.mouse_y);
+                        draw_neutral_btn_themed(fb, text, pal, bx + bw / 2 - 78, by + bh - 36, 36, 24, "-", m_hov);
                         let zl = format!("{zoom_pct}%");
-                        let zw = text.measure(FontKind::SansRegular, 11, &zl);
-                        text.draw(fb, FontKind::SansRegular, 11, bx + bw / 2 - zw / 2, by + bh - 30, &zl, MUTED, 235);
-                        draw_neutral_btn(fb, text, bx + bw / 2 + 42, by + bh - 36, 36, 24, "+", false);
+                        let zw = text.measure(FontKind::SansMedium, 11, &zl);
+                        text.draw(fb, FontKind::SansMedium, 11, bx + bw / 2 - zw / 2, by + bh - 30, &zl, pal.ink_secondary, 240);
+                        draw_neutral_btn_themed(fb, text, pal, bx + bw / 2 + 42, by + bh - 36, 36, 24, "+", p_hov);
                     }
                     FileKind::Pdf => {
                         let total = node.pdf_pages.len().max(1);
                         let page_i = (*pdf_page).min(total - 1);
                         let ptext = node.pdf_pages.get(page_i).map(String::as_str).unwrap_or("PDF Document");
-                        let mut cy = by + 22;
-                        for (li, line) in ptext.lines().enumerate() {
-                            text.draw_clipped(fb, if li == 0 { FontKind::SansSemiBold } else { FontKind::SansRegular }, if li == 0 { 15 } else { 13 }, bx + 24, cy, bx + bw - 24, line, if li == 0 { INK } else { 0xD6D6DE }, 245);
-                            cy += if li == 0 { 28 } else { 22 };
-                        }
-                        draw_neutral_btn(fb, text, bx + bw / 2 - 110, by + bh - 36, 64, 24, "Prev", false);
+                        Self::draw_wrapped_lines(fb, text, bx, by + 20, bw, by + bh - 46, ptext, pal);
+                        let pv_hov = (bx + bw / 2 - 110..=bx + bw / 2 - 46).contains(&self.mouse_x) && (by + bh - 36..=by + bh - 12).contains(&self.mouse_y);
+                        let nx_hov = (bx + bw / 2 + 46..=bx + bw / 2 + 110).contains(&self.mouse_x) && (by + bh - 36..=by + bh - 12).contains(&self.mouse_y);
+                        draw_neutral_btn_themed(fb, text, pal, bx + bw / 2 - 110, by + bh - 36, 64, 24, "Prev", pv_hov);
                         let pl = format!("Page {} / {total}", page_i + 1);
-                        let plw = text.measure(FontKind::SansRegular, 11, &pl);
-                        text.draw(fb, FontKind::SansRegular, 11, bx + bw / 2 - plw / 2, by + bh - 30, &pl, MUTED, 235);
-                        draw_neutral_btn(fb, text, bx + bw / 2 + 46, by + bh - 36, 64, 24, "Next", false);
+                        let plw = text.measure(FontKind::SansMedium, 11, &pl);
+                        text.draw(fb, FontKind::SansMedium, 11, bx + bw / 2 - plw / 2, by + bh - 30, &pl, pal.ink_secondary, 240);
+                        draw_neutral_btn_themed(fb, text, pal, bx + bw / 2 + 46, by + bh - 36, 64, 24, "Next", nx_hov);
                     }
                     FileKind::Audio => {
                         let heights = [28, 56, 84, 62, 92, 48, 76, 64, 88, 42, 68, 34];
                         let sx = bx + (bw - 12 * 22) / 2;
                         for (i, &hp) in heights.iter().enumerate() {
                             let bh_bar = if *audio_playing { (hp * 9) / 10 } else { hp / 2 };
-                            fill_rounded_rect(fb, sx + (i as i32) * 22, by + 132 - bh_bar / 2, 12, bh_bar, 4.0, acc, 225);
+                            fill_rounded_rect(fb, sx + (i as i32) * 22, by + 132 - bh_bar / 2, 12, bh_bar, 4.0, acc, 235);
                         }
-                        fill_rounded_rect(fb, bx + 48, by + bh - 76, bw - 96, 4, 2.0, 0x2C2C36, 255);
+                        fill_rounded_rect(fb, bx + 48, by + bh - 76, bw - 96, 4, 2.0, pal.control_track, 255);
                         fill_rounded_rect(fb, bx + 48, by + bh - 76, ((bw - 96) * (*audio_pct as i32)) / 100, 4, 2.0, acc, 250);
                         draw_pill_btn(fb, text, bx + bw / 2 - 48, by + bh - 56, 96, 30, if *audio_playing { "Pause" } else { "Play" }, acc, p_fg, None);
                     }
                     FileKind::Font => {
-                        text.draw(fb, FontKind::SansSemiBold, 34, bx + 28, by + 26, "Aa Bb Cc 123", INK, 255);
-                        text.draw(fb, FontKind::SansRegular, 15, bx + 28, by + 84, "The quick brown fox jumps over the lazy dog.", 0xD6D6DE, 242);
-                        text.draw(fb, FontKind::SansRegular, 12, bx + 28, by + 114, "ABCDEFGHIJKLMNOPQRSTUVWXYZ  0123456789", MUTED, 230);
+                        text.draw(fb, FontKind::SansSemiBold, 34, bx + 28, by + 26, "Aa Bb Cc 123", pal.ink_primary, 255);
+                        text.draw(fb, FontKind::SansRegular, 15, bx + 28, by + 84, "The quick brown fox jumps over the lazy dog.", pal.ink_secondary, 248);
+                        text.draw(fb, FontKind::SansRegular, 12, bx + 28, by + 114, "ABCDEFGHIJKLMNOPQRSTUVWXYZ  0123456789", pal.ink_tertiary, 235);
                         let lbl = if node.font_installed { "Font Installed" } else { "Install Font" };
-                        draw_pill_btn(fb, text, bx + 28, by + bh - 52, 132, 32, lbl, if node.font_installed { 0x262630 } else { acc }, if node.font_installed { MUTED } else { p_fg }, None);
+                        draw_pill_btn(
+                            fb,
+                            text,
+                            bx + 28,
+                            by + bh - 52,
+                            132,
+                            32,
+                            lbl,
+                            if node.font_installed { pal.pill_bg } else { acc },
+                            if node.font_installed { pal.ink_secondary } else { p_fg },
+                            None,
+                        );
                     }
                     FileKind::Archive => {
-                        text.draw(fb, FontKind::SansRegular, 11, bx + 20, by + 14, "Archive contents — extract any single item without unpacking all:", MUTED, 230);
-                        for (mi, (mname, msz)) in node.archive_members.iter().take(6).enumerate() {
-                            let ry = by + 42 + (mi as i32) * 42;
-                            fill_rounded_rect(fb, bx + 16, ry, bw - 32, 34, 8.0, BLOCK_BG, 232);
-                            draw_sym_doc(fb, (bx + 30) as f32, (ry + 17) as f32, MUTED, 230);
-                            text.draw_clipped(fb, FontKind::SansRegular, 12, bx + 46, ry + 10, bx + bw - 160, mname, INK, 248);
-                            let sz_s = format_bytes_human(*msz);
-                            text.draw(fb, FontKind::SansRegular, 11, bx + bw - 156, ry + 11, &sz_s, MUTED, 215);
-                            draw_neutral_btn(fb, text, bx + bw - 92, ry + 5, 68, 24, "Extract", false);
+                        text.draw(fb, FontKind::SansRegular, 11, bx + 20, by + 14, "Archive contents — extract any single item without unpacking all:", pal.ink_secondary, 235);
+                        if node.archive_members.is_empty() {
+                            let msg = "Empty archive (0 items)";
+                            let mw = text.measure(FontKind::SansRegular, 13, msg);
+                            text.draw(fb, FontKind::SansRegular, 13, bx + (bw - mw) / 2, by + bh / 2 - 8, msg, pal.ink_tertiary, 235);
+                        } else {
+                            for (mi, (mname, msz)) in node.archive_members.iter().take(6).enumerate() {
+                                let ry = by + 42 + (mi as i32) * 42;
+                                fill_rounded_rect(fb, bx + 16, ry, bw - 32, 34, 8.0, pal.input_bg, 240);
+                                draw_rounded_border(fb, bx + 16, ry, bw - 32, 34, 8.0, pal.card_border, pal.card_border_alpha);
+                                draw_sym_doc(fb, (bx + 30) as f32, (ry + 17) as f32, pal.ink_secondary, 235);
+                                text.draw_clipped(fb, FontKind::SansMedium, 12, bx + 46, ry + 10, bx + bw - 160, mname, pal.ink_primary, 250);
+                                let sz_s = format_bytes_human(*msz);
+                                text.draw(fb, FontKind::SansRegular, 11, bx + bw - 156, ry + 11, &sz_s, pal.ink_secondary, 225);
+                                let eh = (bx + bw - 92..=bx + bw - 24).contains(&self.mouse_x) && (ry + 5..=ry + 29).contains(&self.mouse_y);
+                                draw_neutral_btn_themed(fb, text, pal, bx + bw - 92, ry + 5, 68, 24, "Extract", eh);
+                            }
                         }
                     }
                     FileKind::Code => {
                         let txt = node.content_text();
+                        let kw_c = if pal.is_light { 0x7C3AED } else { acc_hi };
+                        let ty_c = if pal.is_light { 0x0369A1 } else { AZURE };
+                        let st_c = if pal.is_light { 0x047857 } else { VERDIGRIS };
+                        let nu_c = if pal.is_light { 0xB91C1C } else { CRIMSON };
                         for (li, line) in txt.lines().take(12).enumerate() {
                             let ly = by + 20 + (li as i32) * 22;
+                            if ly + 16 > by + bh - 12 {
+                                break;
+                            }
                             let mut tx = bx + 20;
                             for (tok, kind) in SyntaxHighlighter::tokenize_line(line) {
                                 let col = match kind {
-                                    TokenKind::Keyword => acc_hi,
-                                    TokenKind::TypeName => AZURE,
-                                    TokenKind::StringLit => VERDIGRIS,
-                                    TokenKind::Number => CRIMSON,
-                                    TokenKind::Comment => DIM,
-                                    _ => INK,
+                                    TokenKind::Keyword => kw_c,
+                                    TokenKind::TypeName => ty_c,
+                                    TokenKind::StringLit => st_c,
+                                    TokenKind::Number => nu_c,
+                                    TokenKind::Comment => pal.ink_tertiary,
+                                    _ => pal.ink_primary,
                                 };
-                                text.draw_clipped(fb, FontKind::MonoRegular, 12, tx, ly, bx + bw - 18, &tok, col, 246);
+                                text.draw_clipped(fb, FontKind::MonoRegular, 12, tx, ly, bx + bw - 18, &tok, col, 248);
                                 tx += text.measure(FontKind::MonoRegular, 12, &tok);
                             }
                         }
                     }
                     _ => {
                         let txt = node.content_text();
-                        let mut cy = by + 20;
-                        for (li, line) in txt.lines().take(11).enumerate() {
-                            text.draw_clipped(fb, if li == 0 { FontKind::SansSemiBold } else { FontKind::SansRegular }, if li == 0 { 16 } else { 13 }, bx + 20, cy, bx + bw - 20, line, if li == 0 { INK } else { 0xD6D6DE }, 245);
-                            cy += if li == 0 { 28 } else { 22 };
-                        }
+                        let max_y = if self.remote_node_map.contains_key(node_id) { by + bh - 30 } else { by + bh - 14 };
+                        Self::draw_wrapped_lines(fb, text, bx, by + 18, bw, max_y, &txt, pal);
                         if self.remote_node_map.contains_key(node_id) {
-                            text.draw(fb, FontKind::SansRegular, 10, bx + 20, by + bh - 20, "Streamed range-read (no full download required)", DIM, 235);
+                            text.draw(fb, FontKind::SansRegular, 10, bx + 20, by + bh - 20, "Streamed range-read (no full download required)", pal.ink_tertiary, 235);
                         }
                     }
                 }
             }
             FilesOverlay::BatchRename { ids, mode_idx, find_text, replace_text, base_text, as_prefix } => {
-                let (dx, dy, dw, dh) = (410, 200, 460, 276);
+                let (dx, dy, dw, dh) = (410, 192, 460, 296);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 248, 0xFFFFFF, 28);
-                text.draw(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, &format!("Rename {} Items", ids.len()), INK, 255);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 248, pal.border, pal.border_alpha);
+                text.draw(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, &format!("Rename {} Items", ids.len()), pal.ink_primary, 255);
 
                 // Mode Switcher (`Format` | `Replace Text` | `Add Text`)
                 let modes = ["Format", "Replace Text", "Add Text"];
                 for (mi, lbl) in modes.iter().enumerate() {
                     let bx = dx + 22 + (mi as i32) * 140;
                     let act = *mode_idx == mi;
-                    fill_rounded_rect(fb, bx, dy + 50, 132, 28, 7.0, if act { acc } else { 0x262630 }, 242);
+                    fill_rounded_rect(fb, bx, dy + 50, 132, 28, 7.0, if act { acc } else { pal.pill_bg }, 245);
+                    if !act {
+                        draw_rounded_border(fb, bx, dy + 50, 132, 28, 7.0, pal.card_border, pal.card_border_alpha);
+                    }
                     let lw = text.measure(FontKind::SansSemiBold, 11, lbl);
-                    text.draw(fb, FontKind::SansSemiBold, 11, bx + (132 - lw) / 2, dy + 57, lbl, if act { p_fg } else { INK }, 250);
+                    text.draw(fb, FontKind::SansSemiBold, 11, bx + (132 - lw) / 2, dy + 57, lbl, if act { p_fg } else { pal.ink_primary }, 252);
                 }
 
-                // Parameter Box
+                // Live Editable Input Fields + Live Preview Example
                 let mode = match *mode_idx {
                     1 => BatchRenameMode::ReplaceText { find: find_text.clone(), replace: replace_text.clone() },
                     2 => BatchRenameMode::AddText { text: base_text.clone(), as_prefix: *as_prefix },
                     _ => BatchRenameMode::FormatCounter { base: base_text.clone(), start_num: 1, zero_pad: 3 },
                 };
-                fill_rounded_rect(fb, dx + 22, dy + 94, dw - 44, 76, 10.0, BLOCK_BG, 236);
-                draw_rounded_border(fb, dx + 22, dy + 94, dw - 44, 76, 10.0, 0xFFFFFF, 16);
-                let field_lbl = match *mode_idx {
-                    1 => format!("Find “{find_text}”  →  Replace with “{replace_text}”"),
-                    2 => format!("Add “{base_text}” ({})", if *as_prefix { "Before Name" } else { "After Name" }),
-                    _ => format!("Custom Format: “{base_text}” + Counter (001, 002, ...)"),
-                };
-                text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 34, dy + 110, dx + dw - 34, &field_lbl, INK, 245);
+                fill_rounded_rect(fb, dx + 22, dy + 92, dw - 44, 116, 10.0, pal.card_bg, pal.card_alpha);
+                draw_rounded_border(fb, dx + 22, dy + 92, dw - 44, 116, 10.0, pal.card_border, pal.card_border_alpha);
+
+                let caret_on = (self.ui_tick_ms / 480).is_multiple_of(2);
+                if *mode_idx == 1 {
+                    text.draw(fb, FontKind::SansMedium, 11, dx + 34, dy + 105, "Find", pal.ink_secondary, 235);
+                    fill_rounded_rect(fb, dx + 102, dy + 100, dw - 138, 24, 6.0, pal.input_bg, 248);
+                    draw_rounded_border(fb, dx + 102, dy + 100, dw - 138, 24, 6.0, if self.batch_rename_field == 0 { acc } else { pal.card_border }, if self.batch_rename_field == 0 { 200 } else { pal.card_border_alpha });
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 110, dy + 105, dx + dw - 42, find_text, pal.ink_primary, 250);
+                    if self.batch_rename_field == 0 && caret_on {
+                        let tw = text.measure(FontKind::SansRegular, 12, find_text);
+                        fill_rect_alpha(fb, (dx + 111 + tw).min(dx + dw - 42), dy + 105, 1, 14, acc, 250);
+                    }
+
+                    text.draw(fb, FontKind::SansMedium, 11, dx + 34, dy + 137, "Replace", pal.ink_secondary, 235);
+                    fill_rounded_rect(fb, dx + 102, dy + 132, dw - 138, 24, 6.0, pal.input_bg, 248);
+                    draw_rounded_border(fb, dx + 102, dy + 132, dw - 138, 24, 6.0, if self.batch_rename_field == 1 { acc } else { pal.card_border }, if self.batch_rename_field == 1 { 200 } else { pal.card_border_alpha });
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 110, dy + 137, dx + dw - 42, replace_text, pal.ink_primary, 250);
+                    if self.batch_rename_field == 1 && caret_on {
+                        let tw = text.measure(FontKind::SansRegular, 12, replace_text);
+                        fill_rect_alpha(fb, (dx + 111 + tw).min(dx + dw - 42), dy + 137, 1, 14, acc, 250);
+                    }
+                } else {
+                    let lbl = if *mode_idx == 2 { "Text" } else { "Prefix" };
+                    text.draw(fb, FontKind::SansMedium, 11, dx + 34, dy + 108, lbl, pal.ink_secondary, 235);
+                    let field_w = if *mode_idx == 2 { 196 } else { dw - 138 };
+                    fill_rounded_rect(fb, dx + 102, dy + 102, field_w, 26, 6.0, pal.input_bg, 248);
+                    draw_rounded_border(fb, dx + 102, dy + 102, field_w, 26, 6.0, acc, 200);
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 110, dy + 108, dx + 102 + field_w - 8, base_text, pal.ink_primary, 250);
+                    if caret_on {
+                        let tw = text.measure(FontKind::SansRegular, 12, base_text);
+                        fill_rect_alpha(fb, (dx + 111 + tw).min(dx + 102 + field_w - 6), dy + 108, 1, 14, acc, 250);
+                    }
+                    if *mode_idx == 2 {
+                        let pos_lbl = if *as_prefix { "Before Name" } else { "After Name" };
+                        draw_neutral_btn_themed(fb, text, pal, dx + 308, dy + 102, 116, 26, pos_lbl, false);
+                    } else {
+                        text.draw(fb, FontKind::SansRegular, 11, dx + 34, dy + 140, "Appends zero-padded counter (001, 002, ...)", pal.ink_tertiary, 230);
+                    }
+                }
+
                 let sample_orig = ids.first().and_then(|id| self.engine.nodes.get(id)).map(|n| n.name.as_str()).unwrap_or("photo.png");
                 let sample_new = compute_batch_name(sample_orig, 0, &mode);
-                text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 34, dy + 138, dx + dw - 34, &format!("Example: {sample_new}"), MUTED, 230);
+                text.draw_clipped(fb, FontKind::SansMedium, 12, dx + 34, dy + 178, dx + dw - 34, &format!("Example: {sample_new}"), pal.accent, 245);
 
-                draw_neutral_btn(fb, text, dx + dw - 196, dy + dh - 50, 82, 32, "Cancel", false);
+                let c_hov = (dx + dw - 196..=dx + dw - 114).contains(&self.mouse_x) && (dy + dh - 50..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + dw - 196, dy + dh - 50, 82, 32, "Cancel", c_hov);
                 draw_pill_btn(fb, text, dx + dw - 104, dy + dh - 50, 82, 32, "Rename", acc, p_fg, None);
             }
             FilesOverlay::PreviousVersions { node_id, selected_idx } => {
@@ -2542,145 +3251,136 @@ impl FilesAppState {
                     return;
                 };
                 let (dx, dy, dw, dh) = (350, 166, 580, 360);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 248, 0xFFFFFF, 28);
-                text.draw(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, &format!("Previous Versions — {}", node.name), INK, 255);
-                fill_rect_alpha(fb, dx + 1, dy + 48, dw - 2, 1, 0xFFFFFF, 16);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 248, pal.border, pal.border_alpha);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, dx + dw - 22, &format!("Previous Versions — {}", node.name), pal.ink_primary, 255);
+                fill_rect_alpha(fb, dx + 1, dy + 48, dw - 2, 1, pal.divider, pal.divider_alpha);
 
                 if node.versions.is_empty() {
                     let msg = "No previous versions yet";
                     let mw = text.measure(FontKind::SansRegular, 13, msg);
-                    text.draw(fb, FontKind::SansRegular, 13, dx + (dw - mw) / 2, dy + 168, msg, MUTED, 230);
+                    text.draw(fb, FontKind::SansRegular, 13, dx + (dw - mw) / 2, dy + 168, msg, pal.ink_secondary, 235);
                 } else {
-                    // Left timeline list
                     for (vi, snap) in node.versions.iter().enumerate().take(5) {
                         let ry = dy + 62 + (vi as i32) * 52;
                         let act = *selected_idx == vi;
-                        fill_rounded_rect(fb, dx + 18, ry, 186, 44, 8.0, if act { acc } else { BLOCK_BG }, if act { 42 } else { 232 });
-                        text.draw_clipped(fb, FontKind::SansSemiBold, 12, dx + 28, ry + 7, dx + 196, &snap.timestamp_label, INK, 248);
-                        text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 28, ry + 24, dx + 196, &snap.summary, MUTED, 225);
-                    }
-                    // Right snapshot content preview
-                    let snap = &node.versions[(*selected_idx).min(node.versions.len() - 1)];
-                    fill_rounded_rect(fb, dx + 218, dy + 62, dw - 236, 226, 10.0, DEEP_BG, 240);
-                    draw_rounded_border(fb, dx + 218, dy + 62, dw - 236, 226, 10.0, 0xFFFFFF, 16);
-                    let txt = String::from_utf8_lossy(&snap.content);
-                    let mut wrapped: Vec<String> = Vec::new();
-                    for raw_line in txt.lines() {
-                        if raw_line.trim().is_empty() {
-                            wrapped.push(String::new());
-                            continue;
-                        }
-                        let mut cur = String::new();
-                        for word in raw_line.split_whitespace() {
-                            if !cur.is_empty() && cur.len() + 1 + word.len() > 44 {
-                                wrapped.push(cur);
-                                cur = word.to_string();
-                            } else {
-                                if !cur.is_empty() {
-                                    cur.push(' ');
-                                }
-                                cur.push_str(word);
-                            }
-                        }
-                        if !cur.is_empty() {
-                            wrapped.push(cur);
-                        }
-                    }
-                    for (li, line) in wrapped.iter().take(8).enumerate() {
-                        text.draw_clipped(
+                        fill_rounded_rect(
                             fb,
-                            if li == 0 { FontKind::SansSemiBold } else { FontKind::SansRegular },
-                            12,
-                            dx + 232,
-                            dy + 78 + (li as i32) * 23,
-                            dx + dw - 28,
-                            line,
-                            if li == 0 { INK } else { 0xD6D6DE },
-                            242,
+                            dx + 18,
+                            ry,
+                            186,
+                            44,
+                            8.0,
+                            if act { pal.accent_soft } else { pal.card_bg },
+                            if act { pal.accent_soft_alpha.saturating_add(24) } else { pal.card_alpha },
                         );
+                        draw_rounded_border(
+                            fb,
+                            dx + 18,
+                            ry,
+                            186,
+                            44,
+                            8.0,
+                            if act { acc } else { pal.card_border },
+                            if act { 170 } else { pal.card_border_alpha },
+                        );
+                        text.draw_clipped(fb, FontKind::SansSemiBold, 12, dx + 28, ry + 7, dx + 196, &snap.timestamp_label, pal.ink_primary, 250);
+                        text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 28, ry + 24, dx + 196, &snap.summary, pal.ink_secondary, 230);
                     }
+                    let snap = &node.versions[(*selected_idx).min(node.versions.len() - 1)];
+                    fill_rounded_rect(fb, dx + 218, dy + 62, dw - 236, 226, 10.0, pal.card_bg, pal.card_alpha);
+                    draw_rounded_border(fb, dx + 218, dy + 62, dw - 236, 226, 10.0, pal.card_border, pal.card_border_alpha);
+                    let txt = String::from_utf8_lossy(&snap.content);
+                    Self::draw_wrapped_lines(fb, text, dx + 214, dy + 74, dw - 228, dy + 282, &txt, pal);
                 }
-                draw_neutral_btn(fb, text, dx + dw - 196, dy + dh - 50, 82, 32, "Cancel", false);
+                let c_hov = (dx + dw - 196..=dx + dw - 114).contains(&self.mouse_x) && (dy + dh - 50..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + dw - 196, dy + dh - 50, 82, 32, "Cancel", c_hov);
                 if !node.versions.is_empty() {
                     draw_pill_btn(fb, text, dx + dw - 104, dy + dh - 50, 82, 32, "Restore", acc, p_fg, None);
                 }
             }
             FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg } => {
-                // Strictly minimalist 460px macOS Sequoia "Connect to Server" sheet (zero port/cipher clutter!)
                 let (dx, dy, dw, dh) = (410, 174, 460, 326);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 248, 0xFFFFFF, 28);
-                text.draw(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, "Connect to Server", INK, 255);
-                text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 42, "Server Address", MUTED, 230);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 248, pal.border, pal.border_alpha);
+                text.draw(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, "Connect to Server", pal.ink_primary, 255);
+                text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 42, "Server Address", pal.ink_secondary, 235);
 
-                // Single clean URL input + right monochrome `[+]` Add-to-Favorites button
                 let input_w = dw - 82;
-                fill_rounded_rect(fb, dx + 22, dy + 60, input_w, 32, 8.0, DEEP_BG, 246);
-                draw_rounded_border(fb, dx + 22, dy + 60, input_w, 32, 8.0, acc, 150);
-                text.draw_clipped(fb, FontKind::MonoRegular, 12, dx + 32, dy + 69, dx + 22 + input_w - 10, url_input, INK, 252);
+                fill_rounded_rect(fb, dx + 22, dy + 60, input_w, 32, 8.0, pal.input_bg, 250);
+                draw_rounded_border(fb, dx + 22, dy + 60, input_w, 32, 8.0, acc, 195);
+                text.draw_clipped(fb, FontKind::MonoRegular, 12, dx + 32, dy + 69, dx + 22 + input_w - 10, url_input, pal.ink_primary, 252);
+                if (self.ui_tick_ms / 480).is_multiple_of(2) {
+                    let uw = text.measure(FontKind::MonoRegular, 12, url_input);
+                    fill_rect_alpha(fb, (dx + 33 + uw).min(dx + 22 + input_w - 8), dy + 69, 1, 14, acc, 250);
+                }
 
                 let plus_x = dx + 22 + input_w + 8;
-                fill_rounded_rect(fb, plus_x, dy + 60, 30, 32, 8.0, 0x262630, 244);
-                draw_rounded_border(fb, plus_x, dy + 60, 30, 32, 8.0, 0xFFFFFF, 22);
-                draw_aa_line(fb, (plus_x + 10) as f32, (dy + 76) as f32, (plus_x + 20) as f32, (dy + 76) as f32, 0.85, INK, 235);
-                draw_aa_line(fb, (plus_x + 15) as f32, (dy + 71) as f32, (plus_x + 15) as f32, (dy + 81) as f32, 0.85, INK, 235);
+                let plus_hov = (plus_x..=plus_x + 30).contains(&self.mouse_x) && (dy + 60..=dy + 92).contains(&self.mouse_y);
+                fill_rounded_rect(fb, plus_x, dy + 60, 30, 32, 8.0, if plus_hov { pal.card_hover } else { pal.pill_bg }, 246);
+                draw_rounded_border(fb, plus_x, dy + 60, 30, 32, 8.0, pal.card_border, pal.card_border_alpha);
+                draw_aa_line(fb, (plus_x + 10) as f32, (dy + 76) as f32, (plus_x + 20) as f32, (dy + 76) as f32, 0.9, pal.ink_primary, 240);
+                draw_aa_line(fb, (plus_x + 15) as f32, (dy + 71) as f32, (plus_x + 15) as f32, (dy + 81) as f32, 0.9, pal.ink_primary, 240);
 
                 // Clean segmented selector: `Favorite Servers` | `Recent` | `SSH Config`
                 let tabs = ["Favorite Servers", "Recent", "SSH Config"];
                 let seg_y = dy + 104;
-                fill_rounded_rect(fb, dx + 22, seg_y, dw - 44, 26, 7.0, 0x202028, 240);
+                fill_rounded_rect(fb, dx + 22, seg_y, dw - 44, 26, 7.0, pal.input_bg, 244);
+                draw_rounded_border(fb, dx + 22, seg_y, dw - 44, 26, 7.0, pal.card_border, pal.card_border_alpha);
                 let tw = (dw - 48) / 3;
                 for (ti, lbl) in tabs.iter().enumerate() {
                     let tx = dx + 24 + (ti as i32) * tw;
                     let act = *list_tab == ti;
                     if act {
-                        fill_rounded_rect(fb, tx, seg_y + 2, tw, 22, 5.5, 0x32323E, 250);
+                        fill_rounded_rect(fb, tx, seg_y + 2, tw, 22, 5.5, pal.pill_active_bg, 252);
+                        draw_rounded_border(fb, tx, seg_y + 2, tw, 22, 5.5, pal.card_border, pal.card_border_alpha);
                     }
                     let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
-                    text.draw(fb, FontKind::SansSemiBold, 10, tx + (tw - lw) / 2, seg_y + 7, lbl, if act { INK } else { MUTED }, 240);
+                    text.draw(fb, FontKind::SansSemiBold, 10, tx + (tw - lw) / 2, seg_y + 7, lbl, if act { pal.ink_primary } else { pal.ink_secondary }, 245);
                 }
 
                 // Server list box
                 let list_y = dy + 138;
                 let list_h = 112;
-                fill_rounded_rect(fb, dx + 22, list_y, dw - 44, list_h, 9.0, BLOCK_BG, 238);
-                draw_rounded_border(fb, dx + 22, list_y, dw - 44, list_h, 9.0, 0xFFFFFF, 14);
+                fill_rounded_rect(fb, dx + 22, list_y, dw - 44, list_h, 9.0, pal.card_bg, pal.card_alpha);
+                draw_rounded_border(fb, dx + 22, list_y, dw - 44, list_h, 9.0, pal.card_border, pal.card_border_alpha);
                 match *list_tab {
                     0 => {
                         for (i, fav) in self.netfs.favorite_servers.iter().take(4).enumerate() {
                             let ry = list_y + 8 + (i as i32) * 26;
                             if fav == url_input {
-                                fill_rounded_rect(fb, dx + 28, ry - 2, dw - 56, 22, 5.0, acc, 40);
+                                fill_rounded_rect(fb, dx + 28, ry - 2, dw - 56, 22, 5.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(20));
                             }
-                            draw_sym_server(fb, (dx + 38) as f32, (ry + 8) as f32, MUTED, 210);
-                            text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 52, ry + 2, dx + dw - 32, fav, INK, 240);
+                            draw_sym_server(fb, (dx + 38) as f32, (ry + 8) as f32, pal.ink_secondary, 220);
+                            text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 52, ry + 2, dx + dw - 32, fav, pal.ink_primary, 245);
                         }
                     }
                     1 => {
                         for (i, rec) in self.netfs.recent_servers.iter().take(4).enumerate() {
                             let ry = list_y + 8 + (i as i32) * 26;
-                            draw_sym_clock_sm(fb, (dx + 38) as f32, (ry + 8) as f32, MUTED, 210);
-                            text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 52, ry + 2, dx + dw - 32, rec, INK, 240);
+                            draw_sym_clock_sm(fb, (dx + 38) as f32, (ry + 8) as f32, pal.ink_secondary, 220);
+                            text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 52, ry + 2, dx + dw - 32, rec, pal.ink_primary, 245);
                         }
                     }
                     _ => {
                         for (i, cfg) in self.netfs.ssh_configs.iter().take(3).enumerate() {
                             let ry = list_y + 8 + (i as i32) * 34;
-                            draw_sym_server(fb, (dx + 38) as f32, (ry + 11) as f32, acc_hi, 230);
-                            text.draw(fb, FontKind::SansSemiBold, 11, dx + 52, ry + 1, &cfg.alias, INK, 248);
+                            draw_sym_server(fb, (dx + 38) as f32, (ry + 11) as f32, acc, 235);
+                            text.draw(fb, FontKind::SansSemiBold, 11, dx + 52, ry + 1, &cfg.alias, pal.ink_primary, 250);
                             let sub = if let Some(ref pj) = cfg.proxy_jump {
                                 format!("{}@{}:{} · via {}", cfg.user, cfg.hostname, cfg.port, pj)
                             } else {
                                 format!("{}@{}:{}", cfg.user, cfg.hostname, cfg.port)
                             };
-                            text.draw_clipped(fb, FontKind::SansRegular, 10, dx + 52, ry + 15, dx + dw - 32, &sub, MUTED, 220);
+                            text.draw_clipped(fb, FontKind::SansRegular, 10, dx + 52, ry + 15, dx + dw - 32, &sub, pal.ink_secondary, 230);
                         }
                     }
                 }
 
                 if !error_msg.is_empty() {
-                    text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 22, dy + dh - 68, dx + dw - 22, error_msg, CRIMSON, 245);
+                    text.draw_clipped(fb, FontKind::SansMedium, 11, dx + 22, dy + dh - 68, dx + dw - 22, error_msg, pal.status_red, 250);
                 } else if *show_hint {
                     text.draw_clipped(
                         fb,
@@ -2690,16 +3390,17 @@ impl FilesAppState {
                         dy + dh - 68,
                         dx + dw - 22,
                         "sftp://user@host:2222/path · smb://host/share · davs://host/dav",
-                        MUTED,
-                        230,
+                        pal.ink_secondary,
+                        235,
                     );
                 }
 
                 // Bottom-left quiet `[?]` help button + bottom-right `[Cancel]` & `[Connect]`
-                fill_aa_circle(fb, (dx + 34) as f32, (dy + dh - 33) as f32, 11.0, 0x262630, 245);
-                draw_rounded_border(fb, dx + 23, dy + dh - 44, 22, 22, 11.0, 0xFFFFFF, 26);
-                text.draw(fb, FontKind::SansSemiBold, 11, dx + 31, dy + dh - 40, "?", MUTED, 240);
-                draw_neutral_btn(fb, text, dx + dw - 196, dy + dh - 48, 82, 30, "Cancel", false);
+                fill_aa_circle(fb, (dx + 34) as f32, (dy + dh - 33) as f32, 11.0, pal.pill_bg, 245);
+                draw_rounded_border(fb, dx + 23, dy + dh - 44, 22, 22, 11.0, pal.card_border, pal.card_border_alpha);
+                text.draw(fb, FontKind::SansSemiBold, 11, dx + 31, dy + dh - 40, "?", pal.ink_secondary, 245);
+                let c_hov = (dx + dw - 196..=dx + dw - 114).contains(&self.mouse_x) && (dy + dh - 48..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + dw - 196, dy + dh - 48, 82, 30, "Cancel", c_hov);
                 draw_pill_btn(fb, text, dx + dw - 104, dy + dh - 48, 82, 30, "Connect", acc, p_fg, None);
             }
             FilesOverlay::VerifyServerIdentity {
@@ -2710,26 +3411,33 @@ impl FilesAppState {
                 mitm_changed,
                 ..
             } => {
-                // Sade TOFU Verification Card OR Crimson MITM Blocker!
                 let (dx, dy, dw, dh) = (410, 194, 460, if *mitm_changed { 276 } else { 248 });
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 250, if *mitm_changed { CRIMSON } else { 0xFFFFFF }, if *mitm_changed { 90 } else { 28 });
+                fill_vibrancy_glass(
+                    fb,
+                    blur,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    14.0,
+                    pal.window_bg,
+                    250,
+                    if *mitm_changed { pal.status_red } else { pal.border },
+                    if *mitm_changed { 150 } else { pal.border_alpha },
+                );
 
-                let ic_col = if *mitm_changed { CRIMSON } else { acc_hi };
-                draw_sym_shield(fb, (dx + 34) as f32, (dy + 34) as f32, ic_col, 245);
-                let title = if *mitm_changed {
-                    "Server Identity Changed"
-                } else {
-                    "Verify Server Identity"
-                };
-                text.draw(fb, FontKind::SansSemiBold, 15, dx + 56, dy + 24, title, if *mitm_changed { CRIMSON } else { INK }, 255);
+                let ic_col = if *mitm_changed { pal.status_red } else { acc };
+                draw_sym_shield(fb, (dx + 34) as f32, (dy + 34) as f32, ic_col, 248);
+                let title = if *mitm_changed { "Server Identity Changed" } else { "Verify Server Identity" };
+                text.draw(fb, FontKind::SansSemiBold, 15, dx + 56, dy + 24, title, if *mitm_changed { pal.status_red } else { pal.ink_primary }, 255);
 
                 let msg = if *mitm_changed {
                     format!("The host key for “{host}” changed unexpectedly. Connection blocked to protect against tampering.")
                 } else {
                     format!("The authenticity of “{host}” cannot be verified. Do you want to trust this server?")
                 };
-                // Clean 2-line wrap
                 let mut wlines: Vec<String> = Vec::new();
                 let mut cur = String::new();
                 for word in msg.split_whitespace() {
@@ -2743,26 +3451,26 @@ impl FilesAppState {
                 }
                 if !cur.is_empty() { wlines.push(cur); }
                 for (li, l) in wlines.iter().take(2).enumerate() {
-                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 22, dy + 60 + (li as i32) * 18, dx + dw - 22, l, MUTED, 238);
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 22, dy + 60 + (li as i32) * 18, dx + dw - 22, l, pal.ink_secondary, 242);
                 }
 
-                // Fingerprint card
                 let fy = dy + 106;
                 let fh = if *mitm_changed { 96 } else { 70 };
-                fill_rounded_rect(fb, dx + 22, fy, dw - 44, fh, 10.0, BLOCK_BG, 240);
-                draw_rounded_border(fb, dx + 22, fy, dw - 44, fh, 10.0, 0xFFFFFF, 16);
-                text.draw(fb, FontKind::SansRegular, 10, dx + 34, fy + 10, &format!("Key Type: {key_type}"), DIM, 235);
+                fill_rounded_rect(fb, dx + 22, fy, dw - 44, fh, 10.0, pal.card_bg, pal.card_alpha);
+                draw_rounded_border(fb, dx + 22, fy, dw - 44, fh, 10.0, pal.card_border, pal.card_border_alpha);
+                text.draw(fb, FontKind::SansRegular, 10, dx + 34, fy + 10, &format!("Key Type: {key_type}"), pal.ink_tertiary, 235);
                 let fp_lbl = if *mitm_changed { "Received Fingerprint" } else { "Fingerprint" };
-                text.draw(fb, FontKind::SansSemiBold, 11, dx + 34, fy + 28, fp_lbl, INK, 240);
-                text.draw_clipped(fb, FontKind::MonoRegular, 11, dx + 34, fy + 46, dx + dw - 34, fingerprint, if *mitm_changed { CRIMSON } else { acc_hi }, 248);
+                text.draw(fb, FontKind::SansSemiBold, 11, dx + 34, fy + 28, fp_lbl, pal.ink_primary, 245);
+                text.draw_clipped(fb, FontKind::MonoRegular, 11, dx + 34, fy + 46, dx + dw - 34, fingerprint, if *mitm_changed { pal.status_red } else { acc }, 250);
                 if let Some(exp) = expected_fp {
-                    text.draw_clipped(fb, FontKind::MonoRegular, 10, dx + 34, fy + 70, dx + dw - 34, &format!("Expected: {exp}"), MUTED, 225);
+                    text.draw_clipped(fb, FontKind::MonoRegular, 10, dx + 34, fy + 70, dx + dw - 34, &format!("Expected: {exp}"), pal.ink_secondary, 230);
                 }
 
                 if *mitm_changed {
-                    draw_pill_btn(fb, text, dx + dw - 110, dy + dh - 48, 88, 30, "Close", CRIMSON, INK, None);
+                    draw_pill_btn(fb, text, dx + dw - 110, dy + dh - 48, 88, 30, "Close", pal.status_red, 0xFFFFFF, None);
                 } else {
-                    draw_neutral_btn(fb, text, dx + dw - 236, dy + dh - 48, 86, 30, "Cancel", false);
+                    let c_hov = (dx + dw - 236..=dx + dw - 150).contains(&self.mouse_x) && (dy + dh - 48..=dy + dh - 18).contains(&self.mouse_y);
+                    draw_neutral_btn_themed(fb, text, pal, dx + dw - 236, dy + dh - 48, 86, 30, "Cancel", c_hov);
                     draw_pill_btn(fb, text, dx + dw - 140, dy + dh - 48, 118, 30, "Trust & Connect", acc, p_fg, None);
                 }
             }
@@ -2779,82 +3487,97 @@ impl FilesAppState {
                 error_msg,
                 ..
             } => {
-                // Sade macOS Authentication Card (`Connect As: Registered User | Guest`, `Name`, `Password | SSH Key`, `Remember in Keychain`)
                 let (dx, dy, dw, dh) = (410, 164, 460, 344);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 250, 0xFFFFFF, 28);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, dx + dw - 22, &format!("Connect to “{host}”"), INK, 255);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 250, pal.border, pal.border_alpha);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + 22, dy + 18, dx + dw - 22, &format!("Connect to “{host}”"), pal.ink_primary, 255);
 
                 // Connect As: [Registered User | Guest]
-                text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 48, "Connect As", MUTED, 230);
-                fill_rounded_rect(fb, dx + 106, dy + 42, 224, 26, 7.0, 0x202028, 240);
+                text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 48, "Connect As", pal.ink_secondary, 235);
+                fill_rounded_rect(fb, dx + 106, dy + 42, 224, 26, 7.0, pal.input_bg, 245);
+                draw_rounded_border(fb, dx + 106, dy + 42, 224, 26, 7.0, pal.card_border, pal.card_border_alpha);
                 for (ci, lbl) in ["Registered User", "Guest"].iter().enumerate() {
                     let act = (*as_guest && ci == 1) || (!*as_guest && ci == 0);
                     let cx = dx + 108 + (ci as i32) * 110;
                     if act {
-                        fill_rounded_rect(fb, cx, dy + 44, 110, 22, 5.5, 0x32323E, 250);
+                        fill_rounded_rect(fb, cx, dy + 44, 110, 22, 5.5, pal.pill_active_bg, 252);
+                        draw_rounded_border(fb, cx, dy + 44, 110, 22, 5.5, pal.card_border, pal.card_border_alpha);
                     }
                     let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
-                    text.draw(fb, FontKind::SansSemiBold, 10, cx + (110 - lw) / 2, dy + 49, lbl, if act { INK } else { MUTED }, 242);
+                    text.draw(fb, FontKind::SansSemiBold, 10, cx + (110 - lw) / 2, dy + 49, lbl, if act { pal.ink_primary } else { pal.ink_secondary }, 245);
                 }
 
+                let caret_on = (self.ui_tick_ms / 480).is_multiple_of(2);
                 if !*as_guest {
                     // Name field
-                    text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 84, "Name", MUTED, 230);
-                    fill_rounded_rect(fb, dx + 106, dy + 78, dw - 128, 28, 7.0, DEEP_BG, 244);
-                    draw_rounded_border(fb, dx + 106, dy + 78, dw - 128, 28, 7.0, if *focus_field == 0 { acc } else { 0xFFFFFF }, if *focus_field == 0 { 160 } else { 20 });
-                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 116, dy + 85, dx + dw - 30, user_name, INK, 250);
+                    text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 84, "Name", pal.ink_secondary, 235);
+                    fill_rounded_rect(fb, dx + 106, dy + 78, dw - 128, 28, 7.0, pal.input_bg, 248);
+                    draw_rounded_border(fb, dx + 106, dy + 78, dw - 128, 28, 7.0, if *focus_field == 0 { acc } else { pal.card_border }, if *focus_field == 0 { 195 } else { pal.card_border_alpha });
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 116, dy + 85, dx + dw - 30, user_name, pal.ink_primary, 252);
+                    if *focus_field == 0 && caret_on {
+                        let nw = text.measure(FontKind::SansRegular, 12, user_name);
+                        fill_rect_alpha(fb, (dx + 117 + nw).min(dx + dw - 30), dy + 85, 1, 14, acc, 250);
+                    }
 
                     // Auth Method: [Password | SSH Key]
-                    text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 122, "Method", MUTED, 230);
-                    fill_rounded_rect(fb, dx + 106, dy + 116, 184, 26, 7.0, 0x202028, 240);
+                    text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 122, "Method", pal.ink_secondary, 235);
+                    fill_rounded_rect(fb, dx + 106, dy + 116, 184, 26, 7.0, pal.input_bg, 245);
+                    draw_rounded_border(fb, dx + 106, dy + 116, 184, 26, 7.0, pal.card_border, pal.card_border_alpha);
                     for (mi, lbl) in ["Password", "SSH Key"].iter().enumerate() {
                         let act = (*use_ssh_key && mi == 1) || (!*use_ssh_key && mi == 0);
                         let mx = dx + 108 + (mi as i32) * 90;
                         if act {
-                            fill_rounded_rect(fb, mx, dy + 118, 90, 22, 5.5, acc, 235);
+                            fill_rounded_rect(fb, mx, dy + 118, 90, 22, 5.5, acc, 242);
                         }
                         let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
-                        text.draw(fb, FontKind::SansSemiBold, 10, mx + (90 - lw) / 2, dy + 123, lbl, if act { p_fg } else { MUTED }, 245);
+                        text.draw(fb, FontKind::SansSemiBold, 10, mx + (90 - lw) / 2, dy + 123, lbl, if act { p_fg } else { pal.ink_secondary }, 248);
                     }
 
                     if *use_ssh_key {
-                        // Detected keys from ~/.ssh/ & ssh-agent
-                        text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 158, "Key", MUTED, 230);
-                        fill_rounded_rect(fb, dx + 106, dy + 152, dw - 128, 52, 8.0, BLOCK_BG, 240);
-                        draw_rounded_border(fb, dx + 106, dy + 152, dw - 128, 52, 8.0, 0xFFFFFF, 16);
+                        text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 158, "Key", pal.ink_secondary, 235);
+                        fill_rounded_rect(fb, dx + 106, dy + 152, dw - 128, 52, 8.0, pal.card_bg, pal.card_alpha);
+                        draw_rounded_border(fb, dx + 106, dy + 152, dw - 128, 52, 8.0, pal.card_border, pal.card_border_alpha);
                         if let Some(kp) = self.netfs.agent.keys.get(*selected_key_idx).or_else(|| self.netfs.agent.keys.first()) {
-                            text.draw_clipped(fb, FontKind::SansSemiBold, 12, dx + 116, dy + 160, dx + dw - 30, &format!("~/.ssh/{} ({})", kp.name, kp.key_type.label()), INK, 250);
-                            text.draw_clipped(fb, FontKind::MonoRegular, 10, dx + 116, dy + 180, dx + dw - 30, &kp.fingerprint_sha256, MUTED, 225);
+                            text.draw_clipped(fb, FontKind::SansSemiBold, 12, dx + 116, dy + 160, dx + dw - 30, &format!("~/.ssh/{} ({})", kp.name, kp.key_type.label()), pal.ink_primary, 250);
+                            text.draw_clipped(fb, FontKind::MonoRegular, 10, dx + 116, dy + 180, dx + dw - 30, &kp.fingerprint_sha256, pal.ink_secondary, 230);
                             if kp.encrypted {
-                                text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 220, "Passphrase", MUTED, 230);
-                                fill_rounded_rect(fb, dx + 106, dy + 214, dw - 128, 28, 7.0, DEEP_BG, 244);
-                                draw_rounded_border(fb, dx + 106, dy + 214, dw - 128, 28, 7.0, if *focus_field == 1 { acc } else { 0xFFFFFF }, if *focus_field == 1 { 160 } else { 20 });
-                                let masked = "•".repeat(passphrase_input.len().max(1));
-                                text.draw(fb, FontKind::SansRegular, 13, dx + 116, dy + 220, &masked, INK, 245);
+                                text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 220, "Passphrase", pal.ink_secondary, 235);
+                                fill_rounded_rect(fb, dx + 106, dy + 214, dw - 128, 28, 7.0, pal.input_bg, 248);
+                                draw_rounded_border(fb, dx + 106, dy + 214, dw - 128, 28, 7.0, if *focus_field == 1 { acc } else { pal.card_border }, if *focus_field == 1 { 195 } else { pal.card_border_alpha });
+                                let masked = "•".repeat(passphrase_input.len());
+                                text.draw(fb, FontKind::SansRegular, 13, dx + 116, dy + 220, &masked, pal.ink_primary, 250);
+                                if *focus_field == 1 && caret_on {
+                                    let mw = text.measure(FontKind::SansRegular, 13, &masked);
+                                    fill_rect_alpha(fb, (dx + 117 + mw).min(dx + dw - 30), dy + 221, 1, 14, acc, 250);
+                                }
                             }
                         } else {
-                            text.draw(fb, FontKind::SansRegular, 11, dx + 116, dy + 170, "No keys found in ~/.ssh/", MUTED, 225);
+                            text.draw(fb, FontKind::SansRegular, 11, dx + 116, dy + 170, "No keys found in ~/.ssh/", pal.ink_secondary, 230);
                         }
                     } else {
-                        text.draw(fb, FontKind::SansRegular, 11, dx + 22, dy + 162, "Password", MUTED, 230);
-                        fill_rounded_rect(fb, dx + 106, dy + 156, dw - 128, 28, 7.0, DEEP_BG, 244);
-                        draw_rounded_border(fb, dx + 106, dy + 156, dw - 128, 28, 7.0, if *focus_field == 1 { acc } else { 0xFFFFFF }, if *focus_field == 1 { 160 } else { 20 });
+                        text.draw(fb, FontKind::SansMedium, 11, dx + 22, dy + 162, "Password", pal.ink_secondary, 235);
+                        fill_rounded_rect(fb, dx + 106, dy + 156, dw - 128, 28, 7.0, pal.input_bg, 248);
+                        draw_rounded_border(fb, dx + 106, dy + 156, dw - 128, 28, 7.0, if *focus_field == 1 { acc } else { pal.card_border }, if *focus_field == 1 { 195 } else { pal.card_border_alpha });
                         let masked = "•".repeat(password_input.len());
-                        text.draw(fb, FontKind::SansRegular, 13, dx + 116, dy + 162, &masked, INK, 248);
+                        text.draw(fb, FontKind::SansRegular, 13, dx + 116, dy + 162, &masked, pal.ink_primary, 250);
+                        if *focus_field == 1 && caret_on {
+                            let mw = text.measure(FontKind::SansRegular, 13, &masked);
+                            fill_rect_alpha(fb, (dx + 117 + mw).min(dx + dw - 30), dy + 163, 1, 14, acc, 250);
+                        }
                     }
 
-                    // Single clean Keychain checkbox
-                    draw_checkbox(fb, dx + 106, dy + 256, *remember_keychain, acc);
-                    text.draw(fb, FontKind::SansRegular, 12, dx + 130, dy + 257, "Remember in Keychain", INK, 240);
+                    draw_checkbox_themed(fb, dx + 106, dy + 256, *remember_keychain, acc, p_fg, pal.input_bg, pal.card_border, pal.card_border_alpha);
+                    text.draw(fb, FontKind::SansRegular, 12, dx + 130, dy + 257, "Remember in Keychain", pal.ink_primary, 245);
                 } else {
-                    text.draw(fb, FontKind::SansRegular, 12, dx + 22, dy + 96, "Connect with read-only guest access (no credentials stored).", MUTED, 230);
+                    text.draw(fb, FontKind::SansRegular, 12, dx + 22, dy + 96, "Connect with read-only guest access (no credentials stored).", pal.ink_secondary, 235);
                 }
 
                 if !error_msg.is_empty() {
-                    text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 22, dy + dh - 68, dx + dw - 22, error_msg, CRIMSON, 248);
+                    text.draw_clipped(fb, FontKind::SansMedium, 11, dx + 22, dy + dh - 68, dx + dw - 22, error_msg, pal.status_red, 250);
                 }
-                draw_neutral_btn(fb, text, dx + dw - 196, dy + dh - 48, 82, 30, "Cancel", false);
+                let c_hov = (dx + dw - 196..=dx + dw - 114).contains(&self.mouse_x) && (dy + dh - 48..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + dw - 196, dy + dh - 48, 82, 30, "Cancel", c_hov);
                 draw_pill_btn(fb, text, dx + dw - 104, dy + dh - 48, 82, 30, "Connect", acc, p_fg, None);
             }
             FilesOverlay::ConflictDialog { apply_to_all } => {
@@ -2862,32 +3585,37 @@ impl FilesAppState {
                     return;
                 };
                 let (dx, dy, dw, dh) = (450, 230, 380, 206);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 248, 0xFFFFFF, 28);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 250, pal.border, pal.border_alpha);
                 let headline = format!("“{}” already exists in this location.", c.name);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 13, dx + 20, dy + 22, dx + dw - 20, &headline, INK, 255);
-                text.draw(fb, FontKind::SansRegular, 12, dx + 20, dy + 48, "Do you want to replace it or keep both files?", MUTED, 230);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 13, dx + 20, dy + 22, dx + dw - 20, &headline, pal.ink_primary, 255);
+                text.draw(fb, FontKind::SansRegular, 12, dx + 20, dy + 48, "Do you want to replace it or keep both files?", pal.ink_secondary, 235);
 
-                draw_checkbox(fb, dx + 20, dy + 92, *apply_to_all, acc);
-                text.draw(fb, FontKind::SansRegular, 12, dx + 44, dy + 93, "Apply to all", INK, 240);
+                draw_checkbox_themed(fb, dx + 20, dy + 92, *apply_to_all, acc, p_fg, pal.input_bg, pal.card_border, pal.card_border_alpha);
+                text.draw(fb, FontKind::SansRegular, 12, dx + 44, dy + 93, "Apply to all", pal.ink_primary, 245);
 
-                draw_neutral_btn(fb, text, dx + 20, dy + dh - 48, 102, 30, "Keep Both", false);
-                draw_neutral_btn(fb, text, dx + 132, dy + dh - 48, 96, 30, "Stop", false);
+                let kb_hov = (dx + 20..=dx + 122).contains(&self.mouse_x) && (dy + dh - 48..=dy + dh - 18).contains(&self.mouse_y);
+                let st_hov = (dx + 132..=dx + 228).contains(&self.mouse_x) && (dy + dh - 48..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + 20, dy + dh - 48, 102, 30, "Keep Both", kb_hov);
+                draw_neutral_btn_themed(fb, text, pal, dx + 132, dy + dh - 48, 96, 30, "Stop", st_hov);
                 draw_pill_btn(fb, text, dx + 238, dy + dh - 48, 122, 30, "Replace", acc, p_fg, None);
             }
             FilesOverlay::SmartEjectAlert(blocked) => {
                 let (dx, dy, dw, dh) = (480, 236, 320, 198);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1B1B22, 248, 0xFFFFFF, 28);
-                draw_sym_eject(fb, (dx + dw / 2) as f32, (dy + 34) as f32, INK, 240);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 250, pal.border, pal.border_alpha);
+                draw_sym_eject(fb, (dx + dw / 2) as f32, (dy + 34) as f32, pal.ink_primary, 245);
                 let title = format!("“{}” is in use.", blocked.volume_name);
                 let tw = text.measure(FontKind::SansSemiBold, 14, &title);
-                text.draw(fb, FontKind::SansSemiBold, 14, dx + (dw - tw) / 2, dy + 58, &title, INK, 255);
+                text.draw(fb, FontKind::SansSemiBold, 14, dx + (dw - tw) / 2, dy + 58, &title, pal.ink_primary, 255);
                 let sub = format!("{} is using this disk.", blocked.process_name);
                 let sw = text.measure(FontKind::SansRegular, 12, &sub);
-                text.draw(fb, FontKind::SansRegular, 12, dx + (dw - sw) / 2, dy + 84, &sub, MUTED, 235);
+                text.draw(fb, FontKind::SansRegular, 12, dx + (dw - sw) / 2, dy + 84, &sub, pal.ink_secondary, 240);
 
-                draw_neutral_btn(fb, text, dx + 18, dy + dh - 48, 114, 30, "Cancel", false);
+                let c_hov = (dx + 18..=dx + 132).contains(&self.mouse_x) && (dy + dh - 48..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + 18, dy + dh - 48, 114, 30, "Cancel", c_hov);
                 draw_pill_btn(fb, text, dx + 142, dy + dh - 48, 160, 30, "Close & Eject", acc, p_fg, None);
             }
             FilesOverlay::GetInfo { node_id, optimize_msg } => {
@@ -2895,37 +3623,40 @@ impl FilesAppState {
                     return;
                 };
                 let (dx, dy, dw, dh) = (420, 174, 440, 336);
+                fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
                 draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1A22, 248, 0xFFFFFF, 28);
-                self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, dx + 22, dy + 20, 48, acc);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + 82, dy + 24, dx + dw - 24, &node.name, INK, 255);
-                text.draw(fb, FontKind::SansRegular, 12, dx + 82, dy + 46, &format!("{}  ·  {}", node.kind.label(), node.format_size()), MUTED, 230);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, pal.window_bg, 250, pal.border, pal.border_alpha);
+                self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, dx + 22, dy + 20, 48, pal);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + 82, dy + 24, dx + dw - 24, &node.name, pal.ink_primary, 255);
+                text.draw(fb, FontKind::SansRegular, 12, dx + 82, dy + 46, &format!("{}  ·  {}", node.kind.label(), node.format_size()), pal.ink_secondary, 235);
 
-                fill_rounded_rect(fb, dx + 22, dy + 84, dw - 44, 152, 10.0, BLOCK_BG, 236);
-                draw_rounded_border(fb, dx + 22, dy + 84, dw - 44, 152, 10.0, 0xFFFFFF, 16);
+                fill_rounded_rect(fb, dx + 22, dy + 84, dw - 44, 152, 10.0, pal.card_bg, pal.card_alpha);
+                draw_rounded_border(fb, dx + 22, dy + 84, dw - 44, 152, 10.0, pal.card_border, pal.card_border_alpha);
                 let where_s = self.engine.unix_path(node.parent_id.unwrap_or(self.engine.root_id));
                 let phys_s = if node.physical_bytes == 0 && node.logical_bytes > 0 {
                     "0 B (Zero-copy clone)".into()
                 } else {
                     format_bytes_human(node.physical_bytes)
                 };
+                let sz_str = node.format_size();
                 let rows = [
                     ("Where", where_s.as_str()),
-                    ("Size", &node.format_size()),
+                    ("Size", sz_str.as_str()),
                     ("On Disk", phys_s.as_str()),
                     ("Modified", node.modified_label.as_str()),
                     ("Versions", if node.versions.is_empty() { "Current only" } else { "Snapshots available" }),
                 ];
                 for (ri, (k, v)) in rows.iter().enumerate() {
                     let ry = dy + 96 + (ri as i32) * 27;
-                    text.draw(fb, FontKind::SansRegular, 12, dx + 34, ry, k, MUTED, 230);
-                    text.draw_clipped(fb, FontKind::SansRegular, 12, dx + 128, ry, dx + dw - 34, v, INK, 245);
+                    text.draw(fb, FontKind::SansRegular, 12, dx + 34, ry, k, pal.ink_secondary, 235);
+                    text.draw_clipped(fb, FontKind::SansMedium, 12, dx + 128, ry, dx + dw - 34, v, pal.ink_primary, 248);
                 }
 
                 if let Some(msg) = optimize_msg {
-                    text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 24, dy + 248, dx + dw - 24, msg, VERDIGRIS, 240);
+                    text.draw_clipped(fb, FontKind::SansMedium, 11, dx + 24, dy + 248, dx + dw - 24, msg, pal.status_green, 245);
                 }
-                draw_neutral_btn(fb, text, dx + 22, dy + dh - 50, 156, 32, "Optimize Storage", false);
+                let o_hov = (dx + 22..=dx + 178).contains(&self.mouse_x) && (dy + dh - 50..=dy + dh - 18).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, text, pal, dx + 22, dy + dh - 50, 156, 32, "Optimize Storage", o_hov);
                 draw_pill_btn(fb, text, dx + dw - 104, dy + dh - 50, 82, 32, "Done", acc, p_fg, None);
             }
         }
@@ -2962,13 +3693,21 @@ impl FilesAppState {
                 return res;
             }
             self.ctx_menu.open = false;
+            self.ctx_menu.quick_actions_open = false;
         }
 
-        // Commit inline rename if clicking outside
-        if self.renaming_node.is_some()
-            && let Some(msg) = self.commit_inline_rename()
-        {
-            act.toast = Some(msg);
+        // Keep inline rename active when clicking inside its text input box; commit when clicking outside
+        if self.renaming_node.is_some() {
+            if let Some((bx, by, bw, bh)) = *self.last_rename_box.borrow()
+                && (bx..=bx + bw).contains(&screen_x)
+                && (by..=by + bh).contains(&screen_y)
+            {
+                self.rename_select_all = false;
+                return act;
+            }
+            if let Some(msg) = self.commit_inline_rename() {
+                act.toast = Some(msg);
+            }
         }
 
         let rx = screen_x - wx;
@@ -2997,8 +3736,8 @@ impl FilesAppState {
             let px = wx + SIDEBAR_W + 13;
             let py = wy + TOOLBAR_H + 4;
             let back_len = self.cur_tab().active().back_stack.len().clamp(1, 5);
-            if (px..=px + 186).contains(&screen_x) && (py..=py + 14 + (back_len as i32) * 26).contains(&screen_y) {
-                let row = ((screen_y - py - 8) / 26).max(0) as usize;
+            if (px..=px + 190).contains(&screen_x) && (py..=py + 14 + (back_len as i32) * 26).contains(&screen_y) {
+                let row = ((screen_y - py - 7) / 26).max(0) as usize;
                 let target = self.cur_tab().active().back_stack.iter().rev().nth(row).cloned();
                 self.history_popover_open = false;
                 if let Some(src) = target {
@@ -3016,9 +3755,9 @@ impl FilesAppState {
 
         let mx = rx - (SIDEBAR_W + 1);
 
-        // 5. Toolbar Clicks (`ry <= 44`)
+        // 5. Toolbar Clicks (`ry <= TOOLBAR_H`)
         if ry <= TOOLBAR_H {
-            if (10..=32).contains(&mx) {
+            if (10..=39).contains(&mx) {
                 if button == 2 {
                     self.history_popover_open = !self.history_popover_open;
                 } else {
@@ -3026,30 +3765,43 @@ impl FilesAppState {
                 }
                 return act;
             }
-            if (33..=54).contains(&mx) {
+            if (41..=70).contains(&mx) {
                 self.cur_tab_mut().active_mut().go_forward();
                 return act;
             }
-            let search_w = 136;
-            let search_x = main_w - search_w - 14;
+            let (btn_tab_x, btn_dual_x, btn_srv_x, seg_x, search_x, search_w) = self.toolbar_metrics(main_w);
             let seg_w = 112;
-            let seg_x = search_x - seg_w - 12;
 
-            // Trash `Empty` button
-            if self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id)
-                && (110..=210).contains(&mx)
-            {
-                let n = self.engine.empty_trash();
-                act.toast = Some(if n > 0 { format!("Emptied Trash ({n} items)") } else { "Trash is already empty".into() });
-                return act;
+            // Trash `Empty` button (exact synced X bounds)
+            if self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id) {
+                let ex = self.trash_empty_btn_x(main_w);
+                if (ex..=ex + 64).contains(&mx) && (10..=38).contains(&ry) {
+                    let n = self.engine.empty_trash();
+                    act.toast = Some(if n > 0 { format!("Emptied Trash ({n} items)") } else { "Trash is already empty".into() });
+                    return act;
+                }
             }
             // Progress Pie Click -> Transfers Popover
-            if self.engine.active_jobs_progress().is_some() && (seg_x - 32..=seg_x - 6).contains(&mx) {
+            if self.engine.active_jobs_progress().is_some() && (btn_tab_x - 30..=btn_tab_x - 6).contains(&mx) {
                 self.transfers_popover_open = !self.transfers_popover_open;
                 return act;
             }
+            // Power Toolbar Actions: New Tab | Dual Pane | Connect to Server
+            if (btn_tab_x..=btn_tab_x + 26).contains(&mx) && (10..=38).contains(&ry) {
+                let fid = self.active_folder_id(self.cur_tab().active_pane);
+                self.open_new_tab(fid);
+                return act;
+            }
+            if (btn_dual_x..=btn_dual_x + 26).contains(&mx) && (10..=38).contains(&ry) {
+                self.toggle_dual_pane();
+                return act;
+            }
+            if (btn_srv_x..=btn_srv_x + 26).contains(&mx) && (10..=38).contains(&ry) {
+                self.open_connect_server();
+                return act;
+            }
             // 4-Mode View Picker
-            if (seg_x..=seg_x + seg_w).contains(&mx) {
+            if (seg_x..=seg_x + seg_w).contains(&mx) && (10..=38).contains(&ry) {
                 let mi = ((mx - seg_x) / 28).clamp(0, 3);
                 let mode = match mi {
                     0 => FilesViewMode::Icons,
@@ -3061,7 +3813,7 @@ impl FilesAppState {
                 return act;
             }
             // Search Box Focus & `×` Clear Button
-            if (search_x..=search_x + search_w).contains(&mx) {
+            if (search_x..=search_x + search_w).contains(&mx) && (10..=38).contains(&ry) {
                 if !self.search_query.is_empty() && mx >= search_x + search_w - 22 {
                     self.search_query.clear();
                     self.search_focused = false;
@@ -3076,7 +3828,7 @@ impl FilesAppState {
 
         let mut y_cursor = TOOLBAR_H;
 
-        // 6. Ghost Tab Bar Clicks
+        // 6. Ghost Tab Bar Clicks (clamped strictly to real tabs; close `×` works on hovered OR active tab!)
         if self.tabs.len() > 1 {
             if ry < y_cursor + TABBAR_H {
                 if mx >= main_w - 30 {
@@ -3085,13 +3837,16 @@ impl FilesAppState {
                     return act;
                 }
                 let n = self.tabs.len().max(1) as i32;
-                let tw = ((main_w - 32) / n).clamp(90, 220);
-                let ti = (mx / tw).clamp(0, n - 1) as usize;
-                let local_x = mx - (ti as i32) * tw;
-                if ti == self.active_tab && local_x >= tw - 22 {
-                    self.close_tab(ti);
-                } else {
-                    self.active_tab = ti;
+                let avail = (main_w - 34).max(48);
+                let tw = (avail / n).clamp(48, 220).min(avail / n);
+                if mx >= 0 && mx < n * tw {
+                    let ti = (mx / tw) as usize;
+                    let local_x = mx - (ti as i32) * tw;
+                    if local_x >= tw - 22 {
+                        self.close_tab(ti);
+                    } else {
+                        self.active_tab = ti;
+                    }
                 }
                 return act;
             }
@@ -3101,9 +3856,9 @@ impl FilesAppState {
         // 7. Search Scope Bar Clicks
         if self.search_focused || !self.search_query.is_empty() {
             if ry < y_cursor + 30 {
-                if (64..=140).contains(&mx) {
+                if (64..=142).contains(&mx) {
                     self.search_scope = SearchScope::Everywhere;
-                } else if (148..=248).contains(&mx) {
+                } else if (150..=254).contains(&mx) {
                     self.search_scope = SearchScope::CurrentFolder;
                 } else if mx >= main_w - 70 && !self.search_query.trim().is_empty() {
                     let q = self.search_query.trim().to_string();
@@ -3117,35 +3872,31 @@ impl FilesAppState {
             y_cursor += 30;
         }
 
-        // 8. Interactive Bottom Path Bar & Icon Size Slider (`ry >= wh - PATHBAR_H`)
+        // 8. Interactive Bottom Path Bar & Continuous Icon Size Slider (`ry >= wh - PATHBAR_H`)
         if ry >= wh - PATHBAR_H {
-            if self.cur_tab().view_mode == FilesViewMode::Icons && mx >= main_w - 82 {
-                let f = ((mx - (main_w - 74)).clamp(0, 58) * 48) / 58;
+            if self.cur_tab().view_mode == FilesViewMode::Icons && mx >= main_w - 92 {
+                self.dragging_icon_slider = true;
+                let f = ((mx - (main_w - 84)).clamp(0, 68) * 48) / 68;
                 self.cur_tab_mut().active_mut().icon_px = 48 + f;
                 return act;
             }
-            if let PaneSource::Folder(fid) = self.cur_tab().active().source {
-                let chain = self.engine.path_chain(fid);
-                let mut cx = 12;
-                for (i, (cid, name)) in chain.iter().enumerate() {
-                    if i > 0 {
-                        cx += 11;
-                    }
-                    let nw = (name.len() as i32) * 7 + 8;
-                    if (cx..=cx + nw).contains(&mx) {
-                        self.open_folder_direct(*cid);
-                        return act;
-                    }
-                    cx += nw + 6;
-                }
+            let hit_crumb = self
+                .path_crumbs
+                .borrow()
+                .iter()
+                .find(|(x0, x1, _)| (x0 - 3..=x1 + 3).contains(&mx))
+                .map(|(_, _, cid)| *cid);
+            if let Some(cid) = hit_crumb {
+                self.open_folder_direct(cid);
+                return act;
             }
             return act;
         }
 
-        // 9. Main Stage Pane Hit-Testing (Single OR Dual Pane!)
+        // 9. Main Stage Pane Hit-Testing (Single OR Dual Pane + NTFS RO Banner Offset!)
         self.search_focused = false;
         let stage_h = (wh - PATHBAR_H - y_cursor).max(80);
-        let (pane_idx, pane_x, pane_w, local_y_off) = if self.cur_tab().dual_pane {
+        let (pane_idx, pane_x, pane_w, mut local_y_off) = if self.cur_tab().dual_pane {
             let half_w = (main_w - 1) / 2;
             if mx < half_w {
                 self.cur_tab_mut().active_pane = 0;
@@ -3157,17 +3908,19 @@ impl FilesAppState {
         } else {
             (self.cur_tab().active_pane, 0, main_w, 0)
         };
+        if self.pane_has_ro_banner(pane_idx) {
+            local_y_off += 26;
+        }
 
         let pmx = mx - pane_x;
         let pmy = ry - y_cursor - local_y_off;
         if pmy < 0 {
             return act;
         }
-        let ph = stage_h - local_y_off;
+        let ph = (stage_h - local_y_off).max(40);
 
         let clicked_node = self.hit_test_pane(pane_idx, pmx, pmy, pane_w, ph, button);
         if button == 2 {
-            // Right-Click Context Menu!
             if let Some(nid) = clicked_node {
                 let sel = &mut self.cur_tab_mut().panes[pane_idx].selected_ids;
                 if !sel.contains(&nid) {
@@ -3175,10 +3928,11 @@ impl FilesAppState {
                     sel.push(nid);
                 }
             }
+            let mh = if clicked_node.is_some() { 312 } else { 198 };
             self.ctx_menu = FilesContextMenu {
                 open: true,
-                x: screen_x.clamp(14, 1280 - 230),
-                y: screen_y.clamp(34, 720 - 290),
+                x: screen_x.clamp(14, WIDTH as i32 - 238),
+                y: screen_y.clamp(36, HEIGHT as i32 - mh - 86),
                 target_node: clicked_node,
                 quick_actions_open: false,
             };
@@ -3204,7 +3958,6 @@ impl FilesAppState {
             if is_double {
                 return self.activate_node(nid);
             }
-            // Start potential drag-and-drop operation (only activates after >5px motion!)
             self.drag = Some(DragState {
                 node_ids: vec![nid],
                 origin_x: screen_x,
@@ -3223,7 +3976,7 @@ impl FilesAppState {
         act
     }
 
-    fn hit_test_pane(&mut self, pane_idx: usize, pmx: i32, pmy: i32, pw: i32, ph: i32, _button: u32) -> Option<NodeId> {
+    fn hit_test_pane(&mut self, pane_idx: usize, pmx: i32, pmy: i32, pw: i32, ph: i32, button: u32) -> Option<NodeId> {
         let mode = self.cur_tab().view_mode;
         match mode {
             FilesViewMode::Icons => {
@@ -3250,23 +4003,31 @@ impl FilesAppState {
                 None
             }
             FilesViewMode::List => {
-                // Sortable Column Headers (`pmy < 24`)
+                let show_kind = pw >= 560;
+                let show_date = pw >= 440;
+                let col_kind_x = pw - 104;
+                let col_size_x = if show_kind { pw - 178 } else { pw - 82 };
+                let col_date_x = col_size_x - 114;
+
+                // Sortable Column Headers (`pmy < 24`, left-click only!)
                 if pmy < 24 {
-                    let col = if pmx >= pw - 96 && pw >= 480 {
-                        SortColumn::Kind
-                    } else if pmx >= pw - 166 {
-                        SortColumn::Size
-                    } else if pmx >= pw - 278 && pw >= 360 {
-                        SortColumn::DateModified
-                    } else {
-                        SortColumn::Name
-                    };
-                    let pane = &mut self.cur_tab_mut().panes[pane_idx];
-                    if pane.sort_col == col {
-                        pane.sort_asc = !pane.sort_asc;
-                    } else {
-                        pane.sort_col = col;
-                        pane.sort_asc = true;
+                    if button == 0 {
+                        let col = if show_kind && pmx >= col_kind_x {
+                            SortColumn::Kind
+                        } else if pmx >= col_size_x {
+                            SortColumn::Size
+                        } else if show_date && pmx >= col_date_x {
+                            SortColumn::DateModified
+                        } else {
+                            SortColumn::Name
+                        };
+                        let pane = &mut self.cur_tab_mut().panes[pane_idx];
+                        if pane.sort_col == col {
+                            pane.sort_asc = !pane.sort_asc;
+                        } else {
+                            pane.sort_col = col;
+                            pane.sort_asc = true;
+                        }
                     }
                     return None;
                 }
@@ -3316,11 +4077,13 @@ impl FilesAppState {
                         })
                         .collect()
                 };
-                let row_idx = pane.scroll_row + ((pmy - 28) / 30).max(0) as usize;
+                if pmy < 28 {
+                    return None;
+                }
+                let row_idx = pane.scroll_row + ((pmy - 28) / 30) as usize;
                 let r = rows.get(row_idx)?;
-                // Click on inline disclosure arrow (`›`/`⌄`) toggles folder expansion without leaving view!
                 let arrow_x = 16 + (r.depth as i32) * 16;
-                if r.is_dir && (arrow_x - 8..=arrow_x + 12).contains(&pmx) {
+                if button == 0 && r.is_dir && (arrow_x - 8..=arrow_x + 12).contains(&pmx) {
                     let exp = &mut self.cur_tab_mut().panes[pane_idx].expanded_folders;
                     if let Some(pos) = exp.iter().position(|&id| id == r.node_id) {
                         exp.remove(pos);
@@ -3334,26 +4097,35 @@ impl FilesAppState {
             FilesViewMode::Columns => {
                 let preview_w = (pw / 3).clamp(186, 240);
                 let cols_total_w = pw - preview_w;
-                // Click on bottom Preview button inside rightmost Preview Column
                 if pmx >= cols_total_w {
-                    if pmy >= ph - 48 {
+                    if button == 0 && pmy >= ph - 48 {
                         self.open_space_preview();
                     }
                     return None;
+                }
+                let pane = &self.cur_tab().panes[pane_idx];
+                let is_virtual = !matches!(pane.source, PaneSource::Folder(fid) if fid != self.engine.trash_id)
+                    || (pane_idx == self.cur_tab().active_pane && !self.search_query.trim().is_empty());
+                if is_virtual {
+                    let items = self.pane_items(pane_idx);
+                    let start = pane.scroll_row.min(items.len().saturating_sub(1));
+                    let ri = start + ((pmy - 8) / 28).max(0) as usize;
+                    return items.get(ri).copied();
                 }
                 let num_cols = if cols_total_w >= 420 { 3 } else { 2 };
                 let col_w = cols_total_w / num_cols;
                 let active_folder = self.active_folder_id(pane_idx);
                 let chain = self.engine.path_chain(active_folder);
                 let start_idx = chain.len().saturating_sub(num_cols as usize);
+                let visible_cols = chain.len() - start_idx;
                 let col_idx = (pmx / col_w).clamp(0, num_cols - 1) as usize;
                 let fid = chain.get(start_idx + col_idx)?.0;
-                let pane = &self.cur_tab().panes[pane_idx];
+                let is_leaf_col = col_idx + 1 == visible_cols;
                 let children = self.engine.children_sorted(fid, pane.sort_col, pane.sort_asc);
-                let ri = ((pmy - 8) / 28).max(0) as usize;
+                let start = if is_leaf_col { pane.scroll_row.min(children.len().saturating_sub(1)) } else { 0 };
+                let ri = start + ((pmy - 8) / 28).max(0) as usize;
                 let cid = *children.get(ri)?;
-                // Single-click folder in Miller Columns navigates directly into it!
-                if self.engine.nodes.get(&cid).is_some_and(|n| n.is_dir()) {
+                if button == 0 && self.engine.nodes.get(&cid).is_some_and(|n| n.is_dir()) {
                     self.cur_tab_mut().panes[pane_idx].navigate(PaneSource::Folder(cid));
                 }
                 Some(cid)
@@ -3362,7 +4134,10 @@ impl FilesAppState {
                 let items = self.pane_items(pane_idx);
                 let strip_y = ph - 92;
                 if pmy >= strip_y {
-                    let idx = ((pmx - 14) / 86).max(0) as usize;
+                    let tile_w = 78;
+                    let max_tiles = ((pw - 28) / (tile_w + 8)).max(1) as usize;
+                    let start = self.cur_tab().panes[pane_idx].scroll_row.min(items.len().saturating_sub(max_tiles));
+                    let idx = start + ((pmx - 14) / (tile_w + 8)).max(0) as usize;
                     return items.get(idx).copied();
                 }
                 self.cur_tab().panes[pane_idx].primary_selected().or_else(|| items.first().copied())
@@ -3372,7 +4147,10 @@ impl FilesAppState {
 
     fn handle_sidebar_click(&mut self, rx: i32, ry: i32) -> FilesAction {
         let mut act = FilesAction::default();
-        let mut sy = 48;
+        if ry < 46 {
+            return act;
+        }
+        let mut sy = 52 - self.sidebar_scroll;
         if (sy..=sy + 16).contains(&ry) {
             self.fav_open = !self.fav_open;
             return act;
@@ -3386,7 +4164,6 @@ impl FilesAppState {
                 PaneSource::Folder(self.engine.documents_id),
                 PaneSource::Folder(self.engine.downloads_id),
                 PaneSource::Folder(self.engine.pictures_id),
-                PaneSource::Folder(self.engine.trash_id),
             ];
             for src in favs {
                 if (sy..=sy + 26).contains(&ry) {
@@ -3416,7 +4193,6 @@ impl FilesAppState {
                 if (sy..=sy + 26).contains(&ry) {
                     if loc.ejectable && rx >= SIDEBAR_W - 34 {
                         if let Some(mid) = self.loc_to_mount.remove(&loc.id) {
-                            // Zero-hang disconnect-safe RemoteFS Eject (cancels stalled I/Os with ECANCELED/ENOTCONN!)
                             let _ = self.netfs.eject_mount(mid);
                             self.engine.locations.retain(|l| l.id != loc.id);
                             if self.cur_tab().active().source == PaneSource::Folder(loc.root_node) {
@@ -3432,6 +4208,7 @@ impl FilesAppState {
                                     act.toast = Some(format!("Ejected “{name}”"));
                                 }
                                 Err(blocked) => {
+                                    self.close_popovers_for_modal();
                                     self.overlay = Some(FilesOverlay::SmartEjectAlert(blocked));
                                 }
                             }
@@ -3444,6 +4221,14 @@ impl FilesAppState {
                 sy += 27;
             }
         }
+        // Dedicated Trash row (divider + 27px row)
+        sy += 10;
+        if (sy..=sy + 26).contains(&ry) {
+            self.open_trash();
+            return act;
+        }
+        sy += 27;
+
         sy += 8;
         if (sy..=sy + 16).contains(&ry) {
             self.tags_open = !self.tags_open;
@@ -3452,7 +4237,7 @@ impl FilesAppState {
         sy += 20;
         if self.tags_open && (sy - 10..=sy + 12).contains(&ry) {
             for ti in 0..7 {
-                let tx = 22 + (ti as i32) * 22;
+                let tx = 22 + (ti as i32) * 23;
                 if (tx - 10..=tx + 10).contains(&rx) {
                     self.navigate_to(PaneSource::Tag(ti));
                     return act;
@@ -3465,7 +4250,7 @@ impl FilesAppState {
     fn handle_context_menu_click(&mut self, x: i32, y: i32) -> Option<FilesAction> {
         let mx = self.ctx_menu.x;
         let my = self.ctx_menu.y;
-        let mw = 216;
+        let mw = 224;
         let mut act = FilesAction::default();
 
         // Check `Quick Actions ›` cascade submenu first if open!
@@ -3473,19 +4258,20 @@ impl FilesAppState {
             && let Some(nid) = self.ctx_menu.target_node
         {
             let actions = self.quick_action_items(nid);
-            let sx = if mx + mw + 188 < 1272 { mx + mw + 4 } else { mx - 188 };
-            let sy = my + 166;
-            let sw = 184;
+            let sw = 188;
             let sh = 12 + (actions.len() as i32) * 26;
+            let sx = if mx + mw + sw + 8 < WIDTH as i32 { mx + mw + 4 } else { mx - sw - 4 };
+            let sy = (my + 166).clamp(36, HEIGHT as i32 - sh - 86);
             if (sx..=sx + sw).contains(&x) && (sy..=sy + sh).contains(&y) {
                 let ai = ((y - sy - 6) / 26).clamp(0, actions.len().saturating_sub(1) as i32) as usize;
                 let chosen = actions[ai];
                 self.ctx_menu.open = false;
+                self.ctx_menu.quick_actions_open = false;
                 return Some(self.execute_quick_action(nid, chosen));
             }
         }
 
-        let mh = if self.ctx_menu.target_node.is_some() { 276 } else { 196 };
+        let mh = if self.ctx_menu.target_node.is_some() { 312 } else { 198 };
         if !(mx..=mx + mw).contains(&x) || !(my..=my + mh).contains(&y) {
             return None;
         }
@@ -3500,17 +4286,10 @@ impl FilesAppState {
                 return Some(self.activate_node(nid));
             } else if (34..=58).contains(&ry) {
                 self.ctx_menu.open = false;
-                let ids = if sel.is_empty() { vec![nid] } else { sel };
-                if in_trash {
-                    self.engine.put_back(&ids);
-                    act.toast = Some("Put back to original folder".into());
-                } else {
-                    self.engine.move_to_trash(&ids);
-                    act.toast = Some("Moved to Trash".into());
-                }
+                self.open_space_preview_for(nid);
                 return Some(act);
             } else if (66..=90).contains(&ry) {
-                self.ctx_menu.open = false;
+                self.close_popovers_for_modal();
                 self.overlay = Some(FilesOverlay::GetInfo { node_id: nid, optimize_msg: None });
                 return Some(act);
             } else if (92..=116).contains(&ry) {
@@ -3540,13 +4319,24 @@ impl FilesAppState {
                 self.ctx_menu.quick_actions_open = !self.ctx_menu.quick_actions_open;
                 return Some(act);
             } else if (196..=220).contains(&ry) {
-                self.ctx_menu.open = false;
+                self.close_popovers_for_modal();
                 self.overlay = Some(FilesOverlay::PreviousVersions { node_id: nid, selected_idx: 0 });
                 return Some(act);
-            } else if (244..=272).contains(&ry) {
+            } else if (230..=254).contains(&ry) {
+                self.ctx_menu.open = false;
+                let ids = if sel.is_empty() { vec![nid] } else { sel };
+                if in_trash {
+                    self.engine.put_back(&ids);
+                    act.toast = Some("Put back to original folder".into());
+                } else {
+                    self.engine.move_to_trash(&ids);
+                    act.toast = Some("Moved to Trash".into());
+                }
+                return Some(act);
+            } else if (276..=308).contains(&ry) {
                 for (ti, tag_name) in TAG_NAMES.iter().enumerate() {
-                    let tx = 22 + (ti as i32) * 26;
-                    if (tx - 12..=tx + 12).contains(&rx) {
+                    let tx = 24 + (ti as i32) * 28;
+                    if (tx - 13..=tx + 13).contains(&rx) {
                         self.engine.toggle_tag(nid, ti);
                         self.ctx_menu.open = false;
                         act.toast = Some(format!("Toggled {tag_name} tag"));
@@ -3554,6 +4344,8 @@ impl FilesAppState {
                     }
                 }
             }
+            // Consume dead-gap clicks strictly inside menu so clicks NEVER fall through to items behind!
+            Some(act)
         } else {
             self.ctx_menu.open = false;
             let cur_fid = self.active_folder_id(self.cur_tab().active_pane);
@@ -3578,9 +4370,8 @@ impl FilesAppState {
                     "Storage is already optimized".into()
                 });
             }
-            return Some(act);
+            Some(act)
         }
-        None
     }
 
     fn execute_quick_action(&mut self, nid: NodeId, action: &str) -> FilesAction {
@@ -3711,13 +4502,7 @@ impl FilesAppState {
                 }
             }
             _ => {
-                self.overlay = Some(FilesOverlay::SpacePreview {
-                    node_id: nid,
-                    zoom_pct: 100,
-                    pdf_page: 0,
-                    audio_playing: false,
-                    audio_pct: 28,
-                });
+                self.open_space_preview_for(nid);
             }
         }
         act
@@ -3732,12 +4517,10 @@ impl FilesAppState {
                     self.close_space_preview_animated();
                     return act;
                 }
-                // Top-left Close `×` button
                 if (px + 10..=px + 34).contains(&x) && (py + 10..=py + 34).contains(&y) {
                     self.close_space_preview_animated();
                     return act;
                 }
-                // `Open in Preview` top-right button
                 if (px + pw - 140..=px + pw - 12).contains(&x) && (py + 8..=py + 38).contains(&y) {
                     self.close_space_preview_animated();
                     act.open_app = Some(9); // Preview app
@@ -3772,7 +4555,7 @@ impl FilesAppState {
                                 act.toast = Some(format!("Installed font “{}”", node.name));
                             }
                         }
-                        FileKind::Archive if y >= by + 42 && x >= bx + bw - 96 => {
+                        FileKind::Archive if !node.archive_members.is_empty() && y >= by + 42 && x >= bx + bw - 96 => {
                             let mi = ((y - (by + 42)) / 42).max(0) as usize;
                             let dst = self.engine.desktop_id;
                             if let Some(eid) = self.engine.extract_archive_member(node_id, mi, dst)
@@ -3785,8 +4568,8 @@ impl FilesAppState {
                     }
                 }
             }
-            FilesOverlay::BatchRename { ids, mut mode_idx, find_text, replace_text, base_text, as_prefix } => {
-                let (dx, dy, dw, dh) = (410, 200, 460, 276);
+            FilesOverlay::BatchRename { ids, mut mode_idx, find_text, replace_text, base_text, mut as_prefix } => {
+                let (dx, dy, dw, dh) = (410, 192, 460, 296);
                 if !(dx..=dx + dw).contains(&x) || !(dy..=dy + dh).contains(&y) {
                     self.overlay = None;
                     return act;
@@ -3796,10 +4579,19 @@ impl FilesAppState {
                         let bx = dx + 22 + (mi as i32) * 140;
                         if (bx..=bx + 132).contains(&x) {
                             mode_idx = mi;
+                            self.batch_rename_field = 0;
                             self.overlay = Some(FilesOverlay::BatchRename { ids, mode_idx, find_text, replace_text, base_text, as_prefix });
                             return act;
                         }
                     }
+                } else if mode_idx == 1 && (dy + 98..=dy + 126).contains(&y) && (dx + 100..=dx + dw - 34).contains(&x) {
+                    self.batch_rename_field = 0;
+                } else if mode_idx == 1 && (dy + 130..=dy + 158).contains(&y) && (dx + 100..=dx + dw - 34).contains(&x) {
+                    self.batch_rename_field = 1;
+                } else if mode_idx == 2 && (dy + 100..=dy + 130).contains(&y) && (dx + 306..=dx + 426).contains(&x) {
+                    as_prefix = !as_prefix;
+                    self.overlay = Some(FilesOverlay::BatchRename { ids, mode_idx, find_text, replace_text, base_text, as_prefix });
+                    return act;
                 } else if (dy + dh - 52..=dy + dh - 14).contains(&y) {
                     if (dx + dw - 196..=dx + dw - 114).contains(&x) {
                         self.overlay = None;
@@ -3843,21 +4635,18 @@ impl FilesAppState {
                 }
                 let input_w = dw - 82;
                 let plus_x = dx + 22 + input_w + 8;
-                // `[+]` Add to Favorite Servers button
                 if (plus_x..=plus_x + 30).contains(&x) && (dy + 60..=dy + 92).contains(&y) {
                     if self.netfs.add_favorite(&url_input) {
                         act.toast = Some("Added to Favorite Servers".into());
                     }
                     return act;
                 }
-                // `Favorite Servers | Recent | SSH Config` segmented tabs
                 if (dy + 102..=dy + 132).contains(&y) && (dx + 22..=dx + dw - 22).contains(&x) {
                     let tw = (dw - 48) / 3;
                     list_tab = (((x - (dx + 24)) / tw).clamp(0, 2)) as usize;
                     self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
                     return act;
                 }
-                // Click a row inside the active list
                 let list_y = dy + 138;
                 if (list_y..=list_y + 112).contains(&y) && (dx + 22..=dx + dw - 22).contains(&x) {
                     match list_tab {
@@ -3883,13 +4672,11 @@ impl FilesAppState {
                     self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
                     return act;
                 }
-                // Bottom-left `[?]` help toggle
                 if (dx + 18..=dx + 50).contains(&x) && (dy + dh - 50..=dy + dh - 14).contains(&y) {
                     show_hint = !show_hint;
                     self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
                     return act;
                 }
-                // Bottom-right `[Cancel]` | `[Connect]`
                 if (dy + dh - 50..=dy + dh - 14).contains(&y) {
                     if (dx + dw - 196..=dx + dw - 114).contains(&x) {
                         self.overlay = None;
@@ -3913,7 +4700,11 @@ impl FilesAppState {
                     return act;
                 }
                 if (dy + dh - 50..=dy + dh - 14).contains(&y) {
-                    if mitm_changed || (dx + dw - 236..=dx + dw - 150).contains(&x) {
+                    if mitm_changed {
+                        if (dx + dw - 110..=dx + dw - 22).contains(&x) {
+                            self.overlay = None;
+                        }
+                    } else if (dx + dw - 236..=dx + dw - 150).contains(&x) {
                         self.overlay = None;
                     } else if (dx + dw - 140..=dx + dw - 22).contains(&x) {
                         self.trust_and_proceed_auth(url_input, host, port, key_type, pub_blob);
@@ -3940,7 +4731,6 @@ impl FilesAppState {
                     self.overlay = None;
                     return act;
                 }
-                // Connect As: [Registered User | Guest]
                 if (dy + 40..=dy + 70).contains(&y) && (dx + 106..=dx + 330).contains(&x) {
                     as_guest = x >= dx + 218;
                     self.overlay = Some(FilesOverlay::ServerAuth {
@@ -3970,6 +4760,23 @@ impl FilesAppState {
                         return act;
                     }
                     if (dx + dw - 104..=dx + dw - 22).contains(&x) {
+                        let key_encrypted = use_ssh_key
+                            && !as_guest
+                            && self
+                                .netfs
+                                .agent
+                                .keys
+                                .get(selected_key_idx)
+                                .or_else(|| self.netfs.agent.keys.first())
+                                .is_some_and(|k| k.encrypted);
+                        if key_encrypted && passphrase_input.is_empty() {
+                            self.overlay = Some(FilesOverlay::ServerAuth {
+                                url_input, host, port, as_guest, user_name, use_ssh_key, password_input,
+                                passphrase_input, selected_key_idx, remember_keychain, focus_field: 1,
+                                error_msg: "Passphrase required to unlock SSH key".into(),
+                            });
+                            return act;
+                        }
                         return self.complete_server_auth(
                             &url_input,
                             as_guest,
@@ -4054,20 +4861,112 @@ impl FilesAppState {
         act
     }
 
-    pub fn on_mouse_move(&mut self, screen_x: i32, screen_y: i32, wx: i32, wy: i32, ww: i32) {
+    pub fn on_mouse_move(&mut self, screen_x: i32, screen_y: i32, wx: i32, wy: i32, ww: i32, wh: i32) {
         self.mouse_x = screen_x;
         self.mouse_y = screen_y;
-        if self.marquee_start.is_some() {
-            self.marquee_cur = Some((screen_x, screen_y));
+
+        // Live 60 FPS continuous Bottom Path Bar Icon Size Slider drag!
+        if self.dragging_icon_slider {
+            let main_w = ww - SIDEBAR_W - 2;
+            let mx = screen_x - (wx + SIDEBAR_W + 1);
+            let f = ((mx - (main_w - 84)).clamp(0, 68) * 48) / 68;
+            self.cur_tab_mut().active_mut().icon_px = 48 + f;
+            return;
         }
-        // Track Quick Actions hover cascade inside context menu
-        if self.ctx_menu.open && self.ctx_menu.target_node.is_some() {
-            let mx = self.ctx_menu.x;
-            let my = self.ctx_menu.y;
-            if (mx..=mx + 216).contains(&screen_x) && (my + 170..=my + 194).contains(&screen_y) {
-                self.ctx_menu.quick_actions_open = true;
+
+        // Live Rubber-Band Marquee multi-select inside active pane!
+        if let Some((sx, sy)) = self.marquee_start {
+            self.marquee_cur = Some((screen_x, screen_y));
+            let main_x = wx + SIDEBAR_W + 1;
+            let main_w = ww - SIDEBAR_W - 2;
+            let cur_y = wy + self.content_top();
+            let stage_h = (wy + wh - PATHBAR_H - cur_y).max(80);
+            let tab = self.cur_tab();
+            let ap = tab.active_pane;
+            let (px, pw, mut y0) = if tab.dual_pane {
+                let half_w = (main_w - 1) / 2;
+                if ap == 0 {
+                    (main_x, half_w, cur_y + 24)
+                } else {
+                    (main_x + half_w + 1, main_w - half_w - 1, cur_y + 24)
+                }
+            } else {
+                (main_x, main_w, cur_y)
+            };
+            if self.pane_has_ro_banner(ap) {
+                y0 += 26;
+            }
+            let ph = (cur_y + stage_h - y0).max(40);
+            let mx0 = sx.min(screen_x);
+            let my0 = sy.min(screen_y);
+            let mx1 = sx.max(screen_x);
+            let my1 = sy.max(screen_y);
+            if (mx1 - mx0) > 6 || (my1 - my0) > 6 {
+                let items = self.pane_items(ap);
+                let mode = self.cur_tab().view_mode;
+                let mut hit_ids = Vec::new();
+                match mode {
+                    FilesViewMode::Icons => {
+                        let pane = &self.cur_tab().panes[ap];
+                        let ic_sz = pane.icon_px.clamp(48, 96);
+                        let cell_w = (ic_sz + 84).max(146);
+                        let cell_h = ic_sz + 48;
+                        let cols = ((pw - 24) / cell_w).max(2);
+                        let actual_cell_w = (pw - 24) / cols;
+                        let skip_items = pane.scroll_row.saturating_mul(cols as usize);
+                        for (ei, &nid) in items.iter().skip(skip_items).enumerate() {
+                            let col = (ei as i32) % cols;
+                            let row = (ei as i32) / cols;
+                            let cx = px + 12 + col * actual_cell_w;
+                            let cy = y0 + 14 + row * cell_h;
+                            if cy + cell_h - 14 > y0 + ph {
+                                break;
+                            }
+                            if cx + actual_cell_w - 6 >= mx0 && cx + 6 <= mx1 && cy + cell_h - 8 >= my0 && cy <= my1 {
+                                hit_ids.push(nid);
+                            }
+                        }
+                    }
+                    FilesViewMode::List => {
+                        let start = self.cur_tab().panes[ap].scroll_row;
+                        let max_rows = ((ph - 30) / 30).max(1) as usize;
+                        for (vi, &nid) in items.iter().skip(start).take(max_rows).enumerate() {
+                            let ry = y0 + 28 + (vi as i32) * 30;
+                            if ry + 28 >= my0 && ry <= my1 && px + pw >= mx0 && px <= mx1 {
+                                hit_ids.push(nid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.cur_tab_mut().panes[ap].selected_ids = hit_ids;
             }
         }
+
+        // Track Quick Actions hover cascade inside context menu (auto-close when moving to other rows!)
+        if self.ctx_menu.open
+            && let Some(nid) = self.ctx_menu.target_node
+        {
+            let mx = self.ctx_menu.x;
+            let my = self.ctx_menu.y;
+            let mw = 224;
+            let on_qa_row = (mx..=mx + mw).contains(&screen_x) && (my + 170..=my + 194).contains(&screen_y);
+            if on_qa_row {
+                self.ctx_menu.quick_actions_open = true;
+            } else if self.ctx_menu.quick_actions_open {
+                let actions = self.quick_action_items(nid);
+                let sw = 188;
+                let sh = 12 + (actions.len() as i32) * 26;
+                let sx = if mx + mw + sw + 8 < WIDTH as i32 { mx + mw + 4 } else { mx - sw - 4 };
+                let sy = (my + 166).clamp(36, HEIGHT as i32 - sh - 86);
+                let in_sub = (sx - 6..=sx + sw).contains(&screen_x) && (sy..=sy + sh).contains(&screen_y);
+                let in_menu_other_row = (mx..=mx + mw).contains(&screen_x) && (my..=my + 312).contains(&screen_y);
+                if !in_sub && in_menu_other_row {
+                    self.ctx_menu.quick_actions_open = false;
+                }
+            }
+        }
+
         // Spring-loaded tab hover tracking & 5px drag activation threshold
         if let Some(ref mut dg) = self.drag {
             if !dg.moved
@@ -4079,8 +4978,10 @@ impl FilesAppState {
                 let ty = wy + TOOLBAR_H;
                 if (ty..=ty + TABBAR_H).contains(&screen_y) && screen_x > wx + SIDEBAR_W {
                     let mw = ww - SIDEBAR_W - 2;
-                    let tw = ((mw - 32) / self.tabs.len() as i32).clamp(90, 220);
-                    let ti = ((screen_x - (wx + SIDEBAR_W + 1)) / tw).clamp(0, self.tabs.len() as i32 - 1) as usize;
+                    let n = self.tabs.len() as i32;
+                    let avail = (mw - 34).max(48);
+                    let tw = (avail / n).clamp(48, 220).min(avail / n);
+                    let ti = ((screen_x - (wx + SIDEBAR_W + 1)) / tw).clamp(0, n - 1) as usize;
                     if ti != self.active_tab {
                         dg.hover_tab = Some(ti);
                     }
@@ -4093,10 +4994,11 @@ impl FilesAppState {
 
     pub fn on_mouse_up(&mut self, screen_x: i32, screen_y: i32, wx: i32, wy: i32, ww: i32, wh: i32) -> FilesAction {
         let mut act = FilesAction::default();
+        self.dragging_icon_slider = false;
         self.marquee_start = None;
         self.marquee_cur = None;
 
-        // Complete drag-and-drop onto Dual Pane opposite side OR Bottom Path Bar ancestor (ONLY if actually dragged >5px!)
+        // Complete drag-and-drop onto Dual Pane opposite side OR Bottom Path Bar ancestor (strictly inside window bounds!)
         if let Some(dg) = self.drag.take()
             && dg.moved
         {
@@ -4104,27 +5006,33 @@ impl FilesAppState {
             let ry = screen_y - wy;
             let main_w = ww - SIDEBAR_W - 2;
             let mx = rx - (SIDEBAR_W + 1);
-            if mx >= 0 && ry >= wh - PATHBAR_H {
-                // Drop onto Path Bar ancestor -> moves items cleanly to parent folder!
+            if mx >= 0 && mx <= main_w && ry >= wh - PATHBAR_H && ry <= wh {
                 if let PaneSource::Folder(fid) = self.cur_tab().active().source {
                     let chain = self.engine.path_chain(fid);
                     if chain.len() >= 2 {
                         let parent_id = chain[chain.len() - 2].0;
                         let (ok, conf) = self.engine.transfer_items(&dg.node_ids, parent_id, true);
                         if conf > 0 {
+                            self.close_popovers_for_modal();
                             self.overlay = Some(FilesOverlay::ConflictDialog { apply_to_all: false });
                         } else if ok > 0 {
                             act.toast = Some(format!("Moved {ok} item(s) to parent folder"));
                         }
                     }
                 }
-            } else if self.cur_tab().dual_pane && mx >= 0 && ry > self.content_top() {
+            } else if self.cur_tab().dual_pane
+                && mx >= 0
+                && mx <= main_w
+                && ry > self.content_top()
+                && ry < wh - PATHBAR_H
+            {
                 let half_w = (main_w - 1) / 2;
                 let dst_pane = if mx < half_w { 0 } else { 1 };
                 if dst_pane != self.cur_tab().active_pane {
                     let dst_fid = self.active_folder_id(dst_pane);
                     let (ok, conf) = self.engine.transfer_items(&dg.node_ids, dst_fid, true);
                     if conf > 0 {
+                        self.close_popovers_for_modal();
                         self.overlay = Some(FilesOverlay::ConflictDialog { apply_to_all: false });
                     } else if ok > 0 {
                         act.toast = Some(format!("Moved {ok} item(s) across panes"));
@@ -4135,21 +5043,6 @@ impl FilesAppState {
         act
     }
 
-    /// Keyboard navigation & shortcuts (virtual shortcuts in Unicode PUA `0xE000..=0xE0FF` so international/Turkish letters NEVER collide!):
-    /// - `27`: Esc (close overlay/menu/cancel drag/rename)
-    /// - `32`: Fresh Space (toggle rich Preview! Repeated held Space `0xE020` is ignored for preview toggle so it NEVER flickers!)
-    /// - `9`: Tab (switch Dual Pane focus!)
-    /// - `16`/`17`/`18`/`19`: Up/Down/Left/Right arrows (Miller Columns & Space Preview live stepping!)
-    /// - `0xE001..=0xE004`: `Cmd/Ctrl+1/2/3/4` (Icons / List / Miller Columns / Gallery)
-    /// - `0xE014`: `Cmd/Ctrl+T` (New Ghost Tab)
-    /// - `0xE015`: `Cmd/Ctrl+D` (Dual Pane Split View)
-    /// - `0xE016`: `Cmd/Ctrl+K` (Connect to Server)
-    /// - `0xE017`: `Cmd/Ctrl+Z` (Undo)
-    /// - `0xE018`: `Cmd/Ctrl+Shift+Z` (Redo)
-    /// - `0xE019`: `Cmd/Ctrl+Shift+.` (Toggle hidden files)
-    /// - `0xE01A`: `F2` (Inline stem-only Rename)
-    /// - `0xE01C`: `Delete` (Move selected items to Trash)
-    /// - `0xE020`: Held/auto-repeated Space (typed as `' '` in text inputs; ignored for SpacePreview toggle!)
     pub fn on_key_char(&mut self, ch: u32) -> FilesAction {
         let mut act = FilesAction::default();
         let is_printable_unicode = |c: u32| {
@@ -4169,13 +5062,159 @@ impl FilesAppState {
                 self.overlay = None;
             }
             self.ctx_menu.open = false;
+            self.ctx_menu.quick_actions_open = false;
             self.drag = None;
+            self.dragging_icon_slider = false;
             self.renaming_node = None;
             self.rename_select_all = false;
             self.transfers_popover_open = false;
             self.history_popover_open = false;
             self.search_focused = false;
             return act;
+        }
+
+        // Active Modal Overlays ALWAYS intercept keys BEFORE global Files shortcuts (so F2/Cmd+Z/Cmd+1..4 never leak behind modals!)
+        if let Some(ov) = self.overlay.clone() {
+            match ov {
+                FilesOverlay::BatchRename { ids, mode_idx, mut find_text, mut replace_text, mut base_text, as_prefix } => {
+                    if ch == 13 {
+                        let mode = match mode_idx {
+                            1 => BatchRenameMode::ReplaceText { find: find_text, replace: replace_text },
+                            2 => BatchRenameMode::AddText { text: base_text, as_prefix },
+                            _ => BatchRenameMode::FormatCounter { base: base_text, start_num: 1, zero_pad: 3 },
+                        };
+                        let n = self.engine.apply_batch_rename(&ids, &mode);
+                        self.overlay = None;
+                        act.toast = Some(format!("Renamed {n} items (Cmd+Z to undo)"));
+                        return act;
+                    } else if ch == 9 && mode_idx == 1 {
+                        self.batch_rename_field = 1 - self.batch_rename_field;
+                    } else if ch == 8 {
+                        if mode_idx == 1 {
+                            if self.batch_rename_field == 0 {
+                                find_text.pop();
+                            } else {
+                                replace_text.pop();
+                            }
+                        } else {
+                            base_text.pop();
+                        }
+                    } else if is_printable_unicode(ch) && let Some(c) = to_text_char(ch) {
+                        if mode_idx == 1 {
+                            if self.batch_rename_field == 0 && find_text.chars().count() < 28 {
+                                find_text.push(c);
+                            } else if self.batch_rename_field == 1 && replace_text.chars().count() < 28 {
+                                replace_text.push(c);
+                            }
+                        } else if base_text.chars().count() < 28 {
+                            base_text.push(c);
+                        }
+                    }
+                    self.overlay = Some(FilesOverlay::BatchRename { ids, mode_idx, find_text, replace_text, base_text, as_prefix });
+                    return act;
+                }
+                FilesOverlay::ConnectServer { mut url_input, list_tab, show_hint, .. } => {
+                    if ch == 13 {
+                        return self.begin_connect_server(&url_input);
+                    } else if ch == 8 {
+                        url_input.pop();
+                        self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
+                    } else if is_printable_unicode(ch) && url_input.len() < 54 && let Some(c) = to_text_char(ch) {
+                        url_input.push(c);
+                        self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
+                    }
+                    return act;
+                }
+                FilesOverlay::VerifyServerIdentity { url_input, host, port, key_type, pub_blob, mitm_changed, .. } => {
+                    if ch == 13 && !mitm_changed {
+                        self.trust_and_proceed_auth(url_input, host, port, key_type, pub_blob);
+                        act.toast = Some("Server identity trusted".into());
+                    }
+                    return act;
+                }
+                FilesOverlay::ServerAuth {
+                    url_input, host, port, as_guest, mut user_name, use_ssh_key,
+                    mut password_input, mut passphrase_input, selected_key_idx, remember_keychain, mut focus_field, ..
+                } => {
+                    if ch == 9 && !as_guest {
+                        focus_field = 1 - focus_field;
+                    } else if ch == 13 {
+                        let key_encrypted = use_ssh_key
+                            && !as_guest
+                            && self
+                                .netfs
+                                .agent
+                                .keys
+                                .get(selected_key_idx)
+                                .or_else(|| self.netfs.agent.keys.first())
+                                .is_some_and(|k| k.encrypted);
+                        if key_encrypted && passphrase_input.is_empty() {
+                            self.overlay = Some(FilesOverlay::ServerAuth {
+                                url_input, host, port, as_guest, user_name, use_ssh_key,
+                                password_input, passphrase_input, selected_key_idx, remember_keychain,
+                                focus_field: 1, error_msg: "Passphrase required to unlock SSH key".into(),
+                            });
+                            return act;
+                        }
+                        return self.complete_server_auth(
+                            &url_input, as_guest, &user_name, use_ssh_key,
+                            &password_input, selected_key_idx, remember_keychain,
+                        );
+                    } else if ch == 8 {
+                        if focus_field == 0 {
+                            user_name.pop();
+                        } else if use_ssh_key {
+                            passphrase_input.pop();
+                        } else {
+                            password_input.pop();
+                        }
+                    } else if is_printable_unicode(ch) && let Some(c) = to_text_char(ch) {
+                        if focus_field == 0 && user_name.len() < 28 {
+                            user_name.push(c);
+                        } else if use_ssh_key && passphrase_input.len() < 28 {
+                            passphrase_input.push(c);
+                        } else if !use_ssh_key && password_input.len() < 28 {
+                            password_input.push(c);
+                        }
+                    }
+                    self.overlay = Some(FilesOverlay::ServerAuth {
+                        url_input, host, port, as_guest, user_name, use_ssh_key,
+                        password_input, passphrase_input, selected_key_idx, remember_keychain,
+                        focus_field, error_msg: String::new(),
+                    });
+                    return act;
+                }
+                FilesOverlay::SpacePreview { node_id, .. } => {
+                    if ch == 0xE020 {
+                        return act;
+                    }
+                    if ch == 32 {
+                        self.close_space_preview_animated();
+                        return act;
+                    }
+                    if ch == 16 || ch == 17 || ch == 18 || ch == 19 {
+                        let items = self.pane_items(self.cur_tab().active_pane);
+                        if let Some(pos) = items.iter().position(|&id| id == node_id) {
+                            let next_pos = if ch == 16 || ch == 18 {
+                                pos.saturating_sub(1)
+                            } else {
+                                (pos + 1).min(items.len().saturating_sub(1))
+                            };
+                            let next_id = items[next_pos];
+                            self.cur_tab_mut().active_mut().selected_ids = vec![next_id];
+                            self.overlay = Some(FilesOverlay::SpacePreview {
+                                node_id: next_id,
+                                zoom_pct: 100,
+                                pdf_page: 0,
+                                audio_playing: false,
+                                audio_pct: 28,
+                            });
+                        }
+                    }
+                    return act;
+                }
+                _ => return act,
+            }
         }
 
         // Inline Stem-Only Rename Input (checked BEFORE global shortcuts so typing/F2/arrows work cleanly!)
@@ -4268,115 +5307,22 @@ impl FilesAppState {
                 return act;
             }
             0xE01C => {
-                // Delete key moves selected item(s) cleanly to Trash (undoable!)
-                if self.overlay.is_none() {
-                    let sel = self.cur_tab().active().selected_ids.clone();
-                    let in_trash = self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id);
-                    if !sel.is_empty() && !in_trash {
-                        let moved = self.engine.move_to_trash(&sel);
-                        self.cur_tab_mut().active_mut().selected_ids.clear();
-                        if moved > 0 {
-                            act.toast = Some(if moved == 1 {
-                                "Moved to Trash (Cmd+Z to undo)".into()
-                            } else {
-                                format!("Moved {moved} items to Trash")
-                            });
-                        }
+                let sel = self.cur_tab().active().selected_ids.clone();
+                let in_trash = self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id);
+                if !sel.is_empty() && !in_trash {
+                    let moved = self.engine.move_to_trash(&sel);
+                    self.cur_tab_mut().active_mut().selected_ids.clear();
+                    if moved > 0 {
+                        act.toast = Some(if moved == 1 {
+                            "Moved to Trash (Cmd+Z to undo)".into()
+                        } else {
+                            format!("Moved {moved} items to Trash")
+                        });
                     }
                 }
                 return act;
             }
             _ => {}
-        }
-
-        // Overlay Keyboard Input (Connect to Server / Space Preview Up/Down/Left/Right stepping!)
-        if let Some(ov) = self.overlay.clone() {
-            match ov {
-                FilesOverlay::ConnectServer { mut url_input, list_tab, show_hint, .. } => {
-                    if ch == 13 {
-                        return self.begin_connect_server(&url_input);
-                    } else if ch == 8 {
-                        url_input.pop();
-                        self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
-                    } else if is_printable_unicode(ch) && url_input.len() < 54 && let Some(c) = to_text_char(ch) {
-                        url_input.push(c);
-                        self.overlay = Some(FilesOverlay::ConnectServer { url_input, list_tab, show_hint, error_msg: String::new() });
-                    }
-                    return act;
-                }
-                FilesOverlay::VerifyServerIdentity { url_input, host, port, key_type, pub_blob, mitm_changed, .. } => {
-                    if ch == 13 && !mitm_changed {
-                        self.trust_and_proceed_auth(url_input, host, port, key_type, pub_blob);
-                        act.toast = Some("Server identity trusted".into());
-                    }
-                    return act;
-                }
-                FilesOverlay::ServerAuth {
-                    url_input, host, port, as_guest, mut user_name, use_ssh_key,
-                    mut password_input, mut passphrase_input, selected_key_idx, remember_keychain, focus_field, ..
-                } => {
-                    if ch == 13 {
-                        return self.complete_server_auth(
-                            &url_input, as_guest, &user_name, use_ssh_key,
-                            &password_input, selected_key_idx, remember_keychain,
-                        );
-                    } else if ch == 8 {
-                        if focus_field == 0 {
-                            user_name.pop();
-                        } else if use_ssh_key {
-                            passphrase_input.pop();
-                        } else {
-                            password_input.pop();
-                        }
-                    } else if is_printable_unicode(ch) && let Some(c) = to_text_char(ch) {
-                        if focus_field == 0 && user_name.len() < 28 {
-                            user_name.push(c);
-                        } else if use_ssh_key && passphrase_input.len() < 28 {
-                            passphrase_input.push(c);
-                        } else if !use_ssh_key && password_input.len() < 28 {
-                            password_input.push(c);
-                        }
-                    }
-                    self.overlay = Some(FilesOverlay::ServerAuth {
-                        url_input, host, port, as_guest, user_name, use_ssh_key,
-                        password_input, passphrase_input, selected_key_idx, remember_keychain,
-                        focus_field, error_msg: String::new(),
-                    });
-                    return act;
-                }
-                FilesOverlay::SpacePreview { node_id, .. } => {
-                    // Fresh Space closes Preview; HELD Space (`0xE020`) keeps Preview 100% steady with ZERO flicker!
-                    if ch == 0xE020 {
-                        return act;
-                    }
-                    if ch == 32 {
-                        self.close_space_preview_animated();
-                        return act;
-                    }
-                    if ch == 16 || ch == 17 || ch == 18 || ch == 19 {
-                        // Step to previous/next item live with Up/Down OR Left/Right arrows!
-                        let items = self.pane_items(self.cur_tab().active_pane);
-                        if let Some(pos) = items.iter().position(|&id| id == node_id) {
-                            let next_pos = if ch == 16 || ch == 18 {
-                                pos.saturating_sub(1)
-                            } else {
-                                (pos + 1).min(items.len().saturating_sub(1))
-                            };
-                            let next_id = items[next_pos];
-                            self.cur_tab_mut().active_mut().selected_ids = vec![next_id];
-                            self.overlay = Some(FilesOverlay::SpacePreview {
-                                node_id: next_id,
-                                zoom_pct: 100,
-                                pdf_page: 0,
-                                audio_playing: false,
-                                audio_pct: 28,
-                            });
-                        }
-                    }
-                    return act;
-                }
-                _ => return act,
-            }
         }
 
         // Ignore held/auto-repeated Space (`0xE020`) outside text fields so Preview NEVER flickers!
@@ -4411,7 +5357,6 @@ impl FilesAppState {
             let mode = self.cur_tab().view_mode;
             let items = self.pane_items(ap);
             if ch == 18 && mode == FilesViewMode::Columns {
-                // Left -> go to parent folder (Miller Columns back)
                 if let PaneSource::Folder(fid) = self.cur_tab().active().source
                     && let Some(pid) = self.engine.nodes.get(&fid).and_then(|n| n.parent_id)
                 {
@@ -4421,7 +5366,6 @@ impl FilesAppState {
                 return act;
             }
             if ch == 19 && mode == FilesViewMode::Columns {
-                // Right -> enter selected folder
                 if let Some(nid) = self.cur_tab().active().primary_selected()
                     && self.engine.nodes.get(&nid).is_some_and(|n| n.is_dir())
                 {

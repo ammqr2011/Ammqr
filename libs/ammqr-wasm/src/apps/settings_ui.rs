@@ -20,12 +20,13 @@ use ammqr_core::ecosystem::{
 
 use crate::gfx::{
     FB_LEN, draw_aa_line, draw_icon_lock, draw_rounded_border, draw_rounded_border_y_clip,
-    draw_soft_shadow, draw_software_update_emblem, draw_sym_bluetooth, draw_sym_bolt,
+    draw_soft_shadow, draw_software_update_emblem_themed, draw_sym_bluetooth, draw_sym_bolt,
     draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_diamond,
     draw_sym_display, draw_sym_general, draw_sym_keyboard, draw_sym_palette, draw_sym_refresh,
-    draw_sym_search_sm, draw_sym_server, draw_sym_shield, draw_sym_signet_seal, draw_sym_sound,
-    draw_sym_user, draw_sym_wifi, draw_theme_swatch_gradient, fill_aa_circle, fill_rect_alpha,
-    fill_rounded_rect, fill_rounded_rect_y_clip, fill_vibrancy_glass,
+    draw_sym_search_sm, draw_sym_server, draw_sym_shield, draw_sym_signet_seal_themed,
+    draw_sym_sound, draw_sym_user, draw_sym_wifi, draw_theme_swatch_gradient, fill_aa_circle_y_clip,
+    fill_rect_alpha, fill_rounded_rect, fill_rounded_rect_y_clip, fill_vibrancy_glass,
+    fill_vibrancy_glass_left_rounded,
 };
 use crate::text::{FontFamily, FontKind, TextEngine};
 use crate::theme::{
@@ -33,8 +34,8 @@ use crate::theme::{
 };
 
 const SB_W: i32 = 228;
-const STAGE_HEADER_H: i32 = 54;
-const STAGE_TOP_PAD: i32 = 66;
+const STAGE_HEADER_H: i32 = 48;
+const STAGE_TOP_PAD: i32 = 60;
 
 const SIDEBAR_GROUPS: [(&str, &[SettingsCategory]); 4] = [
     ("CUSTOMIZATION", &[SettingsCategory::Appearance]),
@@ -75,6 +76,176 @@ pub struct SettingsViewContext {
     pub last_checked: String,
     pub tick_ms: u64,
     pub design: UiDesignConfig,
+    pub locale: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CustomizeLayout {
+    stacked: bool,
+    card_h: i32,
+    col1_x: i32,
+    col1_w: i32,
+    d1_x: i32,
+    col2_x: i32,
+    col2_w: i32,
+    d2_x: i32,
+    font_rect: (i32, i32, i32, i32),
+    size_rect: (i32, i32, i32, i32),
+    reset_rect: (i32, i32, i32, i32),
+    font_lbl_pos: (i32, i32),
+    size_lbl_pos: (i32, i32),
+}
+
+impl CustomizeLayout {
+    fn compute(cw: i32) -> Self {
+        if cw < 500 {
+            let col1_x = 14;
+            let col1_w = 96;
+            let d1_x = col1_x + col1_w + 10;
+            let col2_x = d1_x + 11;
+            let col2_w = (cw - 14 - col2_x).max(160);
+            let avail_row2 = (cw - 28).max(240);
+            let f_w = ((avail_row2 - 20) * 38 / 100).clamp(96, 140);
+            let s_w = ((avail_row2 - 20) * 34 / 100).clamp(86, 126);
+            let r_x = 14 + f_w + 10 + s_w + 10;
+            let r_w = (cw - 14 - r_x).max(66);
+            Self {
+                stacked: true,
+                card_h: 268,
+                col1_x,
+                col1_w,
+                d1_x,
+                col2_x,
+                col2_w,
+                d2_x: 0,
+                font_rect: (14, 224, f_w, 30),
+                size_rect: (14 + f_w + 10, 224, s_w, 30),
+                reset_rect: (r_x, 224, r_w, 30),
+                font_lbl_pos: (14, 204),
+                size_lbl_pos: (14 + f_w + 10, 204),
+            }
+        } else {
+            let col1_x = 16;
+            let col1_w = 104;
+            let d1_x = col1_x + col1_w + 14;
+            let col2_x = d1_x + 15;
+            let avail = (cw - 32 - col1_w - 58).max(300);
+            let col2_w = (avail * 60 / 100).clamp(204, 256);
+            let d2_x = col2_x + col2_w + 14;
+            let col3_x = d2_x + 15;
+            let col3_w = (cw - 16 - col3_x).max(112);
+            Self {
+                stacked: false,
+                card_h: 196,
+                col1_x,
+                col1_w,
+                d1_x,
+                col2_x,
+                col2_w,
+                d2_x,
+                font_rect: (col3_x, 32, col3_w, 30),
+                size_rect: (col3_x, 96, col3_w, 30),
+                reset_rect: (col3_x, 148, col3_w, 30),
+                font_lbl_pos: (col3_x, 12),
+                size_lbl_pos: (col3_x, 76),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DockSectionLayout {
+    stacked: bool,
+    dk_h: i32,
+    r2_y: i32,
+    r3_y: i32,
+    r4_y: i32,
+    r5_y: i32,
+    r6_y: i32,
+    r7_y: i32,
+    dock_seg: (i32, i32, i32, i32),
+    topbar_seg: (i32, i32, i32, i32),
+}
+
+impl DockSectionLayout {
+    fn compute(cw: i32) -> Self {
+        let stacked = cw < 420;
+        let r1_h = if stacked { 74 } else { 50 };
+        let r2_y = r1_h;
+        let r3_y = r2_y + 58;
+        let r4_y = r3_y + 44;
+        let r5_y = r4_y + 44;
+        let r5_h = if stacked { 74 } else { 46 };
+        let r6_y = r5_y + r5_h;
+        let r7_y = r6_y + 44;
+        let dk_h = r7_y + 44;
+        let dock_seg = if stacked {
+            (16, 36, cw - 32, 28)
+        } else {
+            let w = (cw - 140).clamp(200, 236);
+            (cw - 16 - w, 10, w, 30)
+        };
+        let topbar_seg = if stacked {
+            (16, r5_y + 36, cw - 32, 28)
+        } else {
+            let w = (cw - 150).clamp(184, 208);
+            (cw - 16 - w, r5_y + 8, w, 30)
+        };
+        Self { stacked, dk_h, r2_y, r3_y, r4_y, r5_y, r6_y, r7_y, dock_seg, topbar_seg }
+    }
+}
+
+fn group_title_i18n(idx: usize, tr: bool) -> &'static str {
+    if !tr {
+        return SIDEBAR_GROUPS[idx].0;
+    }
+    match idx {
+        0 => "ÖZELLEŞTİRME",
+        1 => "SİSTEM",
+        2 => "BAĞLANTILAR",
+        _ => "GİZLİLİK & GÜNCELLEME",
+    }
+}
+
+fn cat_title_i18n(cat: SettingsCategory, tr: bool) -> &'static str {
+    if !tr {
+        return cat.title();
+    }
+    match cat {
+        SettingsCategory::Account => "Hesap",
+        SettingsCategory::Wifi => "Wi-Fi",
+        SettingsCategory::Network => "Ağ",
+        SettingsCategory::Bluetooth => "Bluetooth",
+        SettingsCategory::General => "Genel",
+        SettingsCategory::Appearance => "Görünüm",
+        SettingsCategory::Displays => "Ekranlar",
+        SettingsCategory::Sound => "Ses",
+        SettingsCategory::KeyboardMouse => "Klavye",
+        SettingsCategory::Power => "Güç",
+        SettingsCategory::PrivacySecurity => "Gizlilik & Güvenlik",
+        SettingsCategory::SoftwareUpdate => "Yazılım Güncelleme",
+    }
+}
+
+fn subpage_title_i18n(sub: SettingsSubpage, tr: bool) -> &'static str {
+    if !tr {
+        return sub.title();
+    }
+    match sub {
+        SettingsSubpage::Root => "",
+        SettingsSubpage::AccountSeals => "Başarımlar & Mühürler",
+        SettingsSubpage::WifiDetails => "Wi-Fi Ayrıntıları",
+        SettingsSubpage::GeneralAbout => "Bu Aygıt Hakkında",
+        SettingsSubpage::GeneralStorage => "Depolama",
+        SettingsSubpage::GeneralLanguage => "Dil & Bölge",
+        SettingsSubpage::GeneralStartupItems => "Başlangıç Öğeleri",
+        SettingsSubpage::GeneralDefaultApps => "Varsayılan Uygulamalar",
+        SettingsSubpage::GeneralRecovery => "Anlık Görüntüler & Kurtarma",
+        SettingsSubpage::KeyboardShortcuts => "Klavye Kısayolları",
+        SettingsSubpage::PrivacySshKeys => "SSH Anahtarları",
+        SettingsSubpage::PrivacyAppPermissions => "Uygulama İzinleri",
+        SettingsSubpage::PrivacyTelemetryPool => "Açık Telemetri Havuzu",
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +307,7 @@ pub struct SettingsAction {
     pub open_activity: bool,
     pub open_setup_studio: bool,
     pub lock_screen: bool,
+    pub set_locale: Option<usize>,
 }
 
 pub struct SettingsAppState {
@@ -166,6 +338,8 @@ pub struct SettingsAppState {
     pub selected_perm_app: usize,
     pub blueprint_restored: bool,
     pub sync_in_progress_ms: u32,
+    hover_rx: i32,
+    hover_ry: i32,
 }
 
 impl Default for SettingsAppState {
@@ -231,6 +405,8 @@ impl SettingsAppState {
             selected_perm_app: 0,
             blueprint_restored: false,
             sync_in_progress_ms: 0,
+            hover_rx: -1,
+            hover_ry: -1,
         }
     }
 
@@ -291,7 +467,7 @@ impl SettingsAppState {
         self.overlay = Some(SettingsOverlay::SignIn {
             mode_direct,
             email_buf: String::from("negm@ammqr.org"),
-            pass_buf: String::from("••••••••••••"),
+            pass_buf: String::from("demo-pass-123"),
             active_field: 0,
             create_account: false,
         });
@@ -351,42 +527,107 @@ impl SettingsAppState {
         } else {
             self.revert_accum_ms = 0;
         }
-        self.achievements.tick_toasts();
+        self.achievements.tick_toasts_ms(dt_ms);
     }
 
     pub fn is_toolbar_draggable_area(&self, rx: i32, ry: i32) -> bool {
         if self.overlay.is_some() {
             return false;
         }
-        if ry <= 36 && rx > 80 && rx < SB_W {
+        if ry <= 44 && rx > 80 && rx < SB_W {
             return true;
         }
-        if ry <= STAGE_HEADER_H && rx > SB_W + 90 {
-            return true;
-        }
-        false
+        let header_drag_x = if self.subpage != SettingsSubpage::Root {
+            SB_W + 210
+        } else {
+            SB_W + 90
+        };
+        ry <= STAGE_HEADER_H && rx > header_drag_x
     }
 
-    fn stage_content_height(&self) -> i32 {
+    #[inline]
+    fn stage_content_width(ww: i32) -> i32 {
+        let stage_w = ww - SB_W - 1;
+        let side_pad = if stage_w < 460 { 24 } else { 48 };
+        (stage_w - side_pad).min(600)
+    }
+
+    #[inline]
+    fn sidebar_metrics(wh: i32) -> (i32, i32, i32, i32) {
+        if wh < 550 {
+            (4, 14, 22, 23)
+        } else {
+            (7, 17, 26, 27)
+        }
+    }
+
+    #[inline]
+    fn themes_grid_metrics(cw: i32) -> (i32, i32, i32, i32, i32) {
+        let gap_x = 10;
+        let cols = if cw < 410 { 4 } else { 6 };
+        let rows = if cols == 4 { 3 } else { 2 };
+        let sw_w = (cw - gap_x * (cols - 1)) / cols;
+        let row_stride = 88;
+        (cols, rows, sw_w, row_stride, rows * row_stride)
+    }
+
+    fn stage_content_height(&self, cw: i32) -> i32 {
         match (self.category, self.subpage) {
-            (SettingsCategory::Appearance, _) => 730,
-            (SettingsCategory::Account, SettingsSubpage::AccountSeals) => 500,
-            (SettingsCategory::Account, _) => 520,
-            (SettingsCategory::Displays, _) => 540,
-            (SettingsCategory::General, SettingsSubpage::Root) => 460,
-            (SettingsCategory::PrivacySecurity, _) => 480,
-            (SettingsCategory::SoftwareUpdate, _) => 420,
+            (SettingsCategory::Appearance, _) => {
+                let (_, _, _, _, grid_h) = Self::themes_grid_metrics(cw);
+                let cust = CustomizeLayout::compute(cw);
+                let dock = DockSectionLayout::compute(cw);
+                28 + grid_h + 30 + cust.card_h + 44 + dock.dk_h + 24
+            }
+            (SettingsCategory::Account, SettingsSubpage::AccountSeals) => {
+                let rows = if cw < 430 { 6 } else { 4 };
+                60 + rows * 94 + 54
+            }
+            (SettingsCategory::Account, _) => {
+                if let Some(u) = self.account.signed_in() {
+                    448 + 44 + (u.devices.len().max(1) as i32) * 26 + 24
+                } else {
+                    404
+                }
+            }
+            (SettingsCategory::Displays, _) => {
+                if self.store.revert_countdown_secs > 0 {
+                    548
+                } else {
+                    484
+                }
+            }
+            (SettingsCategory::General, SettingsSubpage::GeneralStorage) => {
+                if cw < 460 { 300 } else { 280 }
+            }
+            (SettingsCategory::General, SettingsSubpage::Root) => 456,
+            (SettingsCategory::PrivacySecurity, SettingsSubpage::PrivacyTelemetryPool) => 404,
+            (SettingsCategory::PrivacySecurity, _) => 436,
+            (SettingsCategory::SoftwareUpdate, _) => 436,
             _ => 380,
         }
     }
 
-    pub fn on_mouse_wheel(&mut self, delta_y: i32, wh: i32) {
+    #[inline]
+    fn stage_max_scroll(&self, ww: i32, wh: i32) -> i32 {
+        let cw = Self::stage_content_width(ww);
+        let view_h = (wh - STAGE_TOP_PAD - 10).max(140);
+        (self.stage_content_height(cw) - view_h).max(0)
+    }
+
+    #[inline]
+    fn slider_pct(lx: i32, track_x: i32, track_w: i32) -> f32 {
+        let eff_w = (track_w - 18).max(1) as f32;
+        (((lx - (track_x + 9)) as f32) / eff_w).clamp(0.0, 1.0)
+    }
+
+    pub fn on_mouse_wheel(&mut self, delta_y: i32, ww: i32, wh: i32) {
         if self.overlay.is_some() {
             return;
         }
-        let view_h = (wh - STAGE_TOP_PAD - 12).max(160);
-        let max_scroll = (self.stage_content_height() - view_h).max(0);
-        let step = if delta_y > 0 { 42 } else { -42 };
+        self.beta_dropdown_open = false;
+        let max_scroll = self.stage_max_scroll(ww, wh);
+        let step = if delta_y > 0 { 56 } else { -56 };
         self.stage_scroll_y = (self.stage_scroll_y + step).clamp(0, max_scroll);
     }
 
@@ -412,21 +653,9 @@ impl SettingsAppState {
         let pal = ctx.design.palette();
         let rad = pal.radius;
 
-        // 1. Unified Frosted Glass Window Container + Left Sidebar Rail
-        fill_vibrancy_glass(
-            fb,
-            blur,
-            wx,
-            wy,
-            ww,
-            wh,
-            rad,
-            pal.window_bg,
-            pal.window_alpha,
-            pal.border,
-            pal.border_alpha,
-        );
-        fill_vibrancy_glass(
+        // 1. Single-Pass Left Vibrancy Sidebar Rail (`[r, 0, 0, r]` — ZERO double-alpha seam & ZERO Fluid notch!)
+        // Main right-stage frosted glass backdrop + soft drop shadow are composited once by `Desktop::draw_window`.
+        fill_vibrancy_glass_left_rounded(
             fb,
             blur,
             wx,
@@ -436,27 +665,22 @@ impl SettingsAppState {
             rad,
             pal.sidebar_bg,
             pal.sidebar_alpha,
-            pal.border,
-            0,
         );
-        // Clean straight right seam of sidebar
-        fill_rect_alpha(fb, wx + SB_W - 18, wy + 1, 18, wh - 2, pal.sidebar_bg, pal.sidebar_alpha);
         fill_rect_alpha(fb, wx + SB_W, wy + 1, 1, wh - 2, pal.divider, pal.divider_alpha);
-        draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, pal.border_alpha);
 
-        // 2. Left Sidebar
-        self.draw_sidebar(fb, text, wx, wy, SB_W, wh, &pal);
+        // 2. Left Sidebar (clipped safely to window height so small resizes never overflow)
+        let tr = ctx.locale == 1;
+        self.draw_sidebar(fb, text, wx, wy, SB_W, wh, &pal, tr);
 
-        // 3. Right Stage Header (`54px`) + Clipped Scrollable Content Area
+        // 3. Right Stage Clipped Scrollable Content Area (drawn BEFORE sticky header so content can NEVER bleed over header!)
         let stage_x = wx + SB_W + 1;
         let stage_w = ww - SB_W - 1;
-        self.draw_stage_header(fb, text, stage_x, wy, stage_w, &pal);
-
         let clip_top = wy + STAGE_HEADER_H + 1;
         let clip_bot = wy + wh - 10;
-        let cw = (stage_w - 48).min(600);
+        let cw = Self::stage_content_width(ww);
         let cx = stage_x + (stage_w - cw) / 2;
-        let cy = wy + STAGE_TOP_PAD - self.stage_scroll_y;
+        let scroll_y = self.stage_scroll_y.clamp(0, self.stage_max_scroll(ww, wh));
+        let cy = wy + STAGE_TOP_PAD - scroll_y;
 
         text.set_clip_y(clip_top, clip_bot);
         match self.category {
@@ -465,7 +689,7 @@ impl SettingsAppState {
             SettingsCategory::Network => self.draw_network_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
             SettingsCategory::Bluetooth => self.draw_bluetooth_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
             SettingsCategory::General => self.draw_general_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::Appearance => self.draw_appearance_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design),
+            SettingsCategory::Appearance => self.draw_appearance_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design, tr),
             SettingsCategory::Displays => self.draw_displays_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design),
             SettingsCategory::Sound => self.draw_sound_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
             SettingsCategory::KeyboardMouse => self.draw_keyboard_mouse_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
@@ -475,14 +699,17 @@ impl SettingsAppState {
         }
         text.clear_clip_y();
 
-        // Subtle right-edge scroll indicator thumb when stage is scrollable
+        // 4. Unified `48px` Sticky Stage Header (drawn AFTER stage content, optically level with traffic lights!)
+        self.draw_stage_header(fb, text, stage_x, wy, stage_w, &pal, tr);
+
+        // 5. Subtle right-edge scroll indicator thumb when stage is scrollable
         let view_h = (clip_bot - clip_top).max(120);
-        let total_h = self.stage_content_height();
+        let total_h = self.stage_content_height(cw);
         if total_h > view_h {
             let max_s = (total_h - view_h).max(1);
             let thumb_h = ((view_h * view_h) / total_h).clamp(32, view_h - 16);
-            let thumb_y = clip_top + 4 + ((self.stage_scroll_y.clamp(0, max_s) * (view_h - thumb_h - 8)) / max_s);
-            fill_rounded_rect(fb, wx + ww - 8, thumb_y, 4, thumb_h, 2.0, pal.ink_tertiary, 110);
+            let thumb_y = clip_top + 4 + ((scroll_y.clamp(0, max_s) * (view_h - thumb_h - 8)) / max_s);
+            fill_rounded_rect(fb, wx + ww - 8, thumb_y, 4, thumb_h, 2.0, pal.ink_tertiary, 125);
         }
     }
 
@@ -494,15 +721,31 @@ impl SettingsAppState {
         wx: i32,
         wy: i32,
         sb_w: i32,
-        _wh: i32,
+        wh: i32,
         pal: &ThemePalette,
+        tr: bool,
     ) {
-        // Search Pill (`y = wy + 42`, `h = 30`, Slate rounded pill)
-        let sx = wx + 14;
-        let sy = wy + 42;
-        let sw = sb_w - 28;
+        let sb_clip_bot = wy + wh - 10;
+
+        // Subtle Slate/macOS `"Settings"` / `"Ayarlar"` header label level with traffic lights (`y = wy + 15`)
+        text.draw(fb, FontKind::SansSemiBold, 12, wx + 80, wy + 15, if tr { "Ayarlar" } else { "Settings" }, pal.ink_secondary, 232);
+
+        // Search Pill (`y = wy + 54`, `h = 30`, cleanly below the 48px header plane!)
+        let sx = wx + 12;
+        let sy = wy + 54;
+        let sw = sb_w - 24;
         let sh = 30;
-        fill_rounded_rect(fb, sx, sy, sw, sh, 9.0, pal.input_bg, 235);
+        let search_hov = (12..=sb_w - 12).contains(&self.hover_rx) && (54..=84).contains(&self.hover_ry);
+        fill_rounded_rect(
+            fb,
+            sx,
+            sy,
+            sw,
+            sh,
+            9.0,
+            if search_hov && !self.search_focused { pal.card_hover } else { pal.input_bg },
+            240,
+        );
         draw_rounded_border(
             fb,
             sx,
@@ -511,11 +754,11 @@ impl SettingsAppState {
             sh,
             9.0,
             if self.search_focused { pal.accent } else { pal.card_border },
-            if self.search_focused { 185 } else { pal.card_border_alpha },
+            if self.search_focused { 210 } else { pal.card_border_alpha },
         );
-        draw_sym_search_sm(fb, (sx + 13) as f32, (sy + 15) as f32, pal.ink_secondary, 215);
+        draw_sym_search_sm(fb, (sx + 13) as f32, (sy + 15) as f32, pal.ink_secondary, 220);
         if self.search_query.is_empty() {
-            text.draw(fb, FontKind::SansRegular, 12, sx + 26, sy + 8, "Search...", pal.ink_tertiary, 225);
+            text.draw(fb, FontKind::SansRegular, 12, sx + 26, sy + 8, if tr { "Ara..." } else { "Search..." }, pal.ink_tertiary, 230);
         } else {
             let disp = if self.search_focused {
                 format!("{}|", self.search_query)
@@ -523,35 +766,50 @@ impl SettingsAppState {
                 self.search_query.clone()
             };
             text.draw_clipped(fb, FontKind::SansRegular, 12, sx + 26, sy + 8, sx + sw - 24, &disp, pal.ink_primary, 250);
-            text.draw(fb, FontKind::SansSemiBold, 11, sx + sw - 16, sy + 8, "x", pal.ink_secondary, 215);
+            text.draw(fb, FontKind::SansSemiBold, 11, sx + sw - 16, sy + 8, "x", pal.ink_secondary, 225);
         }
 
         // Instant Search Results Dropdown inside Sidebar
         if !self.search_query.trim().is_empty() {
             let hits = search_settings(&self.search_query);
-            let mut hy = wy + 84;
-            text.draw(fb, FontKind::SansSemiBold, 10, wx + 16, hy, "RESULTS", pal.ink_tertiary, 220);
-            hy += 20;
+            let mut hy = wy + 94;
+            text.draw(fb, FontKind::SansSemiBold, 10, wx + 16, hy, if tr { "SONUÇLAR" } else { "RESULTS" }, pal.ink_tertiary, 225);
+            hy += 18;
             if hits.is_empty() {
-                text.draw(fb, FontKind::SansRegular, 12, wx + 16, hy + 6, "No matching settings", pal.ink_tertiary, 220);
+                text.draw(fb, FontKind::SansRegular, 12, wx + 16, hy + 6, if tr { "Eşleşen ayar yok" } else { "No matching settings" }, pal.ink_tertiary, 225);
             } else {
                 for hit in hits.iter().take(8) {
-                    fill_rounded_rect(fb, wx + 12, hy, sb_w - 24, 44, 9.0, pal.card_bg, 228);
+                    if hy + 44 > sb_clip_bot {
+                        break;
+                    }
+                    let row_hov = (12..=sb_w - 12).contains(&self.hover_rx)
+                        && (hy - wy..=hy - wy + 44).contains(&self.hover_ry);
+                    fill_rounded_rect(
+                        fb,
+                        wx + 12,
+                        hy,
+                        sb_w - 24,
+                        44,
+                        9.0,
+                        if row_hov { pal.card_hover } else { pal.card_bg },
+                        236,
+                    );
                     draw_rounded_border(fb, wx + 12, hy, sb_w - 24, 44, 9.0, pal.card_border, pal.card_border_alpha);
                     text.draw_clipped(fb, FontKind::SansMedium, 12, wx + 22, hy + 7, wx + sb_w - 20, hit.label, pal.ink_primary, 250);
-                    text.draw_clipped(fb, FontKind::SansRegular, 10, wx + 22, hy + 24, wx + sb_w - 20, hit.subtitle, pal.ink_secondary, 225);
+                    text.draw_clipped(fb, FontKind::SansRegular, 10, wx + 22, hy + 24, wx + sb_w - 20, hit.subtitle, pal.ink_secondary, 228);
                     hy += 50;
                 }
             }
             return;
         }
 
-        // Compact Account Profile Card (`y = wy + 82`, `h = 54`)
+        // Compact Account Profile Card (`y = wy + 92`, `h = 52`)
         let ax = wx + 12;
-        let ay = wy + 82;
+        let ay = wy + 92;
         let aw = sb_w - 24;
-        let ah = 54;
+        let ah = 52;
         let acc_sel = self.category == SettingsCategory::Account;
+        let acc_hov = (12..=sb_w - 12).contains(&self.hover_rx) && (92..=144).contains(&self.hover_ry);
         fill_rounded_rect(
             fb,
             ax,
@@ -559,8 +817,14 @@ impl SettingsAppState {
             aw,
             ah,
             11.0,
-            if acc_sel { pal.accent_soft } else { pal.card_bg },
-            if acc_sel { pal.accent_soft_alpha.saturating_add(24) } else { 215 },
+            if acc_sel {
+                pal.accent_soft
+            } else if acc_hov {
+                pal.card_hover
+            } else {
+                pal.card_bg
+            },
+            if acc_sel { pal.accent_soft_alpha.saturating_add(24) } else { 222 },
         );
         draw_rounded_border(
             fb,
@@ -570,68 +834,98 @@ impl SettingsAppState {
             ah,
             11.0,
             if acc_sel { pal.accent } else { pal.card_border },
-            if acc_sel { 165 } else { pal.card_border_alpha },
+            if acc_sel { 170 } else { pal.card_border_alpha },
         );
 
-        let av_cx = (ax + 26) as f32;
+        let av_cx = (ax + 25) as f32;
         let av_cy = (ay + ah / 2) as f32;
         match &self.account {
             AccountSession::SignedIn(user) => {
-                fill_aa_circle(fb, av_cx, av_cy, 16.5, pal.accent, 235);
-                draw_sym_diamond(fb, av_cx, av_cy, 6.2, pal.ink_on_accent, 252);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 12, ax + 50, ay + 11, ax + aw - 44, &user.display_name, pal.ink_primary, 255);
+                fill_aa_circle_y_clip(fb, av_cx, av_cy, 16.0, pal.accent, 238, wy, sb_clip_bot);
+                draw_sym_diamond(fb, av_cx, av_cy, 6.0, pal.ink_on_accent, 252);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 12, ax + 48, ay + 10, ax + aw - 44, &user.display_name, pal.ink_primary, 255);
                 let handle = format!("@{}", user.username);
-                text.draw_clipped(fb, FontKind::SansRegular, 10, ax + 50, ay + 29, ax + aw - 44, &handle, pal.ink_secondary, 235);
+                text.draw_clipped(fb, FontKind::SansRegular, 10, ax + 48, ay + 28, ax + aw - 44, &handle, pal.ink_secondary, 235);
 
                 // Seal count badge
                 let pill_w = 34;
                 let px = ax + aw - pill_w - 8;
-                let py = ay + 17;
-                fill_rounded_rect(fb, px, py, pill_w, 20, 10.0, pal.pill_bg, 240);
+                let py = ay + 16;
+                fill_rounded_rect(fb, px, py, pill_w, 20, 10.0, pal.pill_bg, 242);
                 draw_sym_diamond(fb, (px + 9) as f32, (py + 10) as f32, 3.4, pal.accent, 250);
                 let cnt = format!("{}", self.achievements.unlocked_count());
                 text.draw(fb, FontKind::SansSemiBold, 10, px + 17, py + 4, &cnt, pal.ink_primary, 248);
             }
             AccountSession::SignedOut | AccountSession::PairingPending(_) => {
-                fill_aa_circle(fb, av_cx, av_cy, 16.5, pal.pill_bg, 245);
+                fill_aa_circle_y_clip(fb, av_cx, av_cy, 16.0, pal.pill_bg, 245, wy, sb_clip_bot);
                 draw_sym_user(fb, av_cx, av_cy, pal.ink_secondary, 235);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 12, ax + 50, ay + 11, ax + aw - 10, "Sign in to Ammqr", pal.ink_primary, 250);
-                text.draw_clipped(fb, FontKind::SansRegular, 10, ax + 50, ay + 29, ax + aw - 10, "Sync, Keychain & Seals", pal.ink_secondary, 220);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 12, ax + 48, ay + 10, ax + aw - 10, if tr { "Ammqr'a Giriş Yap" } else { "Sign in to Ammqr" }, pal.ink_primary, 250);
+                text.draw_clipped(fb, FontKind::SansRegular, 10, ax + 48, ay + 28, ax + aw - 10, if tr { "Eşitleme & Mühürler" } else { "Sync, Keychain & Seals" }, pal.ink_secondary, 225);
             }
         }
 
-        // 4 Clean Slate-Style Category Groups
-        let mut ry = wy + 148;
-        for (gi, (hdr, items)) in SIDEBAR_GROUPS.iter().enumerate() {
+        // 4 Clean Slate-Style Category Groups (compact stride at `wh < 550` so Privacy & Updates never cut off!)
+        text.set_clip_y(wy + 150, sb_clip_bot);
+        let (grp_gap, hdr_h, row_h, row_stride) = Self::sidebar_metrics(wh);
+        let mut ry = wy + 154;
+        for (gi, (_hdr, items)) in SIDEBAR_GROUPS.iter().enumerate() {
             if gi > 0 {
-                ry += 8;
+                ry += grp_gap;
             }
-            text.draw(fb, FontKind::SansSemiBold, 9, wx + 18, ry + 2, hdr, pal.ink_tertiary, 225);
-            ry += 18;
+            if ry + hdr_h > sb_clip_bot {
+                break;
+            }
+            text.draw(fb, FontKind::SansSemiBold, 9, wx + 18, ry + 1, group_title_i18n(gi, tr), pal.ink_tertiary, 230);
+            ry += hdr_h;
             for &cat in *items {
-                let active = self.category == cat;
-                if active {
-                    fill_rounded_rect(fb, wx + 12, ry, sb_w - 24, 27, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
-                    // Subtle left accent indicator bar
-                    fill_rounded_rect(fb, wx + 14, ry + 6, 3, 15, 1.5, pal.accent, 245);
+                if ry + row_h > sb_clip_bot {
+                    break;
                 }
-                let ic_col = if active { pal.accent } else { pal.ink_secondary };
-                Self::draw_category_icon(fb, cat, (wx + 29) as f32, (ry + 13) as f32, ic_col, if active { 255 } else { 230 });
+                let active = self.category == cat;
+                let hovered = !active
+                    && (10..=sb_w - 10).contains(&self.hover_rx)
+                    && (ry - wy..ry - wy + row_stride).contains(&self.hover_ry);
+                if active {
+                    fill_rounded_rect(
+                        fb,
+                        wx + 10,
+                        ry,
+                        sb_w - 20,
+                        row_h,
+                        8.0,
+                        pal.accent_soft,
+                        pal.accent_soft_alpha.saturating_add(18),
+                    );
+                    draw_rounded_border(fb, wx + 10, ry, sb_w - 20, row_h, 8.0, pal.accent, 68);
+                    // Crisp left accent indicator pill
+                    fill_rounded_rect(fb, wx + 13, ry + 4, 3, row_h - 8, 1.5, pal.accent, 250);
+                } else if hovered {
+                    fill_rounded_rect(fb, wx + 10, ry, sb_w - 20, row_h, 8.0, pal.card_hover, 190);
+                }
+                let ic_col = if active {
+                    pal.accent
+                } else if hovered {
+                    pal.ink_primary
+                } else {
+                    pal.ink_secondary
+                };
+                Self::draw_category_icon(fb, cat, (wx + 29) as f32, (ry + row_h / 2) as f32, ic_col, if active { 255 } else { 232 });
                 let fk = if active { FontKind::SansSemiBold } else { FontKind::SansMedium };
                 text.draw_clipped(
                     fb,
                     fk,
                     12,
                     wx + 44,
-                    ry + 6,
+                    ry + (row_h - 14) / 2,
                     wx + sb_w - 14,
-                    cat.title(),
-                    if active { pal.ink_primary } else { pal.ink_secondary },
+                    cat_title_i18n(cat, tr),
+                    if active || hovered { pal.ink_primary } else { pal.ink_secondary },
                     252,
                 );
-                ry += 28;
+                ry += row_stride;
             }
         }
+        text.clear_clip_y();
     }
 
     fn draw_category_icon(fb: &mut [u8; FB_LEN], cat: SettingsCategory, cx: f32, cy: f32, rgb: u32, a: u8) {
@@ -651,6 +945,7 @@ impl SettingsAppState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_stage_header(
         &self,
         fb: &mut [u8; FB_LEN],
@@ -659,25 +954,105 @@ impl SettingsAppState {
         wy: i32,
         sw: i32,
         pal: &ThemePalette,
+        tr: bool,
     ) {
         let can_back = !self.history_back.is_empty() || self.subpage != SettingsSubpage::Root;
         let can_fwd = !self.history_fwd.is_empty();
 
+        // Compact `26x26` Back / Forward navigation pills vertically centered in `48px` header (`y = wy + 11`)
         let bx = sx + 22;
-        let by = wy + 14;
-        fill_rounded_rect(fb, bx, by, 26, 26, 8.0, pal.pill_bg, if can_back { 235 } else { 110 });
-        draw_sym_chevron_left(fb, (bx + 13) as f32, (by + 13) as f32, if can_back { pal.ink_primary } else { pal.ink_tertiary }, 235);
+        let by = wy + 11;
+        let back_hov = can_back
+            && (SB_W + 23..=SB_W + 49).contains(&self.hover_rx)
+            && (11..=37).contains(&self.hover_ry);
+        fill_rounded_rect(
+            fb,
+            bx,
+            by,
+            26,
+            26,
+            8.0,
+            if back_hov { pal.card_hover } else { pal.pill_bg },
+            if can_back { 242 } else { 76 },
+        );
+        if can_back {
+            draw_rounded_border(fb, bx, by, 26, 26, 8.0, pal.card_border, pal.card_border_alpha);
+        }
+        draw_sym_chevron_left(
+            fb,
+            (bx + 13) as f32,
+            (by + 13) as f32,
+            if can_back { pal.ink_primary } else { pal.ink_tertiary },
+            if can_back { 245 } else { 105 },
+        );
 
         let fx = bx + 32;
-        fill_rounded_rect(fb, fx, by, 26, 26, 8.0, pal.pill_bg, if can_fwd { 235 } else { 110 });
-        draw_sym_chevron_right(fb, (fx + 13) as f32, (by + 13) as f32, if can_fwd { pal.ink_primary } else { pal.ink_tertiary }, 235);
+        let fwd_hov = can_fwd
+            && (SB_W + 55..=SB_W + 81).contains(&self.hover_rx)
+            && (11..=37).contains(&self.hover_ry);
+        fill_rounded_rect(
+            fb,
+            fx,
+            by,
+            26,
+            26,
+            8.0,
+            if fwd_hov { pal.card_hover } else { pal.pill_bg },
+            if can_fwd { 242 } else { 76 },
+        );
+        if can_fwd {
+            draw_rounded_border(fb, fx, by, 26, 26, 8.0, pal.card_border, pal.card_border_alpha);
+        }
+        draw_sym_chevron_right(
+            fb,
+            (fx + 13) as f32,
+            (by + 13) as f32,
+            if can_fwd { pal.ink_primary } else { pal.ink_tertiary },
+            if can_fwd { 245 } else { 105 },
+        );
 
-        let title = if self.subpage != SettingsSubpage::Root {
-            self.subpage.title()
+        // Unified Typography Title / Interactive Breadcrumb (`Category › Subpage`)
+        let title_x = fx + 38;
+        if self.subpage != SettingsSubpage::Root {
+            let parent = cat_title_i18n(self.category, tr);
+            let pw = text.measure(FontKind::SansMedium, 15, parent);
+            let bc_hov = (SB_W + 92..=SB_W + 96 + pw).contains(&self.hover_rx) && (10..=38).contains(&self.hover_ry);
+            text.draw(
+                fb,
+                FontKind::SansMedium,
+                15,
+                title_x,
+                wy + 15,
+                parent,
+                if bc_hov { pal.accent } else { pal.ink_secondary },
+                245,
+            );
+            let ch_x = title_x + pw + 11;
+            draw_sym_chevron_right(fb, ch_x as f32, (wy + 24) as f32, pal.ink_tertiary, 210);
+            text.draw_clipped(
+                fb,
+                FontKind::SansSemiBold,
+                16,
+                ch_x + 11,
+                wy + 14,
+                sx + sw - 20,
+                subpage_title_i18n(self.subpage, tr),
+                pal.ink_primary,
+                255,
+            );
         } else {
-            self.category.title()
-        };
-        text.draw_clipped(fb, FontKind::SansSemiBold, 20, fx + 38, wy + 14, sx + sw - 24, title, pal.ink_primary, 255);
+            text.draw_clipped(
+                fb,
+                FontKind::SansSemiBold,
+                17,
+                title_x,
+                wy + 14,
+                sx + sw - 20,
+                cat_title_i18n(self.category, tr),
+                pal.ink_primary,
+                255,
+            );
+        }
         fill_rect_alpha(fb, sx, wy + STAGE_HEADER_H, sw, 1, pal.divider, pal.divider_alpha);
     }
 
@@ -699,8 +1074,9 @@ impl SettingsAppState {
     fn draw_row_highlight(&self, fb: &mut [u8; FB_LEN], row_id: &str, x: i32, y: i32, w: i32, h: i32, y0: i32, y1: i32, pal: &ThemePalette) {
         if self.highlight_row == Some(row_id) && self.highlight_ttl_ms > 0 {
             let a = ((self.highlight_ttl_ms.min(900) * 65) / 900) as u8;
-            fill_rounded_rect_y_clip(fb, x + 2, y + 2, w - 4, h - 4, 9.0, pal.accent, a, y0, y1);
-            draw_rounded_border_y_clip(fb, x + 2, y + 2, w - 4, h - 4, 9.0, pal.accent, a.saturating_mul(2), y0, y1);
+            let hr = (pal.card_radius - 2.0).max(6.0);
+            fill_rounded_rect_y_clip(fb, x + 2, y + 2, w - 4, h - 4, hr, pal.accent, a, y0, y1);
+            draw_rounded_border_y_clip(fb, x + 2, y + 2, w - 4, h - 4, hr, pal.accent, a.saturating_mul(2), y0, y1);
         }
     }
 
@@ -710,13 +1086,19 @@ impl SettingsAppState {
         }
         let track = if on { pal.accent } else { pal.control_track };
         fill_rounded_rect_y_clip(fb, x, y, 40, 22, 11.0, track, 255, y0, y1);
-        if !on {
-            draw_rounded_border_y_clip(fb, x, y, 40, 22, 11.0, pal.card_border, pal.card_border_alpha, y0, y1);
+        if on {
+            draw_rounded_border_y_clip(fb, x, y, 40, 22, 11.0, 0xFFFFFF, 46, y0, y1);
+        } else {
+            let off_rim = if pal.is_light { 0x94A3B8 } else { pal.card_border };
+            let off_a = if pal.is_light { 190 } else { 78 };
+            draw_rounded_border_y_clip(fb, x, y, 40, 22, 11.0, off_rim, off_a, y0, y1);
         }
         let kx = if on { x + 29 } else { x + 11 };
-        if y + 11 >= y0 + 8 && y + 11 <= y1 - 8 {
-            fill_aa_circle(fb, kx as f32, (y + 11) as f32, 8.2, 0xFFFFFF, 255);
-        }
+        let ky = (y + 11) as f32;
+        // Soft drop shadow + crisp dark contrast hairline + pure-white elevated knob (Y-clipped!)
+        fill_aa_circle_y_clip(fb, kx as f32, ky + 1.0, 8.7, 0x000000, if pal.is_light { 44 } else { 82 }, y0, y1);
+        fill_aa_circle_y_clip(fb, kx as f32, ky, 8.5, 0x0F172A, 54, y0, y1);
+        fill_aa_circle_y_clip(fb, kx as f32, ky, 7.9, 0xFFFFFF, 255, y0, y1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -764,7 +1146,9 @@ impl SettingsAppState {
         pal: &ThemePalette,
     ) {
         self.draw_row_highlight(fb, row_id, x, y, w, h, y0, y1, pal);
-        let right_reserve = if right_val.is_some() { 150 } else { 36 };
+        let right_reserve = right_val
+            .map(|rv| text.measure(FontKind::SansRegular, 12, rv) + 46)
+            .unwrap_or(36);
         if let Some(sub) = subtitle {
             text.draw_clipped(fb, FontKind::SansMedium, 13, x + 16, y + 9, x + w - right_reserve, title, pal.ink_primary, 252);
             text.draw_clipped(fb, FontKind::SansRegular, 11, x + 16, y + 28, x + w - right_reserve, sub, pal.ink_secondary, 232);
@@ -799,7 +1183,9 @@ impl SettingsAppState {
         }
         let bg = if primary { pal.accent } else { pal.pill_bg };
         fill_rounded_rect_y_clip(fb, x, y, w, h, 8.0, bg, 252, y0, y1);
-        if !primary {
+        if primary {
+            draw_rounded_border_y_clip(fb, x, y, w, h, 8.0, 0xFFFFFF, 42, y0, y1);
+        } else {
             draw_rounded_border_y_clip(fb, x, y, w, h, 8.0, pal.card_border, pal.card_border_alpha, y0, y1);
         }
         let fg = if primary { pal.ink_on_accent } else { pal.ink_primary };
@@ -809,19 +1195,38 @@ impl SettingsAppState {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_slider(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, pct: f32, y0: i32, y1: i32, pal: &ThemePalette) {
-        if y + 18 <= y0 || y >= y1 {
+        if y + 20 <= y0 || y >= y1 {
             return;
         }
-        fill_rounded_rect_y_clip(fb, x, y + 7, w, 5, 2.5, pal.control_track, 255, y0, y1);
-        let fw = ((w as f32) * pct.clamp(0.0, 1.0)).round() as i32;
-        if fw > 3 {
-            fill_rounded_rect_y_clip(fb, x, y + 7, fw, 5, 2.5, pal.accent, 255, y0, y1);
+        let p = pct.clamp(0.0, 1.0);
+        // Flagship recessed 8px pill track with inner rim
+        fill_rounded_rect_y_clip(fb, x, y + 5, w, 8, 4.0, pal.control_track, 255, y0, y1);
+        draw_rounded_border_y_clip(
+            fb,
+            x,
+            y + 5,
+            w,
+            8,
+            4.0,
+            if pal.is_light { 0x94A3B8 } else { pal.card_border },
+            if pal.is_light { 165 } else { 48 },
+            y0,
+            y1,
+        );
+        // Exact symmetric thumb center (`x + 9 .. x + w - 9`) matching `slider_pct()` 1:1
+        let kx = x + 9 + (((w - 18).max(1) as f32) * p).round() as i32;
+        let fw = (kx - x + 2).clamp(8, w);
+        fill_rounded_rect_y_clip(fb, x, y + 5, fw, 8, 4.0, pal.accent, 255, y0, y1);
+        if fw > 12 && y + 6 >= y0 && y + 6 < y1 {
+            fill_rect_alpha(fb, x + 4, y + 6, (fw - 8).max(1), 1, 0xFFFFFF, 52);
         }
-        let kx = x + fw.clamp(8, (w - 8).max(8));
-        if y + 9 >= y0 + 8 && y + 9 <= y1 - 8 {
-            fill_aa_circle(fb, kx as f32, (y + 9) as f32, 8.5, pal.card_border, 140);
-            fill_aa_circle(fb, kx as f32, (y + 9) as f32, 7.5, 0xFFFFFF, 255);
-        }
+        // Tactile elevated circular thumb with soft drop-shadow, crisp rim, white cap & accent core pip (Y-clipped!)
+        let kxf = kx as f32;
+        let kyf = (y + 9) as f32;
+        fill_aa_circle_y_clip(fb, kxf, kyf + 1.2, 9.3, 0x000000, if pal.is_light { 46 } else { 96 }, y0, y1);
+        fill_aa_circle_y_clip(fb, kxf, kyf, 8.8, if pal.is_light { 0x94A3B8 } else { 0x090D16 }, 175, y0, y1);
+        fill_aa_circle_y_clip(fb, kxf, kyf, 7.9, 0xFFFFFF, 255, y0, y1);
+        fill_aa_circle_y_clip(fb, kxf, kyf, 2.8, pal.accent, 238, y0, y1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -844,12 +1249,15 @@ impl SettingsAppState {
         fill_rounded_rect_y_clip(fb, x, y, w, h, 8.0, pal.input_bg, 250, y0, y1);
         draw_rounded_border_y_clip(fb, x, y, w, h, 8.0, pal.card_border, pal.card_border_alpha, y0, y1);
         let n = labels.len() as i32;
-        let seg_w = (w - 4) / n;
+        let inner_w = (w - 4).max(n);
         for (i, lbl) in labels.iter().enumerate() {
-            let sx = x + 2 + (i as i32) * seg_w;
+            let sx = x + 2 + ((i as i32) * inner_w) / n;
+            let ex = x + 2 + (((i as i32) + 1) * inner_w) / n;
+            let seg_w = (ex - sx).max(1);
             let sel = i == selected;
             if sel {
-                fill_rounded_rect_y_clip(fb, sx, y + 2, seg_w, h - 4, 6.5, pal.accent, 245, y0, y1);
+                fill_rounded_rect_y_clip(fb, sx, y + 2, seg_w, h - 4, 6.5, pal.accent, 248, y0, y1);
+                draw_rounded_border_y_clip(fb, sx, y + 2, seg_w, h - 4, 6.5, 0xFFFFFF, 38, y0, y1);
             }
             let lw = text.measure(FontKind::SansMedium, 11, lbl);
             let fg = if sel { pal.ink_on_accent } else { pal.ink_secondary };
@@ -883,18 +1291,16 @@ impl SettingsAppState {
         y1: i32,
         pal: &ThemePalette,
         design: &UiDesignConfig,
+        tr: bool,
     ) {
-        // --- SECTION 1: `Themes` (2 × 6 = 12 Curated One-Click Live Theme Swatch Cards) ---
-        text.draw(fb, FontKind::SansSemiBold, 14, cx + 2, cy, "Themes", pal.ink_primary, 255);
-        Self::draw_pill_btn(fb, text, cx + cw - 104, cy - 4, 104, 26, "Randomize", false, y0, y1, pal);
+        // --- SECTION 1: `Themes` (Adaptive `2×6` wide or `3×4` narrow = 12 Live Theme Swatch Cards) ---
+        text.draw(fb, FontKind::SansSemiBold, 14, cx + 2, cy, if tr { "Temalar" } else { "Themes" }, pal.ink_primary, 255);
+        Self::draw_pill_btn(fb, text, cx + cw - 104, cy - 4, 104, 26, if tr { "Rastgele" } else { "Randomize" }, false, y0, y1, pal);
 
         let grid_y = cy + 28;
         let gap_x = 10;
-        let gap_y = 12;
-        let cols = 6;
-        let sw_w = (cw - gap_x * (cols - 1)) / cols;
+        let (cols, _rows, sw_w, row_stride, grid_h) = Self::themes_grid_metrics(cw);
         let sw_h = 54;
-        let row_stride = sw_h + 22 + gap_y;
 
         for (i, preset) in OS_THEMES.iter().enumerate() {
             let col = (i as i32) % cols;
@@ -944,10 +1350,10 @@ impl SettingsAppState {
                 y0,
                 y1,
             );
-            if selected && ty + 14 >= y0 + 8 && ty + 14 <= y1 - 8 {
+            if selected && ty + 12 >= y0 && ty + 12 <= y1 {
                 let ckx = (tx + 12) as f32;
                 let cky = (ty + 12) as f32;
-                fill_aa_circle(fb, ckx, cky, 7.0, pal.accent, 252);
+                fill_aa_circle_y_clip(fb, ckx, cky, 7.0, pal.accent, 252, y0, y1);
                 draw_aa_line(fb, ckx - 3.0, cky, ckx - 0.5, cky + 2.5, 1.1, pal.ink_on_accent, 255);
                 draw_aa_line(fb, ckx - 0.5, cky + 2.5, ckx + 3.2, cky - 2.6, 1.1, pal.ink_on_accent, 255);
             }
@@ -965,23 +1371,26 @@ impl SettingsAppState {
             );
         }
 
-        // --- SECTION 2: `Customize` (Exact Slate Desktop One 3-Column Bento Studio!) ---
-        let cust_lbl_y = grid_y + 2 * row_stride + 6;
-        text.draw(fb, FontKind::SansSemiBold, 14, cx + 2, cust_lbl_y, "Customize", pal.ink_primary, 255);
+        // --- SECTION 2: `Customize` (Responsive Bento Studio: 3-Col Wide / 2-Row Narrow — ZERO Overflow!) ---
+        let cust_lbl_y = grid_y + grid_h + 6;
+        text.draw(fb, FontKind::SansSemiBold, 14, cx + 2, cust_lbl_y, if tr { "Özelleştir" } else { "Customize" }, pal.ink_primary, 255);
 
         let card_y = cust_lbl_y + 24;
-        let card_h = 196;
+        let cl = CustomizeLayout::compute(cw);
+        let card_h = cl.card_h;
         Self::draw_card(fb, cx, card_y, cw, card_h, y0, y1, pal);
 
         // Col 1: Mode (`Day` / `Night` / `Midnight` miniature preview stack)
-        let col1_x = cx + 16;
-        let col1_w = 104;
-        text.draw(fb, FontKind::SansMedium, 11, col1_x, card_y + 12, "Mode", pal.ink_secondary, 235);
+        let col1_x = cx + cl.col1_x;
+        let col1_w = cl.col1_w;
+        text.draw(fb, FontKind::SansMedium, 11, col1_x, card_y + 12, if tr { "Mod" } else { "Mode" }, pal.ink_secondary, 235);
         let modes = [
             (ThemeMode::Day, 0xF8FAFC, 0xDCE6F2, 0x0F172A),
             (ThemeMode::Night, 0x1B2230, 0x2C3649, 0xF8FAFC),
             (ThemeMode::Midnight, 0x07080C, 0x161924, 0xFFFFFF),
         ];
+        let unsel_mode_rim = if pal.is_light { 0xCBD5E1 } else { 0xFFFFFF };
+        let unsel_mode_a = if pal.is_light { 175 } else { 38 };
         for (mi, (m, bg, chip, fg)) in modes.iter().enumerate() {
             let my = card_y + 32 + (mi as i32) * 50;
             let sel = design.mode == *m;
@@ -994,65 +1403,68 @@ impl SettingsAppState {
                 col1_w,
                 42,
                 9.0,
-                if sel { pal.accent } else { pal.card_border },
-                if sel { 250 } else { 110 },
+                if sel { pal.accent } else { unsel_mode_rim },
+                if sel { 250 } else { unsel_mode_a },
                 y0,
                 y1,
             );
-            text.draw(fb, FontKind::SansMedium, 11, col1_x + 10, my + 22, m.label(), *fg, 245);
-            if sel && my + 14 >= y0 + 8 && my + 14 <= y1 - 8 {
+            text.draw_clipped(fb, FontKind::SansMedium, 11, col1_x + 8, my + 22, col1_x + col1_w - 6, m.label_i18n(tr), *fg, 248);
+            if sel && my + 14 >= y0 + 2 && my + 14 <= y1 - 2 {
                 let kx = (col1_x + col1_w - 14) as f32;
                 let ky = (my + 14) as f32;
-                fill_aa_circle(fb, kx, ky, 6.5, pal.accent, 255);
+                fill_aa_circle_y_clip(fb, kx, ky, 6.5, pal.accent, 255, y0, y1);
                 draw_aa_line(fb, kx - 2.6, ky, kx - 0.4, ky + 2.2, 1.0, pal.ink_on_accent, 255);
                 draw_aa_line(fb, kx - 0.4, ky + 2.2, kx + 2.8, ky - 2.3, 1.0, pal.ink_on_accent, 255);
             }
         }
 
         // Vertical hairline divider 1
-        let d1_x = col1_x + col1_w + 16;
-        if card_y + 14 < y1 && card_y + card_h - 14 > y0 {
+        let d1_x = cx + cl.d1_x;
+        let d1_bot = if cl.stacked { card_y + 186 } else { card_y + card_h - 14 };
+        if card_y + 14 < y1 && d1_bot > y0 {
             let top = (card_y + 14).max(y0);
-            let bot = (card_y + card_h - 14).min(y1);
+            let bot = d1_bot.min(y1);
             fill_rect_alpha(fb, d1_x, top, 1, (bot - top).max(0), pal.divider, pal.divider_alpha);
         }
 
-        // Col 2: Accent Orbs (8 colors) + Live Glass Opacity Slider + Window Corners
-        let col2_x = d1_x + 16;
-        let col2_w = 248;
-        text.draw(fb, FontKind::SansMedium, 11, col2_x, card_y + 12, "Accent", pal.ink_secondary, 235);
+        // Col 2: Accent Orbs (8 symmetrically spaced colors) + Live Glass Opacity Slider + Window Corners
+        let col2_x = cx + cl.col2_x;
+        let col2_w = cl.col2_w;
+        text.draw(fb, FontKind::SansMedium, 11, col2_x, card_y + 12, if tr { "Vurgu" } else { "Accent" }, pal.ink_secondary, 235);
         let acc_name = ACCENTS[design.accent_idx.min(ACCENTS.len() - 1)].name;
-        let anw = text.measure(FontKind::SansMedium, 11, acc_name);
-        text.draw(fb, FontKind::SansMedium, 11, col2_x + col2_w - anw, card_y + 12, acc_name, pal.accent, 248);
+        let anw = text.measure(FontKind::SansSemiBold, 11, acc_name);
+        text.draw_clipped(fb, FontKind::SansSemiBold, 11, (col2_x + col2_w - anw).max(col2_x + 48), card_y + 12, col2_x + col2_w, acc_name, pal.accent, 252);
 
+        let orb_span = (col2_w - 24).max(120);
         for (ai, spec) in ACCENTS.iter().enumerate() {
-            let ox = col2_x + 12 + (ai as i32) * 31;
+            let ox = col2_x + 12 + ((ai as i32) * orb_span) / 7;
             let oy = card_y + 44;
             let rgb = if pal.is_light { spec.light_rgb } else { spec.dark_rgb };
             let sel = design.accent_idx == ai;
-            if oy >= y0 + 12 && oy <= y1 - 12 {
+            if oy + 13 >= y0 && oy - 13 <= y1 {
                 if sel {
-                    fill_aa_circle(fb, ox as f32, oy as f32, 12.5, pal.ink_primary, 210);
-                    fill_aa_circle(fb, ox as f32, oy as f32, 10.6, pal.card_bg, 255);
+                    fill_aa_circle_y_clip(fb, ox as f32, oy as f32, 12.2, pal.ink_primary, 215, y0, y1);
+                    fill_aa_circle_y_clip(fb, ox as f32, oy as f32, 10.4, pal.card_bg, 255, y0, y1);
                 }
-                fill_aa_circle(fb, ox as f32, oy as f32, 9.2, rgb, 255);
-                if sel {
-                    draw_aa_line(fb, ox as f32 - 3.0, oy as f32, ox as f32 - 0.5, oy as f32 + 2.5, 1.1, spec.ink_on_accent, 255);
-                    draw_aa_line(fb, ox as f32 - 0.5, oy as f32 + 2.5, ox as f32 + 3.2, oy as f32 - 2.6, 1.1, spec.ink_on_accent, 255);
+                fill_aa_circle_y_clip(fb, ox as f32, oy as f32, 9.0, rgb, 255, y0, y1);
+                if sel && oy >= y0 + 4 && oy <= y1 - 4 {
+                    draw_aa_line(fb, ox as f32 - 3.0, oy as f32, ox as f32 - 0.5, oy as f32 + 2.5, 1.15, pal.ink_on_accent, 255);
+                    draw_aa_line(fb, ox as f32 - 0.5, oy as f32 + 2.5, ox as f32 + 3.2, oy as f32 - 2.6, 1.15, pal.ink_on_accent, 255);
                 }
             }
         }
 
-        // Glass Opacity Live Slider (`y = card_y + 74..122`)
-        text.draw(fb, FontKind::SansMedium, 11, col2_x, card_y + 72, "Glass Opacity", pal.ink_secondary, 235);
-        let gl_pct = ((design.glass_opacity.saturating_sub(170) as u32) * 100 / 82).min(100);
+        // Glass Opacity Live Slider (`y = card_y + 72..122`, full 168..=252 span with zero dead zone!)
+        let gl_f = (design.glass_opacity.clamp(168, 252).saturating_sub(168) as f32) / 84.0;
+        let gl_pct = (gl_f * 100.0).round() as u32;
         let gl_lbl = format!("{gl_pct}%");
-        let glw = text.measure(FontKind::SansMedium, 11, &gl_lbl);
-        text.draw(fb, FontKind::SansMedium, 11, col2_x + col2_w - glw, card_y + 72, &gl_lbl, pal.ink_primary, 240);
-        Self::draw_slider(fb, col2_x, card_y + 92, col2_w, gl_pct as f32 / 100.0, y0, y1, pal);
+        let glw = text.measure(FontKind::SansSemiBold, 11, &gl_lbl);
+        text.draw_clipped(fb, FontKind::SansMedium, 11, col2_x, card_y + 72, col2_x + col2_w - glw - 6, if tr { "Cam Opaklığı" } else { "Glass Opacity" }, pal.ink_secondary, 235);
+        text.draw(fb, FontKind::SansSemiBold, 11, col2_x + col2_w - glw, card_y + 72, &gl_lbl, pal.accent, 252);
+        Self::draw_slider(fb, col2_x, card_y + 92, col2_w, gl_f, y0, y1, pal);
 
-        // Window Corners (`y = card_y + 132..182`)
-        text.draw(fb, FontKind::SansMedium, 11, col2_x, card_y + 128, "Window Corners", pal.ink_secondary, 235);
+        // Window Corners (`y = card_y + 128..182`)
+        text.draw_clipped(fb, FontKind::SansMedium, 11, col2_x, card_y + 128, col2_x + col2_w, if tr { "Pencere Köşeleri" } else { "Window Corners" }, pal.ink_secondary, 235);
         let rad_sel = if design.corner_radius <= 10.0 {
             0
         } else if design.corner_radius <= 18.0 {
@@ -1060,27 +1472,30 @@ impl SettingsAppState {
         } else {
             2
         };
-        Self::draw_segmented(fb, text, col2_x, card_y + 148, col2_w, 30, &["Sharp", "Smooth", "Fluid"], rad_sel, y0, y1, pal);
+        let corner_lbls: [&str; 3] = if tr { ["Keskin", "Yumuşak", "Akışkan"] } else { ["Sharp", "Smooth", "Fluid"] };
+        Self::draw_segmented(fb, text, col2_x, card_y + 148, col2_w, 30, &corner_lbls, rad_sel, y0, y1, pal);
 
-        // Vertical hairline divider 2
-        let d2_x = col2_x + col2_w + 16;
-        if card_y + 14 < y1 && card_y + card_h - 14 > y0 {
-            let top = (card_y + 14).max(y0);
-            let bot = (card_y + card_h - 14).min(y1);
-            fill_rect_alpha(fb, d2_x, top, 1, (bot - top).max(0), pal.divider, pal.divider_alpha);
+        // Divider 2: vertical in Wide mode, horizontal in Stacked Narrow mode!
+        if cl.stacked {
+            Self::draw_divider(fb, cx, card_y + 194, cw, y0, y1, pal);
+        } else {
+            let d2_x = cx + cl.d2_x;
+            if card_y + 14 < y1 && card_y + card_h - 14 > y0 {
+                let top = (card_y + 14).max(y0);
+                let bot = (card_y + card_h - 14).min(y1);
+                fill_rect_alpha(fb, d2_x, top, 1, (bot - top).max(0), pal.divider, pal.divider_alpha);
+            }
         }
 
-        // Col 3: Typography (Font Family + Text Scale) + Reset Button
-        let col3_x = d2_x + 16;
-        let col3_w = (cx + cw - 16 - col3_x).max(120);
-        text.draw(fb, FontKind::SansMedium, 11, col3_x, card_y + 12, "Font Family", pal.ink_secondary, 235);
+        // Typography (Font Family + Text Size) + Reset Button (strictly inside card bounds at ALL widths!)
+        text.draw_clipped(fb, FontKind::SansMedium, 11, cx + cl.font_lbl_pos.0, card_y + cl.font_lbl_pos.1, cx + cl.font_rect.0 + cl.font_rect.2, if tr { "Yazı Tipi" } else { "Font Family" }, pal.ink_secondary, 235);
         Self::draw_segmented(
             fb,
             text,
-            col3_x,
-            card_y + 32,
-            col3_w,
-            30,
+            cx + cl.font_rect.0,
+            card_y + cl.font_rect.1,
+            cl.font_rect.2,
+            cl.font_rect.3,
             &["Jakarta", "Inter"],
             design.font_family as usize,
             y0,
@@ -1088,95 +1503,138 @@ impl SettingsAppState {
             pal,
         );
 
-        text.draw(fb, FontKind::SansMedium, 11, col3_x, card_y + 76, "Text Size", pal.ink_secondary, 235);
+        text.draw_clipped(fb, FontKind::SansMedium, 11, cx + cl.size_lbl_pos.0, card_y + cl.size_lbl_pos.1, cx + cl.size_rect.0 + cl.size_rect.2, if tr { "Metin Boyutu" } else { "Text Size" }, pal.ink_secondary, 235);
+        let sz_opts: [&str; 3] = if tr { ["Küç", "Ort", "Büy"] } else { ["Sm", "Md", "Lg"] };
         Self::draw_segmented(
             fb,
             text,
-            col3_x,
-            card_y + 96,
-            col3_w,
-            30,
-            &["Sm", "Md", "Lg"],
+            cx + cl.size_rect.0,
+            card_y + cl.size_rect.1,
+            cl.size_rect.2,
+            cl.size_rect.3,
+            &sz_opts,
             design.font_scale_mode as usize,
             y0,
             y1,
             pal,
         );
 
-        Self::draw_pill_btn(fb, text, col3_x, card_y + 148, col3_w, 30, "Reset Default", false, y0, y1, pal);
+        let reset_lbl = if tr { "Sıfırla" } else if cl.stacked { "Reset" } else { "Reset Default" };
+        Self::draw_pill_btn(
+            fb,
+            text,
+            cx + cl.reset_rect.0,
+            card_y + cl.reset_rect.1,
+            cl.reset_rect.2,
+            cl.reset_rect.3,
+            reset_lbl,
+            false,
+            y0,
+            y1,
+            pal,
+        );
 
         // --- SECTION 3: `Desktop, Dock & Top Bar` (Scrollable Bento Card right below!) ---
         let dk_lbl_y = card_y + card_h + 20;
-        text.draw(fb, FontKind::SansSemiBold, 14, cx + 2, dk_lbl_y, "Desktop, Dock & Top Bar", pal.ink_primary, 255);
+        text.draw(fb, FontKind::SansSemiBold, 14, cx + 2, dk_lbl_y, if tr { "Masaüstü, Dock & Üst Çubuk" } else { "Desktop, Dock & Top Bar" }, pal.ink_primary, 255);
 
         let dk_y = dk_lbl_y + 24;
-        let dk_h = 286;
-        Self::draw_card(fb, cx, dk_y, cw, dk_h, y0, y1, pal);
+        let dl = DockSectionLayout::compute(cw);
+        Self::draw_card(fb, cx, dk_y, cw, dl.dk_h, y0, y1, pal);
 
-        // Row 1 (`0..50`): Dock Style
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, dk_y + 16, "Dock Style", pal.ink_primary, 252);
+        // Row 1: Dock Style (stacked on narrow width so Large font NEVER collides with segmented pill!)
+        let dock_lbl_clip = if dl.stacked { cx + cw - 16 } else { cx + dl.dock_seg.0 - 8 };
+        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, dk_y + if dl.stacked { 11 } else { 16 }, dock_lbl_clip, if tr { "Dock Stili" } else { "Dock Style" }, pal.ink_primary, 252);
+        let dock_opts = [
+            DockStyle::SplitPill.label_i18n(tr),
+            DockStyle::CenteredGlass.label_i18n(tr),
+            DockStyle::Compact.label_i18n(tr),
+        ];
         Self::draw_segmented(
             fb,
             text,
-            cx + cw - 252,
-            dk_y + 10,
-            236,
-            30,
-            &["Split Pill", "Centered", "Compact"],
+            cx + dl.dock_seg.0,
+            dk_y + dl.dock_seg.1,
+            dl.dock_seg.2,
+            dl.dock_seg.3,
+            &dock_opts,
             design.dock_style as usize,
             y0,
             y1,
             pal,
         );
 
-        // Row 2 (`50..108`): Dock Icon Size Live Slider
-        Self::draw_divider(fb, cx, dk_y + 50, cw, y0, y1, pal);
-        self.draw_row_highlight(fb, "dock_size", cx, dk_y + 50, cw, 58, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, dk_y + 60, "Dock Icon Size", pal.ink_primary, 252);
-        let sz_lbl = format!("{} px", design.dock_icon_size);
-        let sw = text.measure(FontKind::SansMedium, 12, &sz_lbl);
-        text.draw(fb, FontKind::SansMedium, 12, cx + cw - 16 - sw, dk_y + 60, &sz_lbl, pal.accent, 248);
+        // Row 2: Dock Icon Size Live Slider
+        Self::draw_divider(fb, cx, dk_y + dl.r2_y, cw, y0, y1, pal);
+        self.draw_row_highlight(fb, "dock_size", cx, dk_y + dl.r2_y, cw, 58, y0, y1, pal);
+        let sz_lbl = format!("{}px", design.dock_icon_size);
+        let sw = text.measure(FontKind::SansSemiBold, 12, &sz_lbl);
+        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, dk_y + dl.r2_y + 10, cx + cw - 24 - sw, if tr { "Dock İkon Boyutu" } else { "Dock Icon Size" }, pal.ink_primary, 252);
+        text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - sw, dk_y + dl.r2_y + 10, &sz_lbl, pal.accent, 252);
         let d_pct = (design.dock_icon_size.saturating_sub(36) as f32) / 20.0;
-        Self::draw_slider(fb, cx + 16, dk_y + 82, cw - 32, d_pct, y0, y1, pal);
+        Self::draw_slider(fb, cx + 16, dk_y + dl.r2_y + 32, cw - 32, d_pct, y0, y1, pal);
 
-        // Row 3 (`108..152`): Dock Magnification
-        Self::draw_divider(fb, cx, dk_y + 108, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, dk_y + 108, cw, 44, "Dock Hover Magnification", None, design.dock_magnify, "dock_mag", y0, y1, pal);
+        // Row 3: Dock Magnification
+        Self::draw_divider(fb, cx, dk_y + dl.r3_y, cw, y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, dk_y + dl.r3_y, cw, 44, if tr { "Dock Büyütme Animasyonu" } else { "Dock Hover Magnification" }, None, design.dock_magnify, "dock_mag", y0, y1, pal);
 
-        // Row 4 (`152..196`): Auto-Hide Dock
-        Self::draw_divider(fb, cx, dk_y + 152, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, dk_y + 152, cw, 44, "Automatically hide and show Dock", None, design.dock_auto_hide, "dock_hide", y0, y1, pal);
+        // Row 4: Auto-Hide Dock
+        Self::draw_divider(fb, cx, dk_y + dl.r4_y, cw, y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, dk_y + dl.r4_y, cw, 44, if tr { "Dock'u Otomatik Gizle" } else { "Automatically hide and show Dock" }, None, design.dock_auto_hide, "dock_hide", y0, y1, pal);
 
-        // Row 5 (`196..242`): Top Bar Style
-        Self::draw_divider(fb, cx, dk_y + 196, cw, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, dk_y + 211, "Top Bar Style", pal.ink_primary, 252);
+        // Row 5: Top Bar Style
+        Self::draw_divider(fb, cx, dk_y + dl.r5_y, cw, y0, y1, pal);
+        let tb_lbl_clip = if dl.stacked { cx + cw - 16 } else { cx + dl.topbar_seg.0 - 8 };
+        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, dk_y + dl.r5_y + if dl.stacked { 11 } else { 15 }, tb_lbl_clip, if tr { "Üst Çubuk Stili" } else { "Top Bar Style" }, pal.ink_primary, 252);
+        let tb_opts = [
+            TopBarStyle::FloatingPills.label_i18n(tr),
+            TopBarStyle::UnifiedGlass.label_i18n(tr),
+        ];
         Self::draw_segmented(
             fb,
             text,
-            cx + cw - 224,
-            dk_y + 204,
-            208,
-            30,
-            &["Floating Pills", "Unified Bar"],
+            cx + dl.topbar_seg.0,
+            dk_y + dl.topbar_seg.1,
+            dl.topbar_seg.2,
+            dl.topbar_seg.3,
+            &tb_opts,
             design.topbar_style as usize,
             y0,
             y1,
             pal,
         );
 
-        // Row 6 (`242..286`): Desktop Widgets (Canvas OS Floating Clock + System Status)
-        Self::draw_divider(fb, cx, dk_y + 242, cw, y0, y1, pal);
+        // Row 6: Desktop Widgets
+        Self::draw_divider(fb, cx, dk_y + dl.r6_y, cw, y0, y1, pal);
         self.draw_toggle_row(
             fb,
             text,
             cx,
-            dk_y + 242,
+            dk_y + dl.r6_y,
             cw,
             44,
-            "Floating Desktop Clock & Widgets",
+            if tr { "Masaüstü Saati & Araçlar" } else { "Floating Desktop Clock & Widgets" },
             None,
             design.desktop_widgets,
             "desk_widgets",
+            y0,
+            y1,
+            pal,
+        );
+
+        // Row 7: High Contrast Borders (`[T-16]`)
+        Self::draw_divider(fb, cx, dk_y + dl.r7_y, cw, y0, y1, pal);
+        self.draw_toggle_row(
+            fb,
+            text,
+            cx,
+            dk_y + dl.r7_y,
+            cw,
+            44,
+            if tr { "Yüksek Kontrast Kenarlıklar" } else { "High Contrast Borders" },
+            None,
+            design.high_contrast,
+            "high_contrast",
             y0,
             y1,
             pal,
@@ -1208,9 +1666,11 @@ impl SettingsAppState {
             AccountSession::SignedOut | AccountSession::PairingPending(_) => {
                 Self::draw_card(fb, cx, cy, cw, 224, y0, y1, pal);
                 let mx = (cx + cw / 2) as f32;
-                if cy + 50 >= y0 + 24 && cy + 50 <= y1 - 24 {
-                    fill_aa_circle(fb, mx, (cy + 50) as f32, 26.0, pal.pill_bg, 255);
-                    draw_sym_user(fb, mx, (cy + 50) as f32, pal.accent, 248);
+                if cy + 76 >= y0 && cy + 24 <= y1 {
+                    fill_aa_circle_y_clip(fb, mx, (cy + 50) as f32, 26.0, pal.pill_bg, 255, y0, y1);
+                    if cy + 50 >= y0 + 10 && cy + 50 <= y1 - 10 {
+                        draw_sym_user(fb, mx, (cy + 50) as f32, pal.accent, 248);
+                    }
                 }
                 let h1 = "Sign in with Ammqr ID";
                 let w1 = text.measure(FontKind::SansSemiBold, 16, h1);
@@ -1231,9 +1691,11 @@ impl SettingsAppState {
             AccountSession::SignedIn(user) => {
                 // Clean Hero Identity Bento Card (`h = 70`) — ZERO overlap between name & Sign Out!
                 Self::draw_card(fb, cx, cy, cw, 70, y0, y1, pal);
-                if cy + 35 >= y0 + 20 && cy + 35 <= y1 - 20 {
-                    fill_aa_circle(fb, (cx + 38) as f32, (cy + 35) as f32, 21.0, pal.accent, 240);
-                    draw_sym_diamond(fb, (cx + 38) as f32, (cy + 35) as f32, 8.0, pal.ink_on_accent, 255);
+                if cy + 56 >= y0 && cy + 14 <= y1 {
+                    fill_aa_circle_y_clip(fb, (cx + 38) as f32, (cy + 35) as f32, 21.0, pal.accent, 240, y0, y1);
+                    if cy + 35 >= y0 + 8 && cy + 35 <= y1 - 8 {
+                        draw_sym_diamond(fb, (cx + 38) as f32, (cy + 35) as f32, 8.0, pal.ink_on_accent, 255);
+                    }
                 }
                 text.draw_clipped(fb, FontKind::SansSemiBold, 16, cx + 70, cy + 15, cx + cw - 116, &user.display_name, pal.ink_primary, 255);
                 let meta = format!("@{}  ·  ammqr.org/u/{}", user.username, user.username);
@@ -1279,16 +1741,20 @@ impl SettingsAppState {
                 Self::draw_card(fb, cx, y3, cw, 130, y0, y1, pal);
                 self.draw_seals_summary_block(fb, text, cx, y3, cw, y0, y1, pal);
 
-                // Card 3: Your Devices (`y = y3 + 144`, `h = 90`)
+                // Card 3: Your Devices (`y = y3 + 144`, dynamically shows ALL linked devices!)
                 let y4 = y3 + 144;
-                Self::draw_card(fb, cx, y4, cw, 90, y0, y1, pal);
+                let dev_h = 38 + (user.devices.len().max(1) as i32) * 26 + 6;
+                Self::draw_card(fb, cx, y4, cw, dev_h, y0, y1, pal);
                 text.draw(fb, FontKind::SansSemiBold, 12, cx + 16, y4 + 10, "Your Devices", pal.ink_primary, 252);
-                for (i, dev) in user.devices.iter().take(2).enumerate() {
-                    let ry = y4 + 34 + (i as i32) * 24;
+                for (i, dev) in user.devices.iter().enumerate() {
+                    let ry = y4 + 34 + (i as i32) * 26;
+                    if i > 0 {
+                        Self::draw_divider(fb, cx, ry - 2, cw, y0, y1, pal);
+                    }
                     let line = format!("{}  ·  {}", dev.name, dev.status_label);
-                    text.draw_clipped(fb, FontKind::SansRegular, 12, cx + 16, ry + 2, cx + cw - 90, &line, pal.ink_primary, 245);
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, cx + 16, ry + 4, cx + cw - 90, &line, pal.ink_primary, 245);
                     if !dev.is_current {
-                        text.draw(fb, FontKind::SansMedium, 11, cx + cw - 64, ry + 3, "Remove", pal.status_red, 235);
+                        text.draw(fb, FontKind::SansMedium, 11, cx + cw - 64, ry + 5, "Remove", pal.status_red, 240);
                     }
                 }
             }
@@ -1309,10 +1775,18 @@ impl SettingsAppState {
     ) {
         self.draw_row_highlight(fb, "seals", cx, y, cw, 130, y0, y1, pal);
         let cnt = self.achievements.unlocked_count();
-        text.draw(fb, FontKind::SansSemiBold, 13, cx + 16, y + 12, "Achievements & Seals", pal.ink_primary, 255);
-        let stat = format!("{cnt} of 12 Unlocked");
-        text.draw(fb, FontKind::SansMedium, 11, cx + 178, y + 13, &stat, pal.accent, 242);
-        text.draw(fb, FontKind::SansMedium, 12, cx + cw - 78, y + 12, "View All", pal.ink_secondary, 238);
+        let hdr = "Achievements & Seals";
+        let hdr_w = text.measure(FontKind::SansSemiBold, 13, hdr);
+        let view_lbl = "View All";
+        let view_w = text.measure(FontKind::SansMedium, 12, view_lbl);
+        let view_x = cx + cw - 28 - view_w;
+        text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, y + 12, view_x - 8, hdr, pal.ink_primary, 255);
+        let stat = if cw < 420 { format!("{cnt}/12") } else { format!("{cnt} of 12 Unlocked") };
+        let stat_x = cx + 16 + hdr_w + 10;
+        if stat_x + 28 < view_x - 6 {
+            text.draw_clipped(fb, FontKind::SansMedium, 11, stat_x, y + 13, view_x - 6, &stat, pal.accent, 242);
+        }
+        text.draw(fb, FontKind::SansMedium, 12, view_x, y + 12, view_lbl, pal.ink_secondary, 238);
         if y + 18 >= y0 + 6 && y + 18 <= y1 - 6 {
             draw_sym_chevron_right(fb, (cx + cw - 18) as f32, (y + 18) as f32, pal.ink_tertiary, 225);
         }
@@ -1330,8 +1804,8 @@ impl SettingsAppState {
             let meta = id.meta();
             let unlocked = self.achievements.is_unlocked(*id);
             let mcol = Self::seal_metal_rgb(meta.metal, pal);
-            if y + 66 >= y0 + 20 && y + 66 <= y1 - 20 {
-                draw_sym_signet_seal(fb, mid_x as f32, (y + 66) as f32, 21.0, *id as u8, mcol, unlocked);
+            if y + 66 >= y0 + 22 && y + 66 <= y1 - 22 {
+                draw_sym_signet_seal_themed(fb, mid_x as f32, (y + 66) as f32, 21.0, *id as u8, mcol, unlocked, pal.accent, pal.is_light);
             }
             let short_name = match id {
                 SealId::BareMetalSovereign => "Bare-Metal",
@@ -1396,11 +1870,13 @@ impl SettingsAppState {
 
         let gy = cy + 60;
         let gap = 10;
-        let card_w = (cw - gap * 2) / 3;
+        let cols: i32 = if cw < 430 { 2 } else { 3 };
+        let rows: i32 = if cols == 2 { 6 } else { 4 };
+        let card_w = (cw - gap * (cols - 1)) / cols;
         let card_h = 84;
         for (i, id) in SealId::ALL.iter().enumerate() {
-            let col = (i % 3) as i32;
-            let row = (i / 3) as i32;
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
             let x = cx + col * (card_w + gap);
             let y = gy + row * (card_h + gap);
             let meta = id.meta();
@@ -1408,21 +1884,21 @@ impl SettingsAppState {
             let selected = self.selected_seal_idx == i;
             let mcol = Self::seal_metal_rgb(meta.metal, pal);
 
-            fill_rounded_rect_y_clip(fb, x, y, card_w, card_h, 11.0, if selected { pal.card_elevated } else { pal.card_bg }, pal.card_alpha, y0, y1);
+            fill_rounded_rect_y_clip(fb, x, y, card_w, card_h, pal.card_radius, if selected { pal.card_elevated } else { pal.card_bg }, pal.card_alpha, y0, y1);
             draw_rounded_border_y_clip(
                 fb,
                 x,
                 y,
                 card_w,
                 card_h,
-                11.0,
+                pal.card_radius,
                 if selected { pal.accent } else if unlocked { mcol } else { pal.card_border },
                 if selected { 220 } else { pal.card_border_alpha },
                 y0,
                 y1,
             );
             if y + 34 >= y0 + 18 && y + 34 <= y1 - 18 {
-                draw_sym_signet_seal(fb, (x + 28) as f32, (y + 34) as f32, 17.0, *id as u8, mcol, unlocked);
+                draw_sym_signet_seal_themed(fb, (x + 28) as f32, (y + 34) as f32, 17.0, *id as u8, mcol, unlocked, pal.accent, pal.is_light);
             }
             text.draw_clipped(fb, FontKind::SansSemiBold, 11, x + 54, y + 16, x + card_w - 8, meta.name, if unlocked { pal.ink_primary } else { pal.ink_secondary }, 250);
             text.draw_clipped(fb, FontKind::SansRegular, 10, x + 54, y + 34, x + card_w - 8, meta.latin, if unlocked { mcol } else { pal.ink_tertiary }, 225);
@@ -1434,7 +1910,7 @@ impl SettingsAppState {
             text.draw_clipped(fb, FontKind::SansRegular, 10, x + 12, y + 62, x + card_w - 10, &status_txt, if unlocked { pal.ink_secondary } else { pal.ink_tertiary }, 220);
         }
 
-        let fy = gy + 4 * (card_h + gap) + 4;
+        let fy = gy + rows * (card_h + gap) + 4;
         let sel_meta = SealId::ALL[self.selected_seal_idx.min(11)].meta();
         Self::draw_card(fb, cx, fy, cw, 38, y0, y1, pal);
         let detail = format!("{} ({}) — {}", sel_meta.name, sel_meta.latin, sel_meta.criterion);
@@ -1486,12 +1962,12 @@ impl SettingsAppState {
         if self.store.wifi_enabled {
             Self::draw_divider(fb, cx, y1_card + 52, cw, y0, y1, pal);
             if y1_card + 80 >= y0 + 6 && y1_card + 80 <= y1 - 6 {
-                fill_aa_circle(fb, (cx + 22) as f32, (y1_card + 80) as f32, 4.0, pal.status_green, 252);
+                fill_aa_circle_y_clip(fb, (cx + 22) as f32, (y1_card + 80) as f32, 4.0, pal.status_green, 252, y0, y1);
                 draw_icon_lock(fb, (cx + cw - 134) as f32, (y1_card + 80) as f32, pal.ink_secondary, 225);
                 draw_sym_wifi(fb, (cx + cw - 112) as f32, (y1_card + 80) as f32, pal.accent, 245);
             }
             let active_ssid = self.store.wifi_networks.iter().find(|n| n.connected).map(|n| n.ssid.as_str()).unwrap_or("Ammqr Studio 6GHz");
-            text.draw(fb, FontKind::SansMedium, 13, cx + 34, y1_card + 72, active_ssid, pal.ink_primary, 255);
+            text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 34, y1_card + 72, cx + cw - 144, active_ssid, pal.ink_primary, 255);
             Self::draw_pill_btn(fb, text, cx + cw - 92, y1_card + 67, 76, 26, "Details...", false, y0, y1, pal);
 
             let y2 = y1_card + 132;
@@ -1503,15 +1979,19 @@ impl SettingsAppState {
                 if i > 0 {
                     Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
                 }
+                let sec = if net.secured { "Connect" } else { "Open" };
+                let sec_w = text.measure(FontKind::SansMedium, 12, sec);
+                let sec_x = cx + cw - 16 - sec_w;
+                let lock_x = sec_x - 16;
                 if ry + 23 >= y0 + 8 && ry + 23 <= y1 - 8 {
                     draw_sym_wifi(fb, (cx + 24) as f32, (ry + 23) as f32, pal.ink_secondary, 230);
                     if net.secured {
-                        draw_icon_lock(fb, (cx + cw - 84) as f32, (ry + 23) as f32, pal.ink_tertiary, 215);
+                        draw_icon_lock(fb, lock_x as f32, (ry + 23) as f32, pal.ink_tertiary, 215);
                     }
                 }
-                text.draw(fb, FontKind::SansMedium, 13, cx + 44, ry + 15, &net.ssid, pal.ink_primary, 250);
-                let sec = if net.secured { "Connect" } else { "Open" };
-                text.draw(fb, FontKind::SansMedium, 12, cx + cw - 66, ry + 16, sec, pal.accent, 235);
+                let ssid_max = if net.secured { lock_x - 14 } else { sec_x - 10 };
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 44, ry + 15, ssid_max, &net.ssid, pal.ink_primary, 250);
+                text.draw(fb, FontKind::SansMedium, 12, sec_x, ry + 16, sec, pal.accent, 235);
             }
         }
     }
@@ -1549,13 +2029,13 @@ impl SettingsAppState {
             if i > 0 {
                 Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
             }
-            text.draw(fb, FontKind::SansMedium, 13, cx + 16, ry + 10, &d.name, pal.ink_primary, 252);
+            text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, ry + 10, cx + cw - 114, &d.name, pal.ink_primary, 252);
             let sub = if d.connected {
                 format!("Connected  ·  Battery {}%", d.battery_pct)
             } else {
                 String::from("Not Connected")
             };
-            text.draw(fb, FontKind::SansRegular, 11, cx + 16, ry + 28, &sub, if d.connected { pal.status_green } else { pal.ink_secondary }, 235);
+            text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, ry + 28, cx + cw - 114, &sub, if d.connected { pal.status_green } else { pal.ink_secondary }, 235);
             Self::draw_pill_btn(fb, text, cx + cw - 104, ry + 13, 88, 26, if d.connected { "Disconnect" } else { "Connect" }, false, y0, y1, pal);
         }
     }
@@ -1582,17 +2062,21 @@ impl SettingsAppState {
                     if i > 0 {
                         Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
                     }
+                    let kw = text.measure(FontKind::SansMedium, 13, k);
                     text.draw(fb, FontKind::SansMedium, 13, cx + 16, ry + 15, k, pal.ink_primary, 252);
                     let vw = text.measure(FontKind::SansRegular, 12, v);
-                    text.draw(fb, FontKind::SansRegular, 12, cx + cw - 16 - vw, ry + 16, v, pal.ink_secondary, 238);
+                    let vx = (cx + cw - 16 - vw).max(cx + 26 + kw);
+                    text.draw_clipped(fb, FontKind::SansRegular, 12, vx, ry + 16, cx + cw - 16, v, pal.ink_secondary, 238);
                 }
             }
             SettingsSubpage::GeneralStorage => {
-                Self::draw_card(fb, cx, cy, cw, 136, y0, y1, pal);
+                let narrow_leg = cw < 460;
+                let c1_h = if narrow_leg { 156 } else { 136 };
+                Self::draw_card(fb, cx, cy, cw, c1_h, y0, y1, pal);
                 let avail = self.store.storage_available_gb();
-                text.draw(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 16, "Ammqr HD", pal.ink_primary, 255);
                 let u_lbl = format!("{avail} GB available of {} GB", self.store.storage_total_gb);
                 let uw = text.measure(FontKind::SansRegular, 12, &u_lbl);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 16, cx + cw - 24 - uw, "Ammqr HD", pal.ink_primary, 255);
                 text.draw(fb, FontKind::SansRegular, 12, cx + cw - 16 - uw, cy + 16, &u_lbl, pal.ink_secondary, 235);
 
                 let bx = cx + 16;
@@ -1614,21 +2098,27 @@ impl SettingsAppState {
                     ("Free", avail, pal.ink_tertiary),
                 ];
                 for (i, (lbl, gb, col)) in legend.iter().enumerate() {
-                    let lx = bx + (i as i32) * (bw / 4);
-                    if by + 40 >= y0 + 6 && by + 40 <= y1 - 6 {
-                        fill_aa_circle(fb, (lx + 5) as f32, (by + 40) as f32, 4.0, *col, 252);
+                    let (lx, ly_leg, cell_w) = if narrow_leg {
+                        let col_i = (i % 2) as i32;
+                        let row_i = (i / 2) as i32;
+                        (bx + col_i * (bw / 2), by + 32 + row_i * 22, bw / 2 - 6)
+                    } else {
+                        (bx + (i as i32) * (bw / 4), by + 33, bw / 4 - 4)
+                    };
+                    if ly_leg + 7 >= y0 + 5 && ly_leg + 7 <= y1 - 5 {
+                        fill_aa_circle_y_clip(fb, (lx + 5) as f32, (ly_leg + 7) as f32, 4.0, *col, 252, y0, y1);
                     }
                     let t = format!("{lbl} ({gb} GB)");
-                    text.draw(fb, FontKind::SansRegular, 11, lx + 14, by + 33, &t, pal.ink_secondary, 238);
+                    text.draw_clipped(fb, FontKind::SansRegular, 11, lx + 14, ly_leg, lx + cell_w, &t, pal.ink_secondary, 238);
                 }
 
-                let y2 = cy + 152;
+                let y2 = cy + c1_h + 16;
                 Self::draw_card(fb, cx, y2, cw, 112, y0, y1, pal);
                 self.draw_toggle_row(fb, text, cx, y2, cw, 54, "Empty Trash Automatically", Some("Remove Trash items older than 30 days"), self.store.auto_empty_trash_30d, "storage_trash", y0, y1, pal);
                 Self::draw_divider(fb, cx, y2 + 54, cw, y0, y1, pal);
-                text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 64, "Optimize Storage", pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 64, cx + cw - 142, "Optimize Storage", pal.ink_primary, 252);
                 let opt_sub = format!("Deduplicated {} MB across snapshots", self.store.storage_dedupe_saved_mb);
-                text.draw(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, &opt_sub, pal.ink_secondary, 232);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, cx + cw - 142, &opt_sub, pal.ink_secondary, 232);
                 Self::draw_pill_btn(fb, text, cx + cw - 134, y2 + 69, 118, 28, "Optimize Now", false, y0, y1, pal);
             }
             SettingsSubpage::GeneralLanguage => {
@@ -1655,12 +2145,12 @@ impl SettingsAppState {
             }
             SettingsSubpage::GeneralRecovery => {
                 Self::draw_card(fb, cx, cy, cw, 124, y0, y1, pal);
-                text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 14, "System Blueprint", pal.ink_primary, 252);
-                text.draw(fb, FontKind::SansRegular, 11, cx + 16, cy + 34, "Restore verified built-in apps & config", pal.ink_secondary, 232);
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, cy + 14, cx + cw - 162, "System Blueprint", pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 34, cx + cw - 162, "Restore verified built-in apps & config", pal.ink_secondary, 232);
                 Self::draw_pill_btn(fb, text, cx + cw - 154, cy + 17, 138, 28, if self.blueprint_restored { "Restored OK" } else { "Restore Blueprint" }, false, y0, y1, pal);
                 Self::draw_divider(fb, cx, cy + 62, cw, y0, y1, pal);
-                text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 76, "AQFS v3 Snapshots", pal.ink_primary, 252);
-                text.draw(fb, FontKind::SansRegular, 11, cx + 16, cy + 96, "Verify atomic copy-on-write snapshot integrity", pal.ink_secondary, 232);
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, cy + 76, cx + cw - 162, "AQFS v3 Snapshots", pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 96, cx + cw - 162, "Verify atomic copy-on-write snapshot integrity", pal.ink_secondary, 232);
                 Self::draw_pill_btn(fb, text, cx + cw - 154, cy + 79, 138, 28, "Verify Snapshot", true, y0, y1, pal);
             }
             _ => {
@@ -1721,24 +2211,40 @@ impl SettingsAppState {
         design: &UiDesignConfig,
     ) {
         Self::draw_card(fb, cx, cy, cw, 150, y0, y1, pal);
-        text.draw(fb, FontKind::SansSemiBold, 12, cx + 16, cy + 12, "Arrangement", pal.ink_primary, 252);
-        text.draw(fb, FontKind::SansRegular, 11, cx + cw - 196, cy + 12, "Drag Display 2 to reposition", pal.ink_secondary, 225);
+        let hint = "Drag Display 2 to reposition";
+        let hint_w = text.measure(FontKind::SansRegular, 11, hint);
+        text.draw_clipped(fb, FontKind::SansSemiBold, 12, cx + 16, cy + 12, cx + cw - 24 - hint_w, "Arrangement", pal.ink_primary, 252);
+        text.draw_clipped(fb, FontKind::SansRegular, 11, (cx + cw - 16 - hint_w).max(cx + 110), cy + 12, cx + cw - 16, hint, pal.ink_secondary, 225);
 
         let m1_x = cx + cw / 2 - 126;
         let m1_y = cy + 36;
         fill_rounded_rect_y_clip(fb, m1_x + 48, m1_y + 78, 28, 12, 3.0, pal.ink_tertiary, 210, y0, y1);
         fill_rounded_rect_y_clip(fb, m1_x + 36, m1_y + 88, 52, 6, 3.0, pal.ink_secondary, 225, y0, y1);
-        fill_rounded_rect_y_clip(fb, m1_x, m1_y, 124, 80, 9.0, pal.accent, 235, y0, y1);
-        fill_rounded_rect_y_clip(fb, m1_x + 3, m1_y + 3, 118, 74, 7.0, pal.accent_hi, 195, y0, y1);
+        // Primary Display 1: crisp full-contrast `pal.accent` body with subtle top specular gloss
+        fill_rounded_rect_y_clip(fb, m1_x, m1_y, 124, 80, 9.0, pal.accent, 252, y0, y1);
+        draw_rounded_border_y_clip(fb, m1_x, m1_y, 124, 80, 9.0, 0xFFFFFF, 72, y0, y1);
+        fill_rounded_rect_y_clip(fb, m1_x + 4, m1_y + 4, 116, 12, 5.0, 0xFFFFFF, 26, y0, y1);
         let n1w = text.measure(FontKind::SansSemiBold, 20, "1");
         text.draw(fb, FontKind::SansSemiBold, 20, m1_x + (124 - n1w) / 2, m1_y + 22, "1", pal.ink_on_accent, 255);
-        let s1w = text.measure(FontKind::SansRegular, 10, "Built-in · 2560×1440");
-        text.draw(fb, FontKind::SansRegular, 10, m1_x + (124 - s1w) / 2, m1_y + 52, "Built-in · 2560×1440", pal.ink_on_accent, 240);
+        let s1_lbl = "2560 × 1440";
+        let s1w = text.measure(FontKind::SansMedium, 10, s1_lbl);
+        text.draw_clipped(fb, FontKind::SansMedium, 10, m1_x + (124 - s1w) / 2, m1_y + 52, m1_x + 120, s1_lbl, pal.ink_on_accent, 242);
 
         let m2_x = (m1_x + self.store.secondary_monitor_dx).clamp(cx + 24, cx + cw - 128);
         let m2_y = (m1_y + 12 + self.store.secondary_monitor_dy).clamp(cy + 34, cy + 78);
-        fill_rounded_rect_y_clip(fb, m2_x, m2_y, 108, 66, 9.0, pal.card_elevated, 250, y0, y1);
-        draw_rounded_border_y_clip(fb, m2_x, m2_y, 108, 66, 9.0, pal.accent, 195, y0, y1);
+        fill_rounded_rect_y_clip(fb, m2_x, m2_y, 108, 66, 9.0, pal.card_elevated, 252, y0, y1);
+        draw_rounded_border_y_clip(
+            fb,
+            m2_x,
+            m2_y,
+            108,
+            66,
+            9.0,
+            if self.dragging_monitor { pal.accent } else { pal.card_border },
+            if self.dragging_monitor { 240 } else { pal.card_border_alpha.max(130) },
+            y0,
+            y1,
+        );
         let n2w = text.measure(FontKind::SansSemiBold, 18, "2");
         text.draw(fb, FontKind::SansSemiBold, 18, m2_x + (108 - n2w) / 2, m2_y + 14, "2", pal.ink_primary, 255);
         let s2w = text.measure(FontKind::SansRegular, 10, "Studio 4K");
@@ -1757,9 +2263,28 @@ impl SettingsAppState {
             let mx = sx + (sw - 96) / 2;
             fill_rounded_rect_y_clip(fb, mx, sy, 96, 54, 8.0, if sel { pal.pill_active_bg } else { pal.input_bg }, 255, y0, y1);
             draw_rounded_border_y_clip(fb, mx, sy, 96, 54, 8.0, if sel { pal.accent } else { pal.card_border }, if sel { 245 } else { pal.card_border_alpha }, y0, y1);
-            fill_rounded_rect_y_clip(fb, mx + 10, sy + 14, 52 - (i as i32) * 8, 5, 2.5, if sel { pal.accent } else { pal.ink_secondary }, 230, y0, y1);
-            fill_rounded_rect_y_clip(fb, mx + 10, sy + 26, 68, 4, 2.0, pal.ink_tertiary, 180, y0, y1);
-            fill_rounded_rect_y_clip(fb, mx + 10, sy + 36, 46, 4, 2.0, pal.ink_tertiary, 150, y0, y1);
+            // Miniature OS window preview inside each Scaling thumbnail (visibly scales UI density!)
+            let (win_x, win_y, win_w, win_h, sb_w, bar_h) = match i {
+                0 => (mx + 6, sy + 7, 84, 40, 22, 6),   // Larger Text: big window, large blocks
+                1 => (mx + 10, sy + 9, 76, 36, 18, 4),  // Default: balanced proportions
+                _ => (mx + 14, sy + 11, 68, 32, 14, 3), // More Space: compact window, dense lines
+            };
+            fill_rounded_rect_y_clip(fb, win_x, win_y, win_w, win_h, 4.5, pal.card_bg, 245, y0, y1);
+            draw_rounded_border_y_clip(fb, win_x, win_y, win_w, win_h, 4.5, pal.card_border, 150, y0, y1);
+            fill_rounded_rect_y_clip(fb, win_x + 1, win_y + 1, sb_w, win_h - 2, 3.5, pal.pill_bg, 235, y0, y1);
+            // Tiny traffic lights
+            fill_aa_circle_y_clip(fb, (win_x + 5) as f32, (win_y + 5) as f32, 1.5, 0xFF5F56, 240, y0, y1);
+            fill_aa_circle_y_clip(fb, (win_x + 9) as f32, (win_y + 5) as f32, 1.5, 0xFFBD2E, 240, y0, y1);
+            fill_aa_circle_y_clip(fb, (win_x + 13) as f32, (win_y + 5) as f32, 1.5, 0x27C93F, 240, y0, y1);
+            // Scaled headline & body lines inside mini window
+            let bx = win_x + sb_w + 5;
+            let bw_in = (win_w - sb_w - 10).max(16);
+            fill_rounded_rect_y_clip(fb, bx, win_y + 6, (bw_in * 7) / 10, bar_h, 1.5, if sel { pal.accent } else { pal.ink_secondary }, 240, y0, y1);
+            fill_rounded_rect_y_clip(fb, bx, win_y + 6 + bar_h + 4, bw_in, (bar_h - 1).max(2), 1.0, pal.ink_tertiary, 195, y0, y1);
+            fill_rounded_rect_y_clip(fb, bx, win_y + 6 + bar_h * 2 + 7, (bw_in * 4) / 5, (bar_h - 1).max(2), 1.0, pal.ink_tertiary, 165, y0, y1);
+            if i == 2 {
+                fill_rounded_rect_y_clip(fb, bx, win_y + 6 + bar_h * 3 + 10, (bw_in * 3) / 5, 2, 1.0, pal.ink_tertiary, 145, y0, y1);
+            }
             let lw = text.measure(FontKind::SansMedium, 11, lbl);
             text.draw(fb, if sel { FontKind::SansSemiBold } else { FontKind::SansRegular }, 11, sx + (sw - lw) / 2, sy + 60, lbl, if sel { pal.ink_primary } else { pal.ink_secondary }, 248);
         }
@@ -1778,8 +2303,8 @@ impl SettingsAppState {
         Self::draw_divider(fb, cx, y2 + 172, cw, y0, y1, pal);
         text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 182, "Brightness", pal.ink_primary, 252);
         let br_lbl = format!("{}%", design.brightness_pct);
-        let bw = text.measure(FontKind::SansMedium, 12, &br_lbl);
-        text.draw(fb, FontKind::SansMedium, 12, cx + cw - 16 - bw, y2 + 182, &br_lbl, pal.accent, 245);
+        let bw = text.measure(FontKind::SansSemiBold, 12, &br_lbl);
+        text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - bw, y2 + 182, &br_lbl, pal.accent, 252);
         let br_pct = (design.brightness_pct.saturating_sub(45) as f32) / 55.0;
         Self::draw_slider(fb, cx + 16, y2 + 206, cw - 32, br_pct, y0, y1, pal);
 
@@ -1792,7 +2317,7 @@ impl SettingsAppState {
             fill_rounded_rect_y_clip(fb, cx, by, cw, 48, 10.0, pal.pill_active_bg, 252, y0, y1);
             draw_rounded_border_y_clip(fb, cx, by, cw, 48, 10.0, pal.accent, 200, y0, y1);
             let msg = format!("Keep this display scale? Reverting in {}s...", self.store.revert_countdown_secs);
-            text.draw(fb, FontKind::SansMedium, 12, cx + 16, by + 16, &msg, pal.ink_primary, 252);
+            text.draw_clipped(fb, FontKind::SansMedium, 12, cx + 16, by + 16, cx + cw - 186, &msg, pal.ink_primary, 252);
             Self::draw_pill_btn(fb, text, cx + cw - 178, by + 11, 72, 26, "Revert", false, y0, y1, pal);
             Self::draw_pill_btn(fb, text, cx + cw - 98, by + 11, 82, 26, "Keep", true, y0, y1, pal);
         }
@@ -1808,8 +2333,8 @@ impl SettingsAppState {
         self.draw_row_highlight(fb, "sound", cx, cy, cw, 64, y0, y1, pal);
         text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, "Output Volume", pal.ink_primary, 252);
         let vl = format!("{}%", self.store.output_volume);
-        let vw = text.measure(FontKind::SansMedium, 12, &vl);
-        text.draw(fb, FontKind::SansMedium, 12, cx + cw - 16 - vw, cy + 12, &vl, pal.accent, 245);
+        let vw = text.measure(FontKind::SansSemiBold, 12, &vl);
+        text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - vw, cy + 12, &vl, pal.accent, 252);
         Self::draw_slider(fb, cx + 16, cy + 36, cw - 32, (self.store.output_volume as f32) / 100.0, y0, y1, pal);
 
         Self::draw_divider(fb, cx, cy + 64, cw, y0, y1, pal);
@@ -1826,7 +2351,7 @@ impl SettingsAppState {
             let col = if i < lit { pal.accent } else { pal.control_track };
             fill_rounded_rect_y_clip(fb, mx + (i as i32) * 10, cy + 170, 6, 10, 2.0, col, 248, y0, y1);
         }
-        text.draw(fb, FontKind::SansRegular, 11, cx + 16, cy + 188, "Live microphone signal", pal.ink_secondary, 225);
+        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 188, mx - 10, "Live microphone signal", pal.ink_secondary, 225);
 
         let y2 = cy + 238;
         Self::draw_card(fb, cx, y2, cw, 48, y0, y1, pal);
@@ -1850,8 +2375,8 @@ impl SettingsAppState {
                 if i > 0 {
                     Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
                 }
-                text.draw(fb, FontKind::SansMedium, 13, cx + 16, ry + 15, lbl, pal.ink_primary, 250);
                 let kw = text.measure(FontKind::MonoRegular, 11, keys) + 18;
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, ry + 15, cx + cw - 24 - kw, lbl, pal.ink_primary, 250);
                 fill_rounded_rect_y_clip(fb, cx + cw - 16 - kw, ry + 11, kw, 24, 6.0, pal.pill_bg, 250, y0, y1);
                 draw_rounded_border_y_clip(fb, cx + cw - 16 - kw, ry + 11, kw, 24, 6.0, pal.card_border, pal.card_border_alpha, y0, y1);
                 text.draw(fb, FontKind::MonoRegular, 11, cx + cw - 16 - kw + 9, ry + 16, keys, pal.ink_primary, 242);
@@ -1859,39 +2384,67 @@ impl SettingsAppState {
             return;
         }
 
-        Self::draw_card(fb, cx, cy, cw, 250, y0, y1, pal);
+        Self::draw_card(fb, cx, cy, cw, 264, y0, y1, pal);
         text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, "Key Repeat Rate", pal.ink_primary, 252);
-        Self::draw_slider(fb, cx + 16, cy + 36, cw - 32, (self.store.key_repeat_rate as f32) / 10.0, y0, y1, pal);
+        let kr_lbl = format!("{}/10", self.store.key_repeat_rate);
+        let krw = text.measure(FontKind::SansSemiBold, 12, &kr_lbl);
+        text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - krw, cy + 12, &kr_lbl, pal.accent, 252);
+        let kr_pct = (self.store.key_repeat_rate.saturating_sub(1) as f32) / 9.0;
+        Self::draw_slider(fb, cx + 16, cy + 34, cw - 32, kr_pct, y0, y1, pal);
+        text.draw(fb, FontKind::SansRegular, 10, cx + 16, cy + 58, "Slow", pal.ink_tertiary, 225);
+        let fw = text.measure(FontKind::SansRegular, 10, "Fast");
+        text.draw(fb, FontKind::SansRegular, 10, cx + cw - 16 - fw, cy + 58, "Fast", pal.ink_tertiary, 225);
 
-        Self::draw_divider(fb, cx, cy + 64, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 64, cw, 46, "Keyboard Layout", None, Some(self.store.keyboard_layout_label()), "kbd_layout", y0, y1, pal);
-        Self::draw_divider(fb, cx, cy + 110, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, cy + 110, cw, 46, "Natural Scrolling", None, self.store.natural_scrolling, "nat_scroll", y0, y1, pal);
-        Self::draw_divider(fb, cx, cy + 156, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, cy + 156, cw, 46, "Tap to Click", None, self.store.tap_to_click, "tap_click", y0, y1, pal);
-        Self::draw_divider(fb, cx, cy + 202, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 202, cw, 48, "Keyboard Shortcuts", None, Some("6 shortcuts"), "shortcuts", y0, y1, pal);
+        Self::draw_divider(fb, cx, cy + 78, cw, y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 78, cw, 46, "Keyboard Layout", None, Some(self.store.keyboard_layout_label()), "kbd_layout", y0, y1, pal);
+        Self::draw_divider(fb, cx, cy + 124, cw, y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, cy + 124, cw, 46, "Natural Scrolling", None, self.store.natural_scrolling, "nat_scroll", y0, y1, pal);
+        Self::draw_divider(fb, cx, cy + 170, cw, y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, cy + 170, cw, 46, "Tap to Click", None, self.store.tap_to_click, "tap_click", y0, y1, pal);
+        Self::draw_divider(fb, cx, cy + 216, cw, y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 216, cw, 48, "Keyboard Shortcuts", None, Some("6 shortcuts"), "shortcuts", y0, y1, pal);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_power_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
-        Self::draw_card(fb, cx, cy, cw, 132, y0, y1, pal);
-        self.draw_row_highlight(fb, "power", cx, cy, cw, 132, y0, y1, pal);
+        Self::draw_card(fb, cx, cy, cw, 134, y0, y1, pal);
+        self.draw_row_highlight(fb, "power", cx, cy, cw, 134, y0, y1, pal);
         let pct_txt = format!("{}%", self.store.battery_pct);
-        text.draw(fb, FontKind::SansSemiBold, 22, cx + 16, cy + 14, &pct_txt, pal.ink_primary, 255);
-        text.draw(fb, FontKind::SansRegular, 12, cx + 78, cy + 21, "Battery  ·  Estimated 9h 40m remaining", pal.ink_secondary, 232);
+        let pct_w = text.measure(FontKind::SansSemiBold, 22, &pct_txt);
+        text.draw(fb, FontKind::SansSemiBold, 22, cx + 16, cy + 12, &pct_txt, pal.ink_primary, 255);
+        text.draw_clipped(fb, FontKind::SansRegular, 12, cx + 16 + pct_w + 12, cy + 19, cx + cw - 16, "Battery  ·  Estimated 9h 40m remaining", pal.ink_secondary, 232);
 
+        // Accurate Left-to-Right 12-Cell Charge Meter (`88%` lights 11 of 12 green cells!)
         let gx = cx + 16;
-        let gy = cy + 56;
         let gw = cw - 32;
-        let gh = 58;
-        let col_w = gw / 12;
-        for (i, &val) in self.store.battery_history.iter().enumerate() {
-            let bh = ((val as i32) * (gh - 8) / 100).max(6);
-            let bx = gx + (i as i32) * col_w + 4;
-            let by = gy + gh - bh;
-            fill_rounded_rect_y_clip(fb, bx, by, (col_w - 10).max(8), bh, 4.0, if i == 11 { pal.status_green } else { pal.control_track }, 240, y0, y1);
+        let segs = 12usize;
+        let lit = ((self.store.battery_pct as usize * segs) + 50) / 100;
+        let gap = 5;
+        let cell_w = (gw - gap * (segs as i32 - 1)) / (segs as i32);
+        let bar_y = cy + 50;
+        for i in 0..segs {
+            let bx = gx + (i as i32) * (cell_w + gap);
+            let active = i < lit;
+            let col = if active { pal.status_green } else { pal.control_track };
+            fill_rounded_rect_y_clip(fb, bx, bar_y, cell_w.max(10), 22, 5.0, col, if active { 248 } else { 210 }, y0, y1);
+            if active && bar_y + 1 >= y0 && bar_y + 1 < y1 {
+                fill_rect_alpha(fb, bx + 4, bar_y + 1, (cell_w - 8).max(4), 1, 0xFFFFFF, 65);
+            }
         }
+        // Subtle 12-hour battery discharge history mini-chart below charge meter
+        let hy = cy + 84;
+        let hh = 26;
+        let h_col_w = gw / 12;
+        for (i, &val) in self.store.battery_history.iter().enumerate() {
+            let bh = ((val as i32) * hh / 100).clamp(4, hh);
+            let bx = gx + (i as i32) * h_col_w + 2;
+            let by = hy + hh - bh;
+            let col = if i == 11 { pal.status_green } else { pal.accent };
+            fill_rounded_rect_y_clip(fb, bx, by, (h_col_w - 6).max(6), bh, 3.0, col, if i == 11 { 235 } else { 115 }, y0, y1);
+        }
+        text.draw(fb, FontKind::SansRegular, 10, gx, cy + 114, "Last 12 hours", pal.ink_tertiary, 225);
+        let nw = text.measure(FontKind::SansRegular, 10, "Now");
+        text.draw(fb, FontKind::SansRegular, 10, gx + gw - nw, cy + 114, "Now", pal.ink_tertiary, 225);
 
         let y2 = cy + 148;
         Self::draw_card(fb, cx, y2, cw, 146, y0, y1, pal);
@@ -1921,13 +2474,16 @@ impl SettingsAppState {
     ) {
         match self.subpage {
             SettingsSubpage::PrivacySshKeys => {
+                let btn_w = if cw < 430 { 90 } else { 108 };
+                let b2_x = cx + cw - 16 - btn_w;
+                let b1_x = b2_x - 8 - btn_w;
                 Self::draw_card(fb, cx, cy, cw, 240, y0, y1, pal);
                 self.draw_row_highlight(fb, "ssh_keys", cx, cy, cw, 62, y0, y1, pal);
-                text.draw(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 14, "System Keychain SSH Keys", pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 14, b1_x - 8, "System Keychain SSH Keys", pal.ink_primary, 252);
                 let sub = format!("{} Ed25519 key(s) loaded in ssh-agent", ctx.ssh_keys.len());
-                text.draw(fb, FontKind::SansRegular, 11, cx + 16, cy + 33, &sub, pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, cx + cw - 240, cy + 16, 108, 28, "Generate Key", true, y0, y1, pal);
-                Self::draw_pill_btn(fb, text, cx + cw - 124, cy + 16, 108, 28, "Copy Public", false, y0, y1, pal);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 33, b1_x - 8, &sub, pal.ink_secondary, 232);
+                Self::draw_pill_btn(fb, text, b1_x, cy + 16, btn_w, 28, if cw < 430 { "New Key" } else { "Generate Key" }, true, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, b2_x, cy + 16, btn_w, 28, if cw < 430 { "Copy Key" } else { "Copy Public" }, false, y0, y1, pal);
 
                 Self::draw_divider(fb, cx, cy + 62, cw, y0, y1, pal);
                 for (i, (name, fp, _pub)) in ctx.ssh_keys.iter().take(3).enumerate() {
@@ -1935,19 +2491,23 @@ impl SettingsAppState {
                     if i > 0 {
                         Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
                     }
-                    text.draw(fb, FontKind::SansMedium, 13, cx + 16, ry + 8, name, pal.ink_primary, 250);
+                    text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, ry + 8, cx + cw - 20, name, pal.ink_primary, 250);
                     text.draw_clipped(fb, FontKind::MonoRegular, 11, cx + 16, ry + 28, cx + cw - 20, fp, pal.ink_secondary, 230);
                 }
             }
             SettingsSubpage::PrivacyAppPermissions => {
                 Self::draw_card(fb, cx, cy, cw, 232, y0, y1, pal);
                 text.draw(fb, FontKind::SansMedium, 12, cx + 16, cy + 12, "Select Application", pal.ink_secondary, 230);
+                let count = self.store.app_permissions.len().max(1) as i32;
+                let pill_gap = 8;
+                let pill_w = ((cw - 32 - pill_gap * (count - 1)) / count).clamp(64, 86);
+                let stride = pill_w + pill_gap;
                 for (i, app) in self.store.app_permissions.iter().enumerate() {
-                    let bx = cx + 16 + (i as i32) * 94;
+                    let bx = cx + 16 + (i as i32) * stride;
                     let sel = self.selected_perm_app == i;
-                    fill_rounded_rect_y_clip(fb, bx, cy + 34, 86, 28, 7.0, if sel { pal.accent } else { pal.pill_bg }, 248, y0, y1);
+                    fill_rounded_rect_y_clip(fb, bx, cy + 34, pill_w, 28, 7.0, if sel { pal.accent } else { pal.pill_bg }, 248, y0, y1);
                     let lw = text.measure(FontKind::SansMedium, 12, &app.app_name);
-                    text.draw(fb, FontKind::SansMedium, 12, bx + (86 - lw) / 2, cy + 41, &app.app_name, if sel { pal.ink_on_accent } else { pal.ink_primary }, 252);
+                    text.draw_clipped(fb, FontKind::SansMedium, 12, bx + ((pill_w - lw) / 2).max(4), cy + 41, bx + pill_w - 4, &app.app_name, if sel { pal.ink_on_accent } else { pal.ink_primary }, 252);
                 }
                 if let Some(app) = self.store.app_permissions.get(self.selected_perm_app) {
                     Self::draw_divider(fb, cx, cy + 74, cw, y0, y1, pal);
@@ -1993,8 +2553,10 @@ impl SettingsAppState {
 
                 let y3 = y2 + 172;
                 Self::draw_card(fb, cx, y3, cw, 64, y0, y1, pal);
-                Self::draw_pill_btn(fb, text, cx + 16, y3 + 17, 210, 30, "Inspect Outgoing Payload...", true, y0, y1, pal);
-                Self::draw_pill_btn(fb, text, cx + cw - 196, y3 + 17, 180, 30, "Delete Contributed Data", false, y0, y1, pal);
+                let btn_w = ((cw - 44) / 2).min(200);
+                let narrow_btn = btn_w < 176;
+                Self::draw_pill_btn(fb, text, cx + 16, y3 + 17, btn_w, 30, if narrow_btn { "Inspect Payload..." } else { "Inspect Outgoing Payload..." }, true, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 16 - btn_w, y3 + 17, btn_w, 30, if narrow_btn { "Delete Data" } else { "Delete Contributed Data" }, false, y0, y1, pal);
             }
             _ => {
                 text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, "System Protection", pal.ink_secondary, 235);
@@ -2043,8 +2605,17 @@ impl SettingsAppState {
         pal: &ThemePalette,
         ctx: &SettingsViewContext,
     ) {
-        if cy + 44 >= y0 + 30 && cy + 44 <= y1 - 30 {
-            draw_software_update_emblem(fb, (cx + cw / 2) as f32, (cy + 44) as f32, 32.0, ctx.tick_ms, ctx.ota_checking || ctx.ota_updating);
+        if cy + 44 >= y0 + 32 && cy + 44 <= y1 - 32 {
+            draw_software_update_emblem_themed(
+                fb,
+                (cx + cw / 2) as f32,
+                (cy + 44) as f32,
+                32.0,
+                ctx.tick_ms,
+                ctx.ota_checking || ctx.ota_updating,
+                pal.accent,
+                pal.is_light,
+            );
         }
 
         let y1_card = cy + 94;
@@ -2077,15 +2648,15 @@ impl SettingsAppState {
         self.draw_toggle_row(fb, text, cx, y2, cw, 56, "Automatic Updates", Some("Download and install system updates automatically"), self.store.automatic_updates, "auto_upd", y0, y1, pal);
         Self::draw_divider(fb, cx, y2 + 56, cw, y0, y1, pal);
         self.draw_row_highlight(fb, "beta_updates", cx, y2 + 56, cw, 56, y0, y1, pal);
-        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 65, cx + cw - 166, "Beta Updates", pal.ink_primary, 252);
-        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, cx + cw - 166, "Get early access to upcoming Ammqr OS features", pal.ink_secondary, 230);
+        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 65, cx + cw - 180, "Beta Updates", pal.ink_primary, 252);
+        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, cx + cw - 180, "Get early access to upcoming Ammqr OS features", pal.ink_secondary, 230);
 
-        let dd_w = 136;
+        let dd_w = 156;
         let dd_x = cx + cw - dd_w - 16;
         let dd_y = y2 + 70;
         fill_rounded_rect_y_clip(fb, dd_x, dd_y, dd_w, 28, 7.0, pal.pill_bg, 250, y0, y1);
         draw_rounded_border_y_clip(fb, dd_x, dd_y, dd_w, 28, 7.0, pal.card_border, pal.card_border_alpha, y0, y1);
-        text.draw_clipped(fb, FontKind::SansMedium, 12, dd_x + 12, dd_y + 7, dd_x + dd_w - 22, self.store.beta_channel.label(), pal.ink_primary, 252);
+        text.draw_clipped(fb, FontKind::SansMedium, 12, dd_x + 12, dd_y + 7, dd_x + dd_w - 24, self.store.beta_channel.label(), pal.ink_primary, 252);
         if dd_y + 14 >= y0 + 6 && dd_y + 14 <= y1 - 6 {
             draw_sym_chevron_down(fb, (dd_x + dd_w - 14) as f32, (dd_y + 14) as f32, pal.ink_secondary, 230);
         }
@@ -2093,14 +2664,14 @@ impl SettingsAppState {
         if self.beta_dropdown_open {
             let py = dd_y + 32;
             fill_rounded_rect_y_clip(fb, dd_x - 4, py, dd_w + 4, 92, 10.0, pal.card_bg, 255, y0, y1);
-            draw_rounded_border_y_clip(fb, dd_x - 4, py, dd_w + 4, 92, 10.0, pal.accent, 140, y0, y1);
+            draw_rounded_border_y_clip(fb, dd_x - 4, py, dd_w + 4, 92, 10.0, pal.accent, 145, y0, y1);
             for (i, ch) in [BetaChannel::Off, BetaChannel::PublicBeta, BetaChannel::DeveloperBeta].iter().enumerate() {
                 let oy = py + 5 + (i as i32) * 28;
                 let sel = self.store.beta_channel == *ch;
                 if sel {
-                    fill_rounded_rect_y_clip(fb, dd_x, oy, dd_w - 4, 24, 6.0, pal.accent, 240, y0, y1);
+                    fill_rounded_rect_y_clip(fb, dd_x, oy, dd_w - 4, 24, 6.0, pal.accent, 245, y0, y1);
                 }
-                text.draw(fb, FontKind::SansMedium, 12, dd_x + 10, oy + 5, ch.label(), if sel { pal.ink_on_accent } else { pal.ink_primary }, 252);
+                text.draw_clipped(fb, FontKind::SansMedium, 12, dd_x + 10, oy + 5, dd_x + dd_w - 8, ch.label(), if sel { pal.ink_on_accent } else { pal.ink_primary }, 252);
             }
         }
     }
@@ -2125,6 +2696,7 @@ impl SettingsAppState {
         let Some(ov) = &self.overlay else {
             return;
         };
+        let max_y = crate::gfx::HEIGHT as i32;
         fill_rounded_rect(fb, wx, wy, ww, wh, pal.radius, if pal.is_light { 0x0F172A } else { 0x040508 }, 120);
 
         match ov {
@@ -2139,14 +2711,14 @@ impl SettingsAppState {
                 let mh = 368;
                 let mx = wx + (ww - mw) / 2;
                 let my = wy + (wh - mh) / 2;
-                draw_soft_shadow(fb, mx, my, mw, mh, 16.0);
-                fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 16.0, pal.window_bg, 248, pal.border, pal.border_alpha);
+                draw_soft_shadow(fb, mx, my, mw, mh, pal.radius);
+                fill_vibrancy_glass(fb, blur, mx, my, mw, mh, pal.radius, pal.window_bg, 248, pal.border, pal.border_alpha);
 
                 let ttl = if *create_account { "Create Ammqr Account" } else { "Sign in to Ammqr" };
                 let tw = text.measure(FontKind::SansSemiBold, 16, ttl);
                 text.draw(fb, FontKind::SansSemiBold, 16, mx + (mw - tw) / 2, my + 22, ttl, pal.ink_primary, 255);
 
-                Self::draw_segmented(fb, text, mx + 28, my + 54, mw - 56, 30, &["Pair with Code", "Email & Password"], usize::from(*mode_direct), 0, 720, pal);
+                Self::draw_segmented(fb, text, mx + 28, my + 54, mw - 56, 30, &["Pair with Code", "Email & Password"], usize::from(*mode_direct), 0, max_y, pal);
 
                 if !*mode_direct {
                     let (code, matrix) = match &self.account {
@@ -2172,8 +2744,8 @@ impl SettingsAppState {
                     let hw = text.measure(FontKind::SansRegular, 12, hint);
                     text.draw(fb, FontKind::SansRegular, 12, mx + (mw - hw) / 2, my + 260, hint, pal.ink_secondary, 235);
 
-                    Self::draw_pill_btn(fb, text, mx + 28, my + mh - 52, 110, 32, "Cancel", false, 0, 720, pal);
-                    Self::draw_pill_btn(fb, text, mx + mw - 188, my + mh - 52, 160, 32, "Complete Pairing", true, 0, 720, pal);
+                    Self::draw_pill_btn(fb, text, mx + 28, my + mh - 52, 110, 32, "Cancel", false, 0, max_y, pal);
+                    Self::draw_pill_btn(fb, text, mx + mw - 188, my + mh - 52, 160, 32, "Complete Pairing", true, 0, max_y, pal);
                 } else {
                     text.draw(fb, FontKind::SansMedium, 12, mx + 28, my + 106, "Email or Username", pal.ink_secondary, 235);
                     fill_rounded_rect(fb, mx + 28, my + 126, mw - 56, 36, 8.0, pal.input_bg, 255);
@@ -2190,8 +2762,8 @@ impl SettingsAppState {
                     let toggle_lbl = if *create_account { "Already have an account? Sign In" } else { "New to Ammqr? Create Account" };
                     text.draw(fb, FontKind::SansMedium, 11, mx + 28, my + 276, toggle_lbl, pal.accent, 245);
 
-                    Self::draw_pill_btn(fb, text, mx + 28, my + mh - 52, 110, 32, "Cancel", false, 0, 720, pal);
-                    Self::draw_pill_btn(fb, text, mx + mw - 168, my + mh - 52, 140, 32, if *create_account { "Create Account" } else { "Sign In" }, true, 0, 720, pal);
+                    Self::draw_pill_btn(fb, text, mx + 28, my + mh - 52, 110, 32, "Cancel", false, 0, max_y, pal);
+                    Self::draw_pill_btn(fb, text, mx + mw - 168, my + mh - 52, 140, 32, if *create_account { "Create Account" } else { "Sign In" }, true, 0, max_y, pal);
                 }
             }
             SettingsOverlay::TelemetryPayloadInspector => {
@@ -2199,8 +2771,8 @@ impl SettingsAppState {
                 let mh = 412; // Matches hit-test height exactly!
                 let mx = wx + (ww - mw) / 2;
                 let my = wy + (wh - mh) / 2;
-                draw_soft_shadow(fb, mx, my, mw, mh, 16.0);
-                fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 16.0, pal.window_bg, 252, pal.border, pal.border_alpha);
+                draw_soft_shadow(fb, mx, my, mw, mh, pal.radius);
+                fill_vibrancy_glass(fb, blur, mx, my, mw, mh, pal.radius, pal.window_bg, 252, pal.border, pal.border_alpha);
 
                 text.draw(fb, FontKind::SansSemiBold, 15, mx + 22, my + 18, "Outgoing Telemetry Payload", pal.ink_primary, 255);
                 text.draw(fb, FontKind::SansRegular, 11, mx + 22, my + 39, "Exact JSON payload · Zero PII · Unlinked from Ammqr ID", pal.ink_secondary, 232);
@@ -2229,23 +2801,68 @@ impl SettingsAppState {
                     String::from("Telemetry is OFF  ·  0 bytes sent")
                 };
                 text.draw(fb, FontKind::SansRegular, 11, mx + 22, my + mh - 42, &byte_stat, pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, mx + mw - 102, my + mh - 50, 82, 30, "Done", true, 0, 720, pal);
+                Self::draw_pill_btn(fb, text, mx + mw - 102, my + mh - 50, 82, 30, "Done", true, 0, max_y, pal);
             }
         }
     }
 
-    /// Subtle 3-second top-right capsule toast (`◈ Seal Unlocked — <Name>`).
-    pub fn draw_seal_toast(&self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN], text: &mut TextEngine, top_y: i32, pal: &ThemePalette) {
+    /// Subtle 3-second top-right capsule toast (`◈ Seal Unlocked — <Name>`), aligned to `right_x`
+    /// with FPS-independent fade/slide easing and subtle shadow so it never covers Control Center.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_seal_toast(
+        &self,
+        fb: &mut [u8; FB_LEN],
+        blur: &[u8; FB_LEN],
+        text: &mut TextEngine,
+        right_x: i32,
+        top_y: i32,
+        high_contrast: bool,
+        pal: &ThemePalette,
+    ) {
         let Some(toast) = &self.achievements.active_toast else {
             return;
         };
+        let total = toast.total_ms.max(600);
+        let elapsed = total.saturating_sub(toast.remaining_ms);
+        let enter_p = (elapsed as f32 / 180.0).clamp(0.0, 1.0);
+        let inv = 1.0 - enter_p;
+        let enter_e = 1.0 - inv * inv * inv;
+        let exit_e = (toast.remaining_ms as f32 / 240.0).clamp(0.0, 1.0);
+        let vis = (enter_e * exit_e).clamp(0.0, 1.0);
+        if vis < 0.02 {
+            return;
+        }
         let label = format!("Seal Unlocked — {}", toast.title);
         let tw = (text.measure(FontKind::SansMedium, 12, &label) + 46).clamp(220, 380);
-        let tx = (crate::gfx::WIDTH as i32) - tw - 16;
-        draw_soft_shadow(fb, tx, top_y, tw, 36, 18.0);
-        fill_vibrancy_glass(fb, blur, tx, top_y, tw, 36, 18.0, pal.topbar_bg, 238, pal.accent, 145);
-        draw_sym_diamond(fb, (tx + 18) as f32, (top_y + 18) as f32, 4.8, pal.accent, 255);
-        text.draw_clipped(fb, FontKind::SansMedium, 12, tx + 32, top_y + 11, tx + tw - 14, &label, pal.ink_primary, 255);
+        let slide_off = ((1.0 - enter_e) * 16.0).round() as i32;
+        let tx = (right_x - tw + slide_off).max(16);
+        let base_a = if high_contrast { 250.0 } else { 238.0 };
+        crate::gfx::draw_subtle_shadow(fb, tx, top_y, tw, 36, 18.0, 10, 4, 72.0 * vis);
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            tx,
+            top_y,
+            tw,
+            36,
+            18.0,
+            pal.topbar_bg,
+            (base_a * vis) as u8,
+            pal.accent,
+            (152.0 * vis) as u8,
+        );
+        draw_sym_diamond(fb, (tx + 18) as f32, (top_y + 18) as f32, 4.8, pal.accent, (255.0 * vis) as u8);
+        text.draw_clipped(
+            fb,
+            FontKind::SansMedium,
+            12,
+            tx + 32,
+            top_y + 11,
+            tx + tw - 14,
+            &label,
+            pal.ink_primary,
+            (255.0 * vis) as u8,
+        );
     }
 
     // =========================================================================
@@ -2282,6 +2899,13 @@ impl SettingsAppState {
                     let mh = 368;
                     let mx = (ww - mw) / 2;
                     let my = (wh - mh) / 2;
+                    if rx < mx || rx > mx + mw || ry < my || ry > my + mh {
+                        self.overlay = None;
+                        if matches!(self.account, AccountSession::PairingPending(_)) {
+                            self.account = AccountSession::SignedOut;
+                        }
+                        return act;
+                    }
                     if (my + 54..=my + 84).contains(&ry) && (mx + 28..=mx + mw - 28).contains(&rx) {
                         self.overlay = Some(SettingsOverlay::SignIn {
                             mode_direct: rx >= mx + mw / 2,
@@ -2339,7 +2963,7 @@ impl SettingsAppState {
         // 2. Left Sidebar (`rx < SB_W`)
         if rx < SB_W {
             self.beta_dropdown_open = false;
-            if (42..=72).contains(&ry) && (14..=SB_W - 14).contains(&rx) {
+            if (54..=84).contains(&ry) && (12..=SB_W - 12).contains(&rx) {
                 if !self.search_query.is_empty() && rx >= SB_W - 34 {
                     self.search_query.clear();
                     self.search_focused = false;
@@ -2352,8 +2976,8 @@ impl SettingsAppState {
 
             if !self.search_query.trim().is_empty() {
                 let hits = search_settings(&self.search_query);
-                let idx = ((ry - 104) / 50) as usize;
-                if ry >= 104 && idx < hits.len().min(8) {
+                let idx = ((ry - 112) / 50) as usize;
+                if ry >= 112 && ry < wh - 10 && idx < hits.len().min(8) {
                     let h = &hits[idx];
                     self.jump_to_search_hit(h.row_id, h.category, h.subpage);
                     self.search_query.clear();
@@ -2361,23 +2985,27 @@ impl SettingsAppState {
                 return act;
             }
 
-            if (82..=136).contains(&ry) {
+            if (92..=144).contains(&ry) && (12..=SB_W - 12).contains(&rx) {
                 self.navigate(SettingsCategory::Account, SettingsSubpage::Root);
                 return act;
             }
 
-            let mut cy_row = 148;
+            let (grp_gap, hdr_h, row_h, row_stride) = Self::sidebar_metrics(wh);
+            let mut cy_row = 154;
             for (gi, (_hdr, items)) in SIDEBAR_GROUPS.iter().enumerate() {
                 if gi > 0 {
-                    cy_row += 8;
+                    cy_row += grp_gap;
                 }
-                cy_row += 18;
+                cy_row += hdr_h;
                 for &cat in *items {
-                    if (cy_row..cy_row + 28).contains(&ry) {
+                    if cy_row + row_h > wh - 10 {
+                        break;
+                    }
+                    if (cy_row..cy_row + row_stride).contains(&ry) {
                         self.navigate(cat, SettingsSubpage::Root);
                         return act;
                     }
-                    cy_row += 28;
+                    cy_row += row_stride;
                 }
             }
             return act;
@@ -2385,33 +3013,41 @@ impl SettingsAppState {
 
         self.search_focused = false;
 
-        // 3. Stage Header Back/Forward navigation
+        // 3. Stage Header Back/Forward & Interactive Breadcrumb Navigation
         let stage_x = SB_W + 1;
         let stage_w = ww - SB_W - 1;
-        if (12..=44).contains(&ry) {
-            if (stage_x + 20..=stage_x + 48).contains(&rx) {
-                self.go_back();
-                return act;
-            }
-            if (stage_x + 52..=stage_x + 80).contains(&rx) {
-                self.go_forward();
-                return act;
-            }
-        }
-
-        // 4. Right Stage Scroll-Adjusted Hit-Testing
         if ry <= STAGE_HEADER_H {
+            self.beta_dropdown_open = false;
+            if (9..=39).contains(&ry) {
+                if (stage_x + 20..=stage_x + 48).contains(&rx) {
+                    self.go_back();
+                    return act;
+                }
+                if (stage_x + 52..=stage_x + 80).contains(&rx) {
+                    self.go_forward();
+                    return act;
+                }
+                if self.subpage != SettingsSubpage::Root && (stage_x + 90..=stage_x + 215).contains(&rx) {
+                    self.navigate(self.category, SettingsSubpage::Root);
+                    return act;
+                }
+            }
             return act;
         }
-        let cw = (stage_w - 48).min(600);
+
+        // 4. Right Stage Scroll-Adjusted Hit-Testing (clamped consistently with `draw()`)
+        let scroll_y = self.stage_scroll_y.clamp(0, self.stage_max_scroll(ww, wh));
+        self.stage_scroll_y = scroll_y;
+        let cw = Self::stage_content_width(ww);
         let cx = stage_x + (stage_w - cw) / 2;
         let lx = rx - cx;
-        let ly = (ry - STAGE_TOP_PAD) + self.stage_scroll_y;
+        let ly = (ry - STAGE_TOP_PAD) + scroll_y;
         if lx < 0 || lx > cw || ly < -10 {
             self.beta_dropdown_open = false;
             return act;
         }
 
+        let tr = ctx.locale == 1;
         match self.category {
             SettingsCategory::Appearance => {
                 // Header `Randomize` button
@@ -2419,16 +3055,14 @@ impl SettingsAppState {
                     act.randomize_theme = true;
                     return act;
                 }
-                // Section 1: 2×6 Themes Grid (`grid_y = 28`, `row_stride = 88`)
+                // Section 1: Adaptive `2×6` / `3×4` Themes Grid (exact shared metrics!)
                 let grid_y = 28;
                 let gap_x = 10;
-                let cols = 6;
-                let sw_w = (cw - gap_x * (cols - 1)) / cols;
-                let row_stride = 88;
-                if (grid_y..grid_y + 2 * row_stride).contains(&ly) {
-                    let col = (lx / (sw_w + gap_x)).clamp(0, 5) as usize;
-                    let row = ((ly - grid_y) / row_stride).clamp(0, 1) as usize;
-                    let idx = row * 6 + col;
+                let (cols, rows, sw_w, row_stride, grid_h) = Self::themes_grid_metrics(cw);
+                if (grid_y..grid_y + grid_h).contains(&ly) {
+                    let col = (lx / (sw_w + gap_x)).clamp(0, cols - 1) as usize;
+                    let row = ((ly - grid_y) / row_stride).clamp(0, rows - 1) as usize;
+                    let idx = row * (cols as usize) + col;
                     if idx < OS_THEMES.len() {
                         let preset = OS_THEMES[idx];
                         self.store.wallpaper_idx = preset.wallpaper_idx;
@@ -2437,118 +3071,130 @@ impl SettingsAppState {
                             _ => AppearanceTheme::Dark,
                         };
                         act.apply_theme_preset = Some(idx);
-                        act.toast = Some(format!("Theme -> {} ({})", preset.name, preset.mode.label()));
+                        act.toast = Some(format!("{} -> {} ({})", if tr { "Tema" } else { "Theme" }, preset.name, preset.mode.label_i18n(tr)));
                         return act;
                     }
                 }
 
-                // Section 2: Customize 3-Column Bento (`card_y = 234..430`)
-                let card_y = grid_y + 2 * row_stride + 30;
-                let col1_x = 16;
-                let col1_w = 104;
-                let d1_x = col1_x + col1_w + 16;
-                let col2_x = d1_x + 16;
-                let col2_w = 248;
-                let d2_x = col2_x + col2_w + 16;
-                let col3_x = d2_x + 16;
-                let col3_w = (cw - 16 - col3_x).max(120);
+                // Section 2: Customize Bento (exact shared `CustomizeLayout::compute(cw)` — 100% clickable at all widths!)
+                let card_y = grid_y + grid_h + 30;
+                let cl = CustomizeLayout::compute(cw);
 
-                if (card_y..=card_y + 196).contains(&ly) {
+                if (card_y..=card_y + cl.card_h).contains(&ly) {
                     let cy_in = ly - card_y;
                     // Col 1: Mode (`Day` / `Night` / `Midnight`)
-                    if (col1_x..=col1_x + col1_w).contains(&lx) && (30..=182).contains(&cy_in) {
+                    if (cl.col1_x..=cl.col1_x + cl.col1_w).contains(&lx) && (30..=182).contains(&cy_in) {
                         let mi = ((cy_in - 32) / 50).clamp(0, 2);
                         let mode = ThemeMode::ALL[mi as usize];
-                        self.store.theme = if mode == ThemeMode::Day { AppearanceTheme::Light } else { AppearanceTheme::Dark };
-                        act.set_theme_mode = Some(mode);
-                        act.toast = Some(format!("Mode -> {}", mode.label()));
+                        if mode != ctx.design.mode {
+                            self.store.theme = if mode == ThemeMode::Day { AppearanceTheme::Light } else { AppearanceTheme::Dark };
+                            act.set_theme_mode = Some(mode);
+                            act.toast = Some(format!("{} -> {}", if tr { "Mod" } else { "Mode" }, mode.label_i18n(tr)));
+                        }
                         return act;
                     }
                     // Col 2: Accent Orbs + Glass Opacity + Window Corners
-                    if (col2_x..=col2_x + col2_w).contains(&lx) {
+                    if (cl.col2_x..=cl.col2_x + cl.col2_w).contains(&lx) && cy_in <= 186 {
                         if (30..=62).contains(&cy_in) {
-                            let ai = ((lx - col2_x) / 31).clamp(0, 7) as usize;
+                            let orb_span = (cl.col2_w - 24).max(120) as f32;
+                            let ai = ((((lx - (cl.col2_x + 12)) as f32) * 7.0) / orb_span).round().clamp(0.0, 7.0) as usize;
                             act.set_accent_idx = Some(ai);
-                            act.toast = Some(format!("Accent -> {}", ACCENTS[ai].name));
+                            act.toast = Some(format!("{} -> {}", if tr { "Vurgu" } else { "Accent" }, ACCENTS[ai].name));
                             return act;
                         }
                         if (82..=118).contains(&cy_in) {
-                            let p = ((lx - col2_x).clamp(0, col2_w) as f32) / (col2_w.max(1) as f32);
-                            let op = (170.0 + p * 82.0).round() as u8;
+                            let p = Self::slider_pct(lx, cl.col2_x, cl.col2_w);
+                            let op = (168.0 + p * 84.0).round() as u8;
                             self.drag_slider = DragSlider::GlassOpacity;
                             act.set_glass_opacity = Some(op);
                             return act;
                         }
                         if (144..=182).contains(&cy_in) {
-                            let seg = ((lx - col2_x) * 3 / col2_w.max(1)).clamp(0, 2);
+                            let seg = ((lx - cl.col2_x) * 3 / cl.col2_w.max(1)).clamp(0, 2);
                             let rad = [8.0f32, 16.0, 22.0][seg as usize];
                             act.set_corner_radius = Some(rad);
-                            act.toast = Some(format!("Window Corners -> {}px", rad as i32));
+                            act.toast = Some(format!("{} -> {}px", if tr { "Köşeler" } else { "Window Corners" }, rad as i32));
                             return act;
                         }
                     }
-                    // Col 3: Font Family + Text Size + Reset Default
-                    if (col3_x..=col3_x + col3_w).contains(&lx) {
-                        if (28..=66).contains(&cy_in) {
-                            let fam = if lx < col3_x + col3_w / 2 { FontFamily::PlusJakartaSans } else { FontFamily::Inter };
-                            act.set_font_family = Some(fam);
-                            act.toast = Some(format!("Font -> {}", if fam == FontFamily::PlusJakartaSans { "Plus Jakarta Sans" } else { "Inter" }));
-                            return act;
-                        }
-                        if (92..=130).contains(&cy_in) {
-                            let sc = ((lx - col3_x) * 3 / col3_w.max(1)).clamp(0, 2) as u8;
-                            act.set_font_scale = Some(sc);
-                            act.toast = Some(format!("Text Size -> {}", ["Compact", "Balanced", "Large"][sc as usize]));
-                            return act;
-                        }
-                        if (144..=182).contains(&cy_in) {
-                            act.reset_theme = true;
-                            act.toast = Some(String::from("Theme reset to default"));
-                            return act;
-                        }
+                    // Typography (Font Family + Text Size) + Reset Default (works in both Wide & Stacked Narrow!)
+                    let (fx, fy, fw, fh) = cl.font_rect;
+                    if (fx..=fx + fw).contains(&lx) && (fy - 4..=fy + fh + 4).contains(&cy_in) {
+                        let fam = if lx < fx + fw / 2 { FontFamily::PlusJakartaSans } else { FontFamily::Inter };
+                        act.set_font_family = Some(fam);
+                        act.toast = Some(format!("Font -> {}", if fam == FontFamily::PlusJakartaSans { "Plus Jakarta Sans" } else { "Inter" }));
+                        return act;
+                    }
+                    let (sx, sy, sw, sh) = cl.size_rect;
+                    if (sx..=sx + sw).contains(&lx) && (sy - 4..=sy + sh + 4).contains(&cy_in) {
+                        let sc = ((lx - sx) * 3 / sw.max(1)).clamp(0, 2) as u8;
+                        act.set_font_scale = Some(sc);
+                        act.toast = Some(format!("{} -> {}", if tr { "Metin Boyutu" } else { "Text Size" }, ["Compact", "Balanced", "Large"][sc as usize]));
+                        return act;
+                    }
+                    let (rx_b, ry_b, rw_b, rh_b) = cl.reset_rect;
+                    if (rx_b..=rx_b + rw_b).contains(&lx) && (ry_b - 4..=ry_b + rh_b + 4).contains(&cy_in) {
+                        act.reset_theme = true;
+                        act.toast = Some(String::from(if tr { "Tema varsayılana sıfırlandı" } else { "Theme reset to default" }));
+                        return act;
                     }
                 }
 
-                // Section 3: Desktop, Dock & Top Bar (`dk_y = card_y + 196 + 44`)
-                let dk_y = card_y + 196 + 44;
-                if (dk_y..=dk_y + 286).contains(&ly) {
+                // Section 3: Desktop, Dock & Top Bar (exact shared `DockSectionLayout::compute(cw)` + High Contrast row!)
+                let dk_y = card_y + cl.card_h + 44;
+                let dl = DockSectionLayout::compute(cw);
+                if (dk_y..=dk_y + dl.dk_h).contains(&ly) {
                     let dy_in = ly - dk_y;
-                    if (8..=46).contains(&dy_in) && lx >= cw - 256 {
-                        let seg = ((lx - (cw - 252)) * 3 / 236).clamp(0, 2) as usize;
+                    let (dsx, dsy, dsw, dsh) = dl.dock_seg;
+                    let (tsx, tsy, tsw, tsh) = dl.topbar_seg;
+                    if (dsy - 4..=dsy + dsh + 4).contains(&dy_in) && (dsx..=dsx + dsw).contains(&lx) {
+                        let seg = ((lx - dsx) * 3 / dsw.max(1)).clamp(0, 2) as usize;
                         let ds = DockStyle::ALL[seg];
                         act.set_dock_style = Some(ds);
-                        act.toast = Some(format!("Dock Style -> {}", ds.label()));
-                    } else if (72..=106).contains(&dy_in) {
-                        let p = ((lx - 16).clamp(0, cw - 32) as f32) / ((cw - 32).max(1) as f32);
+                        act.toast = Some(format!("{} -> {}", if tr { "Dock Stili" } else { "Dock Style" }, ds.label_i18n(tr)));
+                    } else if (dl.r2_y + 18..=dl.r2_y + 56).contains(&dy_in) {
+                        let p = Self::slider_pct(lx, 16, cw - 32);
                         let sz = (36.0 + p * 20.0).round() as u16;
                         self.store.dock_icon_size = sz;
                         self.drag_slider = DragSlider::DockSize;
                         act.set_dock_size = Some(sz);
-                    } else if (108..=152).contains(&dy_in) {
+                    } else if (dl.r3_y..dl.r4_y).contains(&dy_in) {
                         act.set_dock_magnify = Some(!ctx.design.dock_magnify);
-                    } else if (152..=196).contains(&dy_in) {
+                    } else if (dl.r4_y..dl.r5_y).contains(&dy_in) {
                         self.store.dock_auto_hide = !ctx.design.dock_auto_hide;
                         act.set_dock_auto_hide = Some(self.store.dock_auto_hide);
-                    } else if (196..=242).contains(&dy_in) && lx >= cw - 228 {
-                        let seg = usize::from(lx >= cw - 120);
+                    } else if (tsy - 4..=tsy + tsh + 4).contains(&dy_in) && (tsx..=tsx + tsw).contains(&lx) {
+                        let seg = usize::from(lx >= tsx + tsw / 2);
                         let ts = TopBarStyle::ALL[seg];
                         act.set_topbar_style = Some(ts);
-                        act.toast = Some(format!("Top Bar -> {}", ts.label()));
-                    } else if (242..=286).contains(&dy_in) {
+                        act.toast = Some(format!("{} -> {}", if tr { "Üst Çubuk" } else { "Top Bar" }, ts.label_i18n(tr)));
+                    } else if (dl.r6_y..dl.r7_y).contains(&dy_in) {
                         act.set_desktop_widgets = Some(!ctx.design.desktop_widgets);
+                    } else if (dl.r7_y..=dl.dk_h).contains(&dy_in) {
+                        let next_hc = !ctx.design.high_contrast;
+                        act.set_high_contrast = Some(next_hc);
+                        act.toast = Some(String::from(if tr {
+                            if next_hc { "Yüksek Kontrast açıldı" } else { "Yüksek Kontrast kapatıldı" }
+                        } else if next_hc {
+                            "High Contrast Borders enabled"
+                        } else {
+                            "High Contrast Borders disabled"
+                        }));
                     }
                 }
             }
             SettingsCategory::Account => {
                 if self.subpage == SettingsSubpage::AccountSeals {
-                    if ly <= 48 {
+                    let cols: i32 = if cw < 430 { 2 } else { 3 };
+                    let rows: i32 = if cols == 2 { 6 } else { 4 };
+                    if (0..=48).contains(&ly) {
                         self.achievements.notifications_enabled = !self.achievements.notifications_enabled;
-                    } else if ly >= 60 {
+                    } else if (60..=60 + rows * 94).contains(&ly) {
                         let gap = 10;
-                        let card_w = (cw - gap * 2) / 3;
-                        let col = (lx / (card_w + gap)).clamp(0, 2) as usize;
-                        let row = ((ly - 60) / 94).clamp(0, 3) as usize;
-                        self.selected_seal_idx = (row * 3 + col).min(11);
+                        let card_w = (cw - gap * (cols - 1)) / cols;
+                        let col = (lx / (card_w + gap)).clamp(0, cols - 1) as usize;
+                        let row = ((ly - 60) / 94).clamp(0, rows - 1) as usize;
+                        self.selected_seal_idx = (row * (cols as usize) + col).min(11);
                     }
                 } else if self.account.is_signed_in() {
                     if (16..=54).contains(&ly) && lx >= cw - 102 {
@@ -2573,15 +3219,19 @@ impl SettingsAppState {
                         }
                     } else if (292..=422).contains(&ly) {
                         self.navigate(SettingsCategory::Account, SettingsSubpage::AccountSeals);
-                    } else if ly >= 468 && lx >= cw - 72 {
-                        let idx = ((ly - 468) / 24).clamp(0, 1) as usize;
+                    } else if ly >= 470 && lx >= cw - 72 {
+                        let idx = ((ly - 470) / 26) as usize;
                         let dev_id = self.account.signed_in().and_then(|u| u.devices.get(idx)).map(|d| d.id);
                         if let Some(id) = dev_id && self.account.remove_device(id) {
                             act.toast = Some(String::from("Device removed from account"));
                         }
                     }
                 } else if (164..=204).contains(&ly) {
-                    self.open_sign_in_sheet(lx >= cw / 2);
+                    if (cw / 2 - 138..=cw / 2 - 4).contains(&lx) {
+                        self.open_sign_in_sheet(false);
+                    } else if (cw / 2 + 4..=cw / 2 + 138).contains(&lx) {
+                        self.open_sign_in_sheet(true);
+                    }
                 } else if (240..=370).contains(&ly) {
                     self.navigate(SettingsCategory::Account, SettingsSubpage::AccountSeals);
                 }
@@ -2608,21 +3258,23 @@ impl SettingsAppState {
                 }
             }
             SettingsCategory::Network => {
-                match (ly / 46).clamp(0, 3) {
-                    0 => self.navigate(SettingsCategory::Wifi, SettingsSubpage::WifiDetails),
-                    2 => {
-                        self.store.firewall_enabled = !self.store.firewall_enabled;
-                        act.set_firewall = Some(self.store.firewall_enabled);
+                if (0..184).contains(&ly) {
+                    match ly / 46 {
+                        0 => self.navigate(SettingsCategory::Wifi, SettingsSubpage::WifiDetails),
+                        2 => {
+                            self.store.firewall_enabled = !self.store.firewall_enabled;
+                            act.set_firewall = Some(self.store.firewall_enabled);
+                        }
+                        3 => {
+                            self.store.vpn_connected = !self.store.vpn_connected;
+                            act.toast = Some(if self.store.vpn_connected { "VPN Connected" } else { "VPN Disconnected" }.into());
+                        }
+                        _ => {}
                     }
-                    3 => {
-                        self.store.vpn_connected = !self.store.vpn_connected;
-                        act.toast = Some(if self.store.vpn_connected { "VPN Connected" } else { "VPN Disconnected" }.into());
-                    }
-                    _ => {}
                 }
             }
             SettingsCategory::Bluetooth => {
-                if ly <= 52 {
+                if (0..=52).contains(&ly) {
                     self.store.bluetooth_enabled = !self.store.bluetooth_enabled;
                     act.set_bluetooth = Some(self.store.bluetooth_enabled);
                 } else if self.store.bluetooth_enabled && ly >= 78 {
@@ -2661,32 +3313,41 @@ impl SettingsAppState {
                     }
                 }
                 SettingsSubpage::GeneralStorage => {
-                    if (152..=206).contains(&ly) {
+                    let y2_off = if cw < 460 { 172 } else { 152 };
+                    if (y2_off..=y2_off + 54).contains(&ly) {
                         self.store.auto_empty_trash_30d = !self.store.auto_empty_trash_30d;
-                    } else if (206..=264).contains(&ly) && lx >= cw - 140 {
+                    } else if (y2_off + 54..=y2_off + 112).contains(&ly) && lx >= cw - 140 {
                         let mb = self.store.run_optimize_storage();
                         act.toast = Some(format!("Storage optimized ({mb} MB deduplicated)"));
                     }
                 }
                 SettingsSubpage::GeneralLanguage => {
-                    if ly < 46 {
+                    if (0..46).contains(&ly) {
                         self.store.language_idx = (self.store.language_idx + 1) % 3;
-                    } else if ly < 92 {
+                        act.set_locale = Some(match self.store.language_idx {
+                            1 => 1,
+                            2 => 5,
+                            _ => 0,
+                        });
+                        act.toast = Some(format!("Language -> {}", self.store.language_label()));
+                    } else if (46..92).contains(&ly) {
                         self.store.region_idx = (self.store.region_idx + 1) % 3;
                     }
                 }
                 SettingsSubpage::GeneralStartupItems => {
-                    if let Some(item) = self.store.startup_items.get_mut((ly / 46) as usize) {
+                    if ly >= 0
+                        && let Some(item) = self.store.startup_items.get_mut((ly / 46) as usize)
+                    {
                         item.1 = !item.1;
                     }
                 }
                 SettingsSubpage::GeneralDefaultApps => {
-                    if ly < 46 {
+                    if (0..46).contains(&ly) {
                         self.store.default_browser = if self.store.default_browser == "Atlas" { String::from("Chrome") } else { String::from("Atlas") };
                     }
                 }
                 SettingsSubpage::GeneralRecovery => {
-                    if ly < 62 && lx >= cw - 160 {
+                    if (0..62).contains(&ly) && lx >= cw - 160 {
                         self.blueprint_restored = true;
                         act.toast = Some(String::from("System Blueprint restored (6 apps verified)"));
                     } else if (62..=124).contains(&ly) && lx >= cw - 160 {
@@ -2714,7 +3375,7 @@ impl SettingsAppState {
                     let ri = ((lx - (cw - 204)) * 3 / 188).clamp(0, 2);
                     self.store.refresh_rate_hz = [60, 120, 144][ri as usize];
                 } else if (356..=396).contains(&ly) {
-                    let p = ((lx - 16).clamp(0, cw - 32) as f32) / ((cw - 32).max(1) as f32);
+                    let p = Self::slider_pct(lx, 16, cw - 32);
                     let br = (45.0 + p * 55.0).round() as u8;
                     self.drag_slider = DragSlider::Brightness;
                     act.set_brightness = Some(br);
@@ -2730,9 +3391,9 @@ impl SettingsAppState {
                 }
             }
             SettingsCategory::Sound => {
-                if (28..=62).contains(&ly) {
-                    let p = ((lx - 16).clamp(0, cw - 32) * 100) / (cw - 32).max(1);
-                    self.store.output_volume = p.clamp(0, 100) as u8;
+                if (26..=62).contains(&ly) {
+                    let p = Self::slider_pct(lx, 16, cw - 32);
+                    self.store.output_volume = (p * 100.0).round().clamp(0.0, 100.0) as u8;
                     self.drag_slider = DragSlider::Volume;
                     act.set_volume = Some(self.store.output_volume);
                 } else if (64..=110).contains(&ly) {
@@ -2746,17 +3407,18 @@ impl SettingsAppState {
             }
             SettingsCategory::KeyboardMouse => {
                 if self.subpage == SettingsSubpage::Root {
-                    if (28..=62).contains(&ly) {
-                        let r = (((lx - 16).clamp(0, cw - 32) * 9) / (cw - 32).max(1) + 1).clamp(1, 10) as u8;
+                    if (24..=66).contains(&ly) {
+                        let p = Self::slider_pct(lx, 16, cw - 32);
+                        let r = (1.0 + p * 9.0).round().clamp(1.0, 10.0) as u8;
                         self.store.key_repeat_rate = r;
                         self.drag_slider = DragSlider::KeyRepeat;
-                    } else if (64..=110).contains(&ly) {
+                    } else if (78..=124).contains(&ly) {
                         self.store.keyboard_layout_idx = (self.store.keyboard_layout_idx + 1) % 3;
-                    } else if (110..=156).contains(&ly) {
+                    } else if (124..=170).contains(&ly) {
                         self.store.natural_scrolling = !self.store.natural_scrolling;
-                    } else if (156..=202).contains(&ly) {
+                    } else if (170..=216).contains(&ly) {
                         self.store.tap_to_click = !self.store.tap_to_click;
-                    } else if (202..=250).contains(&ly) {
+                    } else if (216..=264).contains(&ly) {
                         self.navigate(SettingsCategory::KeyboardMouse, SettingsSubpage::KeyboardShortcuts);
                     }
                 }
@@ -2801,17 +3463,28 @@ impl SettingsAppState {
                     }
                 }
                 SettingsSubpage::PrivacySshKeys => {
+                    let btn_w = if cw < 430 { 90 } else { 108 };
+                    let b2_x = cw - 16 - btn_w;
+                    let b1_x = b2_x - 8 - btn_w;
                     if (12..=48).contains(&ly) {
-                        if (cw - 244..=cw - 130).contains(&lx) {
+                        if (b1_x..=b1_x + btn_w).contains(&lx) {
                             act.generate_ssh_key = true;
-                        } else if lx >= cw - 126 {
+                        } else if (b2_x..=b2_x + btn_w).contains(&lx) {
                             act.copy_ssh_pubkey = true;
                         }
                     }
                 }
                 SettingsSubpage::PrivacyAppPermissions => {
-                    if (30..=64).contains(&ly) {
-                        self.selected_perm_app = ((lx - 16) / 94).clamp(0, 3) as usize;
+                    let count = self.store.app_permissions.len().max(1) as i32;
+                    let pill_gap = 8;
+                    let pill_w = ((cw - 32 - pill_gap * (count - 1)) / count).clamp(64, 86);
+                    let stride = pill_w + pill_gap;
+                    if (30..=64).contains(&ly) && lx >= 16 {
+                        let rel = lx - 16;
+                        let idx = (rel / stride) as usize;
+                        if rel % stride <= pill_w && idx < self.store.app_permissions.len() {
+                            self.selected_perm_app = idx;
+                        }
                     } else if let Some(app) = self.store.app_permissions.get_mut(self.selected_perm_app) {
                         if (74..=126).contains(&ly) {
                             app.network_access = !app.network_access;
@@ -2823,7 +3496,7 @@ impl SettingsAppState {
                     }
                 }
                 SettingsSubpage::PrivacyTelemetryPool => {
-                    if ly <= 62 {
+                    if (0..=62).contains(&ly) {
                         self.telemetry.enabled = !self.telemetry.enabled;
                         if self.telemetry.enabled {
                             let _ = self.telemetry.emit_payload();
@@ -2840,10 +3513,11 @@ impl SettingsAppState {
                         self.telemetry.crash_compat = !self.telemetry.crash_compat;
                     } else if (234..=286).contains(&ly) && self.telemetry.enabled {
                         self.telemetry.leancore_metrics = !self.telemetry.leancore_metrics;
-                    } else if (302..=366).contains(&ly) {
-                        if lx < cw / 2 {
+                    } else if (314..=354).contains(&ly) {
+                        let btn_w = ((cw - 44) / 2).min(200);
+                        if (14..=18 + btn_w).contains(&lx) {
                             self.overlay = Some(SettingsOverlay::TelemetryPayloadInspector);
-                        } else {
+                        } else if (cw - 18 - btn_w..=cw - 14).contains(&lx) {
                             let _old = self.telemetry.delete_contributed_data();
                             act.toast = Some(String::from("Contributed telemetry deleted & blind token rotated"));
                         }
@@ -2853,7 +3527,7 @@ impl SettingsAppState {
             },
             SettingsCategory::SoftwareUpdate => {
                 if self.beta_dropdown_open {
-                    let dd_w = 136;
+                    let dd_w = 156;
                     let dd_x = cw - dd_w - 16;
                     let py = 194 + 70 + 32;
                     if (dd_x - 4..=dd_x + dd_w).contains(&lx) && (py..=py + 92).contains(&ly) {
@@ -2875,14 +3549,16 @@ impl SettingsAppState {
                     return act;
                 }
                 if (114..=160).contains(&ly) && lx >= cw - 152 {
-                    if ctx.ota_available {
-                        act.start_update = true;
-                    } else {
-                        act.check_updates = true;
+                    if !ctx.ota_checking && !ctx.ota_updating {
+                        if ctx.ota_available {
+                            act.start_update = true;
+                        } else {
+                            act.check_updates = true;
+                        }
                     }
                 } else if (194..250).contains(&ly) {
                     self.store.automatic_updates = !self.store.automatic_updates;
-                } else if (250..=306).contains(&ly) && lx >= cw - 160 {
+                } else if (250..=306).contains(&ly) && lx >= cw - 178 {
                     self.beta_dropdown_open = !self.beta_dropdown_open;
                 }
             }
@@ -2890,17 +3566,28 @@ impl SettingsAppState {
         act
     }
 
-    /// Real-time 60 FPS mouse drag handler for Dual-Monitor arrangement AND all live Settings sliders!
-    pub fn on_mouse_move(&mut self, x: i32, y: i32, wx: i32, wy: i32, ww: i32) -> SettingsAction {
+    /// Real-time 60 FPS mouse hover + drag handler for Dual-Monitor arrangement AND all live Settings sliders!
+    pub fn on_mouse_move(&mut self, x: i32, y: i32, wx: i32, wy: i32, ww: i32, wh: i32) -> SettingsAction {
         let mut act = SettingsAction::default();
+        let rx = x - wx;
+        let ry = y - wy;
+        if (0..=ww).contains(&rx) && (0..=wh).contains(&ry) {
+            self.hover_rx = rx;
+            self.hover_ry = ry;
+        } else {
+            self.hover_rx = -1;
+            self.hover_ry = -1;
+        }
+
         let stage_x = SB_W + 1;
         let stage_w = ww - SB_W - 1;
-        let cw = (stage_w - 48).min(600);
+        let cw = Self::stage_content_width(ww);
         let cx = stage_x + (stage_w - cw) / 2;
-        let lx = (x - wx) - cx;
+        let lx = rx - cx;
 
         if self.dragging_monitor {
-            let ly = (y - wy - STAGE_TOP_PAD) + self.stage_scroll_y;
+            let scroll_y = self.stage_scroll_y.clamp(0, self.stage_max_scroll(ww, wh));
+            let ly = (ry - STAGE_TOP_PAD) + scroll_y;
             let m1_x = cw / 2 - 126;
             self.store.secondary_monitor_dx = (lx - self.drag_mon_ox - m1_x).clamp(-124, 150);
             self.store.secondary_monitor_dy = (ly - self.drag_mon_oy - 48).clamp(-16, 36);
@@ -2910,28 +3597,28 @@ impl SettingsAppState {
         match self.drag_slider {
             DragSlider::None => {}
             DragSlider::GlassOpacity => {
-                let col2_x = 16 + 104 + 16 + 16;
-                let col2_w = 248;
-                let p = ((lx - col2_x).clamp(0, col2_w) as f32) / (col2_w as f32);
-                act.set_glass_opacity = Some((170.0 + p * 82.0).round() as u8);
+                let cl = CustomizeLayout::compute(cw);
+                let p = Self::slider_pct(lx, cl.col2_x, cl.col2_w);
+                act.set_glass_opacity = Some((168.0 + p * 84.0).round() as u8);
             }
             DragSlider::DockSize => {
-                let p = ((lx - 16).clamp(0, cw - 32) as f32) / ((cw - 32).max(1) as f32);
+                let p = Self::slider_pct(lx, 16, cw - 32);
                 let sz = (36.0 + p * 20.0).round() as u16;
                 self.store.dock_icon_size = sz;
                 act.set_dock_size = Some(sz);
             }
             DragSlider::Brightness => {
-                let p = ((lx - 16).clamp(0, cw - 32) as f32) / ((cw - 32).max(1) as f32);
+                let p = Self::slider_pct(lx, 16, cw - 32);
                 act.set_brightness = Some((45.0 + p * 55.0).round() as u8);
             }
             DragSlider::Volume => {
-                let p = ((lx - 16).clamp(0, cw - 32) * 100) / (cw - 32).max(1);
-                self.store.output_volume = p.clamp(0, 100) as u8;
+                let p = Self::slider_pct(lx, 16, cw - 32);
+                self.store.output_volume = (p * 100.0).round().clamp(0.0, 100.0) as u8;
                 act.set_volume = Some(self.store.output_volume);
             }
             DragSlider::KeyRepeat => {
-                let r = (((lx - 16).clamp(0, cw - 32) * 9) / (cw - 32).max(1) + 1).clamp(1, 10) as u8;
+                let p = Self::slider_pct(lx, 16, cw - 32);
+                let r = (1.0 + p * 9.0).round().clamp(1.0, 10.0) as u8;
                 self.store.key_repeat_rate = r;
             }
         }
@@ -2948,6 +3635,9 @@ impl SettingsAppState {
         if let Some(ov) = &mut self.overlay {
             if ch == 27 {
                 self.overlay = None;
+                if matches!(self.account, AccountSession::PairingPending(_)) {
+                    self.account = AccountSession::SignedOut;
+                }
                 return act;
             }
             if let SettingsOverlay::SignIn {
@@ -2971,12 +3661,12 @@ impl SettingsAppState {
                     } else {
                         pass_buf.pop();
                     }
-                } else if (0x20..=0x7E).contains(&ch)
+                } else if ((0x20..=0x7E).contains(&ch) || (ch >= 0xA0 && !(0xE000..=0xF8FF).contains(&ch)))
                     && let Some(c) = char::from_u32(ch)
                 {
-                    if *active_field == 0 && email_buf.len() < 34 {
+                    if *active_field == 0 && email_buf.chars().count() < 34 {
                         email_buf.push(c);
-                    } else if *active_field == 1 && pass_buf.len() < 28 {
+                    } else if *active_field == 1 && pass_buf.chars().count() < 28 {
                         pass_buf.push(c);
                     }
                 }
@@ -2996,8 +3686,8 @@ impl SettingsAppState {
                 }
             } else if ch == 8 {
                 self.search_query.pop();
-            } else if (0x20..=0x7E).contains(&ch)
-                && self.search_query.len() < 24
+            } else if ((0x20..=0x7E).contains(&ch) || (ch >= 0xA0 && !(0xE000..=0xF8FF).contains(&ch)))
+                && self.search_query.chars().count() < 24
                 && let Some(c) = char::from_u32(ch)
             {
                 self.search_query.push(c);

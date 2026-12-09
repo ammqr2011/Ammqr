@@ -16,11 +16,13 @@ use ammqr_core::atlas_engine::{AtlasBrowserEngine, AtlasTab, extract_display_dom
 use ammqr_core::atlas_web::{HitKind, PaintOp, Rgba, TextAlign};
 
 use crate::gfx::{
-    FB_LEN, HEIGHT, WIDTH, draw_aa_line, draw_progress_pie, draw_rounded_border, draw_soft_shadow,
-    draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_refresh, draw_sym_search_sm,
-    fill_aa_circle, fill_rect_alpha, fill_rounded_rect,
+    BottomCornerBackdrop, FB_LEN, HEIGHT, WIDTH, draw_aa_line, draw_progress_pie, draw_rounded_border,
+    draw_soft_shadow, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_refresh, draw_sym_search_sm,
+    draw_sym_spinner, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
 };
 use crate::text::{FontKind, TextEngine};
+use crate::theme::ThemePalette;
+use crate::widgets::draw_toggle_themed;
 
 const TAB_BAR_H: i32 = 34;
 const NAV_BAR_H: i32 = 40;
@@ -34,72 +36,87 @@ pub struct AtlasAction {
 }
 
 /// Theme-adaptive palette for the Ladybird browser chrome ONLY (never alters webpage colors!).
+/// Derived directly from the OS `ThemePalette` (`Day`, `Night`, `Midnight OLED`, `Forest`, `Canvas Warm`, `Nord`).
 #[derive(Clone, Copy)]
 struct ChromePalette {
     bar_bg: u32,
+    bar_alpha: u8,
     tab_active_bg: u32,
     tab_idle_bg: u32,
     field_bg: u32,
     field_border: u32,
+    field_border_a: u8,
     divider: u32,
+    divider_a: u8,
     ink: u32,
     sub: u32,
     muted: u32,
+    ink_on_accent: u32,
     menu_bg: u32,
     menu_hover: u32,
     start_bg: u32,
     start_card: u32,
+    accent: u32,
+    status_green: u32,
+    status_amber: u32,
+    status_red: u32,
+    radius: f32,
+    is_light: bool,
 }
 
 impl ChromePalette {
-    fn for_mode(light_mode: bool, private: bool) -> Self {
+    fn from_theme(pal: &ThemePalette, private: bool) -> Self {
         if private {
             Self {
                 bar_bg: 0x1A132B,
+                bar_alpha: 246,
                 tab_active_bg: 0x291E45,
                 tab_idle_bg: 0x140E22,
                 field_bg: 0x120D1F,
-                field_border: 0x5B3EA8,
-                divider: 0x322452,
+                field_border: 0x7C5CE6,
+                field_border_a: 185,
+                divider: 0x4A357A,
+                divider_a: 190,
                 ink: 0xF5F3FF,
                 sub: 0xC4B5FD,
                 muted: 0x9483B8,
+                ink_on_accent: pal.ink_on_accent,
                 menu_bg: 0x1D1530,
                 menu_hover: 0x2E224D,
                 start_bg: 0x130E20,
                 start_card: 0x211838,
-            }
-        } else if light_mode {
-            Self {
-                bar_bg: 0xF1F5F9,
-                tab_active_bg: 0xFFFFFF,
-                tab_idle_bg: 0xE2E8F0,
-                field_bg: 0xFFFFFF,
-                field_border: 0xCBD5E1,
-                divider: 0xE2E8F0,
-                ink: 0x0F172A,
-                sub: 0x475569,
-                muted: 0x64748B,
-                menu_bg: 0xFFFFFF,
-                menu_hover: 0xF1F5F9,
-                start_bg: 0xF8FAFC,
-                start_card: 0xFFFFFF,
+                accent: 0xA78BFA,
+                status_green: pal.status_green,
+                status_amber: pal.status_amber,
+                status_red: pal.status_red,
+                radius: pal.radius,
+                is_light: false,
             }
         } else {
             Self {
-                bar_bg: 0x151B28,
-                tab_active_bg: 0x222C3F,
-                tab_idle_bg: 0x111722,
-                field_bg: 0x0D131F,
-                field_border: 0x2B3952,
-                divider: 0x243147,
-                ink: 0xF1F5F9,
-                sub: 0xCBD5E1,
-                muted: 0x8B9BB4,
-                menu_bg: 0x182132,
-                menu_hover: 0x24334D,
-                start_bg: 0x0F1623,
-                start_card: 0x182234,
+                bar_bg: pal.sidebar_bg,
+                bar_alpha: pal.window_alpha.max(228),
+                tab_active_bg: if pal.is_light { 0xFFFFFF } else { pal.window_bg },
+                tab_idle_bg: pal.pill_bg,
+                field_bg: if pal.is_light { 0xFFFFFF } else { pal.input_bg },
+                field_border: pal.card_border,
+                field_border_a: if pal.is_light { 62 } else { pal.card_border_alpha.max(36) },
+                divider: pal.divider,
+                divider_a: if pal.is_light { 42 } else { pal.divider_alpha.max(28) },
+                ink: pal.ink_primary,
+                sub: pal.ink_secondary,
+                muted: pal.ink_tertiary,
+                ink_on_accent: pal.ink_on_accent,
+                menu_bg: pal.card_bg,
+                menu_hover: pal.card_hover,
+                start_bg: pal.window_bg,
+                start_card: pal.card_bg,
+                accent: pal.accent,
+                status_green: pal.status_green,
+                status_amber: pal.status_amber,
+                status_red: pal.status_red,
+                radius: pal.radius,
+                is_light: pal.is_light,
             }
         }
     }
@@ -112,6 +129,7 @@ pub struct AtlasAppState {
     pub url_bar_focused: bool,
     pub url_bar_select_all: bool,
     pub url_bar_text: String,
+    pub autocomplete_idx: Option<usize>,
     /// True when the user clicked the centered search box on the clean Start Page.
     pub start_box_focused: bool,
     /// Single clean `[ ≡ ]` Ladybird menu popover toggle.
@@ -119,6 +137,10 @@ pub struct AtlasAppState {
     pub last_light_mode: bool,
     pub last_locale: usize,
     pub last_window_h: i32,
+    pub tick_ms: u64,
+    pub devtools_scroll: usize,
+    pub last_viewport_healed_count: u32,
+    pub last_viewport_healed_samples: Vec<(u32, &'static str)>,
 }
 
 impl Default for AtlasAppState {
@@ -135,16 +157,28 @@ impl AtlasAppState {
             url_bar_focused: false,
             url_bar_select_all: false,
             url_bar_text: String::new(),
+            autocomplete_idx: None,
             start_box_focused: false,
             menu_open: false,
             last_light_mode: false,
             last_locale: 0,
             last_window_h: 584,
+            tick_ms: 0,
+            devtools_scroll: 0,
+            last_viewport_healed_count: 0,
+            last_viewport_healed_samples: Vec::new(),
         }
     }
 
     pub fn tick(&mut self, dt_ms: u32) {
+        self.tick_ms = self.tick_ms.wrapping_add(dt_ms as u64);
         self.engine.tick_loading(dt_ms);
+    }
+
+    #[inline]
+    fn visible_doc_h(&self, vh: i32) -> i32 {
+        let zp = (self.eco.zoom_pct as i32).clamp(75, 150);
+        ((vh * 100) / zp).max(80)
     }
 
     fn tab_width(&self, ww: i32) -> i32 {
@@ -263,18 +297,28 @@ impl AtlasAppState {
             if let Some(ty) = target_y {
                 let dev_h = if self.engine.devtools_open { 206 } else { 0 };
                 let vh = (self.last_window_h - CHROME_TOP_H - 2 - dev_h).max(160);
-                let max_s = (self.engine.current().content_height - vh).max(0);
+                let vis_doc = self.visible_doc_h(vh);
+                let max_s = (self.engine.current().content_height - vis_doc).max(0);
                 self.engine.current_mut().scroll_y = ty.clamp(0, max_s);
             }
             return;
         }
         self.url_bar_focused = false;
         self.url_bar_select_all = false;
+        self.autocomplete_idx = None;
         self.start_box_focused = false;
         self.menu_open = false;
         self.engine.command_bar_open = false;
+        self.devtools_scroll = 0;
 
-        let resolved = self.eco.resolve_smart_omnibox(trimmed);
+        // Intercept Google `/search?q=...` form submissions (which Google blocks with a JS challenge)
+        // and route seamlessly to Atlas's fast ad-free live search!
+        let mut resolved = self.eco.resolve_smart_omnibox(trimmed);
+        if let Some(g_query) = extract_google_search_query(&resolved)
+            && !g_query.trim().is_empty()
+        {
+            resolved = format!("atlas://search?q={}", ammqr_core::atlas_engine::percent_encode_query(g_query.trim()));
+        }
         let scaled_vw = ((self.viewport_width(ww) * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
         self.engine.navigate(&resolved, scaled_vw);
         let title = self.engine.current().title.clone();
@@ -287,6 +331,7 @@ impl AtlasAppState {
         self.engine.downloads_open = false;
         self.start_box_focused = false;
         self.url_bar_focused = true;
+        self.autocomplete_idx = None;
         let cur = self.engine.current();
         self.url_bar_text = if cur.is_start_page {
             String::new()
@@ -302,19 +347,21 @@ impl AtlasAppState {
     pub fn draw(
         &mut self,
         fb: &mut [u8; FB_LEN],
-        _blur: &[u8; FB_LEN],
+        blur: &[u8; FB_LEN],
         text: &mut TextEngine,
         wx: i32,
         wy: i32,
         ww: i32,
         wh: i32,
-        accent: u32,
-        light_mode: bool,
+        theme_pal: &ThemePalette,
+        mx: i32,
+        my: i32,
     ) {
-        self.last_light_mode = light_mode;
+        self.last_light_mode = theme_pal.is_light;
         self.last_window_h = wh;
         text.set_auto_heal_glyphs(self.eco.settings.auto_heal_glyphs);
-        let pal = ChromePalette::for_mode(light_mode, self.eco.private_window);
+        let pal = ChromePalette::from_theme(theme_pal, self.eco.private_window);
+        let accent = pal.accent;
 
         // Auto-relayout if window width changed (e.g. Maximize / Snap / Corner Resize!)
         let expected_vw = ((self.viewport_width(ww) * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
@@ -322,27 +369,42 @@ impl AtlasAppState {
             self.relayout_visible(ww);
         }
 
-        // Clean window background base (rounded frame)
-        fill_rounded_rect(fb, wx, wy, ww, wh, 14.0, pal.bar_bg, 255);
+        // Capture exact backdrop behind the two bottom rounded corners BEFORE drawing viewport/drawers
+        // so scrolled webpages, DevTools & Settings NEVER poke sharp 90° square corners past `pal.radius`!
+        let corners = BottomCornerBackdrop::capture(fb, wx, wy, ww, wh, pal.radius);
+
+        // Clean frosted glass window frame matching OS Tri-Mode (`Day` / `Night` / `Midnight OLED` / `Forest` / `Canvas`)
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            wx,
+            wy,
+            ww,
+            wh,
+            pal.radius,
+            pal.bar_bg,
+            pal.bar_alpha,
+            theme_pal.border,
+            theme_pal.border_alpha,
+        );
 
         // 1. Minimal Ladybird Tab Strip (`34px`)
-        self.draw_tab_strip(fb, text, wx, wy, ww, accent, pal);
+        self.draw_tab_strip(fb, text, wx, wy, ww, accent, pal, mx, my);
 
         // 2. Single Clean Navigation Toolbar (`40px`) + Direct DevTools (`</>`) & Settings (`⚙`) pills
-        self.draw_nav_toolbar(fb, text, wx, wy + TAB_BAR_H, ww, accent, pal);
+        self.draw_nav_toolbar(fb, text, wx, wy + TAB_BAR_H, ww, accent, pal, mx, my);
 
-        // Crisp 1px chrome bottom divider + Sleek Modern 2px Animated Loading Shimmer Progress Bar (NO primitive Loading screen!)
-        fill_rect_alpha(fb, wx + 1, wy + CHROME_TOP_H, ww - 2, 1, pal.divider, 255);
+        // Crisp 1px chrome bottom divider + Sleek Modern 2px Animated Loading Shimmer Progress Bar
+        fill_rect_alpha(fb, wx + 1, wy + CHROME_TOP_H, ww - 2, 1, pal.divider, pal.divider_a);
         let cur_loading = self.engine.current().is_loading;
         let cur_prog = self.engine.current().load_progress;
         if cur_loading {
             let pw = (((ww - 2) as f32) * cur_prog.clamp(0.08, 0.96)) as i32;
             fill_rect_alpha(fb, wx + 1, wy + CHROME_TOP_H - 1, pw, 2, accent, 255);
-            // Leading subtle luminous tip
             fill_rect_alpha(fb, (wx + 1 + pw - 22).max(wx + 1), wy + CHROME_TOP_H - 1, 22.min(pw), 2, 0xFFFFFF, 140);
         }
 
-        // 3. Full-Bleed Web Viewport (supports Split View side-by-side too!)
+        // 3. Full-Bleed Web Viewport (wrapped in per-viewport glyph audit for 100% accurate Render Doctor!)
         let dr_w = self.right_drawer_w();
         let dev_h = if self.engine.devtools_open { 206 } else { 0 };
         let vx = wx + 1;
@@ -350,6 +412,7 @@ impl AtlasAppState {
         let vw = (ww - dr_w - 2).max(240);
         let vh = (wh - CHROME_TOP_H - 2 - dev_h).max(120);
 
+        text.begin_viewport_glyph_audit();
         if self.eco.split_view.active && self.engine.tabs.len() >= 2 && self.eco.split_view.secondary_tab_idx < self.engine.tabs.len() {
             let left_w = (vw / 2) - 1;
             let right_x = vx + left_w + 2;
@@ -361,36 +424,39 @@ impl AtlasAppState {
                 self.eco.split_view.secondary_tab_idx
             };
             if self.engine.tabs[active_idx].is_start_page {
-                self.draw_start_page(fb, text, vx, vy, left_w, vh, accent, pal);
+                self.draw_start_page(fb, text, vx, vy, left_w, vh, accent, pal, mx, my);
             } else {
-                self.draw_web_viewport_for_tab(fb, text, active_idx, vx, vy, left_w, vh, accent);
+                self.draw_web_viewport_for_tab(fb, text, active_idx, vx, vy, left_w, vh, accent, pal, mx, my);
             }
-            fill_rect_alpha(fb, vx + left_w, vy, 2, vh, pal.divider, 255);
+            fill_rect_alpha(fb, vx + left_w, vy, 2, vh, pal.divider, pal.divider_a);
             if self.engine.tabs[sec_idx].is_start_page {
-                self.draw_start_page(fb, text, right_x, vy, right_w, vh, accent, pal);
+                self.draw_start_page(fb, text, right_x, vy, right_w, vh, accent, pal, mx, my);
             } else {
-                self.draw_web_viewport_for_tab(fb, text, sec_idx, right_x, vy, right_w, vh, accent);
+                self.draw_web_viewport_for_tab(fb, text, sec_idx, right_x, vy, right_w, vh, accent, pal, mx, my);
             }
         } else if self.engine.current().is_start_page {
-            self.draw_start_page(fb, text, vx, vy, vw, vh, accent, pal);
+            self.draw_start_page(fb, text, vx, vy, vw, vh, accent, pal, mx, my);
         } else if self.engine.current().reader_mode {
             self.draw_reader_mode(fb, text, vx, vy, vw, vh, pal);
         } else {
-            self.draw_web_viewport(fb, text, vx, vy, vw, vh, accent);
+            self.draw_web_viewport(fb, text, vx, vy, vw, vh, accent, pal, mx, my);
         }
+        text.end_viewport_glyph_audit();
+        self.last_viewport_healed_count = text.viewport_healed_count;
+        self.last_viewport_healed_samples = text.viewport_healed_samples.clone();
 
-        // 4. Optional Right Drawer (only when opened from `[ ≡ ]` menu: Bookmarks / History / Privacy)
+        // 4. Optional Right Drawer (Bookmarks / History / Privacy / Atlas Settings)
         if dr_w > 0 {
-            self.draw_right_drawer(fb, text, wx + ww - dr_w, vy, dr_w - 1, vh, accent, pal);
+            self.draw_right_drawer(fb, text, wx + ww - dr_w, vy, dr_w - 1, vh, accent, pal, theme_pal, mx, my);
         }
 
-        // 5. Optional Bottom DevTools Drawer (only when toggled via `[ ≡ ]` -> Inspect / DevTools)
+        // 5. Optional Bottom DevTools Drawer (Render Doctor / Elements / Console / Network / Settings / Security)
         if dev_h > 0 {
-            self.draw_devtools_drawer(fb, text, wx + 1, wy + wh - dev_h, ww - 2, dev_h - 1, accent, pal);
+            self.draw_devtools_drawer(fb, text, wx + 1, wy + wh - dev_h, ww - 2, dev_h - 1, accent, pal, mx, my);
         }
 
-        // Crisp subtle window rim
-        draw_rounded_border(fb, wx, wy, ww, wh, 14.0, pal.divider, 220);
+        // Mask bottom-left & bottom-right corners back to backdrop so rounded frame is razor-clean!
+        corners.restore_mask(fb);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -403,22 +469,44 @@ impl AtlasAppState {
         ww: i32,
         accent: u32,
         pal: ChromePalette,
+        mx: i32,
+        my: i32,
     ) {
         let mut tx = wx + 76; // Clears macOS traffic lights cleanly
         let tab_w = self.tab_width(ww);
+        let is_tr = self.last_locale == 1;
 
         for (i, tab) in self.engine.tabs.iter().enumerate() {
             let active = i == self.engine.active_tab;
+            let tab_hov = mx >= tx && mx < tx + tab_w - 4 && my >= wy + 4 && my < wy + TAB_BAR_H;
+            let close_hov = mx >= tx + tab_w - 24 && mx < tx + tab_w - 4 && my >= wy + 8 && my < wy + 28;
             if active {
                 fill_rounded_rect(fb, tx, wy + 5, tab_w - 4, TAB_BAR_H - 5, 8.0, pal.tab_active_bg, 255);
-                draw_rounded_border(fb, tx, wy + 5, tab_w - 4, TAB_BAR_H - 5, 8.0, pal.divider, 180);
+                draw_rounded_border(fb, tx, wy + 5, tab_w - 4, TAB_BAR_H - 5, 8.0, pal.divider, pal.divider_a.max(60));
             } else {
-                fill_rounded_rect(fb, tx, wy + 7, tab_w - 4, TAB_BAR_H - 9, 7.0, pal.tab_idle_bg, 150);
+                fill_rounded_rect(
+                    fb,
+                    tx,
+                    wy + 7,
+                    tab_w - 4,
+                    TAB_BAR_H - 9,
+                    7.0,
+                    if tab_hov { pal.menu_hover } else { pal.tab_idle_bg },
+                    if tab_hov { 220 } else { 155 },
+                );
             }
-            // Minimal favicon dot
+            // Minimal favicon dot (or animated loading pulse)
             let dot_col = if active { accent } else { pal.muted };
-            fill_aa_circle(fb, (tx + 13) as f32, (wy + 18) as f32, 3.2, dot_col, 235);
-            let label = if tab.title.is_empty() { "New Tab" } else { tab.title.as_str() };
+            if tab.is_loading {
+                draw_sym_spinner(fb, (tx + 13) as f32, (wy + 18) as f32, 4.2, self.tick_ms, accent);
+            } else {
+                fill_aa_circle(fb, (tx + 13) as f32, (wy + 18) as f32, 3.2, dot_col, 235);
+            }
+            let label = if tab.title.is_empty() || tab.title == "New Tab" {
+                if is_tr { "Yeni Sekme" } else { "New Tab" }
+            } else {
+                tab.title.as_str()
+            };
             text.draw_clipped(
                 fb,
                 if active { FontKind::SansSemiBold } else { FontKind::SansRegular },
@@ -430,14 +518,27 @@ impl AtlasAppState {
                 if active { pal.ink } else { pal.sub },
                 250,
             );
-            text.draw(fb, FontKind::SansRegular, 10, tx + tab_w - 18, wy + 11, "x", pal.muted, 210);
+            if close_hov {
+                fill_aa_circle(fb, (tx + tab_w - 15) as f32, (wy + 17) as f32, 7.5, pal.menu_hover, 235);
+            }
+            text.draw(fb, FontKind::SansRegular, 10, tx + tab_w - 18, wy + 11, "x", if close_hov { pal.ink } else { pal.muted }, 225);
             tx += tab_w;
         }
 
         // `+` New Tab button right beside last tab
         if tx + 28 < wx + ww - 12 {
-            fill_rounded_rect(fb, tx + 2, wy + 7, 24, 22, 6.0, pal.tab_idle_bg, 180);
-            text.draw(fb, FontKind::SansSemiBold, 14, tx + 9, wy + 9, "+", pal.sub, 240);
+            let plus_hov = mx >= tx + 2 && mx <= tx + 26 && my >= wy + 7 && my <= wy + 29;
+            fill_rounded_rect(
+                fb,
+                tx + 2,
+                wy + 7,
+                24,
+                22,
+                6.0,
+                if plus_hov { pal.menu_hover } else { pal.tab_idle_bg },
+                if plus_hov { 240 } else { 175 },
+            );
+            text.draw(fb, FontKind::SansSemiBold, 14, tx + 9, wy + 9, "+", if plus_hov { pal.ink } else { pal.sub }, 245);
         }
     }
 
@@ -451,16 +552,33 @@ impl AtlasAppState {
         ww: i32,
         accent: u32,
         pal: ChromePalette,
+        mx: i32,
+        my: i32,
     ) {
         fill_rect_alpha(fb, wx + 1, y, ww - 2, NAV_BAR_H, pal.tab_active_bg, 255);
         let cur = self.engine.current();
 
-        // Back / Forward / Reload (`wx + 12 .. wx + 102`)
+        // Back / Forward / Reload-or-Stop (`wx + 12 .. wx + 102`) with tactile hover capsules
         let can_back = !cur.history_back.is_empty();
         let can_fwd = !cur.history_fwd.is_empty();
+        let in_nav_y = my >= y + 6 && my <= y + 34;
+        if can_back && in_nav_y && mx >= wx + 10 && mx <= wx + 38 {
+            fill_rounded_rect(fb, wx + 11, y + 6, 26, 28, 7.0, pal.menu_hover, 220);
+        }
+        if can_fwd && in_nav_y && mx >= wx + 39 && mx <= wx + 66 {
+            fill_rounded_rect(fb, wx + 39, y + 6, 26, 28, 7.0, pal.menu_hover, 220);
+        }
+        if in_nav_y && mx >= wx + 67 && mx <= wx + 98 {
+            fill_rounded_rect(fb, wx + 69, y + 6, 26, 28, 7.0, pal.menu_hover, 220);
+        }
         draw_sym_chevron_left(fb, (wx + 24) as f32, (y + 20) as f32, if can_back { pal.ink } else { pal.muted }, if can_back { 245 } else { 110 });
         draw_sym_chevron_right(fb, (wx + 52) as f32, (y + 20) as f32, if can_fwd { pal.ink } else { pal.muted }, if can_fwd { 245 } else { 110 });
-        draw_sym_refresh(fb, (wx + 82) as f32, (y + 20) as f32, pal.sub, 235);
+        if cur.is_loading {
+            draw_aa_line(fb, (wx + 77) as f32, (y + 15) as f32, (wx + 87) as f32, (y + 25) as f32, 1.5, pal.ink, 240);
+            draw_aa_line(fb, (wx + 87) as f32, (y + 15) as f32, (wx + 77) as f32, (y + 25) as f32, 1.5, pal.ink, 240);
+        } else {
+            draw_sym_refresh(fb, (wx + 82) as f32, (y + 20) as f32, pal.sub, 235);
+        }
 
         // Full-Width Clean Inline `LocationEdit` (`wx + 104 .. wx + ww - 116`) + DevTools `</>` + Settings + `[ ≡ ]`
         let bar_x = wx + 104;
@@ -471,24 +589,24 @@ impl AtlasAppState {
         if self.url_bar_focused {
             draw_rounded_border(fb, bar_x, bar_y, bar_w, bar_h, 8.0, accent, 240);
         } else {
-            draw_rounded_border(fb, bar_x, bar_y, bar_w, bar_h, 8.0, pal.field_border, 220);
+            draw_rounded_border(fb, bar_x, bar_y, bar_w, bar_h, 8.0, pal.field_border, pal.field_border_a);
         }
 
-        // Left icon inside address bar: loading accent ring, green TLS dot, or search glass
+        // Left icon inside address bar: animated loading spinner, green TLS dot, or search glass
         if cur.is_loading {
-            fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.5, accent, 245);
+            draw_sym_spinner(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 5.0, self.tick_ms, accent);
         } else if cur.is_start_page || cur.url.starts_with("atlas://search") || self.url_bar_focused {
             draw_sym_search_sm(fb, (bar_x + 15) as f32, (bar_y + 14) as f32, pal.muted, 220);
         } else if cur.tls_secure {
-            fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.0, 0x10B981, 240);
+            fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.0, pal.status_green, 240);
         } else {
-            fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.0, 0xF59E0B, 240);
+            fill_aa_circle(fb, (bar_x + 14) as f32, (bar_y + 14) as f32, 4.0, pal.status_amber, 240);
         }
 
-        // Inline editable URL / Search text (localized cleanly — NEVER mirrors when Start Page box is focused!)
+        // Inline editable URL / Search text (localized + right-tail scrolling so caret NEVER clips off-screen!)
         let is_tr = self.last_locale == 1;
         let top_bar_editing = self.url_bar_focused && !self.start_box_focused;
-        let (display_txt, txt_col) = if top_bar_editing {
+        let (mut display_txt, txt_col) = if top_bar_editing {
             if self.url_bar_text.is_empty() {
                 (String::from("|"), pal.ink)
             } else if self.url_bar_select_all {
@@ -511,8 +629,21 @@ impl AtlasAppState {
                 .trim_end_matches('/');
             (shown.to_string(), pal.ink)
         };
+        let avail_url_w = (bar_w - 60).max(80);
+        if top_bar_editing && text.measure(FontKind::SansRegular, 12, &display_txt) > avail_url_w {
+            let chars: Vec<char> = display_txt.chars().collect();
+            let mut start = 1usize;
+            while start < chars.len() {
+                let tail: String = chars[start..].iter().collect();
+                if text.measure(FontKind::SansRegular, 12, &tail) <= avail_url_w {
+                    display_txt = tail;
+                    break;
+                }
+                start += 1;
+            }
+        }
         if top_bar_editing && self.url_bar_select_all && !self.url_bar_text.is_empty() {
-            let sel_w = text.measure(FontKind::SansRegular, 12, &display_txt).min(bar_w - 60);
+            let sel_w = text.measure(FontKind::SansRegular, 12, &display_txt).min(avail_url_w);
             fill_rounded_rect(fb, bar_x + 26, bar_y + 4, sel_w + 6, 20, 4.0, accent, 82);
         }
         text.draw_clipped(
@@ -527,37 +658,70 @@ impl AtlasAppState {
             252,
         );
 
-        // Trailing bookmark star inside `LocationEdit`
+        // Trailing toggleable bookmark star inside `LocationEdit`
         let is_bm = !cur.is_start_page && self.eco.bookmarks.iter().any(|b| b.url == cur.url);
-        let star_col = if is_bm { 0xF59E0B } else { pal.muted };
+        let star_hov = in_nav_y && mx >= bar_x + bar_w - 28 && mx <= bar_x + bar_w;
+        if star_hov {
+            fill_rounded_rect(fb, bar_x + bar_w - 26, bar_y + 3, 22, 22, 5.0, pal.menu_hover, 210);
+        }
+        let star_col = if is_bm { pal.status_amber } else if star_hov { pal.ink } else { pal.muted };
         draw_vector_star(fb, (bar_x + bar_w - 15) as f32, (bar_y + 14) as f32, 6.0, star_col, is_bm);
 
-        // Direct DevTools Render Doctor button (`</>`)
+        // Direct DevTools Render Doctor button (`</>`) with WCAG-AA `ink_on_accent`!
         let dt_x = wx + ww - 106;
-        let my = y + 6;
-        fill_rounded_rect(fb, dt_x, my, 30, 28, 7.0, if self.engine.devtools_open { accent } else { pal.tab_idle_bg }, if self.engine.devtools_open { 235 } else { 150 });
-        text.draw(fb, FontKind::MonoMedium, 10, dt_x + 5, my + 8, "</>", if self.engine.devtools_open { 0xFFFFFF } else { pal.ink }, 245);
-        // Subtle green/amber diagnostic indicator dot when Render Doctor healed or spotted issues
+        let by = y + 6;
+        let dt_hov = in_nav_y && mx >= dt_x && mx <= dt_x + 30;
+        fill_rounded_rect(
+            fb,
+            dt_x,
+            by,
+            30,
+            28,
+            7.0,
+            if self.engine.devtools_open { accent } else if dt_hov { pal.menu_hover } else { pal.tab_idle_bg },
+            if self.engine.devtools_open { 242 } else if dt_hov { 235 } else { 165 },
+        );
+        text.draw(
+            fb,
+            FontKind::MonoMedium,
+            10,
+            dt_x + 5,
+            by + 8,
+            "</>",
+            if self.engine.devtools_open { pal.ink_on_accent } else { pal.ink },
+            250,
+        );
         let issue_cnt = cur.failed_assets.len() + cur.web_render.diagnostics.iter().filter(|d| d.severity > 0).count();
-        if issue_cnt > 0 || text.healed_glyph_count > 0 {
-            let dot_c = if issue_cnt > 0 { 0xF59E0B } else { 0x10B981 };
-            fill_aa_circle(fb, (dt_x + 26) as f32, (my + 5) as f32, 3.0, dot_c, 250);
+        if issue_cnt > 0 || self.last_viewport_healed_count > 0 {
+            let dot_c = if issue_cnt > 0 { pal.status_amber } else { pal.status_green };
+            fill_aa_circle(fb, (dt_x + 26) as f32, (by + 5) as f32, 3.0, dot_c, 250);
         }
 
-        // Direct Atlas Settings button (crisp 8-tooth vector gear!)
+        // Direct Atlas Settings button (crisp 8-tooth vector gear!) with WCAG-AA `ink_on_accent`!
         let st_x = wx + ww - 72;
         let st_open = self.eco.active_drawer == AtlasDrawerPanel::Settings;
-        fill_rounded_rect(fb, st_x, my, 28, 28, 7.0, if st_open { accent } else { pal.tab_idle_bg }, if st_open { 235 } else { 150 });
-        let gcol = if st_open { 0xFFFFFF } else { pal.ink };
-        draw_vector_gear(fb, (st_x + 14) as f32, (my + 14) as f32, 5.2, gcol, 240);
+        let st_hov = in_nav_y && mx >= st_x && mx <= st_x + 28;
+        fill_rounded_rect(
+            fb,
+            st_x,
+            by,
+            28,
+            28,
+            7.0,
+            if st_open { accent } else if st_hov { pal.menu_hover } else { pal.tab_idle_bg },
+            if st_open { 242 } else if st_hov { 235 } else { 165 },
+        );
+        let gcol = if st_open { pal.ink_on_accent } else { pal.ink };
+        draw_vector_gear(fb, (st_x + 14) as f32, (by + 14) as f32, 5.2, gcol, 245);
 
         // Far-right single clean `[ ≡ ]` Menu button
-        let mx = wx + ww - 40;
-        if self.menu_open {
-            fill_rounded_rect(fb, mx, my, 28, 28, 7.0, pal.tab_idle_bg, 240);
+        let menu_x = wx + ww - 40;
+        let menu_hov = in_nav_y && mx >= menu_x && mx <= menu_x + 28;
+        if self.menu_open || menu_hov {
+            fill_rounded_rect(fb, menu_x, by, 28, 28, 7.0, if self.menu_open { pal.tab_idle_bg } else { pal.menu_hover }, 235);
         }
         for row in 0..3 {
-            fill_rect_alpha(fb, mx + 7, my + 9 + row * 5, 14, 2, pal.ink, 225);
+            fill_rect_alpha(fb, menu_x + 7, by + 9 + row * 5, 14, 2, pal.ink, 230);
         }
     }
 
@@ -572,13 +736,19 @@ impl AtlasAppState {
         vh: i32,
         accent: u32,
         pal: ChromePalette,
+        mx: i32,
+        my: i32,
     ) {
         fill_rect_alpha(fb, vx, vy, vw, vh, pal.start_bg, 255);
         let cx = vx + vw / 2;
         let cy = vy + (vh / 2) - 108;
 
-        // Clean minimalist Atlas wordmark
-        let title = if self.eco.private_window { "Atlas Private" } else { "Atlas" };
+        let is_tr = self.last_locale == 1;
+        let title = if self.eco.private_window {
+            if is_tr { "Atlas Gizli" } else { "Atlas Private" }
+        } else {
+            "Atlas"
+        };
         let tw = text.measure(FontKind::SansSemiBold, 34, title);
         text.draw(fb, FontKind::SansSemiBold, 34, cx - tw / 2, cy, title, pal.ink, 255);
 
@@ -586,7 +756,7 @@ impl AtlasAppState {
         let bar_w = 500.min(vw - 64);
         let bx = cx - bar_w / 2;
         let by = cy + 56;
-        if !self.last_light_mode {
+        if !pal.is_light {
             draw_soft_shadow(fb, bx, by, bar_w, 44, 12.0);
         } else {
             fill_rounded_rect(fb, bx, by + 2, bar_w, 44, 12.0, 0x0F172A, 14);
@@ -600,11 +770,9 @@ impl AtlasAppState {
             44,
             12.0,
             if self.start_box_focused { accent } else { pal.field_border },
-            240,
+            if self.start_box_focused { 240 } else { pal.field_border_a.max(60) },
         );
         draw_sym_search_sm(fb, (bx + 18) as f32, (by + 22) as f32, pal.muted, 235);
-        let is_tr = self.last_locale == 1;
-        // Only mirror typed text in Start Box when Start Box itself is focused (fixes duplicate mirroring!)
         let (box_txt, box_col) = if self.start_box_focused {
             if self.url_bar_text.is_empty() {
                 (String::from("|"), pal.ink)
@@ -623,24 +791,25 @@ impl AtlasAppState {
         };
         text.draw_clipped(fb, FontKind::SansRegular, 13, bx + 38, by + 14, bx + bar_w - 18, &box_txt, box_col, 250);
 
-        // Clean 5-Shortcut Minimal Row (zero marketing noise, zero telemetry strip!)
+        // Clean 5-Shortcut Minimal Row with tactile hover lift
         let count = self.eco.bookmarks.len().min(5);
         let gap = 18;
         let tile_w = 88;
         let total_w = (count as i32) * tile_w + ((count as i32) - 1) * gap;
         let fx0 = cx - total_w / 2;
         let fy = by + 68;
-        let chip_cols = [0xC2410C, 0x0284C7, 0x334155, 0x16A34A, 0x7C3AED];
+        let chip_cols = [0xC2410C, 0x0284C7, 0x64748B, 0x16A34A, 0x7C3AED];
 
         for (i, bm) in self.eco.bookmarks.iter().take(count).enumerate() {
             let x = fx0 + (i as i32) * (tile_w + gap);
+            let tile_hov = mx >= x + 12 && mx <= x + 76 && my >= fy && my <= fy + 76;
             let col = chip_cols[i % chip_cols.len()];
-            fill_rounded_rect(fb, x + 18, fy, 52, 52, 13.0, pal.start_card, 255);
-            draw_rounded_border(fb, x + 18, fy, 52, 52, 13.0, pal.divider, 210);
+            fill_rounded_rect(fb, x + 18, fy, 52, 52, 13.0, if tile_hov { pal.menu_hover } else { pal.start_card }, 255);
+            draw_rounded_border(fb, x + 18, fy, 52, 52, 13.0, if tile_hov { accent } else { pal.divider }, if tile_hov { 200 } else { pal.divider_a.max(60) });
             let mw = text.measure(FontKind::SansSemiBold, 15, &bm.mono);
             text.draw(fb, FontKind::SansSemiBold, 15, x + 44 - mw / 2, fy + 17, &bm.mono, col, 252);
             let lw = text.measure(FontKind::SansRegular, 11, &bm.title);
-            text.draw_clipped(fb, FontKind::SansRegular, 11, (x + 44 - lw / 2).max(x), fy + 60, x + tile_w, &bm.title, pal.sub, 245);
+            text.draw_clipped(fb, FontKind::SansRegular, 11, (x + 44 - lw / 2).max(x), fy + 60, x + tile_w, &bm.title, if tile_hov { pal.ink } else { pal.sub }, 245);
         }
     }
 
@@ -654,8 +823,11 @@ impl AtlasAppState {
         vw: i32,
         vh: i32,
         accent: u32,
+        pal: ChromePalette,
+        mx: i32,
+        my: i32,
     ) {
-        self.draw_web_viewport_for_tab(fb, text, self.engine.active_tab, vx, vy, vw, vh, accent);
+        self.draw_web_viewport_for_tab(fb, text, self.engine.active_tab, vx, vy, vw, vh, accent, pal, mx, my);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -669,6 +841,9 @@ impl AtlasAppState {
         vw: i32,
         vh: i32,
         accent: u32,
+        pal: ChromePalette,
+        mx: i32,
+        my: i32,
     ) {
         let tab = &self.engine.tabs[tab_idx.min(self.engine.tabs.len() - 1)];
         let scroll = tab.scroll_y;
@@ -778,7 +953,7 @@ impl AtlasAppState {
                         fill_rect_clipped(fb, sx, sy, sw, sh, c, clip_x0, clip_y0, clip_x1, clip_y1);
                     }
                 }
-                PaintOp::FillLinearGradient { x, y, w, h, from, to, horizontal, .. } => {
+                PaintOp::FillLinearGradient { x, y, w, h, radius, from, to, horizontal } => {
                     let sx = vx + sc(*x);
                     let sy = vy + sc(*y - scroll);
                     let sw = sc(*w);
@@ -786,7 +961,7 @@ impl AtlasAppState {
                     if sy + sh < clip_y0 || sy >= clip_y1 || sx + sw < clip_x0 || sx >= clip_x1 {
                         continue;
                     }
-                    fill_gradient_clipped(fb, sx, sy, sw, sh, *from, *to, *horizontal, clip_x0, clip_y0, clip_x1, clip_y1);
+                    fill_gradient_clipped(fb, sx, sy, sw, sh, sc(*radius), *from, *to, *horizontal, clip_x0, clip_y0, clip_x1, clip_y1);
                 }
                 PaintOp::BoxShadow { x, y, w, h, radius, level } => {
                     let sx = vx + sc(*x);
@@ -913,6 +1088,26 @@ impl AtlasAppState {
                             clip_x1,
                             clip_y1,
                         );
+                    } else if alt.eq_ignore_ascii_case("google") && sw >= 120 && sh >= 36 {
+                        // Crisp native multicolor vector Google wordmark before async SVG/PNG finishes (and on bare-metal!)
+                        let letters = [
+                            ("G", 0x4285F4u32),
+                            ("o", 0xEA4335u32),
+                            ("o", 0xFBBC05u32),
+                            ("g", 0x4285F4u32),
+                            ("l", 0x34A853u32),
+                            ("e", 0xEA4335u32),
+                        ];
+                        let fsz = ((sh as f32) * 0.62).clamp(28.0, 44.0) as u16;
+                        let total_w: i32 = letters.iter().map(|(ch, _)| text.measure(FontKind::SansSemiBold, fsz, ch)).sum();
+                        let mut lx = sx + ((sw - total_w) / 2).max(0);
+                        let ly = sy + ((sh - fsz as i32) / 2).max(0);
+                        text.set_clip_y(clip_y0, clip_y1);
+                        for (ch, col) in letters {
+                            text.draw_clipped(fb, FontKind::SansSemiBold, fsz, lx, ly, clip_x1, ch, col, 255);
+                            lx += text.measure(FontKind::SansSemiBold, fsz, ch);
+                        }
+                        text.clear_clip_y();
                     } else if !resolved_url.starts_with("svg://") {
                         // Subtle light skeleton while external image loads (<150ms); inline SVGs stay clean until rasterized!
                         fill_rect_clipped(fb, sx, sy, sw, sh, Rgba::rgb(0xEFECE7), clip_x0, clip_y0, clip_x1, clip_y1);
@@ -925,7 +1120,7 @@ impl AtlasAppState {
                     let sx = vx + sc(*x);
                     let sy = vy + sc(*y - scroll);
                     let ssz = sc(*size).max(10);
-                    if sy + ssz < clip_y0 || sy >= clip_y1 || sx + ssz < clip_x0 || sx >= clip_x1 {
+                    if sy < clip_y0 || sy + ssz > clip_y1 || sx < clip_x0 || sx + ssz > clip_x1 {
                         continue;
                     }
                     draw_lucide_glyph(fb, sx, sy, ssz, name, color.to_u32(), color.a);
@@ -964,9 +1159,15 @@ impl AtlasAppState {
                     let vx1 = (sx + sw).min(clip_x1);
                     if vy1 > vy0 && vx1 > vx0 {
                         if sy >= clip_y0 && sy + sh <= clip_y1 {
-                            fill_rounded_rect(fb, sx, sy, sw, sh, sc(*radius) as f32, bg.to_u32(), bg.a);
-                            draw_rounded_border(fb, sx, sy, sw, sh, sc(*radius) as f32, if focused { accent } else { border.to_u32() }, 235);
-                        } else {
+                            if bg.a > 0 {
+                                fill_rounded_rect(fb, sx, sy, sw, sh, sc(*radius) as f32, bg.to_u32(), bg.a);
+                            }
+                            if focused {
+                                draw_rounded_border(fb, sx, sy, sw, sh, sc(*radius) as f32, accent, 235);
+                            } else if border.a > 0 {
+                                draw_rounded_border(fb, sx, sy, sw, sh, sc(*radius) as f32, border.to_u32(), border.a);
+                            }
+                        } else if bg.a > 0 {
                             fill_rect_alpha(fb, vx0, vy0, vx1 - vx0, vy1 - vy0, bg.to_u32(), bg.a);
                         }
                         let ty = sy + (sh - 14) / 2;
@@ -979,20 +1180,31 @@ impl AtlasAppState {
             }
         }
 
-        // 3. Subtle Ladybird Vertical Scrollbar Thumb
-        if tab.content_height > vh + 12 && vh > 16 {
+        // 3. Subtle Ladybird Vertical Scrollbar Thumb (zoom-accurate + hover highlight!)
+        let vis_doc = self.visible_doc_h(vh);
+        if tab.content_height > vis_doc + 12 && vh > 16 {
             let track_h = (vh - 12).max(28);
             let min_thumb = 24i64.min(track_h as i64);
-            let thumb_h = ((vh as i64 * track_h as i64) / tab.content_height.max(1) as i64)
+            let thumb_h = ((vis_doc as i64 * track_h as i64) / tab.content_height.max(1) as i64)
                 .clamp(min_thumb, track_h as i64) as i32;
-            let max_scroll = (tab.content_height - vh).max(1);
-            let thumb_y = vy + 6 + ((scroll as i64 * (track_h - thumb_h).max(0) as i64) / max_scroll as i64) as i32;
-            fill_rounded_rect(fb, vx + vw - 9, thumb_y, 5, thumb_h, 2.5, 0x64748B, 120);
+            let max_scroll = (tab.content_height - vis_doc).max(1);
+            let thumb_y = vy + 6 + ((scroll.clamp(0, max_scroll) as i64 * (track_h - thumb_h).max(0) as i64) / max_scroll as i64) as i32;
+            let sb_hov = mx >= vx + vw - 14 && mx <= vx + vw && my >= vy && my <= vy + vh;
+            fill_rounded_rect(
+                fb,
+                vx + vw - if sb_hov { 10 } else { 9 },
+                thumb_y,
+                if sb_hov { 6 } else { 5 },
+                thumb_h,
+                3.0,
+                pal.muted,
+                if sb_hov { 185 } else { 125 },
+            );
         }
 
-        // 4. Floating `Ctrl+F` Find-in-Page Pill Overlay
+        // 4. Floating `Ctrl+F` Find-in-Page Pill Overlay (native ThemePalette + localized!)
         if self.engine.find_open {
-            let pal = ChromePalette::for_mode(self.last_light_mode, self.eco.private_window);
+            let is_tr = self.last_locale == 1;
             let fw = 276.min(vw - 24);
             let fx = vx + vw - fw - 18;
             let fy = vy + 10;
@@ -1000,12 +1212,14 @@ impl AtlasAppState {
             fill_rounded_rect(fb, fx, fy, fw, 34, 10.0, pal.menu_bg, 250);
             draw_rounded_border(fb, fx, fy, fw, 34, 10.0, accent, 220);
             let shown = if self.engine.find_query.is_empty() {
-                String::from("Find in page... |")
+                String::from(if is_tr { "Sayfada bul... |" } else { "Find in page... |" })
             } else {
                 format!("{}|", self.engine.find_query)
             };
             let badge = if self.engine.find_query.is_empty() {
                 String::from("Esc")
+            } else if is_tr {
+                format!("{find_matches} eşleşme")
             } else {
                 format!("{find_matches} hit")
             };
@@ -1094,28 +1308,38 @@ impl AtlasAppState {
         y: i32,
         w: i32,
         h: i32,
-        _accent: u32,
+        accent: u32,
         pal: ChromePalette,
+        theme_pal: &ThemePalette,
+        mx: i32,
+        my: i32,
     ) {
-        fill_rect_alpha(fb, x, y, 1, h, pal.divider, 255);
-        fill_rect_alpha(fb, x + 1, y, w - 1, h, pal.menu_bg, 255);
+        let is_tr = self.last_locale == 1;
+        fill_rect_alpha(fb, x, y, 1, h, pal.divider, pal.divider_a.max(40));
+        fill_rect_alpha(fb, x + 1, y, w - 1, h, pal.bar_bg, 255);
         let title = match self.eco.active_drawer {
-            AtlasDrawerPanel::Bookmarks => "Bookmarks",
-            AtlasDrawerPanel::History => "History",
-            AtlasDrawerPanel::PrivacyShield => "Privacy Shield",
-            AtlasDrawerPanel::Settings => "Atlas Settings",
+            AtlasDrawerPanel::Bookmarks => if is_tr { "Yer İmleri" } else { "Bookmarks" },
+            AtlasDrawerPanel::History => if is_tr { "Geçmiş" } else { "History" },
+            AtlasDrawerPanel::PrivacyShield => if is_tr { "Gizlilik Kalkanı" } else { "Privacy Shield" },
+            AtlasDrawerPanel::Settings => if is_tr { "Atlas Ayarları" } else { "Atlas Settings" },
             _ => "Panel",
         };
         text.draw(fb, FontKind::SansSemiBold, 13, x + 14, y + 12, title, pal.ink, 255);
-        text.draw(fb, FontKind::SansRegular, 12, x + w - 22, y + 12, "x", pal.muted, 230);
-        fill_rect_alpha(fb, x + 12, y + 36, w - 24, 1, pal.divider, 255);
+        let close_hov = mx >= x + w - 30 && mx <= x + w - 6 && my >= y + 6 && my <= y + 30;
+        if close_hov {
+            fill_rounded_rect(fb, x + w - 28, y + 8, 20, 20, 6.0, pal.menu_hover, 225);
+        }
+        text.draw(fb, FontKind::SansRegular, 12, x + w - 22, y + 12, "x", if close_hov { pal.ink } else { pal.muted }, 235);
+        fill_rect_alpha(fb, x + 12, y + 36, w - 24, 1, pal.divider, pal.divider_a.max(40));
 
         let mut cy = y + 46;
         match self.eco.active_drawer {
             AtlasDrawerPanel::Bookmarks => {
                 for bm in self.eco.bookmarks.iter().take(8) {
-                    fill_rounded_rect(fb, x + 12, cy, w - 24, 42, 8.0, pal.start_card, 255);
-                    draw_rounded_border(fb, x + 12, cy, w - 24, 42, 8.0, pal.divider, 200);
+                    if cy + 42 > y + h - 4 { break; }
+                    let hov = mx >= x + 12 && mx <= x + w - 12 && my >= cy && my <= cy + 42;
+                    fill_rounded_rect(fb, x + 12, cy, w - 24, 42, 8.0, if hov { pal.menu_hover } else { pal.start_card }, 255);
+                    draw_rounded_border(fb, x + 12, cy, w - 24, 42, 8.0, if hov { accent } else { pal.divider }, if hov { 160 } else { pal.divider_a.max(45) });
                     text.draw_clipped(fb, FontKind::SansSemiBold, 12, x + 22, cy + 7, x + w - 20, &bm.title, pal.ink, 250);
                     text.draw_clipped(fb, FontKind::MonoRegular, 9, x + 22, cy + 24, x + w - 20, &bm.url, pal.muted, 230);
                     cy += 48;
@@ -1123,8 +1347,10 @@ impl AtlasAppState {
             }
             AtlasDrawerPanel::History => {
                 for h_it in self.eco.history.iter().take(7) {
-                    fill_rounded_rect(fb, x + 12, cy, w - 24, 42, 8.0, pal.start_card, 255);
-                    draw_rounded_border(fb, x + 12, cy, w - 24, 42, 8.0, pal.divider, 200);
+                    if cy + 42 > y + h - 4 { break; }
+                    let hov = mx >= x + 12 && mx <= x + w - 12 && my >= cy && my <= cy + 42;
+                    fill_rounded_rect(fb, x + 12, cy, w - 24, 42, 8.0, if hov { pal.menu_hover } else { pal.start_card }, 255);
+                    draw_rounded_border(fb, x + 12, cy, w - 24, 42, 8.0, if hov { accent } else { pal.divider }, if hov { 160 } else { pal.divider_a.max(45) });
                     text.draw_clipped(fb, FontKind::SansSemiBold, 11, x + 22, cy + 7, x + w - 20, &h_it.title, pal.ink, 250);
                     text.draw_clipped(fb, FontKind::MonoRegular, 9, x + 22, cy + 24, x + w - 20, &h_it.url, pal.muted, 230);
                     cy += 48;
@@ -1132,37 +1358,105 @@ impl AtlasAppState {
             }
             AtlasDrawerPanel::Settings => {
                 let compact = h < 380;
-                let row_h = if compact { 34 } else { 42 };
-                let stride = if compact { 38 } else { 48 };
+                let row_h = if compact { 36 } else { 44 };
+                let stride = if compact { 40 } else { 50 };
                 let s = &self.eco.settings;
-                let rows: [(&str, String, bool); 6] = [
-                    ("Auto-Heal '?' Glyphs", if s.auto_heal_glyphs { "Active".into() } else { "Off".into() }, s.auto_heal_glyphs),
-                    ("Native SVG & WebP", if s.native_svg_webp { "Active".into() } else { "Off".into() }, s.native_svg_webp),
-                    ("Site Language", s.lang_label().into(), true),
-                    ("Page Zoom", format!("{}% (- / +)", self.eco.zoom_pct), true),
-                    ("Dark Site Reader", if self.eco.auto_dark_reader { "On".into() } else { "Original".into() }, self.eco.auto_dark_reader),
-                    ("Search Engine", self.eco.search_engine.label().into(), true),
+                // (label, subtitle, toggle_opt, is_zoom_row)
+                let rows: [(&str, String, Option<bool>, bool); 6] = [
+                    (
+                        if is_tr { "'?' Glif Onarımı" } else { "Auto-Heal '?' Glyphs" },
+                        if s.auto_heal_glyphs { if is_tr { "Aktif" } else { "Active" } } else { if is_tr { "Kapalı" } else { "Off" } }.into(),
+                        Some(s.auto_heal_glyphs),
+                        false,
+                    ),
+                    (
+                        if is_tr { "Yerel SVG & WebP" } else { "Native SVG & WebP" },
+                        if s.native_svg_webp { if is_tr { "Aktif" } else { "Active" } } else { if is_tr { "Kapalı" } else { "Off" } }.into(),
+                        Some(s.native_svg_webp),
+                        false,
+                    ),
+                    (
+                        if is_tr { "Site Dili" } else { "Site Language" },
+                        s.lang_label().into(),
+                        None,
+                        false,
+                    ),
+                    (
+                        if is_tr { "Sayfa Yakınlaştırma" } else { "Page Zoom" },
+                        format!("{}%", self.eco.zoom_pct),
+                        None,
+                        true,
+                    ),
+                    (
+                        if is_tr { "Koyu Site Okuyucu" } else { "Dark Site Reader" },
+                        if self.eco.auto_dark_reader { if is_tr { "Açık" } else { "On" } } else { if is_tr { "Özgün" } else { "Original" } }.into(),
+                        Some(self.eco.auto_dark_reader),
+                        false,
+                    ),
+                    (
+                        if is_tr { "Arama Motoru" } else { "Search Engine" },
+                        self.eco.search_engine.label().into(),
+                        None,
+                        false,
+                    ),
                 ];
-                for (lbl, val, on) in rows {
+                for (lbl, val, toggle_opt, is_zoom) in rows {
                     if cy + row_h <= y + h - 4 {
-                        fill_rounded_rect(fb, x + 12, cy, w - 24, row_h, 8.0, pal.start_card, 255);
-                        draw_rounded_border(fb, x + 12, cy, w - 24, row_h, 8.0, pal.divider, 200);
-                        text.draw_clipped(fb, FontKind::SansMedium, if compact { 10 } else { 11 }, x + 20, cy + if compact { 4 } else { 6 }, x + w - 20, lbl, pal.ink, 250);
-                        text.draw_clipped(fb, FontKind::MonoRegular, if compact { 9 } else { 10 }, x + 20, cy + if compact { 18 } else { 23 }, x + w - 20, &val, if on { _accent } else { pal.muted }, 240);
+                        let hov = mx >= x + 12 && mx <= x + w - 12 && my >= cy && my <= cy + row_h;
+                        fill_rounded_rect(fb, x + 12, cy, w - 24, row_h, 9.0, if hov { pal.menu_hover } else { pal.start_card }, 255);
+                        draw_rounded_border(fb, x + 12, cy, w - 24, row_h, 9.0, if hov { accent } else { pal.divider }, if hov { 150 } else { pal.divider_a.max(45) });
+                        let right_pad = if toggle_opt.is_some() { 58 } else if is_zoom { 72 } else { 20 };
+                        text.draw_clipped(fb, FontKind::SansMedium, if compact { 10 } else { 11 }, x + 20, cy + if compact { 4 } else { 7 }, x + w - right_pad, lbl, pal.ink, 250);
+                        text.draw_clipped(
+                            fb,
+                            FontKind::MonoRegular,
+                            if compact { 9 } else { 10 },
+                            x + 20,
+                            cy + if compact { 19 } else { 24 },
+                            x + w - right_pad,
+                            &val,
+                            if toggle_opt.unwrap_or(true) { accent } else { pal.muted },
+                            240,
+                        );
+                        if let Some(on) = toggle_opt {
+                            draw_toggle_themed(fb, theme_pal, x + w - 56, cy + (row_h - 22) / 2, on, accent);
+                        } else if is_zoom {
+                            // Explicit clickable `[-]` and `[+]` zoom pills!
+                            let btn_y = cy + (row_h - 22) / 2;
+                            let m_x = x + w - 68;
+                            let p_x = x + w - 40;
+                            let m_hov = mx >= m_x && mx <= m_x + 24 && my >= btn_y && my <= btn_y + 22;
+                            let p_hov = mx >= p_x && mx <= p_x + 24 && my >= btn_y && my <= btn_y + 22;
+                            fill_rounded_rect(fb, m_x, btn_y, 24, 22, 6.0, if m_hov { accent } else { pal.tab_idle_bg }, 240);
+                            draw_rounded_border(fb, m_x, btn_y, 24, 22, 6.0, pal.divider, pal.divider_a.max(45));
+                            text.draw(fb, FontKind::SansSemiBold, 13, m_x + 9, btn_y + 3, "-", if m_hov { pal.ink_on_accent } else { pal.ink }, 252);
+                            fill_rounded_rect(fb, p_x, btn_y, 24, 22, 6.0, if p_hov { accent } else { pal.tab_idle_bg }, 240);
+                            draw_rounded_border(fb, p_x, btn_y, 24, 22, 6.0, pal.divider, pal.divider_a.max(45));
+                            text.draw(fb, FontKind::SansSemiBold, 13, p_x + 8, btn_y + 3, "+", if p_hov { pal.ink_on_accent } else { pal.ink }, 252);
+                        }
                     }
                     cy += stride;
                 }
-                let btn_h = if compact { 26 } else { 34 };
+                let btn_h = if compact { 28 } else { 34 };
                 if cy + 4 + btn_h <= y + h - 4 {
-                    fill_rounded_rect(fb, x + 12, cy + 4, w - 24, btn_h, 8.0, _accent, 235);
-                    let bt = "Open Render Doctor (F12)";
+                    let b_hov = mx >= x + 12 && mx <= x + w - 12 && my >= cy + 4 && my <= cy + 4 + btn_h;
+                    fill_rounded_rect(fb, x + 12, cy + 4, w - 24, btn_h, 9.0, accent, if b_hov { 255 } else { 238 });
+                    let bt = if is_tr { "Render Doctor'ı Aç (F12)" } else { "Open Render Doctor (F12)" };
                     let bw = text.measure(FontKind::SansSemiBold, if compact { 10 } else { 11 }, bt);
-                    text.draw(fb, FontKind::SansSemiBold, if compact { 10 } else { 11 }, x + (w - bw) / 2, cy + if compact { 10 } else { 15 }, bt, 0xFFFFFF, 255);
+                    text.draw(fb, FontKind::SansSemiBold, if compact { 10 } else { 11 }, x + (w - bw) / 2, cy + 4 + (btn_h - 13) / 2, bt, pal.ink_on_accent, 255);
                 }
             }
             _ => {
-                let s1 = format!("Trackers Blocked: {}", self.engine.current().trackers_blocked);
-                let s2 = format!("Shield Level: {}", self.eco.privacy.level.label());
+                let s1 = if is_tr {
+                    format!("Engellenen İzleyici: {}", self.engine.current().trackers_blocked)
+                } else {
+                    format!("Trackers Blocked: {}", self.engine.current().trackers_blocked)
+                };
+                let s2 = if is_tr {
+                    format!("Kalkan Düzeyi: {}", self.eco.privacy.level.label())
+                } else {
+                    format!("Shield Level: {}", self.eco.privacy.level.label())
+                };
                 text.draw(fb, FontKind::SansRegular, 12, x + 14, cy, &s1, pal.ink, 245);
                 text.draw(fb, FontKind::SansRegular, 12, x + 14, cy + 24, &s2, pal.sub, 245);
             }
@@ -1180,26 +1474,41 @@ impl AtlasAppState {
         h: i32,
         accent: u32,
         pal: ChromePalette,
+        mx: i32,
+        my: i32,
     ) {
-        fill_rect_alpha(fb, x, y, w, h, pal.menu_bg, 255);
-        fill_rect_alpha(fb, x, y, w, 1, pal.divider, 255);
+        let is_tr = self.last_locale == 1;
+        fill_rect_alpha(fb, x, y, w, h, pal.bar_bg, 255);
+        fill_rect_alpha(fb, x, y, w, 1, pal.divider, pal.divider_a.max(45));
 
         let mut tx = x + 14;
         for (ti, dt) in DevToolsTab::ALL.iter().enumerate() {
             let act = self.eco.devtools_tab == *dt;
             let lw = DEVTOOLS_TAB_WIDTHS[ti];
+            let hov = mx >= tx && mx <= tx + lw && my >= y + 5 && my <= y + 27;
             if act {
-                fill_rounded_rect(fb, tx, y + 5, lw, 22, 6.0, pal.tab_idle_bg, 255);
-                draw_rounded_border(fb, tx, y + 5, lw, 22, 6.0, accent, 200);
+                fill_rounded_rect(fb, tx, y + 5, lw, 22, 6.0, pal.tab_active_bg, 255);
+                draw_rounded_border(fb, tx, y + 5, lw, 22, 6.0, accent, 210);
+            } else if hov {
+                fill_rounded_rect(fb, tx, y + 5, lw, 22, 6.0, pal.menu_hover, 210);
             }
-            let lbl_w = text.measure(FontKind::SansSemiBold, 11, dt.label());
-            text.draw_clipped(fb, FontKind::SansSemiBold, 11, tx + ((lw - lbl_w) / 2).max(6), y + 10, tx + lw - 4, dt.label(), if act { pal.ink } else { pal.muted }, 250);
+            let lbl = match dt {
+                DevToolsTab::Doctor => if is_tr { "Render Doktoru" } else { "Render Doctor" },
+                DevToolsTab::Elements => if is_tr { "Öğeler" } else { "Elements" },
+                DevToolsTab::Console => if is_tr { "Konsol" } else { "Console" },
+                DevToolsTab::Network => if is_tr { "Ağ" } else { "Network" },
+                DevToolsTab::Settings => if is_tr { "Ayarlar" } else { "Settings" },
+                DevToolsTab::Security => if is_tr { "Güvenlik" } else { "Security" },
+            };
+            let lbl_w = text.measure(FontKind::SansSemiBold, 11, lbl);
+            text.draw_clipped(fb, FontKind::SansSemiBold, 11, tx + ((lw - lbl_w) / 2).max(6), y + 10, tx + lw - 4, lbl, if act || hov { pal.ink } else { pal.muted }, 250);
             tx += lw + 6;
         }
         // Close `×` button on far right of DevTools header!
-        fill_rounded_rect(fb, x + w - 32, y + 5, 22, 22, 6.0, pal.tab_idle_bg, 190);
+        let close_hov = mx >= x + w - 34 && mx <= x + w - 8 && my >= y + 5 && my <= y + 27;
+        fill_rounded_rect(fb, x + w - 32, y + 5, 22, 22, 6.0, if close_hov { pal.menu_hover } else { pal.tab_idle_bg }, 215);
         text.draw(fb, FontKind::SansSemiBold, 11, x + w - 24, y + 9, "x", pal.ink, 240);
-        fill_rect_alpha(fb, x, y + 31, w, 1, pal.divider, 255);
+        fill_rect_alpha(fb, x, y + 31, w, 1, pal.divider, pal.divider_a.max(40));
 
         let by = y + 38;
         match self.eco.devtools_tab {
@@ -1214,7 +1523,7 @@ impl AtlasAppState {
                     .count();
                 let img_loaded = cur.loaded_images.len();
                 let img_failed = cur.failed_assets.len();
-                let glyph_healed = text.healed_glyph_count;
+                let glyph_healed = self.last_viewport_healed_count;
                 let summary = format!(
                     "Render Doctor  ·  Auto-Heal '?': {} ({} healed)  ·  Img/WebP: {} ok / {} err  ·  SVGs: {}  ·  Lucide: {}",
                     if self.eco.settings.auto_heal_glyphs { "ON" } else { "OFF" },
@@ -1224,39 +1533,48 @@ impl AtlasAppState {
                     svg_healed,
                     lucide_cnt,
                 );
-                text.draw_clipped(fb, FontKind::MonoMedium, 10, x + 14, by, x + w - 196, &summary, accent, 250);
+                text.draw_clipped(fb, FontKind::MonoMedium, 10, x + 14, by + 2, x + w - 198, &summary, accent, 250);
 
-                // Action pills: `[Toggle Auto-Heal]` & `[Re-Render & Fix]`
-                fill_rounded_rect(fb, x + w - 186, by - 2, 86, 20, 6.0, if self.eco.settings.auto_heal_glyphs { 0x10B981 } else { pal.tab_idle_bg }, 235);
-                text.draw(fb, FontKind::SansSemiBold, 9, x + w - 178, by + 3, if self.eco.settings.auto_heal_glyphs { "Heal: ON" } else { "Heal: OFF" }, if self.eco.settings.auto_heal_glyphs { 0xFFFFFF } else { pal.ink }, 255);
-                fill_rounded_rect(fb, x + w - 94, by - 2, 82, 20, 6.0, accent, 235);
-                text.draw(fb, FontKind::SansSemiBold, 9, x + w - 84, by + 3, "Fix & Reload", 0xFFFFFF, 255);
+                // Action pills: `[Heal: ON]` & `[Fix & Reload]` (centered text + WCAG-AA contrast!)
+                let heal_on = self.eco.settings.auto_heal_glyphs;
+                let hl_lbl = if heal_on { "Heal: ON" } else { "Heal: OFF" };
+                fill_rounded_rect(fb, x + w - 188, by - 1, 84, 22, 6.0, if heal_on { pal.status_green } else { pal.tab_idle_bg }, 240);
+                let hlw = text.measure(FontKind::SansSemiBold, 9, hl_lbl);
+                text.draw(fb, FontKind::SansSemiBold, 9, x + w - 188 + (84 - hlw) / 2, by + 4, hl_lbl, if heal_on { 0x052E16 } else { pal.ink }, 255);
 
-                let mut row_y = by + 24;
-                let mut shown = 0usize;
-                let healed_snap: Vec<(u32, &'static str)> = text.healed_glyph_samples.iter().take(3).copied().collect();
-                for (cp, strat) in healed_snap {
-                    let msg = format!("[HEALED GLYPH] U+{cp:04X} (would render '?') -> resolved via {strat}");
-                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, &msg, 0x10B981, 245);
-                    row_y += 17;
-                    shown += 1;
+                let fr_lbl = if is_tr { "Onar & Yenile" } else { "Fix & Reload" };
+                fill_rounded_rect(fb, x + w - 98, by - 1, 86, 22, 6.0, accent, 242);
+                let frw = text.measure(FontKind::SansSemiBold, 9, fr_lbl);
+                text.draw(fb, FontKind::SansSemiBold, 9, x + w - 98 + (86 - frw) / 2, by + 4, fr_lbl, pal.ink_on_accent, 255);
+
+                // Collect ALL diagnostics & fill full panel height with wheel scrolling (`devtools_scroll`)!
+                let mut diag_rows: Vec<(u32, String)> = Vec::new();
+                for &(cp, strat) in &self.last_viewport_healed_samples {
+                    diag_rows.push((pal.status_green, format!("[HEALED GLYPH] U+{cp:04X} (would render '?') -> resolved via {strat}")));
                 }
-                for (u, reason) in cur.failed_assets.iter().take(3) {
-                    let msg = format!("[ASSET ERROR] {reason} -> {u}");
-                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, &msg, 0xF59E0B, 245);
-                    row_y += 17;
-                    shown += 1;
+                for (u, reason) in &cur.failed_assets {
+                    diag_rows.push((pal.status_amber, format!("[ASSET ERROR] {reason} -> {u}")));
                 }
-                for diag in cur.web_render.diagnostics.iter().take(4usize.saturating_sub(shown)) {
-                    let col = if diag.auto_healed { 0x10B981 } else if diag.severity >= 2 { 0xEF4444 } else { 0xF59E0B };
+                for diag in &cur.web_render.diagnostics {
+                    let col = if diag.auto_healed { pal.status_green } else if diag.severity >= 2 { pal.status_red } else { pal.status_amber };
                     let tag = if diag.auto_healed { "HEALED" } else { "AUDIT" };
-                    let msg = format!("[{tag} · {}] {} — {}", diag.kind, diag.element, diag.detail);
-                    text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, &msg, col, 242);
-                    row_y += 17;
-                    shown += 1;
+                    diag_rows.push((col, format!("[{tag} · {}] {} — {}", diag.kind, diag.element, diag.detail)));
                 }
-                if shown == 0 {
-                    text.draw(fb, FontKind::SansMedium, 11, x + 14, row_y + 6, "All glyphs, SVGs, WebP images & CSS boxes verified clean (0 unresolved '?' characters).", 0x10B981, 245);
+                let max_vis_rows = ((h - 68) / 17).max(4) as usize;
+                let mut row_y = by + 26;
+                if diag_rows.is_empty() {
+                    let ok_msg = if is_tr {
+                        "Tüm glifler, SVG'ler, WebP görselleri ve CSS kutuları doğrulandı (0 çözülmemiş '?' karakteri)."
+                    } else {
+                        "All glyphs, SVGs, WebP images & CSS boxes verified clean (0 unresolved '?' characters)."
+                    };
+                    text.draw_clipped(fb, FontKind::SansMedium, 11, x + 14, row_y + 4, x + w - 16, ok_msg, pal.status_green, 248);
+                } else {
+                    let start_idx = self.devtools_scroll.min(diag_rows.len().saturating_sub(max_vis_rows));
+                    for (col, msg) in diag_rows.iter().skip(start_idx).take(max_vis_rows) {
+                        text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, row_y, x + w - 16, msg, *col, 245);
+                        row_y += 17;
+                    }
                 }
             }
             DevToolsTab::Settings => {
@@ -1271,43 +1589,45 @@ impl AtlasAppState {
                 ];
                 for (i, (line, on)) in items.iter().enumerate() {
                     let ry = by + (i as i32) * 24;
-                    fill_rounded_rect(fb, x + 12, ry, w - 24, 21, 5.0, pal.start_card, 235);
+                    let hov = mx >= x + 12 && mx <= x + w - 12 && my >= ry && my <= ry + 21;
+                    fill_rounded_rect(fb, x + 12, ry, w - 24, 21, 5.0, if hov { pal.menu_hover } else { pal.start_card }, 240);
                     text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 20, ry + 4, x + w - 22, line, if *on { pal.ink } else { pal.muted }, 248);
                 }
             }
             DevToolsTab::Elements => {
+                let cur = self.engine.current();
                 let info = format!(
-                    "DOM Nodes: {}  ·  PaintOps: {}  ·  Images Loaded: {}  ·  PageBg: #{:06X}",
-                    self.engine.current().web_dom.nodes.len(),
-                    self.engine.current().web_render.paint_ops.len(),
-                    self.engine.current().loaded_images.len(),
-                    self.engine.current().web_render.page_bg.to_u32()
+                    "Live WebDOM Nodes: {}  ·  PaintOps: {}  ·  Images Loaded: {}  ·  PageBg: #{:06X}",
+                    cur.web_dom.nodes.len(),
+                    cur.web_render.paint_ops.len(),
+                    cur.loaded_images.len(),
+                    cur.web_render.page_bg.to_u32()
                 );
                 text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, by, x + w - 14, &info, accent, 245);
-                for (i, line) in self.engine.current().dom.format_devtools_tree(6).iter().enumerate() {
+                for (i, line) in cur.web_dom.format_devtools_tree(8).iter().enumerate() {
                     text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 14, by + 20 + (i as i32) * 16, x + w - 14, line, pal.sub, 240);
                 }
             }
             DevToolsTab::Console => {
                 let logs = &self.eco.js_v2.console;
-                let start = logs.len().saturating_sub(5);
+                let start = logs.len().saturating_sub(6);
                 for (i, entry) in logs[start..].iter().enumerate() {
-                    text.draw_clipped(fb, FontKind::MonoRegular, 11, x + 14, by + (i as i32) * 17, x + w - 14, &entry.text, if entry.is_error { 0xEF4444 } else { pal.ink }, 245);
+                    text.draw_clipped(fb, FontKind::MonoRegular, 11, x + 14, by + (i as i32) * 17, x + w - 14, &entry.text, if entry.is_error { pal.status_red } else { pal.ink }, 245);
                 }
                 let iy = y + h - 30;
                 fill_rounded_rect(fb, x + 12, iy, w - 24, 24, 6.0, pal.field_bg, 255);
-                draw_rounded_border(fb, x + 12, iy, w - 24, 24, 6.0, if self.eco.console_focused { accent } else { pal.field_border }, 220);
+                draw_rounded_border(fb, x + 12, iy, w - 24, 24, 6.0, if self.eco.console_focused { accent } else { pal.field_border }, if self.eco.console_focused { 220 } else { pal.field_border_a });
                 let prompt = if self.eco.console_input.is_empty() && !self.eco.console_focused {
-                    String::from("> Evaluate JavaScript...")
+                    String::from(if is_tr { "> JavaScript çalıştır..." } else { "> Evaluate JavaScript..." })
                 } else {
                     format!("> {}{}", self.eco.console_input, if self.eco.console_focused { "|" } else { "" })
                 };
                 text.draw_clipped(fb, FontKind::MonoRegular, 11, x + 20, iy + 6, x + w - 20, &prompt, pal.ink, 250);
             }
             DevToolsTab::Network => {
-                for (i, req) in self.engine.current().net_log.iter().take(7).enumerate() {
+                for (i, req) in self.engine.current().net_log.iter().skip(self.devtools_scroll).take(8).enumerate() {
                     let ry = by + (i as i32) * 17;
-                    let col = if req.blocked { 0xEF4444 } else { 0x10B981 };
+                    let col = if req.blocked { pal.status_red } else { pal.status_green };
                     let st = format!("{} · {} B · {}", req.status, req.bytes, req.protocol);
                     text.draw(fb, FontKind::MonoRegular, 10, x + 14, ry, &st, col, 245);
                     text.draw_clipped(fb, FontKind::MonoRegular, 10, x + 210, ry, x + w - 14, &req.url, pal.sub, 235);
@@ -1333,11 +1653,15 @@ impl AtlasAppState {
         wy: i32,
         ww: i32,
         _wh: i32,
-        acc: u32,
+        theme_pal: &ThemePalette,
+        mx: i32,
+        my: i32,
     ) {
-        let pal = ChromePalette::for_mode(self.last_light_mode, self.eco.private_window);
+        let pal = ChromePalette::from_theme(theme_pal, self.eco.private_window);
+        let acc = pal.accent;
+        let is_tr = self.last_locale == 1;
 
-        // 1. Clean Ladybird Inline Autocomplete Dropdown (anchored directly below LocationEdit — NOT a dark modal!)
+        // 1. Clean Ladybird Inline Autocomplete Dropdown (keyboard Up/Down + mouse hover!)
         if self.url_bar_focused && !self.url_bar_text.is_empty() {
             let bar_x = wx + 104;
             let bar_w = (ww - 220).max(200);
@@ -1348,40 +1672,46 @@ impl AtlasAppState {
                 let py = wy + CHROME_TOP_H;
                 draw_soft_shadow(fb, bar_x, py, bar_w, ph, 10.0);
                 fill_rounded_rect(fb, bar_x, py, bar_w, ph, 10.0, pal.menu_bg, 255);
-                draw_rounded_border(fb, bar_x, py, bar_w, ph, 10.0, pal.divider, 235);
+                draw_rounded_border(fb, bar_x, py, bar_w, ph, 10.0, pal.divider, pal.divider_a.max(60));
+                let sel_idx = self.autocomplete_idx.unwrap_or(0).min(suggs.len() - 1);
                 for (i, (label, _url, kind)) in suggs.iter().enumerate() {
                     let ry = py + 4 + (i as i32) * row_h;
-                    if i == 0 {
+                    let hov = mx >= bar_x + 4 && mx <= bar_x + bar_w - 4 && my >= ry && my < ry + row_h;
+                    if i == sel_idx || hov {
                         fill_rounded_rect(fb, bar_x + 4, ry, bar_w - 8, row_h - 2, 7.0, pal.menu_hover, 255);
                     }
                     let kw = text.measure(FontKind::SansSemiBold, 10, kind);
                     text.draw_clipped(fb, FontKind::SansRegular, 12, bar_x + 14, ry + 9, bar_x + bar_w - kw - 24, label, pal.ink, 250);
-                    text.draw(fb, FontKind::SansSemiBold, 10, bar_x + bar_w - kw - 14, ry + 11, kind, if i == 0 { acc } else { pal.muted }, 235);
+                    text.draw(fb, FontKind::SansSemiBold, 10, bar_x + bar_w - kw - 14, ry + 11, kind, if i == sel_idx { acc } else { pal.muted }, 235);
                 }
             }
         }
 
-        // 2. Clean Ladybird `[ ≡ ]` Hamburger Menu Popover
+        // 2. Clean Ladybird `[ ≡ ]` Hamburger Menu Popover (hover + EN/TR localized!)
         if self.menu_open {
-            let mw = 228;
+            let mw = 236;
             let items = self.menu_items();
             let mh = 12 + (items.len() as i32) * 32;
-            let mx = wx + ww - mw - 10;
-            let my = wy + CHROME_TOP_H + 2;
-            draw_soft_shadow(fb, mx, my, mw, mh, 12.0);
-            fill_rounded_rect(fb, mx, my, mw, mh, 12.0, pal.menu_bg, 255);
-            draw_rounded_border(fb, mx, my, mw, mh, 12.0, pal.divider, 240);
+            let menu_x = wx + ww - mw - 10;
+            let menu_y = wy + CHROME_TOP_H + 2;
+            draw_soft_shadow(fb, menu_x, menu_y, mw, mh, 12.0);
+            fill_rounded_rect(fb, menu_x, menu_y, mw, mh, 12.0, pal.menu_bg, 255);
+            draw_rounded_border(fb, menu_x, menu_y, mw, mh, 12.0, pal.divider, pal.divider_a.max(60));
             for (i, (label, badge)) in items.iter().enumerate() {
-                let ry = my + 6 + (i as i32) * 32;
-                text.draw(fb, FontKind::SansRegular, 12, mx + 14, ry + 8, label, pal.ink, 250);
+                let ry = menu_y + 6 + (i as i32) * 32;
+                let hov = mx >= menu_x + 6 && mx <= menu_x + mw - 6 && my >= ry && my < ry + 30;
+                if hov {
+                    fill_rounded_rect(fb, menu_x + 6, ry, mw - 12, 30, 7.0, pal.menu_hover, 240);
+                }
+                text.draw(fb, FontKind::SansRegular, 12, menu_x + 14, ry + 8, label, pal.ink, 250);
                 if !badge.is_empty() {
                     let bw = text.measure(FontKind::MonoRegular, 10, badge);
-                    text.draw(fb, FontKind::MonoRegular, 10, mx + mw - bw - 14, ry + 9, badge, pal.muted, 235);
+                    text.draw(fb, FontKind::MonoRegular, 10, menu_x + mw - bw - 14, ry + 9, badge, pal.muted, 235);
                 }
             }
         }
 
-        // 3. Downloads Popover (preserves 1-click "Open WineBridge" for `.exe`!)
+        // 3. Downloads Popover (preserves 1-click "Open WineBridge" for `.exe` with WCAG-AA contrast!)
         if self.engine.downloads_open {
             let pw = 342;
             let ph = 176;
@@ -1389,18 +1719,20 @@ impl AtlasAppState {
             let py = wy + CHROME_TOP_H + 4;
             draw_soft_shadow(fb, px, py, pw, ph, 12.0);
             fill_rounded_rect(fb, px, py, pw, ph, 12.0, pal.menu_bg, 255);
-            draw_rounded_border(fb, px, py, pw, ph, 12.0, pal.divider, 240);
-            text.draw(fb, FontKind::SansSemiBold, 12, px + 14, py + 12, "Downloads", pal.ink, 255);
-            fill_rect_alpha(fb, px + 14, py + 34, pw - 28, 1, pal.divider, 255);
+            draw_rounded_border(fb, px, py, pw, ph, 12.0, pal.divider, pal.divider_a.max(60));
+            text.draw(fb, FontKind::SansSemiBold, 12, px + 14, py + 12, if is_tr { "İndirilenler" } else { "Downloads" }, pal.ink, 255);
+            fill_rect_alpha(fb, px + 14, py + 34, pw - 28, 1, pal.divider, pal.divider_a.max(40));
             for (i, dl) in self.eco.downloads_v2.iter().take(2).enumerate() {
                 let ry = py + 44 + (i as i32) * 62;
-                draw_progress_pie(fb, (px + 26) as f32, (ry + 22) as f32, 9.0, 100, 0x10B981);
+                draw_progress_pie(fb, (px + 26) as f32, (ry + 22) as f32, 9.0, 100, pal.status_green);
                 text.draw_clipped(fb, FontKind::SansSemiBold, 12, px + 44, ry + 6, px + pw - 16, &dl.filename, pal.ink, 250);
-                let sz = format!("{:.1} MB · Verified", (dl.total_bytes as f32) / 1_000_000.0);
+                let sz = format!("{:.1} MB · {}", (dl.total_bytes as f32) / 1_000_000.0, if is_tr { "Doğrulandı" } else { "Verified" });
                 text.draw(fb, FontKind::MonoRegular, 10, px + 44, ry + 24, &sz, pal.muted, 230);
                 if dl.is_windows_exe {
                     fill_rounded_rect(fb, px + pw - 134, ry + 18, 120, 22, 11.0, acc, 250);
-                    text.draw(fb, FontKind::SansSemiBold, 10, px + pw - 124, ry + 23, "Open WineBridge", 0xFFFFFF, 255);
+                    let lbl = if is_tr { "WineBridge ile Aç" } else { "Open WineBridge" };
+                    let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
+                    text.draw(fb, FontKind::SansSemiBold, 10, px + pw - 134 + (120 - lw) / 2, ry + 23, lbl, pal.ink_on_accent, 255);
                 }
             }
         }
@@ -1439,29 +1771,56 @@ impl AtlasAppState {
     }
 
     fn menu_items(&self) -> Vec<(String, String)> {
-        vec![
-            (String::from("New Tab"), String::from("Ctrl+T")),
-            (
-                String::from(if self.eco.private_window { "Exit Private Mode" } else { "Private Mode" }),
-                String::new(),
-            ),
-            (String::from("Zoom In (+)"), format!("{}%", self.eco.zoom_pct)),
-            (String::from("Zoom Out (-)"), String::from("-10%")),
-            (String::from("Zoom Reset"), String::from("100%")),
-            (String::from("Bookmarks"), String::new()),
-            (String::from("History"), String::new()),
-            (String::from("Downloads"), String::new()),
-            (
-                String::from(if self.engine.devtools_open { "Close DevTools" } else { "Render Doctor / DevTools" }),
-                String::from("F12"),
-            ),
-            (String::from("Atlas Settings"), String::new()),
-            (
-                String::from(if self.eco.auto_dark_reader { "Site Colors: Dark" } else { "Site Colors: Original" }),
-                String::new(),
-            ),
-            (String::from("Clear Browsing Data"), String::new()),
-        ]
+        let is_tr = self.last_locale == 1;
+        if is_tr {
+            vec![
+                (String::from("Yeni Sekme"), String::from("Ctrl+T")),
+                (
+                    String::from(if self.eco.private_window { "Gizli Moddan Çık" } else { "Gizli Mod" }),
+                    String::new(),
+                ),
+                (String::from("Yakınlaştır (+)"), format!("{}%", self.eco.zoom_pct)),
+                (String::from("Uzaklaştır (-)"), String::from("-10%")),
+                (String::from("Yakınlaştırmayı Sıfırla"), String::from("100%")),
+                (String::from("Yer İmleri"), String::new()),
+                (String::from("Geçmiş"), String::new()),
+                (String::from("İndirilenler"), String::new()),
+                (
+                    String::from(if self.engine.devtools_open { "Geliştirici Araçlarını Kapat" } else { "Render Doctor / DevTools" }),
+                    String::from("F12"),
+                ),
+                (String::from("Atlas Ayarları"), String::new()),
+                (
+                    String::from(if self.eco.auto_dark_reader { "Site Renkleri: Koyu" } else { "Site Renkleri: Özgün" }),
+                    String::new(),
+                ),
+                (String::from("Tarama Verilerini Temizle"), String::new()),
+            ]
+        } else {
+            vec![
+                (String::from("New Tab"), String::from("Ctrl+T")),
+                (
+                    String::from(if self.eco.private_window { "Exit Private Mode" } else { "Private Mode" }),
+                    String::new(),
+                ),
+                (String::from("Zoom In (+)"), format!("{}%", self.eco.zoom_pct)),
+                (String::from("Zoom Out (-)"), String::from("-10%")),
+                (String::from("Zoom Reset"), String::from("100%")),
+                (String::from("Bookmarks"), String::new()),
+                (String::from("History"), String::new()),
+                (String::from("Downloads"), String::new()),
+                (
+                    String::from(if self.engine.devtools_open { "Close DevTools" } else { "Render Doctor / DevTools" }),
+                    String::from("F12"),
+                ),
+                (String::from("Atlas Settings"), String::new()),
+                (
+                    String::from(if self.eco.auto_dark_reader { "Site Colors: Dark" } else { "Site Colors: Original" }),
+                    String::new(),
+                ),
+                (String::from("Clear Browsing Data"), String::new()),
+            ]
+        }
     }
 
     pub fn on_mouse_down(&mut self, x: i32, y: i32, wx: i32, wy: i32, ww: i32, wh: i32) -> AtlasAction {
@@ -1601,16 +1960,25 @@ impl AtlasAppState {
         if ry <= CHROME_TOP_H {
             let bar_x = 104;
             let bar_w = (ww - 220).max(200);
+            let scaled_vw = ((vw * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
             if (10..=38).contains(&rx) {
                 self.url_bar_focused = false;
-                self.engine.go_back(vw);
+                self.engine.go_back(scaled_vw);
             } else if (39..=66).contains(&rx) {
                 self.url_bar_focused = false;
-                self.engine.go_forward(vw);
+                self.engine.go_forward(scaled_vw);
             } else if (67..=98).contains(&rx) {
                 self.url_bar_focused = false;
-                let u = self.engine.current().url.clone();
-                self.navigate_smart(&u, ww);
+                if self.engine.current().is_loading {
+                    // Stop loading cleanly!
+                    self.engine.current_mut().is_loading = false;
+                    self.engine.current_mut().load_progress = 0.0;
+                    self.engine.pending_fetch_url = None;
+                    self.engine.nav_gen = self.engine.nav_gen.saturating_add(1);
+                } else {
+                    let u = self.engine.current().url.clone();
+                    self.navigate_smart(&u, ww);
+                }
             } else if (ww - 108..=ww - 74).contains(&rx) {
                 // Direct `</>` DevTools Render Doctor button!
                 self.url_bar_focused = false;
@@ -1627,9 +1995,16 @@ impl AtlasAppState {
                 self.url_bar_focused = false;
                 self.menu_open = !self.menu_open;
             } else if (bar_x + bar_w - 28..=bar_x + bar_w).contains(&rx) {
-                let cur = self.engine.current();
-                if !cur.is_start_page && self.eco.add_bookmark(&cur.title, &cur.url) {
-                    act.toast = Some(format!("Bookmarked: {}", cur.title));
+                let cur_url = self.engine.current().url.clone();
+                let cur_title = self.engine.current().title.clone();
+                let is_start = self.engine.current().is_start_page;
+                if !is_start {
+                    if let Some(pos) = self.eco.bookmarks.iter().position(|b| b.url == cur_url) {
+                        self.eco.bookmarks.remove(pos);
+                        act.toast = Some(String::from("Bookmark removed"));
+                    } else if self.eco.add_bookmark(&cur_title, &cur_url) {
+                        act.toast = Some(format!("Bookmarked: {cur_title}"));
+                    }
                 }
             } else if (bar_x..=bar_x + bar_w).contains(&rx) {
                 self.focus_url_bar();
@@ -1659,25 +2034,45 @@ impl AtlasAppState {
                     }
                     cur_x += w_tab + 6;
                 }
-            } else if self.eco.devtools_tab == DevToolsTab::Doctor && (34..=62).contains(&dy) {
-                if (ww - 190..=ww - 98).contains(&rx) {
+            } else if self.eco.devtools_tab == DevToolsTab::Doctor && (34..=64).contains(&dy) {
+                if (ww - 190..=ww - 100).contains(&rx) {
                     self.eco.settings.auto_heal_glyphs = !self.eco.settings.auto_heal_glyphs;
                     act.toast = Some(String::from(if self.eco.settings.auto_heal_glyphs {
                         "Auto-Heal '?' Glyphs enabled"
                     } else {
                         "Auto-Heal '?' Glyphs disabled"
                     }));
-                } else if rx >= ww - 96 {
+                } else if rx >= ww - 99 {
+                    // Genuine Auto-Repair: enable glyph heal + SVG/WebP, clear failed assets & reload cleanly!
+                    self.eco.settings.auto_heal_glyphs = true;
+                    self.eco.settings.native_svg_webp = true;
+                    self.engine.current_mut().failed_assets.clear();
+                    self.devtools_scroll = 0;
                     let u = self.engine.current().url.clone();
-                    self.navigate_smart(&u, ww);
-                    act.toast = Some(String::from("Re-rendering page with Render Doctor Auto-Heal"));
+                    if self.engine.current().is_start_page {
+                        self.relayout_visible(ww);
+                    } else {
+                        self.navigate_smart(&u, ww);
+                    }
+                    act.toast = Some(String::from("Render Doctor: Auto-Heal enabled & reloading"));
                 }
             } else if self.eco.devtools_tab == DevToolsTab::Settings && dy >= 36 {
                 let row = ((dy - 36) / 24) as usize;
                 match row {
                     0 => self.eco.settings.auto_heal_glyphs = !self.eco.settings.auto_heal_glyphs,
-                    1 => self.eco.settings.native_svg_webp = !self.eco.settings.native_svg_webp,
-                    2 => self.eco.settings.accept_lang_idx = (self.eco.settings.accept_lang_idx + 1) % 4,
+                    1 => {
+                        self.eco.settings.native_svg_webp = !self.eco.settings.native_svg_webp;
+                        if self.eco.settings.native_svg_webp {
+                            self.engine.enqueue_missing_assets_for_current();
+                        }
+                    }
+                    2 => {
+                        self.eco.settings.accept_lang_idx = (self.eco.settings.accept_lang_idx + 1) % 4;
+                        if !self.engine.current().is_start_page {
+                            let u = self.engine.current().url.clone();
+                            self.navigate_smart(&u, ww);
+                        }
+                    }
                     3 => {
                         self.eco.zoom_pct = match self.eco.zoom_pct {
                             90 => 100,
@@ -1723,17 +2118,31 @@ impl AtlasAppState {
                 }
                 AtlasDrawerPanel::Settings if dy >= 46 => {
                     let compact = vh_dr < 380;
-                    let stride = if compact { 38 } else { 48 };
+                    let stride = if compact { 40 } else { 50 };
                     let btn_top = 46 + 6 * stride + 4;
-                    let btn_bot = btn_top + if compact { 26 } else { 34 };
+                    let btn_bot = btn_top + if compact { 28 } else { 34 };
                     if dy < 46 + 6 * stride {
                         let idx = ((dy - 46) / stride) as usize;
                         match idx {
                             0 => self.eco.settings.auto_heal_glyphs = !self.eco.settings.auto_heal_glyphs,
-                            1 => self.eco.settings.native_svg_webp = !self.eco.settings.native_svg_webp,
-                            2 => self.eco.settings.accept_lang_idx = (self.eco.settings.accept_lang_idx + 1) % 4,
+                            1 => {
+                                self.eco.settings.native_svg_webp = !self.eco.settings.native_svg_webp;
+                                if self.eco.settings.native_svg_webp {
+                                    self.engine.enqueue_missing_assets_for_current();
+                                }
+                            }
+                            2 => {
+                                self.eco.settings.accept_lang_idx = (self.eco.settings.accept_lang_idx + 1) % 4;
+                                if !self.engine.current().is_start_page {
+                                    let u = self.engine.current().url.clone();
+                                    self.navigate_smart(&u, ww);
+                                    act.toast = Some(format!("Reloading site in {}", self.eco.settings.lang_label()));
+                                }
+                            }
                             3 => {
-                                self.eco.zoom_pct = if rx < ww - dr_w / 2 {
+                                // Explicit `[-]` (right-68..right-44) vs `[+]` (right-40..right-16) hitboxes!
+                                let dr_right = ww - 1;
+                                self.eco.zoom_pct = if rx < dr_right - 42 {
                                     self.eco.zoom_pct.saturating_sub(10).max(75)
                                 } else {
                                     (self.eco.zoom_pct + 10).min(150)
@@ -1755,14 +2164,40 @@ impl AtlasAppState {
         }
 
         // 8. Clean Start Page centered Search Box & 5 Shortcut clicks
-        let lx = rx - 1;
+        let mut lx = rx - 1;
         let ly = ry - vy;
         let stage_w = (ww - dr_w - 2).max(240);
+        // Handle Split View right-pane clicks seamlessly!
+        let mut target_tab_idx = self.engine.active_tab;
+        if self.eco.split_view.active && self.engine.tabs.len() >= 2 {
+            let left_w = (stage_w / 2) - 1;
+            if lx > left_w + 2 {
+                lx -= left_w + 2;
+                let sec = if self.eco.split_view.secondary_tab_idx == self.engine.active_tab {
+                    (self.engine.active_tab + 1) % self.engine.tabs.len()
+                } else {
+                    self.eco.split_view.secondary_tab_idx.min(self.engine.tabs.len() - 1)
+                };
+                target_tab_idx = sec;
+                self.engine.active_tab = sec;
+            }
+        }
+        let vh = (wh - CHROME_TOP_H - 2 - dev_h).max(120);
+        // Interactive vertical scrollbar track click-to-jump!
+        let pane_w = if self.eco.split_view.active { (stage_w / 2) - 1 } else { stage_w };
+        if !self.engine.tabs[target_tab_idx].is_start_page && lx >= pane_w - 14 && lx <= pane_w {
+            let vis_doc = self.visible_doc_h(vh);
+            let max_s = (self.engine.tabs[target_tab_idx].content_height - vis_doc).max(0);
+            if max_s > 0 {
+                let frac = ((ly - 6).max(0) as f32 / (vh - 12).max(1) as f32).clamp(0.0, 1.0);
+                self.engine.tabs[target_tab_idx].scroll_y = ((max_s as f32) * frac) as i32;
+            }
+            return act;
+        }
         if self.engine.current().is_start_page {
-            let vh = (wh - CHROME_TOP_H - 2 - dev_h).max(120);
             let cy = (vh / 2) - 108;
-            let bar_w = 500.min(stage_w - 64);
-            let bx = (stage_w - bar_w) / 2;
+            let bar_w = 500.min(pane_w - 64);
+            let bx = (pane_w - bar_w) / 2;
             if (cy + 54..=cy + 102).contains(&ly) && (bx..=bx + bar_w).contains(&lx) {
                 self.start_box_focused = true;
                 self.url_bar_focused = true;
@@ -1773,7 +2208,7 @@ impl AtlasAppState {
             let count = self.eco.bookmarks.len().min(5) as i32;
             if count > 0 && (fy..=fy + 84).contains(&ly) {
                 let total_w = count * 88 + (count - 1) * 18;
-                let fx0 = (stage_w - total_w) / 2;
+                let fx0 = (pane_w - total_w) / 2;
                 if lx >= fx0 && lx <= fx0 + total_w {
                     let idx = ((lx - fx0) / (88 + 18)).clamp(0, count - 1) as usize;
                     if let Some(bm) = self.eco.bookmarks.get(idx).cloned() {
@@ -1837,13 +2272,35 @@ impl AtlasAppState {
         act
     }
 
-    pub fn on_mouse_wheel(&mut self, _rx: i32, _ww: i32, delta_y: i32) {
+    pub fn on_mouse_wheel(&mut self, rx: i32, ry: i32, ww: i32, wh: i32, delta_y: i32) {
         let dev_h = if self.engine.devtools_open { 206 } else { 0 };
-        let vh = (self.last_window_h - CHROME_TOP_H - 2 - dev_h).max(160);
+        // Scroll DevTools Render Doctor / Network drawer when pointer is over it!
+        if dev_h > 0 && ry >= wh - dev_h {
+            if delta_y > 0 {
+                self.devtools_scroll = self.devtools_scroll.saturating_add(1).min(48);
+            } else if delta_y < 0 {
+                self.devtools_scroll = self.devtools_scroll.saturating_sub(1);
+            }
+            return;
+        }
+        let vh = (wh - CHROME_TOP_H - 2 - dev_h).max(160);
+        let vis_doc = self.visible_doc_h(vh);
         let step = delta_y.clamp(-110, 110);
         let step = if step == 0 { 0 } else if step.abs() < 24 { step.signum() * 32 } else { step };
-        let max_s = (self.engine.current().content_height - vh).max(0);
-        let s = &mut self.engine.current_mut().scroll_y;
+        // Split View right-pane scrolling!
+        let dr_w = self.right_drawer_w();
+        let stage_w = (ww - dr_w - 2).max(240);
+        let target_idx = if self.eco.split_view.active && self.engine.tabs.len() >= 2 && rx > stage_w / 2 {
+            if self.eco.split_view.secondary_tab_idx == self.engine.active_tab {
+                (self.engine.active_tab + 1) % self.engine.tabs.len()
+            } else {
+                self.eco.split_view.secondary_tab_idx.min(self.engine.tabs.len() - 1)
+            }
+        } else {
+            self.engine.active_tab.min(self.engine.tabs.len() - 1)
+        };
+        let max_s = (self.engine.tabs[target_idx].content_height - vis_doc).max(0);
+        let s = &mut self.engine.tabs[target_idx].scroll_y;
         *s = (*s + step).clamp(0, max_s);
     }
 
@@ -1897,24 +2354,43 @@ impl AtlasAppState {
             (0x20..=0x7E).contains(&c) || (c >= 0xA0 && !(0xE000..=0xF8FF).contains(&c))
         };
 
-        // 1. Direct Inline Ladybird Address/Search Bar typing (supports UTF-8 Turkish chars & Ctrl+L Select-All!)
+        // 1. Direct Inline Ladybird Address/Search Bar typing (UTF-8 + Ctrl+L Select-All + Up/Down Autocomplete!)
         if self.url_bar_focused || self.start_box_focused {
             if ch == 27 {
                 self.url_bar_focused = false;
                 self.url_bar_select_all = false;
+                self.autocomplete_idx = None;
                 self.start_box_focused = false;
             } else if ch == 0xE02B {
-                // `Ctrl+A` selects all text cleanly for immediate replacement
                 self.url_bar_select_all = true;
+            } else if ch == 16 && !self.url_bar_text.is_empty() {
+                let n = self.build_suggestions(&self.url_bar_text).len();
+                if n > 0 {
+                    let cur = self.autocomplete_idx.unwrap_or(0);
+                    self.autocomplete_idx = Some(if cur == 0 { n - 1 } else { cur - 1 });
+                }
+            } else if ch == 17 && !self.url_bar_text.is_empty() {
+                let n = self.build_suggestions(&self.url_bar_text).len();
+                if n > 0 {
+                    let cur = self.autocomplete_idx.map(|v| (v + 1) % n).unwrap_or(0);
+                    self.autocomplete_idx = Some(cur);
+                }
             } else if ch == 18 || ch == 19 {
                 self.url_bar_select_all = false;
             } else if ch == 13 {
-                let q = self.url_bar_text.clone();
+                let target = if let Some(idx) = self.autocomplete_idx {
+                    let suggs = self.build_suggestions(&self.url_bar_text);
+                    suggs.get(idx).map(|(_, u, _)| u.clone()).unwrap_or_else(|| self.url_bar_text.clone())
+                } else {
+                    self.url_bar_text.clone()
+                };
                 self.url_bar_focused = false;
                 self.url_bar_select_all = false;
+                self.autocomplete_idx = None;
                 self.start_box_focused = false;
-                self.navigate_smart(&q, ww);
+                self.navigate_smart(&target, ww);
             } else if ch == 8 {
+                self.autocomplete_idx = None;
                 if self.url_bar_select_all {
                     self.url_bar_text.clear();
                     self.url_bar_select_all = false;
@@ -1925,6 +2401,7 @@ impl AtlasAppState {
                 && let Some(c) = char::from_u32(ch)
                 && !c.is_control()
             {
+                self.autocomplete_idx = None;
                 if self.url_bar_select_all {
                     self.url_bar_text.clear();
                     self.url_bar_select_all = false;
@@ -1936,7 +2413,7 @@ impl AtlasAppState {
             return act;
         }
 
-        // 2. DevTools Console REPL typing
+        // 2. DevTools Console REPL typing (mutates BOTH live `web_dom` and `js_v2`!)
         if self.engine.devtools_open && self.eco.devtools_tab == DevToolsTab::Console && self.eco.console_focused {
             if ch == 27 {
                 self.eco.console_focused = false;
@@ -1945,10 +2422,11 @@ impl AtlasAppState {
             } else if ch == 13 {
                 let expr = self.eco.console_input.clone();
                 self.eco.console_input.clear();
-                let vw = self.viewport_width(ww);
+                let scaled_vw = ((self.viewport_width(ww) * 100) / (self.eco.zoom_pct as i32).clamp(75, 150)).max(320);
+                let _ = self.engine.current_mut().web_dom.execute_inline_js(&expr);
                 let dom = &mut self.engine.current_mut().dom;
                 let res = self.eco.js_v2.eval_console(&expr, dom);
-                self.engine.current_mut().relayout(vw);
+                self.engine.current_mut().relayout(scaled_vw);
                 act.toast = Some(format!("JS -> {res}"));
             } else if ch == 8 {
                 self.eco.console_input.pop();
@@ -2021,10 +2499,11 @@ impl AtlasAppState {
             return act;
         }
 
-        // 4. Keyboard scroll (Up=16, Down=17, PageUp=0xE02D, PageDown=0xE02E, Home=0xE02F, End=0xE030) or start typing on Start Page!
+        // 4. Keyboard scroll (zoom-accurate Up/Down/PageUp/PageDown/Home/End) or start typing on Start Page!
         let dev_h = if self.engine.devtools_open { 206 } else { 0 };
         let vh = (self.last_window_h - CHROME_TOP_H - 2 - dev_h).max(160);
-        let max_s = (self.engine.current().content_height - vh).max(0);
+        let vis_doc = self.visible_doc_h(vh);
+        let max_s = (self.engine.current().content_height - vis_doc).max(0);
         if ch == 16 {
             let s = &mut self.engine.current_mut().scroll_y;
             *s = (*s - 56).max(0);
@@ -2067,6 +2546,25 @@ fn maybe_dark_bg(c: Rgba, dark_override: bool) -> Rgba {
     } else {
         c
     }
+}
+
+fn extract_google_search_query(url: &str) -> Option<String> {
+    let low = url.to_ascii_lowercase();
+    let after = low.strip_prefix("https://").or_else(|| low.strip_prefix("http://"))?;
+    let (host, rest) = after.split_once('/')?;
+    if !(host.starts_with("www.google.") || host.starts_with("google.")) {
+        return None;
+    }
+    if !rest.starts_with("search?") {
+        return None;
+    }
+    let orig_qs = url.split_once('?')?.1;
+    for pair in orig_qs.split('&') {
+        if let Some(raw) = pair.strip_prefix("q=") {
+            return Some(percent_decode_utf8(raw));
+        }
+    }
+    None
 }
 
 fn extract_search_query_display(url: &str) -> Option<String> {
@@ -2135,6 +2633,7 @@ fn fill_gradient_clipped(
     y: i32,
     w: i32,
     h: i32,
+    radius: i32,
     from: Rgba,
     to: Rgba,
     horizontal: bool,
@@ -2150,10 +2649,20 @@ fn fill_gradient_clipped(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
+    let rad = (radius.min(w / 2).min(h / 2)).max(0) as f32;
     let denom = if horizontal { w.max(1) } else { h.max(1) };
     for py in y0..y1 {
+        let ly = (py - y) as f32;
         let row_off = (py as usize) * WIDTH * 4;
         for px in x0..x1 {
+            if rad > 1.0 {
+                let lx = (px - x) as f32;
+                let rx = if lx < rad { rad - lx } else if lx > (w as f32 - rad) { lx - (w as f32 - rad) } else { 0.0 };
+                let ry = if ly < rad { rad - ly } else if ly > (h as f32 - rad) { ly - (h as f32 - rad) } else { 0.0 };
+                if rx > 0.0 && ry > 0.0 && (rx * rx + ry * ry).sqrt() > rad + 0.5 {
+                    continue;
+                }
+            }
             let t = if horizontal { px - x } else { py - y }.clamp(0, denom);
             let r = (from.r as i32 + ((to.r as i32 - from.r as i32) * t) / denom) as u32;
             let g = (from.g as i32 + ((to.g as i32 - from.g as i32) * t) / denom) as u32;
@@ -2289,10 +2798,35 @@ fn draw_lucide_glyph(fb: &mut [u8; FB_LEN], x: i32, y: i32, size: i32, name: &st
     let cy = y as f32 + (size as f32) * 0.5;
     let r = (size as f32) * 0.36;
     match name {
-        "arrow-right" | "arrow-up-right" => {
+        "arrow-right" => {
             draw_aa_line(fb, cx - r, cy, cx + r, cy, 1.4, col, a);
             draw_aa_line(fb, cx + r * 0.25, cy - r * 0.7, cx + r, cy, 1.4, col, a);
             draw_aa_line(fb, cx + r * 0.25, cy + r * 0.7, cx + r, cy, 1.4, col, a);
+        }
+        "arrow-up-right" => {
+            draw_aa_line(fb, cx - r * 0.75, cy + r * 0.75, cx + r * 0.75, cy - r * 0.75, 1.4, col, a);
+            draw_aa_line(fb, cx - r * 0.05, cy - r * 0.75, cx + r * 0.75, cy - r * 0.75, 1.4, col, a);
+            draw_aa_line(fb, cx + r * 0.75, cy - r * 0.75, cx + r * 0.75, cy + r * 0.05, 1.4, col, a);
+        }
+        "alert-circle" => {
+            draw_rounded_border(fb, x + 2, y + 2, (size - 4).max(8), (size - 4).max(8), (size as f32) * 0.48, col, a);
+            draw_aa_line(fb, cx, cy - r * 0.45, cx, cy + r * 0.12, 1.5, col, a);
+            fill_aa_circle(fb, cx, cy + r * 0.50, 1.3, col, a);
+        }
+        "file-bar-chart" | "file-bar-chart-2" => {
+            draw_rounded_border(fb, x + 3, y + 2, (size - 6).max(6), (size - 4).max(8), 2.5, col, a);
+            draw_aa_line(fb, cx - r * 0.35, cy + r * 0.55, cx - r * 0.35, cy + r * 0.05, 1.4, col, a);
+            draw_aa_line(fb, cx, cy + r * 0.55, cx, cy - r * 0.35, 1.4, col, a);
+            draw_aa_line(fb, cx + r * 0.35, cy + r * 0.55, cx + r * 0.35, cy - r * 0.10, 1.4, col, a);
+        }
+        "package-check" => {
+            draw_rounded_border(fb, x + 2, y + 3, (size - 4).max(8), (size - 6).max(6), 2.5, col, a);
+            draw_aa_line(fb, cx - r * 0.4, cy + r * 0.05, cx - r * 0.05, cy + r * 0.4, 1.4, col, a);
+            draw_aa_line(fb, cx - r * 0.05, cy + r * 0.4, cx + r * 0.5, cy - r * 0.25, 1.4, col, a);
+        }
+        "wrench" => {
+            draw_aa_line(fb, cx - r * 0.65, cy + r * 0.65, cx + r * 0.35, cy - r * 0.35, 1.6, col, a);
+            draw_rounded_border(fb, (cx + r * 0.05) as i32, (cy - r * 0.85) as i32, (r * 0.85).max(5.0) as i32, (r * 0.85).max(5.0) as i32, r * 0.4, col, a);
         }
         "chevron-down" => {
             draw_aa_line(fb, cx - r * 0.75, cy - r * 0.25, cx, cy + r * 0.45, 1.4, col, a);

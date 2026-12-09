@@ -42,6 +42,7 @@ pub enum FontKind {
 struct CachedGlyph {
     metrics: Metrics,
     bitmap: Vec<u8>,
+    healed_reason: Option<&'static str>,
 }
 
 // =============================================================================
@@ -356,6 +357,9 @@ pub struct TextEngine {
     pub auto_heal_glyphs: bool,
     pub healed_glyph_count: u32,
     pub healed_glyph_samples: Vec<(u32, &'static str)>,
+    audit_active: bool,
+    pub viewport_healed_count: u32,
+    pub viewport_healed_samples: Vec<(u32, &'static str)>,
     clip_y_min: i32,
     clip_y_max: i32,
     cache: HashMap<(FontFamily, FontKind, u16, char), CachedGlyph>,
@@ -407,6 +411,9 @@ impl TextEngine {
             auto_heal_glyphs: true,
             healed_glyph_count: 0,
             healed_glyph_samples: Vec::new(),
+            audit_active: false,
+            viewport_healed_count: 0,
+            viewport_healed_samples: Vec::new(),
             clip_y_min: 0,
             clip_y_max: HEIGHT as i32,
             cache: HashMap::with_capacity(1024),
@@ -512,6 +519,29 @@ impl TextEngine {
     pub fn reset_glyph_diagnostics(&mut self) {
         self.healed_glyph_count = 0;
         self.healed_glyph_samples.clear();
+        self.viewport_healed_count = 0;
+        self.viewport_healed_samples.clear();
+    }
+
+    /// Starts a clean per-viewport glyph heal audit pass (prevents stale cross-site counts in Render Doctor!).
+    pub fn begin_viewport_glyph_audit(&mut self) {
+        self.audit_active = true;
+        self.viewport_healed_count = 0;
+        self.viewport_healed_samples.clear();
+    }
+
+    pub fn end_viewport_glyph_audit(&mut self) {
+        self.audit_active = false;
+    }
+
+    fn record_viewport_heal(&mut self, cp: u32, strategy: &'static str) {
+        if !self.audit_active {
+            return;
+        }
+        self.viewport_healed_count = self.viewport_healed_count.saturating_add(1);
+        if self.viewport_healed_samples.len() < 16 && !self.viewport_healed_samples.iter().any(|(c, _)| *c == cp) {
+            self.viewport_healed_samples.push((cp, strategy));
+        }
     }
 
     fn record_healed_glyph(&mut self, cp: u32, strategy: &'static str) {
@@ -556,11 +586,12 @@ impl TextEngine {
         let font = self.font(kind);
         if font.lookup_glyph_index(ch) != 0 {
             let (metrics, bitmap) = font.rasterize(ch, eff_px as f32);
-            return CachedGlyph { metrics, bitmap };
+            return CachedGlyph { metrics, bitmap, healed_reason: None };
         }
-        // Fallback 1: Plus Jakarta Sans (full Turkish + Latin-Ext + arrows)
+        // Fallback 1: Plus Jakarta Sans (full Turkish + Latin-Ext + arrows; match Inter Regular weight on SansMedium!)
         let jakarta_fb = match kind {
             FontKind::SansSemiBold => &self.jakarta_semi,
+            FontKind::SansMedium if self.family == FontFamily::Inter => &self.jakarta_reg,
             FontKind::SansMedium => &self.jakarta_med,
             FontKind::MonoRegular => &self.mono_reg,
             FontKind::MonoMedium => &self.mono_med,
@@ -568,7 +599,7 @@ impl TextEngine {
         };
         if jakarta_fb.lookup_glyph_index(ch) != 0 {
             let (metrics, bitmap) = jakarta_fb.rasterize(ch, eff_px as f32);
-            return CachedGlyph { metrics, bitmap };
+            return CachedGlyph { metrics, bitmap, healed_reason: None };
         }
         // Fallback 2: JetBrains Mono (1,372 glyphs — natively includes ✓, ✕, Cyrillic, Greek, math, arrows!)
         let mono_fb = if matches!(kind, FontKind::SansSemiBold | FontKind::SansMedium | FontKind::MonoMedium) {
@@ -579,7 +610,7 @@ impl TextEngine {
         if mono_fb.lookup_glyph_index(ch) != 0 {
             let (metrics, bitmap) = mono_fb.rasterize(ch, eff_px as f32);
             self.record_healed_glyph(ch as u32, "JetBrainsMono fallback");
-            return CachedGlyph { metrics, bitmap };
+            return CachedGlyph { metrics, bitmap, healed_reason: Some("JetBrainsMono fallback") };
         }
         // Fallback 3: Auto-Heal unmapped symbols/emojis cleanly (NEVER draw ugly `.notdef` `?` boxes!)
         if self.auto_heal_glyphs {
@@ -598,18 +629,18 @@ impl TextEngine {
                 self.record_healed_glyph(ch as u32, why);
                 if self.mono_reg.lookup_glyph_index(rep) != 0 {
                     let (metrics, bitmap) = self.mono_reg.rasterize(rep, eff_px as f32);
-                    return CachedGlyph { metrics, bitmap };
+                    return CachedGlyph { metrics, bitmap, healed_reason: Some(why) };
                 }
                 let (metrics, bitmap) = self.jakarta_reg.rasterize('·', eff_px as f32);
-                return CachedGlyph { metrics, bitmap };
+                return CachedGlyph { metrics, bitmap, healed_reason: Some(why) };
             }
             // Any remaining unknown script glyph -> subtle clean middle-dot rather than `.notdef` `?`
             self.record_healed_glyph(ch as u32, "Safe glyph heal");
             let (metrics, bitmap) = self.jakarta_reg.rasterize('·', eff_px as f32);
-            return CachedGlyph { metrics, bitmap };
+            return CachedGlyph { metrics, bitmap, healed_reason: Some("Safe glyph heal") };
         }
         let (metrics, bitmap) = self.font(kind).rasterize(ch, eff_px as f32);
-        CachedGlyph { metrics, bitmap }
+        CachedGlyph { metrics, bitmap, healed_reason: None }
     }
 
     fn get_or_rasterize(&mut self, kind: FontKind, eff_px: u16, ch: char) -> &CachedGlyph {
@@ -729,6 +760,9 @@ impl TextEngine {
             if !self.cache.contains_key(&key) {
                 let g = self.rasterize_glyph(kind, eff_px, ch);
                 self.cache.insert(key, g);
+            }
+            if let Some(reason) = self.cache.get(&key).and_then(|g| g.healed_reason) {
+                self.record_viewport_heal(ch as u32, reason);
             }
             let glyph = self.cache.get(&key).expect("glyph cached");
             let gx = pen_x.round() as i32 + glyph.metrics.xmin;

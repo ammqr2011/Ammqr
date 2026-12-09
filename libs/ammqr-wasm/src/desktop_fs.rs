@@ -211,7 +211,7 @@ impl DesktopWorkspace {
             FileKind::Folder => DesktopItemKind::Folder {
                 silver: node.name.eq_ignore_ascii_case("Games"),
             },
-            FileKind::App if node.is_win_exe => {
+            FileKind::App | FileKind::Binary if node.is_win_exe => {
                 let low = node.name.to_ascii_lowercase();
                 let (exe_cmd, engine_hint) = if low.contains("winrar") {
                     ("WinRAR.exe".to_string(), "Archive utility".to_string())
@@ -434,7 +434,8 @@ impl DesktopWorkspace {
         let (cw, ch) = self.icon_size.cell_dims();
         let cur_x = self.items[pos].x;
         let cur_y = self.items[pos].y;
-        let col = (((cur_x - GRID_ORIGIN_X as f32) / cw as f32).round() as i32).clamp(0, 11);
+        let max_col = ((WIDTH as i32 - GRID_ORIGIN_X - 8) / cw - 1).max(0);
+        let col = (((cur_x - GRID_ORIGIN_X as f32) / cw as f32).round() as i32).clamp(0, max_col);
         let rows = self.rows_per_col() as i32;
         let row = (((cur_y - GRID_ORIGIN_Y as f32) / ch as f32).round() as i32).clamp(0, rows - 1);
 
@@ -458,7 +459,7 @@ impl DesktopWorkspace {
             }
         }
         self.items[pos].target_x = best_tx.clamp(16.0, (WIDTH as i32 - cw - 8) as f32);
-        self.items[pos].target_y = best_ty.clamp(38.0, (HEIGHT as i32 - 140) as f32);
+        self.items[pos].target_y = best_ty.clamp(42.0, (HEIGHT as i32 - 96 - ch).max(42) as f32);
     }
 
     fn next_unique_name(&self, base: &str, ext: &str) -> String {

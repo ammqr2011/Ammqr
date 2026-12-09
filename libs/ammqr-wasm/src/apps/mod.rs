@@ -16,6 +16,7 @@ pub mod wine_ui;
 use crate::app_registry::AppId;
 use crate::gfx::{FB_LEN, ICON_ATLAS_LEN};
 use crate::text::TextEngine;
+use crate::theme::ThemePalette;
 
 use self::developer::DeveloperState;
 use self::media_creative::MediaCreativeState;
@@ -28,6 +29,9 @@ pub struct AppEventResult {
     pub shell_cmd: Option<String>,
     pub new_accent: Option<usize>,
     pub toggle_slot_b: bool,
+    pub set_volume_pct: Option<u8>,
+    pub copy_text: Option<String>,
+    pub mark_dirty: bool,
 }
 
 pub struct ExtraAppsState {
@@ -66,38 +70,41 @@ impl ExtraAppsState {
         &self,
         app: AppId,
         fb: &mut [u8; FB_LEN],
+        blur: &[u8; FB_LEN],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
+        pal: &ThemePalette,
         wx: i32,
         wy: i32,
         ww: i32,
         wh: i32,
+        mx: i32,
+        my: i32,
         tick_ms: u64,
+        clock_hms: (u64, u64, u64),
         ota_slot_b: bool,
-        acc: u32,
-        acc_hi: u32,
     ) {
         match app {
-            AppId::CodexNotes => self.prod.draw_codex_notes(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::LedgerCalc => self.prod.draw_ledger_calc(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::Chronos => self.prod.draw_chronos(fb, text, atlas, atlas_ready, wx, wy, ww, wh, tick_ms, acc, acc_hi),
-            AppId::FolioReader => self.prod.draw_folio_reader(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::Agenda => self.prod.draw_agenda(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::ForgeIde => self.dev.draw_forge_ide(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::GitGraph => self.dev.draw_gitgraph(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::HexLab => self.dev.draw_hexlab(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::ApiBench => self.dev.draw_apibench(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::SqlVault => self.dev.draw_sqlvault(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::Keyring => self.sec.draw_keyring(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::PacketScope => self.sec.draw_packetscope(fb, text, atlas, atlas_ready, wx, wy, ww, wh, tick_ms, acc, acc_hi),
-            AppId::AegisGuard => self.sec.draw_aegis_guard(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::PrismGallery => self.media.draw_prism_gallery(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::CanvasStudio => self.media.draw_canvas_studio(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::SonataAudio => self.media.draw_sonata_audio(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::DiskCraft => self.sys.draw_diskcraft(fb, text, atlas, atlas_ready, wx, wy, ww, wh, ota_slot_b, acc, acc_hi),
-            AppId::ClipVault => self.sys.draw_clipvault(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
-            AppId::ArchiveBox => self.sys.draw_archivebox(fb, text, atlas, atlas_ready, wx, wy, ww, wh, acc, acc_hi),
+            AppId::CodexNotes => self.prod.draw_codex_notes(fb, blur, text, pal, wx, wy, ww, wh, mx, my, clock_hms),
+            AppId::LedgerCalc => self.prod.draw_ledger_calc(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::Chronos => self.prod.draw_chronos(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, clock_hms),
+            AppId::FolioReader => self.prod.draw_folio_reader(fb, blur, text, pal, wx, wy, ww, wh, mx, my),
+            AppId::Agenda => self.prod.draw_agenda(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, tick_ms),
+            AppId::ForgeIde => self.dev.draw_forge_ide(fb, blur, text, pal, wx, wy, ww, wh, mx, my, tick_ms, None),
+            AppId::GitGraph => self.dev.draw_forge_ide(fb, blur, text, pal, wx, wy, ww, wh, mx, my, tick_ms, Some(1)),
+            AppId::HexLab => self.dev.draw_hexlab(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::ApiBench => self.dev.draw_apibench(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::SqlVault => self.dev.draw_sqlvault(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, tick_ms),
+            AppId::Keyring => self.sec.draw_keyring(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::PacketScope => self.sec.draw_packetscope(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, tick_ms),
+            AppId::AegisGuard => self.sec.draw_aegis_guard(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::PrismGallery => self.media.draw_prism_gallery(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::CanvasStudio => self.media.draw_canvas_studio(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::SonataAudio => self.media.draw_sonata_audio(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::DiskCraft => self.sys.draw_diskcraft(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, ota_slot_b),
+            AppId::ClipVault => self.sys.draw_clipvault(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
+            AppId::ArchiveBox => self.sys.draw_archivebox(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
             _ => {}
         }
     }
@@ -108,10 +115,15 @@ impl ExtraAppsState {
             shell_cmd: None,
             new_accent: None,
             toggle_slot_b: false,
+            set_volume_pct: None,
+            copy_text: None,
+            mark_dirty: false,
         };
         match app {
             AppId::CodexNotes | AppId::LedgerCalc | AppId::Chronos | AppId::FolioReader | AppId::Agenda => {
-                res.toast = self.prod.on_mouse_down(app, rx, ry, ww, wh);
+                let (t, dirty) = self.prod.on_mouse_down(app, rx, ry, ww, wh);
+                res.toast = t;
+                res.mark_dirty = dirty;
             }
             AppId::ForgeIde | AppId::GitGraph | AppId::HexLab | AppId::ApiBench | AppId::SqlVault => {
                 let (t, cmd) = self.dev.on_mouse_down(app, rx, ry, ww, wh);
@@ -122,23 +134,38 @@ impl ExtraAppsState {
                 let (t, clip) = self.sec.on_mouse_down(app, rx, ry, ww, tick_ms);
                 res.toast = t;
                 if let Some(c) = clip {
-                    self.sys.push_clip("SEC", c);
+                    self.sys.push_clip("SEC", c.clone());
+                    res.copy_text = Some(c);
                 }
             }
             AppId::PrismGallery | AppId::CanvasStudio | AppId::SonataAudio => {
-                let (t, acc) = self.media.on_mouse_down(app, rx, ry);
+                let (t, acc, vol) = self.media.on_mouse_down(app, rx, ry, ww, wh);
                 res.toast = t;
                 res.new_accent = acc;
+                res.set_volume_pct = vol;
             }
             AppId::DiskCraft | AppId::ClipVault | AppId::ArchiveBox => {
-                let (t, cmd, slot) = self.sys.on_mouse_down(app, rx, ry, wh);
+                let (t, cmd, clip, slot) = self.sys.on_mouse_down(app, rx, ry, ww, wh);
                 res.toast = t;
                 res.shell_cmd = cmd;
+                res.copy_text = clip;
                 res.toggle_slot_b = slot;
             }
             _ => {}
         }
         res
+    }
+
+    pub fn on_mouse_wheel(&mut self, app: AppId, rx: i32, ry: i32, ww: i32, wh: i32, delta_y: i32) {
+        match app {
+            AppId::CodexNotes | AppId::FolioReader | AppId::Agenda => {
+                self.prod.on_mouse_wheel(app, rx, ry, ww, wh, delta_y);
+            }
+            AppId::ForgeIde | AppId::GitGraph | AppId::HexLab | AppId::SqlVault => {
+                self.dev.on_mouse_wheel(app, rx, delta_y);
+            }
+            _ => {}
+        }
     }
 
     pub fn on_mouse_move(&mut self, app: AppId, rx: i32, ry: i32) {
@@ -151,11 +178,12 @@ impl ExtraAppsState {
         self.media.on_mouse_up();
     }
 
-    pub fn on_key_char(&mut self, app: AppId, ch: u32) {
+    pub fn on_key_char(&mut self, app: AppId, ch: u32) -> bool {
         match app {
             AppId::CodexNotes | AppId::LedgerCalc | AppId::Agenda => self.prod.on_key_char(app, ch),
             AppId::ForgeIde | AppId::SqlVault => self.dev.on_key_char(app, ch),
-            _ => {}
+            AppId::CanvasStudio if ch == 0xE017 => self.media.undo_canvas(),
+            _ => false,
         }
     }
 }

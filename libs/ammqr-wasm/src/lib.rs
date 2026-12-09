@@ -42,7 +42,7 @@ use ammqr_core::oracle_ai::{GameTelemetryPacket, OracleBandit, OracleContext, Te
 use ammqr_core::vt100::Vt100Screen;
 
 use crate::app_registry::{
-    APP_CATALOG, APP_COUNT, AppCategory, AppId, CATEGORY_LABELS,
+    APP_CATALOG, APP_COUNT, AppCategory, AppId, CATEGORY_LABELS, app_display_name, app_subtitle_i18n,
 };
 use crate::apps::ExtraAppsState;
 use crate::apps::atlas_ui::AtlasAppState;
@@ -55,22 +55,27 @@ use crate::apps::settings_ui::{
 use crate::apps::setup_studio_ui::{SetupStudioAction, SetupStudioState};
 use crate::apps::wine_ui::WinePrismUiState;
 use ammqr_core::ecosystem::{BetaChannel, SealId, SettingsCategory, SettingsSubpage};
-use ammqr_core::files_engine::FilesViewMode;
+use ammqr_core::files_engine::{FilesViewMode, split_stem_ext};
 use crate::desktop_fs::{
     DesktopIconSize, DesktopItemKind, DesktopWorkspace, DockPinnedShortcut,
 };
 use crate::gfx::{
     FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, apply_display_postprocess, blit_genie_window,
-    blit_squircle_icon, compute_blurred_backdrop, draw_aa_line, draw_ammqr_diamond, draw_checkbox,
-    draw_file_icon, draw_file_icon_scaled, draw_folder_icon, draw_folder_icon_scaled,
-    draw_icon_file_sm, draw_icon_folder_sm, draw_icon_search, draw_glass_panel_specular,
-    draw_oscilloscope_wave, draw_ring_glow, draw_rounded_border, draw_shortcut_arrow_badge,
-    draw_soft_shadow, draw_sparkline, draw_sym_apps, draw_sym_battery, draw_sym_bluetooth,
-    draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_desktop, draw_sym_display,
-    draw_sym_doc, draw_sym_download, draw_sym_grid, draw_sym_list,
-    draw_sym_refresh, draw_sym_sliders, draw_sym_sound, draw_sym_trash, draw_sym_wifi,
-    draw_win_exe_icon, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
-    remap_rect_to_glacier_light, synthesize_wallpaper_preset,
+    blit_squircle_icon, compute_blurred_backdrop, draw_aa_line, draw_ammqr_diamond,
+    draw_checkbox_themed, draw_file_icon, draw_file_icon_scaled_themed,
+    draw_folder_icon, draw_folder_icon_scaled,
+    draw_icon_file_sm, draw_icon_folder_sm, draw_icon_lock,
+    draw_icon_search, draw_oscilloscope_wave_themed, draw_ring_glow, draw_rounded_border,
+    draw_shortcut_arrow_badge, draw_soft_shadow, draw_sparkline, draw_subtle_shadow,
+    draw_sym_apps, draw_sym_battery, draw_sym_bluetooth, draw_sym_bolt, draw_sym_chevron_left,
+    draw_sym_chevron_right, draw_sym_desktop, draw_sym_display, draw_sym_doc, draw_sym_download,
+    draw_sym_grid, draw_sym_list, draw_sym_media_next, draw_sym_media_pause, draw_sym_media_play,
+    draw_sym_media_prev, draw_sym_palette, draw_sym_refresh, draw_sym_search_sm, draw_sym_sliders,
+    draw_sym_sound, draw_sym_sound_muted, draw_sym_spinner, draw_sym_trash,
+    draw_sym_trash_scaled, draw_sym_wifi, draw_sym_wifi_off, draw_tactile_slider,
+    draw_win_exe_icon, fill_aa_circle, fill_bottom_rounded_rect, fill_rect_alpha,
+    fill_rounded_rect, fill_vibrancy_glass, fill_vibrancy_glass_left_rounded,
+    slider_pct_for_track, synthesize_wallpaper_preset,
 };
 #[cfg(test)]
 use crate::gfx::{synthesize_light_wallpaper, synthesize_silk_wallpaper};
@@ -78,9 +83,72 @@ use crate::text::{FontKind, TextEngine};
 use crate::theme::{
     ACCENTS, DockStyle, OS_THEMES, ThemeMode, TopBarStyle, UiDesignConfig,
 };
-use crate::widgets::{accent_fg, draw_neutral_btn, draw_toggle};
+use crate::widgets::{accent_fg, draw_neutral_btn, draw_neutral_btn_themed, draw_toggle};
 
 const MAX_DOCK_SLOTS: usize = 12;
+
+type OrbInstalledRow = (&'static str, &'static str, usize, Option<usize>, Option<usize>, bool);
+
+/// Single source of truth for Store (`Orb`) Discover, Detail, and Installed catalog entries.
+#[derive(Clone, Copy)]
+struct StoreCatalogEntry {
+    name: &'static str,
+    desc: &'static str,
+    category: &'static str,
+    size: &'static str,
+    version: &'static str,
+    icon_app: AppId,
+    app_idx: Option<usize>,
+    launch_cmd: &'static str,
+    is_win_exe: bool,
+}
+
+const STORE_CATALOG: [StoreCatalogEntry; 4] = [
+    StoreCatalogEntry {
+        name: "Activity",
+        desc: "Monitor CPU, memory, disk, and network",
+        category: "Utilities",
+        size: "4.2 MB",
+        version: "1.0.0",
+        icon_app: AppId::Monitor,
+        app_idx: Some(AppId::Monitor as usize),
+        launch_cmd: "activity",
+        is_win_exe: false,
+    },
+    StoreCatalogEntry {
+        name: "Neovim",
+        desc: "Fast, extensible keyboard-driven code editor",
+        category: "Developer",
+        size: "11.8 MB",
+        version: "0.11.0",
+        icon_app: AppId::ForgeIde,
+        app_idx: Some(AppId::ForgeIde as usize),
+        launch_cmd: "pkg install neovim",
+        is_win_exe: false,
+    },
+    StoreCatalogEntry {
+        name: "Ripgrep",
+        desc: "Instant text search across project folders",
+        category: "Developer",
+        size: "3.4 MB",
+        version: "14.1.1",
+        icon_app: AppId::Vault,
+        app_idx: None,
+        launch_cmd: "find ammqr",
+        is_win_exe: false,
+    },
+    StoreCatalogEntry {
+        name: "WinRAR",
+        desc: "Extract and manage multi-part archives",
+        category: "Utilities",
+        size: "14.6 MB",
+        version: "7.11",
+        icon_app: AppId::ArchiveBox,
+        app_idx: None,
+        launch_cmd: "run WinRAR.exe",
+        is_win_exe: true,
+    },
+];
 
 /// Exactly 7 core pinned Dock apps (`Files`, `Atlas`, `Notes`, `Code`, `Terminal`, `Store`, `Settings`),
 /// followed by a crisp `1px` glass divider and `Trash` on the right!
@@ -97,9 +165,24 @@ const DOCK_PINNED_APPS: [usize; 7] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DockItem {
     App(usize),
+    Atrium,
     Trash,
     PinnedShortcut(usize),        // index into desktop_ws.pinned_dock
     ClosingApp(usize, u32, u32),  // app_idx, elapsed_ms, duration_ms
+}
+
+#[derive(Clone, Copy)]
+struct TopBarRightLayout {
+    right_x: i32,
+    right_w: i32,
+    th_x: i32,
+    th_w: i32,
+    search_x: i32,
+    wifi_x: i32,
+    sound_x: i32,
+    bat_x: i32,
+    cc_x: i32,
+    clk_x: i32,
 }
 
 #[derive(Clone)]
@@ -313,6 +396,9 @@ struct ShellTab {
     cwd: String,
     blocks: Vec<ShellBlock>,
     input: String,
+    cursor_char_idx: usize,
+    scroll_offset: usize,
+    tab_cycle_idx: usize,
     history: Vec<String>,
     hist_idx: Option<usize>,
     remote_ssh: Option<(u32, String)>, // (netfs mount_id, "user@host")
@@ -445,6 +531,7 @@ struct Desktop {
     last_title_click_ms: u64,
     renaming_icon_id: Option<u32>,
     rename_buf: String,
+    rename_ext: String,
     rename_select_all: bool,
     ctx_menu: ContextMenu,
     install_add_desktop: bool,
@@ -458,6 +545,7 @@ struct Desktop {
 
     // Settings, Orb, X-Ray, Monitor & Control Center Live State
     control_center_open: bool,
+    cc_drag_slider: Option<u8>, // Some(0) = Brightness, Some(1) = Volume
     brightness_pct: u8,
     volume_pct: u8,
     wifi_enabled: bool,
@@ -469,11 +557,14 @@ struct Desktop {
     store_detail_idx: Option<usize>,
     activity_tab: usize, // 0=Overview/CPU, 1=Memory, 2=Disk, 3=Network
     activity_inspect_open: bool,
-    activity_sort_col: usize, // 0=CPU, 1=RAM, 2=PID, 3=IO
+    activity_sort_col: usize, // 0=CPU, 1=RAM, 2=PID, 3=IO, 4=PROCESS
+    activity_sort_asc: bool,
     activity_filter: String,
     activity_filter_focused: bool,
     activity_procs: Vec<(u32, String, f32, f32, String, String, bool)>, // (pid, name, cpu, ram_mb, io, meta, system)
+    monitor_scroll: usize,
     terminal_split_btop: bool,
+    shell_pre_split_rect: Option<(i32, i32)>,
     setup_studio: SetupStudioState,
     custom_accent: Option<(u32, u32)>,
     system_dialog: Option<SystemDialog>,
@@ -487,9 +578,8 @@ struct Desktop {
     last_checked_label: String,
     phoenix_recoveries: u32,
     phoenix_spike_ms: u32,
-    #[allow(dead_code)]
-    installed_pkgs: [bool; 4],
     orb_tab: usize, // 0=Discover, 1=Installed, 2=Updates
+    orb_scroll: i32,
     alchemy_installed: [bool; 4],
     #[allow(dead_code)]
     monitor_filter: usize,
@@ -500,6 +590,7 @@ struct Desktop {
     sample_accum_ms: u32,
     toast_text: String,
     toast_ttl_ms: u32,
+    toast_total_ms: u32,
 
     // Gaming Mode Slide-In HUD + Optional Collective AI Telemetry (Default: ON)
     gaming_toast: GamingToast,
@@ -515,19 +606,23 @@ struct Desktop {
     dock_hop_kind: [u8; MAX_DOCK_SLOTS], // 1=LaunchHop (Win11/macOS), 2=CloseRecoil, 3=MinimizeAbsorb
     dock_pulse_ms: [u32; MAX_DOCK_SLOTS],
     dock_anim_w: f32,
+    dock_reveal: f32,
     win_anims: Vec<WinAnim>,
     rect_anims: Vec<RectAnim>,
     closing_dock_icons: Vec<ClosingDockIcon>,
 
     // v7.0.0 Apex Completeness: Menu Bar Dropdowns, Window Resize/Snap, Mission Control, Clipboard & Persistence
     active_menu_bar: Option<usize>,
-    resize_idx: Option<(usize, u8)>, // (win_idx, edge: 1=Right, 2=Bottom, 3=Corner)
-    cursor_kind: u32,                // 0=default, 1=ew-resize, 2=ns-resize, 3=nwse-resize
+    resize_idx: Option<(usize, u8)>, // (win_idx, 4-bit edge mask: 1=L, 2=R, 4=T, 8=B)
+    snap_preview: Option<u8>,        // Some(0)=Left, Some(1)=Right, Some(2)=Maximize
+    wine_z: u32,                     // Shared Z-order layer for WineBridge windows (zero always-on-top trap!)
+    cursor_kind: u32,                // 0=default, 1=ew, 2=ns, 3=nwse, 4=nesw
     mission_control_open: bool,
     mc_anim: f32,
     mc_selected: usize,
     alt_shift_hud_ttl_ms: u32,
     alt_shift_hud_anim: f32,
+    alt_shift_sel_x: f32,
     atlas_svg_key: String,
     atlas_svg_xml: String,
     clipboard_in_buf: Vec<u8>,
@@ -560,8 +655,10 @@ impl Desktop {
         let hrs = (tod / 3600) % 24;
         let mins = (tod % 3600) / 60;
         let secs = tod % 60;
-        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let wday = WDAYS[((self.clock_weekday as u64 + day_carry) % 7) as usize];
+        const WDAYS_EN: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const WDAYS_TR: [&str; 7] = ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"];
+        let wdays = if self.locale == 1 { &WDAYS_TR } else { &WDAYS_EN };
+        let wday = wdays[((self.clock_weekday as u64 + day_carry) % 7) as usize];
         (hrs, mins, secs, wday)
     }
 
@@ -578,7 +675,16 @@ impl Desktop {
 
     fn apply_theme_mode_now(&mut self, mode: ThemeMode) {
         self.design.mode = mode;
+        self.design.surface_tint_override = None;
+        self.custom_accent = None;
+        self.design.active_theme_idx = match mode {
+            ThemeMode::Day => 0,
+            ThemeMode::Night => 1,
+            ThemeMode::Midnight => 2,
+        };
         self.light_mode = mode == ThemeMode::Day;
+        self.win_anims.clear();
+        self.rect_anims.clear();
         self.settings_app.store.theme = if self.light_mode {
             ammqr_core::ecosystem::AppearanceTheme::Light
         } else {
@@ -616,11 +722,14 @@ impl Desktop {
                 cmd: "uname -sr".into(),
                 dur_ms: "0.2ms",
                 lines: vec![
-                    ("Ammqr OS 1.0 (v7.0.0 Glacier Apex · x86_64)".into(), INK),
-                    ("Memory: 64 MiB active · Ready".into(), MUTED),
+                    ("Ammqr OS 1.0 (x86_64 Framekernel · 0 unsafe Rust)".into(), INK),
+                    ("Memory: 68 MiB active · Ready".into(), MUTED),
                 ],
             }],
             input: String::new(),
+            cursor_char_idx: 0,
+            scroll_offset: 0,
+            tab_cycle_idx: 0,
             history: vec!["uname -sr".into(), "ls".into()],
             hist_idx: None,
             remote_ssh: None,
@@ -638,6 +747,9 @@ impl Desktop {
                 ],
             }],
             input: String::new(),
+            cursor_char_idx: 0,
+            scroll_offset: 0,
+            tab_cycle_idx: 0,
             history: vec!["ls".into()],
             hist_idx: None,
             remote_ssh: None,
@@ -812,6 +924,7 @@ impl Desktop {
             last_title_click_ms: 0,
             renaming_icon_id: None,
             rename_buf: String::new(),
+            rename_ext: String::new(),
             rename_select_all: false,
             ctx_menu: ContextMenu {
                 open: false,
@@ -826,7 +939,8 @@ impl Desktop {
             pulse_selected: 0,
             pulse_filter: 0,
             control_center_open: false,
-            brightness_pct: 82,
+            cc_drag_slider: None,
+            brightness_pct: 100,
             volume_pct: 74,
             wifi_enabled: true,
             bt_enabled: true,
@@ -838,6 +952,7 @@ impl Desktop {
             activity_tab: 0,
             activity_inspect_open: false,
             activity_sort_col: 0,
+            activity_sort_asc: false,
             activity_filter: String::new(),
             activity_filter_focused: false,
             activity_procs: vec![
@@ -850,7 +965,9 @@ impl Desktop {
                 (142, "Terminal (aqsh)".into(), 0.3, 3.4, "0.0 MB/s".into(), "2 threads · Local".into(), false),
                 (156, "Notes".into(), 0.1, 1.7, "0.0 MB/s".into(), "2 threads · Isolated".into(), false),
             ],
+            monitor_scroll: 0,
             terminal_split_btop: false,
+            shell_pre_split_rect: None,
             setup_studio: SetupStudioState::new(),
             custom_accent: None,
             system_dialog: None,
@@ -864,8 +981,8 @@ impl Desktop {
             last_checked_label: "Today, 14:30".into(),
             phoenix_recoveries: 0,
             phoenix_spike_ms: 0,
-            installed_pkgs: [true, true, true, false],
             orb_tab: 0,
+            orb_scroll: 0,
             alchemy_installed: [true, true, false, false],
             monitor_filter: 0,
             monitor_selected: 3,
@@ -875,6 +992,7 @@ impl Desktop {
             sample_accum_ms: 0,
             toast_text: String::new(),
             toast_ttl_ms: 0,
+            toast_total_ms: 2600,
             gaming_toast: GamingToast::default(),
             telemetry_cfg: TelemetryConfig::default(),
             oracle: OracleBandit::new(),
@@ -885,18 +1003,22 @@ impl Desktop {
             dock_hop_ms: [0; MAX_DOCK_SLOTS],
             dock_hop_kind: [0; MAX_DOCK_SLOTS],
             dock_pulse_ms: [0; MAX_DOCK_SLOTS],
-            dock_anim_w: (8 * 62 + 28 + 14) as f32,
+            dock_anim_w: (8 * 58 + 24 + 14) as f32,
+            dock_reveal: 1.0,
             win_anims: Vec::new(),
             rect_anims: Vec::new(),
             closing_dock_icons: Vec::new(),
             active_menu_bar: None,
             resize_idx: None,
+            snap_preview: None,
+            wine_z: 0,
             cursor_kind: 0,
             mission_control_open: false,
             mc_anim: 0.0,
             mc_selected: 0,
             alt_shift_hud_ttl_ms: 0,
             alt_shift_hud_anim: 0.0,
+            alt_shift_sel_x: 0.0,
             atlas_svg_key: String::new(),
             atlas_svg_xml: String::new(),
             clipboard_in_buf: Vec::new(),
@@ -945,6 +1067,10 @@ impl Desktop {
                 items.push(DockItem::ClosingApp(c.app_idx, c.elapsed_ms, c.duration_ms));
             }
         }
+        // Provide an explicit Atrium Applications launcher tile in Centered & Compact styles!
+        if self.design.dock_style != DockStyle::SplitPill && items.len() + 1 < MAX_DOCK_SLOTS {
+            items.push(DockItem::Atrium);
+        }
         items.push(DockItem::Trash);
         items
     }
@@ -962,20 +1088,27 @@ impl Desktop {
         Self::dock_target_width_with_stride(items, 58.0)
     }
 
+    fn dock_item_width_factor(item: DockItem) -> f32 {
+        match item {
+            DockItem::ClosingApp(_, elapsed, dur) => {
+                let p = (elapsed as f32 / (dur.max(1) as f32)).clamp(0.0, 1.0);
+                if p < 0.45 {
+                    1.0
+                } else {
+                    (1.0 - ((p - 0.45) / 0.55)).clamp(0.0, 1.0)
+                }
+            }
+            _ => 1.0,
+        }
+    }
+
     fn dock_target_width_with_stride(items: &[DockItem], stride: f32) -> f32 {
         let mut w = 24.0f32;
         if items.len() > 7 {
             w += 14.0;
         }
-        for item in items {
-            match *item {
-                DockItem::ClosingApp(_, elapsed, dur) => {
-                    let p = (elapsed as f32 / (dur.max(1) as f32)).clamp(0.0, 1.0);
-                    let shrink = if p < 0.45 { 1.0 } else { 1.0 - ((p - 0.45) / 0.55) };
-                    w += stride * shrink.clamp(0.0, 1.0);
-                }
-                _ => w += stride,
-            }
+        for &item in items {
+            w += stride * Self::dock_item_width_factor(item);
         }
         w
     }
@@ -984,14 +1117,16 @@ impl Desktop {
     fn dock_layout_rects(&self) -> (Option<(i32, i32, i32, i32)>, (i32, i32, i32, i32)) {
         let app_w = self.dock_anim_w.round() as i32;
         let icon_sz = self.design.dock_icon_size.clamp(36, 56) as i32;
+        // Generous proportional capsule height (zero top/bottom clipping even at 56px!)
         let dock_h = match self.design.dock_style {
-            DockStyle::Compact => (icon_sz + 12).clamp(48, 62),
-            _ => (icon_sz + 18).clamp(54, 70),
+            DockStyle::Compact => icon_sz + 18,
+            DockStyle::CenteredGlass => icon_sz + 22,
+            DockStyle::SplitPill => icon_sz + 22,
         };
-        let dock_y = (HEIGHT as i32) - dock_h - 10;
+        let dock_y = (HEIGHT as i32) - dock_h - 12;
         match self.design.dock_style {
             DockStyle::SplitPill => {
-                let util_w = 138;
+                let util_w = 144;
                 let gap = 10;
                 let total_w = util_w + gap + app_w;
                 let start_x = (WIDTH as i32 - total_w) / 2;
@@ -1004,15 +1139,25 @@ impl Desktop {
         }
     }
 
-    fn dock_slot_center_x_stride(dock_x: i32, slot: usize, stride: i32) -> i32 {
-        let sep_pad = if slot >= 7 { 14 } else { 0 };
-        dock_x + 12 + (slot as i32) * stride + sep_pad + stride / 2
+    fn dock_slot_centers(&self, items: &[DockItem], dock_x: i32, stride: f32) -> Vec<i32> {
+        let mut centers = Vec::with_capacity(items.len());
+        let mut x = dock_x as f32 + 12.0;
+        for (slot, &item) in items.iter().enumerate() {
+            if slot == 7 {
+                x += 14.0;
+            }
+            let w = stride * Self::dock_item_width_factor(item);
+            centers.push((x + w * 0.5).round() as i32);
+            x += w;
+        }
+        centers
     }
 
     fn dock_slot_and_center(&self, app_idx: usize) -> (Option<usize>, f32, f32) {
         let items = self.dock_items();
         let stride = self.dock_slot_stride();
         let (_, (dock_x, dock_y, _, dock_h)) = self.dock_layout_rects();
+        let centers = self.dock_slot_centers(&items, dock_x, stride);
         let slot = items.iter().position(|it| match *it {
             DockItem::App(i) | DockItem::ClosingApp(i, _, _) => i == app_idx,
             DockItem::PinnedShortcut(pi) => self
@@ -1020,15 +1165,21 @@ impl Desktop {
                 .pinned_dock
                 .get(pi)
                 .is_some_and(|p| p.app_idx == Some(app_idx)),
-            DockItem::Trash => false,
+            DockItem::Trash | DockItem::Atrium => false,
         });
-        let s_i = stride.round() as i32;
         let cx = if let Some(s) = slot {
-            Self::dock_slot_center_x_stride(dock_x, s, s_i) as f32
+            centers.get(s).copied().unwrap_or(dock_x + 40) as f32
+        } else if let Some(atrium_s) = items.iter().position(|it| matches!(it, DockItem::Atrium)) {
+            centers.get(atrium_s).copied().unwrap_or(dock_x + 40) as f32
         } else {
-            Self::dock_slot_center_x_stride(dock_x, 0, s_i) as f32
+            (WIDTH as f32) * 0.5
         };
-        (slot, cx, (dock_y + dock_h / 2) as f32)
+        let cy = if self.design.dock_auto_hide && self.dock_reveal < 0.25 {
+            (HEIGHT as f32) - 6.0
+        } else {
+            ((dock_y + dock_h / 2) as f32).min((HEIGHT as f32) - 6.0)
+        };
+        (slot, cx, cy)
     }
 
     fn trigger_dock_hop(&mut self, slot: usize, kind: u8) {
@@ -1104,6 +1255,9 @@ impl Desktop {
         let ql = self.atrium_query.trim().to_ascii_lowercase();
         let mut out = Vec::new();
         for (i, meta) in APP_CATALOG.iter().enumerate() {
+            if !meta.visible_in_apps {
+                continue;
+            }
             if self.atrium_category != 0 {
                 let want = match self.atrium_category {
                     1 => AppCategory::Productivity,
@@ -1119,6 +1273,7 @@ impl Desktop {
             if !ql.is_empty()
                 && !meta.name.to_ascii_lowercase().contains(&ql)
                 && !meta.subtitle.to_ascii_lowercase().contains(&ql)
+                && !Self::app_search_keywords(meta.id).contains(&ql)
             {
                 continue;
             }
@@ -1346,7 +1501,13 @@ impl Desktop {
         if let Some(it) = self.desktop_ws.items.iter().find(|i| i.id == id).cloned() {
             self.desktop_ws.select_only(Some(id));
             self.renaming_icon_id = Some(id);
-            self.rename_buf = it.name;
+            let (stem, ext) = if matches!(it.kind, DesktopItemKind::Folder { .. }) {
+                (it.name.as_str(), "")
+            } else {
+                split_stem_ext(&it.name)
+            };
+            self.rename_buf = stem.to_string();
+            self.rename_ext = ext.to_string();
             self.rename_select_all = true;
             self.desktop_focused = true;
         }
@@ -1365,7 +1526,8 @@ impl Desktop {
         let cell_y = it.y.round() as i32;
         let cell_w = cw - 8;
         let ly = cell_y + 4 + sz + 5;
-        let text_w = self.text.measure(FontKind::SansSemiBold, 11, &self.rename_buf);
+        let shown = format!("{}{}", self.rename_buf, self.rename_ext);
+        let text_w = self.text.measure(FontKind::SansSemiBold, 11, &shown);
         let edit_w = (text_w + 18).clamp(84, 176);
         let ex = (cell_x + (cell_w - edit_w) / 2).clamp(8, WIDTH as i32 - edit_w - 8);
         (ex..=ex + edit_w).contains(&x) && (ly - 4..=ly + 22).contains(&y)
@@ -1420,11 +1582,11 @@ impl Desktop {
                 let low_cmd = exe_cmd.to_ascii_lowercase();
                 if low_name.contains("winrar") || low_cmd.contains("winrar") {
                     self.wine_ui.open_winrar();
-                    self.desktop_focused = false;
+                    self.raise_wine();
                     self.toast("Opened WinRAR.exe over native Wayland");
                 } else if low_name.contains("chrome") || low_cmd.contains("chrome") {
                     self.wine_ui.open_chrome("https://ammqr.org/");
-                    self.desktop_focused = false;
+                    self.raise_wine();
                     self.toast("Opened Google Chrome (chrome.exe) over Wayland");
                 } else {
                     let target_exe = if it.name.to_ascii_lowercase().ends_with(".exe")
@@ -1435,7 +1597,7 @@ impl Desktop {
                         format!("{}.exe", it.name)
                     };
                     if self.wine_ui.open_named_exe_or_sample(&target_exe).is_ok() {
-                        self.desktop_focused = false;
+                        self.raise_wine();
                         self.toast(&format!("Launched {target_exe} via WineBridge v2 (PE32/PE32+)"));
                     } else {
                         self.focus_window(AppId::ShellX as usize);
@@ -1447,11 +1609,11 @@ impl Desktop {
                 let low_name = it.name.to_ascii_lowercase();
                 if low_name.contains("winrar") {
                     self.wine_ui.open_winrar();
-                    self.desktop_focused = false;
+                    self.raise_wine();
                     self.toast("Opened WinRAR.exe over native Wayland");
                 } else if low_name.contains("chrome") {
                     self.wine_ui.open_chrome("https://ammqr.org/");
-                    self.desktop_focused = false;
+                    self.raise_wine();
                     self.toast("Opened Google Chrome (chrome.exe) over Wayland");
                 } else if let Some(ai) = app_idx {
                     self.focus_window(ai);
@@ -1497,6 +1659,18 @@ impl Desktop {
         self.trigger_dock_hop(slot, 1);
         if let Some(ai) = ps.app_idx {
             self.focus_window(ai);
+        } else if ps.is_win_exe {
+            let low = ps.launch_cmd.to_ascii_lowercase();
+            let exe = ps.launch_cmd.strip_prefix("run ").unwrap_or(&ps.name).trim();
+            if low.contains("winrar") {
+                self.wine_ui.open_winrar();
+            } else if low.contains("chrome") {
+                self.wine_ui.open_chrome("https://ammqr.org/");
+            } else {
+                let _ = self.wine_ui.open_named_exe_or_sample(exe);
+            }
+            self.raise_wine();
+            self.toast(&format!("Launched {} via WineBridge v2", ps.name));
         } else {
             self.focus_window(AppId::ShellX as usize);
             self.exec_shell(&ps.launch_cmd);
@@ -1549,7 +1723,15 @@ impl Desktop {
     fn commit_inline_rename(&mut self) {
         self.rename_select_all = false;
         if let Some(id) = self.renaming_icon_id.take() {
-            let trimmed = self.rename_buf.trim().to_string();
+            let stem = self.rename_buf.trim().to_string();
+            let ext = std::mem::take(&mut self.rename_ext);
+            let trimmed = if stem.is_empty() {
+                String::new()
+            } else if !ext.is_empty() && !stem.ends_with(&ext) {
+                format!("{stem}{ext}")
+            } else {
+                stem
+            };
             if !trimmed.is_empty()
                 && let Some(it) = self.desktop_ws.items.iter().find(|i| i.id == id).cloned()
             {
@@ -1574,30 +1756,84 @@ impl Desktop {
         }
     }
 
+    fn raise_wine(&mut self) {
+        self.z_counter += 1;
+        self.wine_z = self.z_counter;
+        self.desktop_focused = false;
+        self.atrium_open = false;
+    }
+
+    fn wine_is_topmost(&self) -> bool {
+        self.wine_ui.has_open_window()
+            && self.top_window_idx().is_none_or(|ti| self.wine_z >= self.windows[ti].z)
+    }
+
+    fn wm_work_bounds(&self) -> (i32, i32) {
+        let min_y = if self.design.topbar_style == TopBarStyle::FloatingPills { 42 } else { 32 };
+        let dock_top = if self.design.dock_auto_hide {
+            HEIGHT as i32 - 12
+        } else {
+            let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
+            dock_y.clamp(580, HEIGHT as i32 - 16)
+        };
+        (min_y, dock_top)
+    }
+
+    fn app_min_size(&self, app: AppId) -> (i32, i32) {
+        match app {
+            AppId::Settings => (624, 480),
+            AppId::Vault => (624, 400),
+            AppId::Monitor | AppId::XRay | AppId::PacketScope => (660, 480),
+            AppId::Orb => (560, 440),
+            AppId::ShellX => if self.terminal_split_btop { (660, 360) } else { (480, 320) },
+            AppId::LedgerCalc => (568, 504),
+            AppId::Chronos => (720, 488),
+            AppId::CanvasStudio => (768, 456),
+            AppId::SonataAudio => (600, 480),
+            AppId::PrismGallery => (720, 460),
+            AppId::SqlVault => (640, 420),
+            AppId::CodexNotes | AppId::FolioReader | AppId::ForgeIde | AppId::GitGraph => (600, 400),
+            AppId::Agenda => (640, 420),
+            _ => (660, 440),
+        }
+    }
+
     fn show_desktop_animated(&mut self) {
         self.atrium_open = false;
         self.pulse_open = false;
         self.quickpeek_open = false;
         self.control_center_open = false;
         self.ctx_menu.open = false;
+        self.wine_ui.close_all_windows();
         let open_ids = self.sorted_open_indices();
         for idx in open_ids {
             self.minimize_window_animated(idx);
         }
-        self.toast("Show Desktop · Right-click anywhere for New Folder, Size & Sort");
+        self.toast(if self.locale == 1 {
+            "Masaüstü gösteriliyor · Klasör ve sıralama için sağ tıklayın"
+        } else {
+            "Show Desktop · Right-click for folders & sort"
+        });
     }
 
     fn toggle_maximize(&mut self, idx: usize) {
+        let (min_y, dock_top) = self.wm_work_bounds();
+        let max_h = (dock_top - min_y - 10).clamp(460, 668);
+        let in_flight = self.rect_anims.iter().any(|a| a.app_idx == idx);
         let w = &mut self.windows[idx];
         let from = (w.x, w.y, w.w, w.h);
         let to = if w.maximized {
             w.maximized = false;
-            w.prev_rect
+            let (px, py, pw, ph) = w.prev_rect;
+            (px.clamp(12, (WIDTH as i32 - pw - 12).max(12)), py.max(min_y), pw, ph)
         } else {
-            w.prev_rect = from;
+            if !in_flight {
+                w.prev_rect = from;
+            }
             w.maximized = true;
-            (28, 42, WIDTH as i32 - 56, 582)
+            (20, min_y, WIDTH as i32 - 40, max_h)
         };
+        let is_atlas = w.app == AppId::NavisBrowser;
         self.rect_anims.retain(|a| a.app_idx != idx);
         self.rect_anims.push(RectAnim {
             app_idx: idx,
@@ -1606,6 +1842,9 @@ impl Desktop {
             elapsed_ms: 0,
             duration_ms: 190,
         });
+        if is_atlas {
+            self.atlas_app.relayout_visible(to.2);
+        }
     }
 
     fn focus_window(&mut self, idx: usize) {
@@ -1620,10 +1859,22 @@ impl Desktop {
         self.windows[idx].z = self.z_counter;
         self.atrium_open = false;
         self.desktop_focused = false;
+        // Focusing a native OS window blurs WineBridge inputs so background Wine NEVER steals keys!
+        self.wine_ui.blur_focus();
         if idx != AppId::NavisBrowser as usize {
             self.atlas_app.url_bar_focused = false;
             self.atlas_app.start_box_focused = false;
             self.atlas_app.menu_open = false;
+        }
+        if idx != AppId::Settings as usize {
+            self.settings_app.search_focused = false;
+            self.settings_app.beta_dropdown_open = false;
+        }
+        if idx != AppId::Monitor as usize
+            && idx != AppId::XRay as usize
+            && idx != AppId::PacketScope as usize
+        {
+            self.activity_filter_focused = false;
         }
 
         if was_hidden {
@@ -1653,6 +1904,9 @@ impl Desktop {
     fn close_window_animated(&mut self, idx: usize) {
         if idx >= APP_COUNT || !self.windows[idx].open {
             return;
+        }
+        if idx == AppId::Vault as usize {
+            self.files_app.dismiss_transient_popups();
         }
         let (_, dock_cx, dock_cy) = self.dock_slot_and_center(idx);
         let w = &self.windows[idx];
@@ -1687,6 +1941,9 @@ impl Desktop {
     fn minimize_window_animated(&mut self, idx: usize) {
         if idx >= APP_COUNT || !self.windows[idx].open {
             return;
+        }
+        if idx == AppId::Vault as usize {
+            self.files_app.dismiss_transient_popups();
         }
         let (_, dock_cx, dock_cy) = self.dock_slot_and_center(idx);
         let w = &self.windows[idx];
@@ -1728,7 +1985,240 @@ impl Desktop {
 
     fn toast(&mut self, msg: &str) {
         self.toast_text = msg.to_string();
-        self.toast_ttl_ms = 3600;
+        self.toast_ttl_ms = 2600;
+        self.toast_total_ms = 2600;
+    }
+
+    #[inline]
+    fn live_cpu_tenths(&self) -> (u32, u32) {
+        let tenths = ((self.cpu_samples[39] * 140.0).round() as u32).max(10);
+        (tenths / 10, tenths % 10)
+    }
+
+    #[inline]
+    fn live_cpu_pct(&self) -> u32 {
+        ((self.cpu_samples[39] * 12.0).round() as u32).max(1)
+    }
+
+    #[inline]
+    fn live_ram_mib(&self) -> u32 {
+        self.activity_procs.iter().map(|p| p.3).sum::<f32>().round().max(32.0) as u32
+    }
+
+    /// Single source of truth for Terminal (`ShellX`) header layout so tabs, `+`, and `Split btop` never collide.
+    fn shell_tab_bar_layout(win_w: i32, tab_count: usize) -> (i32, i32, i32, i32) {
+        let split_x = win_w - 114;
+        let plus_reserve = if tab_count < 3 { 32 } else { 8 };
+        let avail = (split_x - 86 - plus_reserve).max(96);
+        let gap = 6;
+        let cnt = tab_count.max(1) as i32;
+        let tab_w = ((avail - (cnt - 1) * gap) / cnt).clamp(64, 118);
+        let stride = tab_w + gap;
+        let plus_x = 86 + cnt * stride;
+        (tab_w, stride, plus_x, split_x)
+    }
+
+    fn toggle_terminal_split(&mut self) {
+        self.terminal_split_btop = !self.terminal_split_btop;
+        let sw = &mut self.windows[AppId::ShellX as usize];
+        if self.terminal_split_btop {
+            if self.shell_pre_split_rect.is_none() {
+                self.shell_pre_split_rect = Some((sw.x, sw.w));
+            }
+            if sw.w < 820 {
+                sw.w = 820;
+                sw.x = ((WIDTH as i32) - sw.w) / 2;
+            }
+            self.toast("Split btop++ Oscilloscope enabled");
+        } else {
+            if let Some((orig_x, orig_w)) = self.shell_pre_split_rect.take()
+                && !sw.maximized
+            {
+                sw.w = orig_w.clamp(480, WIDTH as i32 - 24);
+                sw.x = orig_x.clamp(12, WIDTH as i32 - sw.w - 12);
+            }
+            self.toast("Single Terminal pane restored");
+        }
+    }
+
+    /// Single source of truth for Activity header segmented tabs & visible Filter box (zero overlap at `>= 660px`).
+    fn activity_header_layout(win_w: i32) -> (i32, i32, i32, i32) {
+        let filter_w = if win_w >= 760 { 148 } else { 116 };
+        let filter_x = win_w - filter_w - 16;
+        let seg_w = 276; // 4 x 68px + 4px inset
+        let seg_x = ((win_w - seg_w) / 2).max(156).min(filter_x - seg_w - 12);
+        (seg_x, seg_w, filter_x, filter_w)
+    }
+
+    fn parse_io_mb_s(s: &str) -> f32 {
+        s.split_whitespace()
+            .next()
+            .and_then(|num| num.parse::<f32>().ok())
+            .unwrap_or(0.0)
+    }
+
+    fn monitor_max_rows(&self, win_h: i32) -> usize {
+        let tbl_h = (win_h - 342).max(56);
+        let avail = if self.activity_inspect_open { tbl_h - 62 } else { tbl_h - 28 };
+        (avail / 24).max(1) as usize
+    }
+
+    fn end_selected_monitor_proc(&mut self) {
+        let list = self.filtered_sorted_procs();
+        let Some((pid, name, _, _, _, _, is_sys)) = list.get(self.monitor_selected).cloned() else {
+            return;
+        };
+        if is_sys {
+            self.toast(&format!("Protected system daemon: {name} (PID {pid})"));
+            return;
+        }
+        self.activity_procs.retain(|p| p.0 != pid);
+        // Mirror process termination to matching open app window cleanly!
+        let low = name.to_ascii_lowercase();
+        if low.starts_with("files") {
+            self.close_window_animated(AppId::Vault as usize);
+        } else if low.starts_with("atlas") {
+            self.close_window_animated(AppId::NavisBrowser as usize);
+        } else if low.starts_with("code") {
+            self.close_window_animated(AppId::ForgeIde as usize);
+        } else if low.starts_with("terminal") {
+            self.close_window_animated(AppId::ShellX as usize);
+        } else if low.starts_with("notes") {
+            self.close_window_animated(AppId::CodexNotes as usize);
+        }
+        let new_len = self.filtered_sorted_procs().len();
+        if new_len == 0 {
+            self.monitor_selected = 0;
+            self.monitor_scroll = 0;
+        } else {
+            self.monitor_selected = self.monitor_selected.min(new_len - 1);
+            self.monitor_scroll = self.monitor_scroll.min(new_len.saturating_sub(1));
+        }
+        self.toast(&format!("Terminated {name} (PID {pid}) cleanly"));
+    }
+
+    fn install_or_open_store_app(&mut self, idx: usize) {
+        let pi = idx.min(STORE_CATALOG.len() - 1);
+        let entry = STORE_CATALOG[pi];
+        if self.alchemy_installed[pi] {
+            if let Some(ai) = entry.app_idx {
+                self.focus_window(ai);
+            } else if entry.is_win_exe {
+                self.wine_ui.open_winrar();
+                self.toast("Opened WinRAR over native Wayland");
+            } else {
+                self.focus_window(AppId::ShellX as usize);
+                self.exec_shell(entry.launch_cmd);
+                self.toast(&format!("Opened {} in Terminal", entry.name));
+            }
+        } else {
+            let icon_slot = entry.icon_app.icon_idx();
+            self.alchemy_installed[pi] = true;
+            self.system_dialog = Some(SystemDialog::InstallingApp {
+                app_name: entry.name.into(),
+                icon_slot,
+                is_win_exe: entry.is_win_exe,
+                preparing: true,
+                elapsed_ms: 0,
+            });
+            self.finalize_install_shortcuts(
+                entry.name,
+                DesktopItemKind::AqpApp {
+                    icon_slot,
+                    app_idx: entry.app_idx,
+                    pkg_cmd: entry.launch_cmd.into(),
+                },
+                "Installed from Store",
+                DockPinnedShortcut {
+                    name: entry.name.into(),
+                    icon_slot,
+                    is_win_exe: entry.is_win_exe,
+                    app_idx: entry.app_idx,
+                    launch_cmd: entry.launch_cmd.into(),
+                },
+            );
+        }
+    }
+
+    /// Returns core installed apps + every newly installed Store app for the `Installed` tab.
+    fn orb_installed_entries(&self) -> Vec<OrbInstalledRow> {
+        let mut out = vec![
+            ("Atlas", "Fast private web browser", AppId::NavisBrowser.icon_idx(), Some(AppId::NavisBrowser as usize), None, false),
+            ("Code", "Editor and integrated source control", AppId::ForgeIde.icon_idx(), Some(AppId::ForgeIde as usize), None, false),
+            ("Notes", "Clean writing and daily checklists", AppId::CodexNotes.icon_idx(), Some(AppId::CodexNotes as usize), None, false),
+            ("Preview", "Documents, images, and quick views", AppId::FolioReader.icon_idx(), Some(AppId::FolioReader as usize), None, false),
+        ];
+        for (i, entry) in STORE_CATALOG.iter().enumerate() {
+            if self.alchemy_installed[i] {
+                out.push((
+                    entry.name,
+                    entry.desc,
+                    entry.icon_app.icon_idx(),
+                    entry.app_idx,
+                    Some(i),
+                    entry.is_win_exe,
+                ));
+            }
+        }
+        out
+    }
+
+    fn wrap_mono_line(text_eng: &mut TextEngine, line: &str, max_px: i32) -> Vec<String> {
+        if line.is_empty() || max_px < 48 {
+            return vec![line.to_string()];
+        }
+        if text_eng.measure(FontKind::MonoRegular, 11, line) <= max_px {
+            return vec![line.to_string()];
+        }
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        for ch in line.chars() {
+            cur.push(ch);
+            if text_eng.measure(FontKind::MonoRegular, 11, &cur) > max_px && cur.chars().count() > 1 {
+                let last = cur.pop();
+                out.push(cur.clone());
+                cur.clear();
+                if let Some(c) = last {
+                    cur.push(c);
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    fn top_bar_right_layout(&mut self) -> TopBarRightLayout {
+        let (hrs, mins, _, wday) = self.live_clock_hm_wday();
+        let clk = format!("{wday} {hrs:02}:{mins:02}");
+        let clk_w = self.text.measure(FontKind::SansMedium, 12, &clk);
+        let mode_lbl = self.design.mode.label_i18n(self.locale == 1);
+        let th_w = (22 + self.text.measure(FontKind::SansSemiBold, 10, mode_lbl) + 12).clamp(58, 112);
+        let floating = self.design.topbar_style == TopBarStyle::FloatingPills;
+        let right_edge = if floating { WIDTH as i32 - 10 } else { WIDTH as i32 - 8 };
+
+        let clk_x = right_edge - 14 - clk_w;
+        let cc_x = clk_x - 30;
+        let bat_x = cc_x - 36;
+        let sound_x = bat_x - 22;
+        let wifi_x = sound_x - 28;
+        let search_x = wifi_x - 28;
+        let th_x = search_x - 14 - th_w;
+        let right_x = th_x - 8;
+        let right_w = right_edge - right_x;
+        TopBarRightLayout {
+            right_x,
+            right_w,
+            th_x,
+            th_w,
+            search_x,
+            wifi_x,
+            sound_x,
+            bat_x,
+            cc_x,
+            clk_x,
+        }
     }
 
     fn trigger_gaming_toast(
@@ -1753,8 +2243,25 @@ impl Desktop {
         self.accounts.lock_session();
         self.stage = Stage::Lock;
         self.pulse_open = false;
+        self.pulse_query.clear();
+        self.atrium_open = false;
+        self.atrium_query.clear();
+        self.mission_control_open = false;
         self.control_center_open = false;
         self.quickpeek_open = false;
+        self.setup_studio.open = false;
+        self.system_dialog = None;
+        self.active_menu_bar = None;
+        self.ctx_menu.open = false;
+        self.vault_modal = None;
+        self.files_app.overlay = None;
+        self.files_app.ctx_menu.open = false;
+        self.files_app.transfers_popover_open = false;
+        self.files_app.history_popover_open = false;
+        self.atlas_app.menu_open = false;
+        self.atlas_app.engine.downloads_open = false;
+        self.atlas_app.url_bar_focused = false;
+        self.cursor_kind = 0;
         zeroize_string(&mut self.secret_input);
         self.auth_error.clear();
     }
@@ -1842,7 +2349,8 @@ impl Desktop {
         if let Some((mount_id, remote_dir)) = act.open_ssh_terminal {
             self.open_remote_ssh_tab(mount_id, &remote_dir);
         }
-        if let Some((name, _content)) = act.open_code_file {
+        if let Some((name, content)) = act.open_code_file {
+            self.extra_apps.dev.open_local_file(name.clone(), content);
             self.focus_window(AppId::ForgeIde as usize);
             self.toast(&format!("Opened “{name}” in Code"));
         }
@@ -1870,8 +2378,10 @@ impl Desktop {
                 elapsed_ms: 0,
             });
         }
-        if let Some(acc_idx) = act.set_wallpaper_accent {
-            self.accent_idx = acc_idx % 4;
+        if let Some(_acc_idx) = act.set_wallpaper_accent {
+            let next_wp = (self.design.wallpaper_idx + 1) % OS_THEMES.len();
+            self.apply_wallpaper_now(next_wp);
+            self.state_dirty = true;
         }
         if let Some(clip) = act.copy_clipboard {
             self.clipboard_out = clip.clone();
@@ -1907,6 +2417,9 @@ impl Desktop {
                 lines: init_lines,
             }],
             input: String::new(),
+            cursor_char_idx: 0,
+            scroll_offset: 0,
+            tab_cycle_idx: 0,
             history: vec!["uname -a".into(), "ls".into()],
             hist_idx: None,
             remote_ssh: Some((mount_id, host_label)),
@@ -2035,10 +2548,16 @@ impl Desktop {
         if full_cmd.is_empty() {
             return;
         }
-        // Parse optional `> filename` / `>> filename` output redirection outside quotes
+        // Parse optional `> filename` / `>> filename` output redirection outside expression evaluators (`js`/`calc`/`omni`)
         let mut redirect_target: Option<(String, bool)> = None;
         let cmd_owned: String;
-        let cmd: &str = if let Some(rpos) = full_cmd.find(" >") {
+        let full_low = full_cmd.to_ascii_lowercase();
+        let skip_redirect = full_low.starts_with("js ")
+            || full_low.starts_with("calc ")
+            || full_low.starts_with("omni ");
+        let cmd: &str = if !skip_redirect
+            && let Some(rpos) = full_cmd.find(" >")
+        {
             let after = full_cmd[rpos + 2..].trim_start();
             let (append, rest) = if let Some(r) = after.strip_prefix('>') {
                 (true, r.trim())
@@ -2095,7 +2614,8 @@ impl Desktop {
                 dur_ms: "11ms",
                 lines: out_lines,
             });
-            while tab.blocks.len() > 3 {
+            tab.scroll_offset = 0;
+            while tab.blocks.len() > 64 {
                 tab.blocks.remove(0);
             }
             return;
@@ -2111,7 +2631,8 @@ impl Desktop {
                     ("Queue recovered in 0.24 ms (0 dropped)".into(), VERDIGRIS),
                 ],
             });
-            while tab.blocks.len() > 3 {
+            tab.scroll_offset = 0;
+            while tab.blocks.len() > 64 {
                 tab.blocks.remove(0);
             }
             return;
@@ -2123,13 +2644,17 @@ impl Desktop {
 
         match cmd {
             "clear" => {
-                self.shell_tabs[self.active_shell_tab].blocks.clear();
+                let tab = &mut self.shell_tabs[self.active_shell_tab];
+                tab.blocks.clear();
+                tab.scroll_offset = 0;
+                tab.hist_idx = None;
+                tab.history.push("clear".into());
                 return;
             }
             "help" => {
                 lines.push(("pwd | ls | cd | cat | echo | touch | mkdir | rm | cp | mv | grep | find | tree".into(), INK));
                 lines.push(("calc <expr> | aqc <src|file> | head | tail | wc | uname -a | whoami | date | env | neofetch".into(), MUTED));
-                lines.push(("js <expr> | code <file> | theme light|dark | snap left|right | bottles | kbench | cmd > file".into(), AZURE));
+                lines.push(("js <expr> | code <file> | theme day|night|midnight | snap left|right | bottles | btop | cmd > file".into(), AZURE));
             }
             "pwd" => {
                 let cwd = self.shell_tabs[self.active_shell_tab].cwd.clone();
@@ -2407,10 +2932,14 @@ impl Desktop {
                     let out = self.atlas_app.eco.js_v2.eval_console(expr, dom);
                     lines.push((format!("[AtlasJsV2] => {out}"), VERDIGRIS));
                 } else if let Some(tmode) = low.strip_prefix("theme ").map(str::trim) {
-                    let next = tmode == "light" || tmode == "white";
-                    self.set_light_mode(next);
+                    let (mode, label) = match tmode {
+                        "day" | "light" | "white" => (ThemeMode::Day, "Day (Porcelain Light)"),
+                        "midnight" | "oled" | "black" => (ThemeMode::Midnight, "Midnight (OLED Black)"),
+                        _ => (ThemeMode::Night, "Night (Obsidian Slate)"),
+                    };
+                    self.apply_theme_mode_now(mode);
                     self.state_dirty = true;
-                    lines.push((if next { "Switched OS theme -> Glacier White (Light)".into() } else { "Switched OS theme -> Glacier Obsidian (Dark)".into() }, VERDIGRIS));
+                    lines.push((format!("Switched OS theme -> {label}"), VERDIGRIS));
                 } else if let Some(side) = low.strip_prefix("snap ").map(str::trim) {
                     let s = match side {
                         "left" => 0,
@@ -2943,27 +3472,24 @@ impl Desktop {
                             lines.push(("[WINEBRIDGE] Usage: wine <app.exe|setup.msi> or `bottles`".into(), MUTED));
                         }
                     } else if low == "setup" || low == "oobe" {
-                        self.setup_studio.launch();
+                        self.setup_studio.launch(self.design.wallpaper_idx, self.design.accent_idx);
                         lines.push(("[SETUP] Launched Make It Yours Setup Studio (60 FPS live preview)".into(), AZURE));
                         self.toast("Make It Yours Setup Studio launched");
                     } else if low == "vt100" || low == "btop" || low == "sysmon" {
-                        self.terminal_split_btop = true;
-                        let sw = &mut self.windows[AppId::ShellX as usize];
-                        if sw.w < 820 {
-                            sw.w = 820;
-                            sw.x = ((WIDTH as i32) - sw.w) / 2;
+                        if !self.terminal_split_btop {
+                            self.toggle_terminal_split();
                         }
                         let mut vt = Vt100Screen::new(48, 4);
                         vt.write_bytes(b"\x1b[38;2;56;189;248m\xe2\x95\xad\xe2\x94\x80 CPU 2.8% \xe2\x94\x80\xe2\x94\x80\xe2\xa0\x84\xe2\xa0\x86\xe2\xa0\x9e\xe2\xa0\xb6\xe2\xa1\xb6\xe2\xa3\xbf\xe2\xa3\xb7\xe2\xa2\xa4 \xe2\x95\xae");
+                        let ram_mib = self.live_ram_mib();
                         lines.push((
-                            "+- btop++ Split Oscilloscope Active (68 MiB RAM | 0.7s Boot) -+".into(),
+                            format!("+- btop++ Split Oscilloscope Active ({ram_mib} MiB RAM | 0.7s Boot) -+"),
                             AZURE,
                         ));
                         lines.push((
-                            format!("+- VT100 24-bit tc={} braille={} box={}  ·  Cmd+D toggles split", vt.truecolor_ops, vt.braille_cells_written, vt.box_cells_written),
+                            format!("+- VT100 24-bit tc={} braille={} box={}  ·  Ctrl+D toggles split", vt.truecolor_ops, vt.braille_cells_written, vt.box_cells_written),
                             VERDIGRIS,
                         ));
-                        self.toast("Split btop++ Oscilloscope active");
                     } else if let Some(val) = OmniSpot::eval_math_expr(cmd) {
                         lines.push((format!("= {val}"), GOLD_HI));
                     } else {
@@ -3012,16 +3538,17 @@ impl Desktop {
             "0.3ms"
         };
         let tab = &mut self.shell_tabs[self.active_shell_tab];
-        tab.title = cmd.chars().take(12).collect();
         tab.history.push(full_cmd.to_string());
         tab.hist_idx = None;
+        tab.scroll_offset = 0;
+        tab.cursor_char_idx = 0;
         tab.blocks.push(ShellBlock {
             cwd: tab.cwd.clone(),
             cmd: full_cmd.to_string(),
             dur_ms,
             lines,
         });
-        while tab.blocks.len() > 3 {
+        while tab.blocks.len() > 64 {
             tab.blocks.remove(0);
         }
     }
@@ -3047,71 +3574,179 @@ impl Desktop {
     }
 
     fn open_text_in_code(&mut self, name: &str, content: &str) {
-        self.extra_apps.dev.code_tab = 0;
-        if let Some(pos) = self.extra_apps.dev.forge_files.iter().position(|f| f.name == name) {
-            self.extra_apps.dev.forge_files[pos].content = content.to_string();
-            self.extra_apps.dev.active_file = pos;
-        } else {
-            self.extra_apps.dev.forge_files.push(crate::apps::developer::CodeDocument {
-                name: name.to_string(),
-                content: content.to_string(),
-                remote_mount_id: None,
-                remote_host: None,
-                remote_path: None,
-                dirty: false,
-            });
-            self.extra_apps.dev.active_file = self.extra_apps.dev.forge_files.len() - 1;
-        }
+        self.extra_apps.dev.open_local_file(name.to_string(), content.to_string());
         self.focus_window(AppId::ForgeIde as usize);
     }
 
-    fn menu_bar_slots(&mut self, top: Option<usize>) -> [(i32, i32); 4] {
-        let active_name = if self.pulse_open {
-            "Search"
-        } else if let Some(i) = top
+    fn active_bar_app_name(&self, top: Option<usize>) -> String {
+        if self.pulse_open {
+            return if self.locale == 1 { "Ara".into() } else { "Search".into() };
+        }
+        if self.wine_is_topmost()
+            && let Some(wt) = self.wine_ui.active_title()
+        {
+            return wt.to_string();
+        }
+        if let Some(i) = top
             && let Some(m) = APP_CATALOG.get(i)
         {
-            m.short_name
+            return app_display_name(m.id, self.locale == 1).to_string();
+        }
+        if self.locale == 1 { "Masaüstü".into() } else { "Desktop".into() }
+    }
+
+    fn top_menu_labels(&self) -> [&'static str; 4] {
+        if self.locale == 1 {
+            ["Dosya", "Düzen", "Görünüm", "Pencere"]
         } else {
-            "Desktop"
-        };
-        let name_w = self.text.measure(FontKind::SansSemiBold, 13, active_name);
-        let mut mx = (36 + name_w + 22).max(116);
+            ["File", "Edit", "View", "Window"]
+        }
+    }
+
+    fn menu_bar_slots(&mut self, top: Option<usize>) -> [(i32, i32); 4] {
+        let active_name = self.active_bar_app_name(top);
+        let name_w = self.text.measure(FontKind::SansSemiBold, 13, &active_name);
+        let mut mx = (38 + name_w + 18).max(114);
         let mut slots = [(0, 0); 4];
-        for (mi, lbl) in ["File", "Edit", "View", "Window"].iter().enumerate() {
-            let lw = self.text.measure(FontKind::SansRegular, 13, lbl);
-            slots[mi] = (mx - 8, lw + 16);
-            mx += lw + 20;
+        for (mi, lbl) in self.top_menu_labels().iter().enumerate() {
+            let lw = self.text.measure(FontKind::SansMedium, 12, lbl);
+            slots[mi] = (mx - 7, lw + 14);
+            mx += lw + 18;
         }
         slots
+    }
+
+    fn top_menu_items(&self, menu_idx: usize) -> Vec<(String, &'static str, bool, bool)> {
+        // (label, shortcut, enabled, divider_before)
+        let tr = self.locale == 1;
+        let top = self.top_window_idx();
+        let has_win = top.is_some();
+        let top_app = top.map(|i| self.windows[i].app);
+        let next_mode_lbl = if tr {
+            format!("{} Moduna Geç", self.design.mode.next().label_i18n(true))
+        } else {
+            format!("Switch to {} Mode", self.design.mode.next().label())
+        };
+        match menu_idx {
+            4 => vec![
+                (if tr { "Ammqr OS Hakkında" } else { "About Ammqr OS" }.into(), "", true, false),
+                (if tr { "Sistem Ayarları..." } else { "System Settings..." }.into(), "", true, true),
+                (if tr { "Görünüm Stüdyosu" } else { "Appearance Studio" }.into(), "", true, false),
+                (if tr { "Kurulum Stüdyosu" } else { "Make It Yours Studio" }.into(), "", true, false),
+                (if tr { "Ekranı Kilitle" } else { "Lock Screen" }.into(), "", true, true),
+            ],
+            0 => {
+                if top_app == Some(AppId::Vault) {
+                    vec![
+                        (if tr { "Yeni Klasör" } else { "New Folder" }.into(), "", true, false),
+                        (if tr { "Yeni Dosya Sekmesi" } else { "New Files Tab" }.into(), "Ctrl+T", true, false),
+                        (if tr { "Çift Paneli Aç/Kapat" } else { "Toggle Dual Pane" }.into(), "Ctrl+D", true, true),
+                        (if tr { "Sunucuya Bağlan..." } else { "Connect to Server..." }.into(), "Ctrl+K", true, false),
+                        (if tr { "Dosyalar Penceresini Kapat" } else { "Close Files Window" }.into(), "Ctrl+W", true, true),
+                    ]
+                } else {
+                    vec![
+                        (if tr { "Yeni Terminal Sekmesi" } else { "New Terminal Tab" }.into(), "Ctrl+T", true, false),
+                        (if tr { "Yeni Masaüstü Klasörü" } else { "New Desktop Folder" }.into(), "", true, false),
+                        (if tr { "Dosyaları Aç" } else { "Open Files" }.into(), "", true, true),
+                        (if tr { "Bottles Stüdyo (Win32)" } else { "Bottles Studio (Win32)" }.into(), "", true, false),
+                        (if tr { "Aktif Pencereyi Kapat" } else { "Close Active Window" }.into(), "Ctrl+W", has_win, true),
+                    ]
+                }
+            }
+            1 => {
+                if top_app == Some(AppId::Vault) {
+                    let hid_lbl = if self.files_app.engine.show_hidden {
+                        if tr { "Gizli Dosyaları Sakla" } else { "Hide Hidden Files" }
+                    } else if tr {
+                        "Gizli Dosyaları Göster"
+                    } else {
+                        "Show Hidden Files"
+                    };
+                    vec![
+                        (if tr { "Yolu Kopyala" } else { "Copy Path" }.into(), "Ctrl+C", true, false),
+                        (if tr { "Yapıştır" } else { "Paste" }.into(), "Ctrl+V", true, false),
+                        (if tr { "Geri Al" } else { "Undo" }.into(), "Ctrl+Z", true, true),
+                        (if tr { "Yinele" } else { "Redo" }.into(), "Ctrl+Shift+Z", true, false),
+                        (hid_lbl.into(), "Ctrl+Shift+.", true, true),
+                    ]
+                } else {
+                    let third = if top_app == Some(AppId::NavisBrowser) {
+                        (if tr { "Sayfada Bul" } else { "Find in Page" }.into(), "Ctrl+F", true, true)
+                    } else {
+                        (if tr { "Pulse Arama" } else { "Pulse Search" }.into(), "Ctrl+Space", true, true)
+                    };
+                    let fourth = if top_app == Some(AppId::ShellX) {
+                        (if tr { "Bölünmüş btop++ Aç/Kapat" } else { "Toggle Split btop++" }.into(), "", true, false)
+                    } else {
+                        (if tr { "Dosyaları Aç" } else { "Open Files" }.into(), "", true, false)
+                    };
+                    vec![
+                        (if tr { "Kopyala" } else { "Copy" }.into(), "Ctrl+C", has_win, false),
+                        (if tr { "Yapıştır" } else { "Paste" }.into(), "Ctrl+V", has_win, false),
+                        third,
+                        fourth,
+                        (if tr { "Sistem Ayarları..." } else { "System Settings..." }.into(), "", true, true),
+                    ]
+                }
+            }
+            2 => {
+                let second = if top_app == Some(AppId::NavisBrowser) {
+                    (if tr { "Atlas Bölünmüş Görünüm" } else { "Toggle Atlas Split View" }.into(), "", true, true)
+                } else {
+                    (if tr { "Masaüstü Araçlarını Aç/Kapat" } else { "Toggle Desktop Widgets" }.into(), "", true, true)
+                };
+                vec![
+                    (next_mode_lbl, "", true, false),
+                    second,
+                    (if tr { "Etkinlik Monitörü" } else { "Activity Monitor" }.into(), "", true, false),
+                    (if tr { "Kurulum Stüdyosu" } else { "Make It Yours Studio" }.into(), "", true, false),
+                    (if tr { "Masaüstünü Göster" } else { "Show Desktop" }.into(), "", true, true),
+                ]
+            }
+            _ => vec![
+                (if tr { "Sol Yarıya Yasla" } else { "Snap Left Half" }.into(), "", has_win, false),
+                (if tr { "Sağ Yarıya Yasla" } else { "Snap Right Half" }.into(), "", has_win, false),
+                (if tr { "Büyüt / Geri Yükle" } else { "Maximize / Restore" }.into(), "", has_win, true),
+                (if tr { "Pencereyi Ortala" } else { "Center Window" }.into(), "", has_win, false),
+                (if tr { "Görev Görünümü" } else { "Mission Control" }.into(), "Alt+Tab", true, true),
+            ],
+        }
     }
 
     fn snap_window(&mut self, idx: usize, side: u8) {
         if idx >= self.windows.len() {
             return;
         }
+        let (top_y, dock_top) = self.wm_work_bounds();
+        let (min_w, min_h) = self.app_min_size(self.windows[idx].app);
+        let snap_h = (dock_top - top_y - 10).max(min_h).min(HEIGHT as i32 - top_y - 12);
+        let half_w = 620.max(min_w).min(WIDTH as i32 - 28);
         let w = &mut self.windows[idx];
+        if !w.maximized && w.w < WIDTH as i32 - 60 {
+            w.prev_rect = (w.x, w.y, w.w, w.h);
+        }
         w.open = true;
         w.minimized = false;
         w.maximized = false;
         match side {
             0 => {
                 w.x = 14;
-                w.y = 36;
-                w.w = 620;
-                w.h = 588;
+                w.y = top_y;
+                w.w = half_w;
+                w.h = snap_h;
             }
             1 => {
-                w.x = 646;
-                w.y = 36;
-                w.w = 620;
-                w.h = 588;
+                w.w = half_w;
+                w.x = (WIDTH as i32 - half_w - 14).max(14);
+                w.y = top_y;
+                w.h = snap_h;
             }
             _ => {
-                w.w = w.w.clamp(560, 1040);
-                w.h = w.h.clamp(420, 560);
+                w.w = w.w.clamp(min_w, 1040);
+                w.h = w.h.clamp(min_h, snap_h);
                 w.x = (WIDTH as i32 - w.w) / 2;
-                w.y = (HEIGHT as i32 - w.h - 46) / 2;
+                w.y = ((dock_top - w.h + top_y) / 2).max(top_y);
             }
         }
         let new_w = w.w;
@@ -3122,64 +3757,140 @@ impl Desktop {
         self.focus_window(idx);
     }
 
+    /// Full 8-edge/corner resize detection (4-bit mask: `1=Left, 2=Right, 4=Top, 8=Bottom`).
     fn detect_resize_edge(w: &Window, x: i32, y: i32) -> u8 {
         if w.maximized || !w.open {
             return 0;
         }
-        // Generous bottom-right corner hit zone (14px in, 6px out) + clean 5px interior edge strips
-        // so right-edge resize NEVER hijacks Atlas's scrollbar while corner drag is effortless!
-        let in_corner = x >= w.x + w.w - 14
-            && x <= w.x + w.w + 6
-            && y >= w.y + w.h - 14
-            && y <= w.y + w.h + 6;
-        if in_corner {
-            return 3;
+        let in_x_outer = x >= w.x - 6 && x <= w.x + w.w + 6;
+        let in_y_outer = y >= w.y - 6 && y <= w.y + w.h + 6;
+        if !in_x_outer || !in_y_outer {
+            return 0;
         }
-        let near_r = x >= w.x + w.w - 5 && x <= w.x + w.w + 5 && y >= w.y + 36 && y <= w.y + w.h + 5;
-        let near_b = y >= w.y + w.h - 6 && y <= w.y + w.h + 5 && x >= w.x + 12 && x <= w.x + w.w + 5;
-        if near_r {
-            1
-        } else if near_b {
-            2
-        } else {
-            0
+        // Generous 14px corners first so diagonal dragging feels effortless
+        let near_l_c = x <= w.x + 12;
+        let near_r_c = x >= w.x + w.w - 14;
+        let near_t_c = y <= w.y + 10;
+        let near_b_c = y >= w.y + w.h - 14;
+        if near_r_c && near_b_c {
+            return 2 | 8;
+        }
+        if near_l_c && near_b_c {
+            return 1 | 8;
+        }
+        if near_r_c && near_t_c {
+            return 2 | 4;
+        }
+        if near_l_c && near_t_c && x <= w.x + 6 {
+            return 1 | 4;
+        }
+        if x >= w.x + w.w - 5 && y >= w.y + 36 {
+            return 2;
+        }
+        if x <= w.x + 5 && y >= w.y + 36 {
+            return 1;
+        }
+        if y >= w.y + w.h - 6 && x >= w.x + 10 && x <= w.x + w.w - 10 {
+            return 8;
+        }
+        if y <= w.y + 4 && x >= w.x + 76 && x <= w.x + w.w - 14 {
+            return 4;
+        }
+        0
+    }
+
+    fn resize_edge_to_cursor(edge: u8) -> u32 {
+        match edge {
+            1 | 2 => 1,  // ew-resize
+            4 | 8 => 2,  // ns-resize
+            5 | 10 => 3, // nwse-resize
+            6 | 9 => 4,  // nesw-resize
+            _ => 0,
         }
     }
 
     fn execute_top_menu_item(&mut self, menu_idx: usize, row_idx: usize) {
+        let items = self.top_menu_items(menu_idx);
+        if items.get(row_idx).is_some_and(|it| !it.2) {
+            return;
+        }
         self.active_menu_bar = None;
         let top = self.top_window_idx();
+        let top_app = top.map(|i| self.windows[i].app);
         match (menu_idx, row_idx) {
+            // Ammqr System Menu (`menu_idx == 4`)
+            (4, 0) => {
+                self.settings_app.navigate(SettingsCategory::General, SettingsSubpage::GeneralAbout);
+                self.focus_window(AppId::Settings as usize);
+            }
+            (4, 1) => {
+                self.focus_window(AppId::Settings as usize);
+            }
+            (4, 2) => {
+                self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+                self.focus_window(AppId::Settings as usize);
+            }
+            (4, 3) => {
+                self.setup_studio.launch(self.design.wallpaper_idx, self.design.accent_idx);
+            }
+            (4, 4) => {
+                self.lock_now();
+            }
             (0, 0) => {
-                self.focus_window(AppId::ShellX as usize);
-                if self.shell_tabs.len() < 3 {
-                    self.shell_tabs.push(ShellTab {
-                        title: "aqsh".into(),
-                        cwd: "~/Documents".into(),
-                        blocks: Vec::new(),
-                        input: String::new(),
-                        history: Vec::new(),
-                        hist_idx: None,
-                        remote_ssh: None,
-                    });
-                    self.active_shell_tab = self.shell_tabs.len() - 1;
+                if top_app == Some(AppId::Vault) {
+                    let cur_fid = self.files_app.active_folder_id(self.files_app.cur_tab().active_pane);
+                    let fid = self.files_app.engine.create_folder(cur_fid, "Untitled Folder");
+                    self.files_app.begin_inline_rename(fid);
+                    self.sync_desktop_from_files(None);
+                } else {
+                    self.focus_window(AppId::ShellX as usize);
+                    if self.shell_tabs.len() < 3 {
+                        self.shell_tabs.push(ShellTab {
+                            title: "aqsh".into(),
+                            cwd: "~".into(),
+                            blocks: Vec::new(),
+                            input: String::new(),
+                            cursor_char_idx: 0,
+                            scroll_offset: 0,
+                            tab_cycle_idx: 0,
+                            history: Vec::new(),
+                            hist_idx: None,
+                            remote_ssh: None,
+                        });
+                        self.active_shell_tab = self.shell_tabs.len() - 1;
+                        self.toast("Opened new Terminal tab");
+                    } else {
+                        self.toast("Terminal tab limit reached (3/3)");
+                    }
                 }
-                self.toast("Opened new Terminal tab");
             }
             (0, 1) => {
-                let desk_id = self.files_app.engine.desktop_id;
-                let name = format!("New Folder {}", self.desktop_ws.items.len() + 1);
-                let _ = self.files_app.engine.create_folder(desk_id, &name);
-                self.sync_desktop_from_files(None);
-                self.state_dirty = true;
-                self.toast(&format!("Created Desktop folder “{name}”"));
+                if top_app == Some(AppId::Vault) {
+                    let fid = self.files_app.active_folder_id(self.files_app.cur_tab().active_pane);
+                    self.files_app.open_new_tab(fid);
+                } else {
+                    let desk_id = self.files_app.engine.desktop_id;
+                    let name = format!("New Folder {}", self.desktop_ws.items.len() + 1);
+                    let _ = self.files_app.engine.create_folder(desk_id, &name);
+                    self.sync_desktop_from_files(None);
+                    self.state_dirty = true;
+                    self.toast(&format!("Created Desktop folder “{name}”"));
+                }
             }
             (0, 2) => {
-                self.focus_window(AppId::Vault as usize);
+                if top_app == Some(AppId::Vault) {
+                    self.files_app.toggle_dual_pane();
+                } else {
+                    self.focus_window(AppId::Vault as usize);
+                }
             }
             (0, 3) => {
-                self.wine_ui.open_bottles_studio();
-                self.toast("WineBridge v2 Bottles Studio opened");
+                if top_app == Some(AppId::Vault) {
+                    self.files_app.open_connect_server();
+                } else {
+                    self.wine_ui.open_bottles_studio();
+                    self.toast("WineBridge v2 Bottles Studio opened");
+                }
             }
             (0, 4) => {
                 if let Some(ti) = top {
@@ -3196,39 +3907,69 @@ impl Desktop {
                 }
             }
             (1, 2) => {
-                self.focus_window(AppId::NavisBrowser as usize);
-                self.atlas_app.engine.find_open = true;
-                self.toast("Atlas Find-in-Page active");
+                if top_app == Some(AppId::Vault) {
+                    if let Some(msg) = self.files_app.engine.undo() {
+                        self.sync_desktop_from_files(None);
+                        self.toast(&msg);
+                    }
+                } else if top_app == Some(AppId::NavisBrowser) {
+                    self.atlas_app.engine.find_open = true;
+                    self.toast("Find in Page active");
+                } else {
+                    self.pulse_open = true;
+                    self.pulse_selected = 0;
+                }
             }
             (1, 3) => {
-                self.pulse_open = true;
-                self.pulse_selected = 0;
+                if top_app == Some(AppId::Vault) {
+                    if let Some(msg) = self.files_app.engine.redo() {
+                        self.sync_desktop_from_files(None);
+                        self.toast(&msg);
+                    }
+                } else if top_app == Some(AppId::ShellX) {
+                    self.terminal_split_btop = !self.terminal_split_btop;
+                    if self.terminal_split_btop && self.windows[AppId::ShellX as usize].w < 820 {
+                        self.windows[AppId::ShellX as usize].w = 820;
+                        self.windows[AppId::ShellX as usize].x = ((WIDTH as i32) - 820) / 2;
+                    }
+                } else {
+                    self.focus_window(AppId::Vault as usize);
+                }
             }
             (1, 4) => {
-                self.focus_window(AppId::ShellX as usize);
-                self.terminal_split_btop = !self.terminal_split_btop;
-                if self.terminal_split_btop && self.windows[AppId::ShellX as usize].w < 820 {
-                    self.windows[AppId::ShellX as usize].w = 820;
-                    self.windows[AppId::ShellX as usize].x = ((WIDTH as i32) - 820) / 2;
+                if top_app == Some(AppId::Vault) {
+                    self.files_app.engine.show_hidden = !self.files_app.engine.show_hidden;
+                    self.toast(if self.files_app.engine.show_hidden {
+                        "Showing hidden dotfiles"
+                    } else {
+                        "Hidden dotfiles concealed"
+                    });
+                } else {
+                    self.focus_window(AppId::Settings as usize);
                 }
             }
             (2, 0) => {
-                let next = !self.light_mode;
-                self.set_light_mode(next);
+                let next_mode = self.design.mode.next();
+                self.apply_theme_mode_now(next_mode);
                 self.state_dirty = true;
-                self.toast(if next { "Theme -> Glacier White (Light)" } else { "Theme -> Glacier Obsidian (Dark)" });
+                self.toast(&format!("Mode -> {}", next_mode.label()));
             }
             (2, 1) => {
-                self.focus_window(AppId::NavisBrowser as usize);
-                let aw = self.windows[AppId::NavisBrowser as usize].w;
-                self.atlas_app.toggle_split_view(aw);
-                self.toast("Toggled Atlas Split View");
+                if top_app == Some(AppId::NavisBrowser) {
+                    let aw = self.windows[AppId::NavisBrowser as usize].w;
+                    self.atlas_app.toggle_split_view(aw);
+                    self.toast("Toggled Atlas Split View");
+                } else {
+                    self.design.desktop_widgets = !self.design.desktop_widgets;
+                    self.state_dirty = true;
+                    self.toast(if self.design.desktop_widgets { "Desktop Widgets On" } else { "Desktop Widgets Off" });
+                }
             }
             (2, 2) => {
                 self.focus_window(AppId::Monitor as usize);
             }
             (2, 3) => {
-                self.setup_studio.launch();
+                self.setup_studio.launch(self.design.wallpaper_idx, self.design.accent_idx);
             }
             (2, 4) => {
                 self.show_desktop_animated();
@@ -3265,6 +4006,18 @@ impl Desktop {
     fn copy_focused_to_clipboard(&mut self) {
         let copied = if let Some(top) = self.top_window_idx() {
             match self.windows[top].app {
+                AppId::Vault => {
+                    let sel = self.files_app.cur_tab().active().selected_ids.clone();
+                    if !sel.is_empty() {
+                        sel.iter()
+                            .map(|&nid| self.files_app.engine.unix_path(nid))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        let fid = self.files_app.active_folder_id(self.files_app.cur_tab().active_pane);
+                        self.files_app.engine.unix_path(fid)
+                    }
+                }
                 AppId::NavisBrowser => self.atlas_app.engine.current().url.clone(),
                 AppId::CodexNotes => self
                     .extra_apps
@@ -3280,7 +4033,10 @@ impl Desktop {
                     .get(self.extra_apps.dev.active_file)
                     .map(|f| f.content.clone())
                     .unwrap_or_default(),
-                _ => {
+                AppId::LedgerCalc => self.extra_apps.prod.calc_display.clone(),
+                AppId::SqlVault => self.extra_apps.dev.sql_query.clone(),
+                AppId::Agenda => self.extra_apps.prod.new_task_input.clone(),
+                AppId::ShellX => {
                     let tab = &self.shell_tabs[self.active_shell_tab];
                     if !tab.input.is_empty() {
                         tab.input.clone()
@@ -3290,6 +4046,18 @@ impl Desktop {
                         String::new()
                     }
                 }
+                AppId::Monitor | AppId::XRay | AppId::PacketScope => {
+                    if self.activity_filter_focused && !self.activity_filter.is_empty() {
+                        self.activity_filter.clone()
+                    } else if let Some((pid, name, cpu, ram, io, _, _)) =
+                        self.filtered_sorted_procs().get(self.monitor_selected)
+                    {
+                        format!("PID {pid} {name} {cpu:.1}% {ram:.1}M {io}")
+                    } else {
+                        String::new()
+                    }
+                }
+                _ => String::new(),
             }
         } else {
             String::new()
@@ -3310,6 +4078,29 @@ impl Desktop {
         self.clipboard.copy("Host", ClipboardPayload::Text(clean.clone()));
         if let Some(top) = self.top_window_idx() {
             match self.windows[top].app {
+                AppId::Vault => {
+                    if self.files_app.renaming_node.is_some()
+                        || self.files_app.search_focused
+                        || self.files_app.overlay.is_some()
+                    {
+                        for c in clean.chars().take(64) {
+                            if c == '\n' || c == '\r' {
+                                break;
+                            }
+                            let act = self.files_app.on_key_char(c as u32);
+                            self.apply_files_action(act);
+                        }
+                        self.toast("Pasted into Files");
+                    } else if let Some(nid) = self.files_app.cur_tab().active().primary_selected()
+                        && let Some(dup) = self.files_app.engine.duplicate_cow(nid)
+                    {
+                        self.sync_desktop_from_files(None);
+                        if let Some(n) = self.files_app.engine.nodes.get(&dup) {
+                            let name = n.name.clone();
+                            self.toast(&format!("Pasted copy “{name}”"));
+                        }
+                    }
+                }
                 AppId::NavisBrowser => {
                     for c in clean.chars().take(180) {
                         if c == '\n' || c == '\r' {
@@ -3319,7 +4110,6 @@ impl Desktop {
                         let _ = self.atlas_app.on_key_char(c as u32, ww);
                     }
                     self.toast("Pasted into Atlas");
-                    return;
                 }
                 AppId::CodexNotes => {
                     if let Some((_, body)) = self.extra_apps.prod.notes.get_mut(self.extra_apps.prod.active_note) {
@@ -3327,7 +4117,6 @@ impl Desktop {
                         self.state_dirty = true;
                     }
                     self.toast("Pasted into Notes");
-                    return;
                 }
                 AppId::ForgeIde => {
                     if let Some(doc) = self.extra_apps.dev.forge_files.get_mut(self.extra_apps.dev.active_file) {
@@ -3336,21 +4125,72 @@ impl Desktop {
                         self.state_dirty = true;
                     }
                     self.toast("Pasted into Code");
-                    return;
+                }
+                AppId::LedgerCalc => {
+                    for c in clean.chars() {
+                        if matches!(c, '0'..='9' | '.' | '+' | '-' | '*' | '/' | '%' | '(' | ')' | ' ')
+                            && self.extra_apps.prod.calc_expr.len() < 36
+                        {
+                            self.extra_apps.prod.calc_expr.push(c);
+                        }
+                    }
+                    self.toast("Pasted into Calculator");
+                }
+                AppId::SqlVault => {
+                    for c in clean.chars() {
+                        if c == '\n' || c == '\r' { break; }
+                        if self.extra_apps.dev.sql_query.chars().count() < 128 && !c.is_control() {
+                            self.extra_apps.dev.sql_query.push(c);
+                            self.extra_apps.dev.sql_preset = None;
+                        }
+                    }
+                    self.toast("Pasted into Tables");
+                }
+                AppId::Agenda => {
+                    for c in clean.chars() {
+                        if c == '\n' || c == '\r' { break; }
+                        if self.extra_apps.prod.new_task_input.chars().count() < 56 && !c.is_control() {
+                            self.extra_apps.prod.new_task_input.push(c);
+                        }
+                    }
+                    self.toast("Pasted into Reminders");
+                }
+                AppId::ShellX => {
+                    let tab = &mut self.shell_tabs[self.active_shell_tab];
+                    for c in clean.chars() {
+                        if c == '\n' || c == '\r' {
+                            break;
+                        }
+                        if tab.input.chars().count() < 160 && !c.is_control() {
+                            let idx = tab.cursor_char_idx.min(tab.input.chars().count());
+                            let byte_i = tab
+                                .input
+                                .char_indices()
+                                .nth(idx)
+                                .map(|(b, _)| b)
+                                .unwrap_or(tab.input.len());
+                            tab.input.insert(byte_i, c);
+                            tab.cursor_char_idx = idx + 1;
+                        }
+                    }
+                    self.toast("Pasted into Terminal");
+                }
+                AppId::Monitor | AppId::XRay | AppId::PacketScope if self.activity_filter_focused => {
+                    for c in clean.chars() {
+                        if c == '\n' || c == '\r' {
+                            break;
+                        }
+                        if self.activity_filter.chars().count() < 24 && !c.is_control() {
+                            self.activity_filter.push(c);
+                        }
+                    }
+                    self.monitor_selected = 0;
+                    self.monitor_scroll = 0;
+                    self.toast("Pasted into Activity filter");
                 }
                 _ => {}
             }
         }
-        let tab = &mut self.shell_tabs[self.active_shell_tab];
-        for c in clean.chars() {
-            if c == '\n' || c == '\r' {
-                break;
-            }
-            if tab.input.chars().count() < 160 && !c.is_control() {
-                tab.input.push(c);
-            }
-        }
-        self.toast("Pasted into Terminal");
     }
 
     fn escape_state_field(s: &str) -> String {
@@ -3396,6 +4236,8 @@ impl Desktop {
         s.push_str(&format!("WARMTH={}\n", u8::from(self.design.night_warmth)));
         s.push_str(&format!("BRIGHT={}\n", self.design.brightness_pct));
         s.push_str(&format!("VOL={}\n", self.volume_pct));
+        s.push_str(&format!("HC={}\n", u8::from(self.high_contrast)));
+        s.push_str(&format!("LOCALE={}\n", self.locale));
         for (title, body) in self.extra_apps.prod.notes.iter().take(8) {
             s.push_str("NOTE=");
             s.push_str(&Self::escape_state_field(title));
@@ -3438,10 +4280,13 @@ impl Desktop {
         }
         let mut notes_restored: Vec<(String, String)> = Vec::new();
         let mut restored_count = 0u32;
+        let mut preset_applied = false;
         let desk_id = self.files_app.engine.desktop_id;
         for line in lines {
             if let Some(v) = line.strip_prefix("LIGHT=") {
-                self.set_light_mode(v.trim() == "1");
+                if !preset_applied {
+                    self.set_light_mode(v.trim() == "1");
+                }
                 restored_count += 1;
             } else if let Some(v) = line.strip_prefix("THEME_PRESET=") {
                 if let Ok(p) = v.trim().parse::<usize>() {
@@ -3449,11 +4294,15 @@ impl Desktop {
                     self.light_mode = self.design.mode == ThemeMode::Day;
                     self.accent_idx = self.design.accent_idx;
                     self.apply_wallpaper_now(self.design.wallpaper_idx);
+                    preset_applied = true;
                     restored_count += 1;
                 }
             } else if let Some(v) = line.strip_prefix("THEME_MODE=") {
                 if let Ok(m) = v.trim().parse::<u8>() {
-                    self.apply_theme_mode_now(ThemeMode::from_u8(m));
+                    let parsed_mode = ThemeMode::from_u8(m);
+                    if !preset_applied || self.design.mode != parsed_mode {
+                        self.apply_theme_mode_now(parsed_mode);
+                    }
                     restored_count += 1;
                 }
             } else if let Some(v) = line.strip_prefix("ACCENT=") {
@@ -3470,7 +4319,20 @@ impl Desktop {
                 }
             } else if let Some(v) = line.strip_prefix("GLASS=") {
                 if let Ok(g) = v.trim().parse::<u8>() {
-                    self.design.glass_opacity = g.clamp(170, 252);
+                    self.design.glass_opacity = g.clamp(168, 252);
+                }
+            } else if let Some(v) = line.strip_prefix("HC=") {
+                let hc = v.trim() == "1";
+                self.high_contrast = hc;
+                self.design.high_contrast = hc;
+            } else if let Some(v) = line.strip_prefix("LOCALE=") {
+                if let Ok(loc) = v.trim().parse::<usize>() {
+                    self.locale = loc % 10;
+                    self.settings_app.store.language_idx = match self.locale {
+                        1 => 1,
+                        5 => 2,
+                        _ => 0,
+                    };
                 }
             } else if let Some(v) = line.strip_prefix("RAD=") {
                 if let Ok(r) = v.trim().parse::<u8>() {
@@ -3517,11 +4379,16 @@ impl Desktop {
                 self.settings_app.store.night_warmth = self.design.night_warmth;
             } else if let Some(v) = line.strip_prefix("BRIGHT=") {
                 if let Ok(br) = v.trim().parse::<u8>() {
-                    self.design.brightness_pct = br.clamp(45, 100);
+                    let b = br.clamp(45, 100);
+                    self.design.brightness_pct = b;
+                    self.brightness_pct = b;
                 }
             } else if let Some(v) = line.strip_prefix("VOL=") {
                 if let Ok(vol) = v.trim().parse::<u8>() {
-                    self.volume_pct = vol.min(100);
+                    let vl = vol.min(100);
+                    self.volume_pct = vl;
+                    self.settings_app.store.output_volume = vl;
+                    self.extra_apps.media.audio_volume = vl as u32;
                 }
             } else if let Some(v) = line.strip_prefix("NOTE=") {
                 if let Some((t, b)) = v.split_once('\t') {
@@ -3607,41 +4474,19 @@ impl Desktop {
         let pal = self.design.palette();
         let top = self.top_window_idx();
         let slots = self.menu_bar_slots(top);
-        let mx = slots[mi.min(3)].0.clamp(12, WIDTH as i32 - 240);
-        let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 42 } else { 32 };
-        let mw = 232;
-        let items: [(&str, &str); 5] = match mi {
-            0 => [
-                ("New Terminal Tab", "Ctrl+T"),
-                ("New Desktop Folder", ""),
-                ("Open Files", ""),
-                ("Bottles Studio (Win32)", ""),
-                ("Close Active Window", "Ctrl+W"),
-            ],
-            1 => [
-                ("Copy", "Ctrl+C"),
-                ("Paste", "Ctrl+V"),
-                ("Find in Atlas", "Ctrl+F"),
-                ("Pulse Search", "Cmd+K"),
-                ("Toggle Split btop++", ""),
-            ],
-            2 => [
-                (if self.light_mode { "Switch to Night Mode" } else { "Switch to Day Mode" }, ""),
-                ("Atlas Split View", ""),
-                ("Activity Monitor", ""),
-                ("Make It Yours Studio", ""),
-                ("Show Desktop", ""),
-            ],
-            _ => [
-                ("Snap Left Half", ""),
-                ("Snap Right Half", ""),
-                ("Maximize / Restore", ""),
-                ("Center Window", ""),
-                ("Mission Control", "Alt+Tab"),
-            ],
+        let mx = if mi == 4 {
+            10
+        } else {
+            slots[mi.min(3)].0.clamp(12, WIDTH as i32 - 260)
         };
-        let mh = 14 + (items.len() as i32) * 28;
-        draw_soft_shadow(fb, mx, my, mw, mh, 13.0);
+        let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 30 };
+        let mw = 248;
+        let items = self.top_menu_items(mi);
+        let div_count = items.iter().filter(|it| it.3).count() as i32;
+        let mh = 14 + (items.len() as i32) * 28 + div_count * 7;
+        let rad = pal.card_radius;
+        let win_a = if self.high_contrast { 250 } else { pal.window_alpha.max(226) };
+        draw_subtle_shadow(fb, mx, my, mw, mh, rad, 16, 7, 92.0);
         fill_vibrancy_glass(
             fb,
             blur,
@@ -3649,58 +4494,49 @@ impl Desktop {
             my,
             mw,
             mh,
-            13.0,
+            rad,
             pal.window_bg,
-            242,
+            win_a,
             pal.border,
             pal.border_alpha,
         );
-        for (ri, (lbl, sc)) in items.iter().enumerate() {
-            let ry = my + 7 + (ri as i32) * 28;
-            let hovered = (mx + 6..=mx + mw - 6).contains(&self.mouse_x) && (ry..=ry + 25).contains(&self.mouse_y);
+        let mut ry = my + 7;
+        for (lbl, sc, enabled, div_before) in &items {
+            if *div_before {
+                fill_rect_alpha(fb, mx + 12, ry + 2, mw - 24, 1, pal.divider, pal.divider_alpha);
+                ry += 7;
+            }
+            let hovered = *enabled
+                && (mx + 6..=mx + mw - 6).contains(&self.mouse_x)
+                && (ry..=ry + 24).contains(&self.mouse_y);
             if hovered {
-                fill_rounded_rect(fb, mx + 6, ry, mw - 12, 24, 7.0, pal.accent, 238);
+                fill_rounded_rect(fb, mx + 6, ry, mw - 12, 24, 7.0, pal.accent, 242);
             }
-            let fg = if hovered { pal.ink_on_accent } else { pal.ink_primary };
-            let sc_fg = if hovered { pal.ink_on_accent } else { pal.ink_secondary };
-            self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 14, ry + 5, mx + mw - 64, lbl, fg, 252);
+            let fg = if !*enabled {
+                pal.ink_tertiary
+            } else if hovered {
+                pal.ink_on_accent
+            } else {
+                pal.ink_primary
+            };
+            let sc_fg = if !*enabled {
+                pal.ink_tertiary
+            } else if hovered {
+                pal.ink_on_accent
+            } else {
+                pal.ink_secondary
+            };
+            let sw = if sc.is_empty() { 0 } else { self.text.measure(FontKind::MonoRegular, 10, sc) };
+            let max_lbl_x = if sc.is_empty() { mx + mw - 14 } else { mx + mw - sw - 22 };
+            self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 14, ry + 5, max_lbl_x, lbl, fg, if *enabled { 252 } else { 150 });
             if !sc.is_empty() {
-                let sw = self.text.measure(FontKind::MonoRegular, 10, sc);
-                self.text.draw(fb, FontKind::MonoRegular, 10, mx + mw - sw - 14, ry + 6, sc, sc_fg, 225);
+                self.text.draw(fb, FontKind::MonoRegular, 10, mx + mw - sw - 14, ry + 6, sc, sc_fg, if *enabled { 225 } else { 130 });
             }
+            ry += 28;
         }
     }
 
-    fn draw_mission_control(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN], atlas: &[u8; ICON_ATLAS_LEN], atlas_ready: bool) {
-        let p = self.mc_anim.clamp(0.0, 1.0);
-        let inv = 1.0 - p;
-        let ease = 1.0 - inv * inv * inv;
-        let lift = ((1.0 - ease) * 26.0) as i32;
-        let scrim_a = (ease * 195.0) as u32;
-        let blur_w = 255u32.saturating_sub(scrim_a);
-        for y in 28..HEIGHT {
-            let row = y * WIDTH * 4;
-            for x in 0..WIDTH {
-                let off = row + x * 4;
-                if self.light_mode {
-                    fb[off] = ((241u32 * scrim_a + (blur[off] as u32) * blur_w) / 255) as u8;
-                    fb[off + 1] = ((245u32 * scrim_a + (blur[off + 1] as u32) * blur_w) / 255) as u8;
-                    fb[off + 2] = ((249u32 * scrim_a + (blur[off + 2] as u32) * blur_w) / 255) as u8;
-                } else {
-                    fb[off] = ((7u32 * scrim_a + (blur[off] as u32) * blur_w) / 255) as u8;
-                    fb[off + 1] = ((12u32 * scrim_a + (blur[off + 1] as u32) * blur_w) / 255) as u8;
-                    fb[off + 2] = ((24u32 * scrim_a + (blur[off + 2] as u32) * blur_w) / 255) as u8;
-                }
-                fb[off + 3] = 255;
-            }
-        }
-        let (acc, _) = self.accent();
-        let title_col = if self.light_mode { 0x0F172A } else { INK };
-        let sub_col = if self.light_mode { 0x475569 } else { MUTED };
-        let hdr = "Mission Control  ·  Alt+Tab or Arrows to cycle  ·  Enter to focus  ·  Esc to close";
-        let hw = self.text.measure(FontKind::SansSemiBold, 15, hdr);
-        self.text.draw(fb, FontKind::SansSemiBold, 15, (WIDTH as i32 - hw) / 2, 54 + lift / 2, hdr, title_col, (252.0 * ease) as u8);
-
+    fn mission_control_open_list(&self) -> Vec<usize> {
         let mut open_list: Vec<usize> = self
             .windows
             .iter()
@@ -3710,59 +4546,161 @@ impl Desktop {
             .collect();
         open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
         open_list.truncate(9);
+        open_list
+    }
+
+    fn mission_control_card_rect(ci: usize, total: usize, lift: i32) -> (i32, i32, i32, i32) {
+        let card_w = 340;
+        let card_h = 150;
+        let gap_x = 22;
+        let gap_y = 18;
+        let row = ci / 3;
+        let col = ci % 3;
+        let row_cols = (total.saturating_sub(row * 3)).clamp(1, 3) as i32;
+        let row_w = row_cols * card_w + (row_cols - 1) * gap_x;
+        let x0 = (WIDTH as i32 - row_w) / 2;
+        let y0 = 92 + lift;
+        let cx = x0 + (col as i32) * (card_w + gap_x);
+        let cy = y0 + (row as i32) * (card_h + gap_y);
+        (cx, cy, card_w, card_h)
+    }
+
+    fn draw_mission_control(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN], atlas: &[u8; ICON_ATLAS_LEN], atlas_ready: bool) {
+        let pal = self.design.palette();
+        let p = self.mc_anim.clamp(0.0, 1.0);
+        let inv = 1.0 - p;
+        let ease = 1.0 - inv * inv * inv;
+        let lift = ((1.0 - ease) * 24.0) as i32;
+        let scrim_a = (ease * if pal.is_light { 188.0 } else { 206.0 }) as u32;
+        let blur_w = 255u32.saturating_sub(scrim_a);
+        let scrim_rgb = if pal.is_oled { 0x040508 } else { pal.window_bg };
+        let sr = (scrim_rgb >> 16) & 0xFF;
+        let sg = (scrim_rgb >> 8) & 0xFF;
+        let sb = scrim_rgb & 0xFF;
+        // Full-bleed `0..HEIGHT` scrim eliminates the harsh horizontal seam behind Floating Top Bar Pills!
+        for y in 0..HEIGHT {
+            let row = y * WIDTH * 4;
+            for x in 0..WIDTH {
+                let off = row + x * 4;
+                fb[off] = ((sr * scrim_a + (blur[off] as u32) * blur_w) / 255) as u8;
+                fb[off + 1] = ((sg * scrim_a + (blur[off + 1] as u32) * blur_w) / 255) as u8;
+                fb[off + 2] = ((sb * scrim_a + (blur[off + 2] as u32) * blur_w) / 255) as u8;
+                fb[off + 3] = 255;
+            }
+        }
+
+        // Frosted floating header pill so instructions are 100% crisp in Day, Night, and Midnight OLED!
+        let hdr = if self.locale == 1 {
+            "Mission Control  ·  Alt+Tab veya Oklar  ·  Enter odakla  ·  Esc kapat"
+        } else {
+            "Mission Control  ·  Alt+Tab or Arrows to cycle  ·  Enter to focus  ·  Esc to close"
+        };
+        let hw = self.text.measure(FontKind::SansSemiBold, 13, hdr);
+        let pill_w = (hw + 36).min(WIDTH as i32 - 80);
+        let pill_x = (WIDTH as i32 - pill_w) / 2;
+        let pill_y = 46 + lift / 2;
+        let hdr_a = (if self.high_contrast { 248.0 } else { 228.0 } * ease) as u8;
+        fill_vibrancy_glass(fb, blur, pill_x, pill_y, pill_w, 32, 16.0, pal.topbar_bg, hdr_a, pal.topbar_rim, (pal.topbar_rim_alpha as f32 * ease) as u8);
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 13, pill_x + 18, pill_y + 9, pill_x + pill_w - 18, hdr, pal.ink_primary, (252.0 * ease) as u8);
+
+        let open_list = self.mission_control_open_list();
         if open_list.is_empty() {
-            let empty_msg = "No open windows";
-            let ew = self.text.measure(FontKind::SansRegular, 14, empty_msg);
-            self.text.draw(fb, FontKind::SansRegular, 14, (WIDTH as i32 - ew) / 2, 260, empty_msg, sub_col, (220.0 * ease) as u8);
+            let ew_box = 340;
+            let eh_box = 104;
+            let ex = (WIDTH as i32 - ew_box) / 2;
+            let ey = 250 + lift;
+            draw_subtle_shadow(fb, ex, ey, ew_box, eh_box, pal.radius.clamp(8.0, 18.0), 14, 6, 84.0 * ease);
+            fill_vibrancy_glass(fb, blur, ex, ey, ew_box, eh_box, pal.radius.clamp(8.0, 18.0), pal.card_bg, (238.0 * ease) as u8, pal.card_border, (pal.card_border_alpha as f32 * ease) as u8);
+            let empty_msg = if self.locale == 1 { "Açık pencere yok" } else { "No open windows" };
+            let sub_msg = if self.locale == 1 { "Dock'tan bir uygulama açın · Esc ile kapatın" } else { "Launch an app from the Dock · Press Esc to close" };
+            let ew = self.text.measure(FontKind::SansSemiBold, 15, empty_msg);
+            let sw = self.text.measure(FontKind::SansRegular, 11, sub_msg);
+            self.text.draw(fb, FontKind::SansSemiBold, 15, ex + (ew_box - ew) / 2, ey + 30, empty_msg, pal.ink_primary, (248.0 * ease) as u8);
+            self.text.draw(fb, FontKind::SansRegular, 11, ex + (ew_box - sw) / 2, ey + 58, sub_msg, pal.ink_secondary, (225.0 * ease) as u8);
             return;
         }
         let sel_idx = self.mc_selected % open_list.len();
         let top = self.top_window_idx();
-        let card_w = 340;
-        let card_h = 160;
-        let gap = 24;
-        let cols = 3usize;
-        let grid_w = (cols as i32) * card_w + ((cols as i32) - 1) * gap;
-        let x0 = (WIDTH as i32 - grid_w) / 2;
-        let y0 = 104 + lift;
-        let card_a = (242.0 * ease) as u8;
-        for (ci, &wi) in open_list.iter().take(9).enumerate() {
-            let col = (ci % cols) as i32;
-            let row = (ci / cols) as i32;
-            let cx = x0 + col * (card_w + gap);
-            let cy = y0 + row * (card_h + gap);
+        let card_a = (if self.high_contrast { 252.0 } else { 244.0 } * ease) as u8;
+        let card_rad = pal.radius.clamp(8.0, 18.0);
+        for (ci, &wi) in open_list.iter().enumerate() {
+            let (cx, cy, card_w, card_h) = Self::mission_control_card_rect(ci, open_list.len(), lift);
             let hovered = (cx..=cx + card_w).contains(&self.mouse_x) && (cy..=cy + card_h).contains(&self.mouse_y);
+            let close_cx = cx + card_w - 22;
+            let close_cy = cy + 20;
+            let close_hov = (self.mouse_x - close_cx).abs() <= 11 && (self.mouse_y - close_cy).abs() <= 11;
             let is_sel = ci == sel_idx;
             let is_top = top == Some(wi);
-            let active = hovered || is_sel;
             let w = &self.windows[wi];
             let meta = &APP_CATALOG[wi];
-            draw_soft_shadow(fb, cx, cy, card_w, card_h, 16.0);
-            if self.light_mode {
-                fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 16.0, 0xFFFFFF, card_a, if active { acc } else if is_top { 0x0284C7 } else { 0xCBD5E1 }, if active { 245 } else { 150 });
+            draw_subtle_shadow(fb, cx, cy, card_w, card_h, card_rad, 16, 7, (if is_sel { 112.0 } else { 78.0 }) * ease);
+            let bg_col = if hovered && !is_sel { pal.card_hover } else { pal.card_bg };
+            let rim_col = if is_sel {
+                pal.accent
+            } else if hovered {
+                pal.ink_tertiary
             } else {
-                fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 16.0, 0x0E192D, card_a, if active { acc } else if is_top { 0x38BDF8 } else { 0x94A3B8 }, if active { 240 } else { 70 });
+                pal.card_border
+            };
+            let rim_a = if is_sel {
+                (245.0 * ease) as u8
+            } else if hovered {
+                (175.0 * ease) as u8
+            } else {
+                ((pal.card_border_alpha as f32) * ease) as u8
+            };
+            fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, card_rad, bg_col, card_a, rim_col, rim_a);
+            if is_sel {
+                draw_rounded_border(fb, cx - 1, cy - 1, card_w + 2, card_h + 2, card_rad + 1.0, pal.accent, (215.0 * ease) as u8);
             }
-            if active {
-                draw_rounded_border(fb, cx - 1, cy - 1, card_w + 2, card_h + 2, 17.0, acc, (210.0 * ease) as u8);
-            }
-            blit_squircle_icon(fb, cx + 18, cy + 16, 46, 12.0, atlas, meta.id.icon_idx(), atlas_ready, 0xFFFFFF, 34);
-            self.text.draw(fb, FontKind::SansSemiBold, 15, cx + 76, cy + 20, meta.name, title_col, (252.0 * ease) as u8);
-            self.text.draw(fb, FontKind::SansRegular, 11, cx + 76, cy + 41, meta.subtitle, sub_col, (232.0 * ease) as u8);
-            // Mini stylized window preview card (no empty black void!)
-            let preview_bg = if self.light_mode { 0xF1F5F9 } else { 0x0B1324 };
-            let bar_tint = if self.light_mode { 0xCBD5E1 } else { 0x1E293B };
-            fill_rounded_rect(fb, cx + 18, cy + 72, card_w - 36, 52, 9.0, preview_bg, (242.0 * ease) as u8);
-            draw_rounded_border(fb, cx + 18, cy + 72, card_w - 36, 52, 9.0, bar_tint, (180.0 * ease) as u8);
-            fill_aa_circle(fb, (cx + 31) as f32, (cy + 85) as f32, 3.2, 0xFF5F56, 245);
-            fill_aa_circle(fb, (cx + 42) as f32, (cy + 85) as f32, 3.2, 0xFFBD2E, 245);
-            fill_aa_circle(fb, (cx + 53) as f32, (cy + 85) as f32, 3.2, 0x27C93F, 245);
-            fill_rounded_rect(fb, cx + 68, cy + 81, 130, 8, 4.0, acc, if active { 145 } else { 72 });
-            fill_rounded_rect(fb, cx + 30, cy + 98, card_w - 80, 6, 3.0, bar_tint, 190);
-            fill_rounded_rect(fb, cx + 30, cy + 110, card_w - 134, 6, 3.0, bar_tint, 135);
-            let status = if w.minimized { "Minimized" } else if is_sel { "Selected · Enter" } else if is_top { "Focused" } else { "Open" };
-            let geom = format!("{}x{} · {status}", w.w, w.h);
-            self.text.draw(fb, FontKind::MonoRegular, 10, cx + 20, cy + card_h - 24, &geom, if active { acc } else { sub_col }, (238.0 * ease) as u8);
+            blit_squircle_icon(fb, cx + 16, cy + 14, 44, 11.0, atlas, meta.id.icon_idx(), atlas_ready, 0xFFFFFF, 34);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 15, cx + 72, cy + 16, cx + card_w - 42, meta.name, pal.ink_primary, (252.0 * ease) as u8);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 72, cy + 37, cx + card_w - 42, meta.subtitle, pal.ink_secondary, (232.0 * ease) as u8);
+
+            // Interactive top-right circular Close (`×`) button on hover or selection!
+            let close_bg = if close_hov { 0xDC2626 } else { pal.pill_bg };
+            let close_fg = if close_hov { 0xFFFFFF } else { pal.ink_secondary };
+            fill_aa_circle(fb, close_cx as f32, close_cy as f32, 10.0, close_bg, (if close_hov { 250.0 } else if hovered || is_sel { 225.0 } else { 150.0 } * ease) as u8);
+            draw_aa_line(fb, (close_cx - 3) as f32, (close_cy - 3) as f32, (close_cx + 3) as f32, (close_cy + 3) as f32, 1.2, close_fg, (245.0 * ease) as u8);
+            draw_aa_line(fb, (close_cx + 3) as f32, (close_cy - 3) as f32, (close_cx - 3) as f32, (close_cy + 3) as f32, 1.2, close_fg, (245.0 * ease) as u8);
+
+            // Mini stylized window preview card matching Tri-Mode surface tokens
+            let preview_bg = pal.input_bg;
+            let bar_tint = pal.control_track;
+            fill_rounded_rect(fb, cx + 16, cy + 66, card_w - 32, 50, 9.0, preview_bg, (244.0 * ease) as u8);
+            draw_rounded_border(fb, cx + 16, cy + 66, card_w - 32, 50, 9.0, pal.card_border, (pal.card_border_alpha as f32 * ease) as u8);
+            fill_aa_circle(fb, (cx + 29) as f32, (cy + 78) as f32, 3.0, 0xFF5F56, (245.0 * ease) as u8);
+            fill_aa_circle(fb, (cx + 40) as f32, (cy + 78) as f32, 3.0, 0xFFBD2E, (245.0 * ease) as u8);
+            fill_aa_circle(fb, (cx + 51) as f32, (cy + 78) as f32, 3.0, 0x27C93F, (245.0 * ease) as u8);
+            fill_rounded_rect(fb, cx + 66, cy + 74, 128, 8, 4.0, pal.accent, ((if is_sel { 165.0 } else { 88.0 }) * ease) as u8);
+            fill_rounded_rect(fb, cx + 28, cy + 91, card_w - 76, 6, 3.0, bar_tint, (205.0 * ease) as u8);
+            fill_rounded_rect(fb, cx + 28, cy + 102, card_w - 130, 6, 3.0, bar_tint, (150.0 * ease) as u8);
+
+            // WCAG-AA status line with accent dot
+            let status = if self.locale == 1 {
+                if w.minimized { "Küçültüldü" } else if is_sel { "Seçili · Enter" } else if is_top { "Odakta" } else { "Açık" }
+            } else if w.minimized {
+                "Minimized"
+            } else if is_sel {
+                "Selected · Enter"
+            } else if is_top {
+                "Focused"
+            } else {
+                "Open"
+            };
+            let geom = format!("{}×{} · {status}", w.w, w.h);
+            fill_aa_circle(fb, (cx + 22) as f32, (cy + card_h - 17) as f32, 3.2, if is_sel || is_top { pal.accent } else { pal.ink_tertiary }, (245.0 * ease) as u8);
+            self.text.draw_clipped(
+                fb,
+                FontKind::MonoRegular,
+                10,
+                cx + 32,
+                cy + card_h - 22,
+                cx + card_w - 16,
+                &geom,
+                if is_sel { pal.ink_primary } else { pal.ink_secondary },
+                (242.0 * ease) as u8,
+            );
         }
     }
 
@@ -3779,11 +4717,21 @@ impl Desktop {
         if vis < 0.02 {
             return;
         }
-        let hw = 356;
-        let hh = 76;
+        let hw = 416;
+        let hh = 78;
         let hx = (WIDTH as i32 - hw) / 2;
-        let hy = 548 + ((1.0 - enter_e) * 20.0) as i32;
-        draw_soft_shadow(fb, hx, hy, hw, hh, 20.0);
+        let base_y = if self.setup_studio.open {
+            58
+        } else if self.stage == Stage::Lock {
+            560
+        } else {
+            let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
+            (dock_y - hh - 34).min(520)
+        };
+        let hy = base_y + ((1.0 - enter_e) * 18.0) as i32;
+        let rad = pal.radius.clamp(8.0, 22.0);
+        let base_a = if self.high_contrast { 252.0 } else { 244.0 };
+        draw_subtle_shadow(fb, hx, hy, hw, hh, rad, 14, 6, 86.0 * vis);
         fill_vibrancy_glass(
             fb,
             blur,
@@ -3791,11 +4739,11 @@ impl Desktop {
             hy,
             hw,
             hh,
-            20.0,
+            rad,
             pal.topbar_bg,
-            (242.0 * vis) as u8,
+            (base_a * vis) as u8,
             pal.accent,
-            (180.0 * vis) as u8,
+            (175.0 * vis) as u8,
         );
         let title = if self.locale == 1 {
             "Alt + Shift · Klavye Düzeni"
@@ -3803,7 +4751,7 @@ impl Desktop {
             "Alt + Shift · Input Language"
         };
         let tw = self.text.measure(FontKind::SansMedium, 11, title);
-        self.text.draw(fb, FontKind::SansMedium, 11, hx + (hw - tw) / 2, hy + 10, title, pal.ink_secondary, (235.0 * vis) as u8);
+        self.text.draw(fb, FontKind::SansMedium, 11, hx + (hw - tw) / 2, hy + 10, title, pal.ink_secondary, (240.0 * vis) as u8);
 
         let layouts = [
             ("US", "English US"),
@@ -3811,24 +4759,36 @@ impl Desktop {
             ("DE", "Deutsch"),
         ];
         let active_idx = self.settings_app.store.keyboard_layout_idx % layouts.len();
-        let pill_w = 104;
+        let pill_w = 124;
         let pill_h = 34;
         let gap = 10;
         let px0 = hx + (hw - (3 * pill_w + 2 * gap)) / 2;
-        let py = hy + 30;
+        let py = hy + 32;
+        let inactive_bg = if pal.is_light { pal.pill_bg } else { pal.card_bg };
+
+        // Inactive backgrounds first
+        for i in 0..layouts.len() {
+            let px = px0 + (i as i32) * (pill_w + gap);
+            fill_rounded_rect(fb, px, py, pill_w, pill_h, 10.0, inactive_bg, (215.0 * vis) as u8);
+            draw_rounded_border(fb, px, py, pill_w, pill_h, 10.0, pal.card_border, (165.0 * vis) as u8);
+        }
+
+        // Smooth gliding active accent capsule (zero blink on rapid Alt+Shift presses!)
+        let sel_px = px0 + (self.alt_shift_sel_x * ((pill_w + gap) as f32)).round() as i32;
+        fill_rounded_rect(fb, sel_px, py, pill_w, pill_h, 10.0, pal.accent, (248.0 * vis) as u8);
+
         for (i, (code, name)) in layouts.iter().enumerate() {
             let px = px0 + (i as i32) * (pill_w + gap);
             let is_act = i == active_idx;
-            if is_act {
-                fill_rounded_rect(fb, px, py, pill_w, pill_h, 10.0, pal.accent, (240.0 * vis) as u8);
-            } else {
-                fill_rounded_rect(fb, px, py, pill_w, pill_h, 10.0, pal.card_bg, (190.0 * vis) as u8);
-                draw_rounded_border(fb, px, py, pill_w, pill_h, 10.0, pal.card_border, (150.0 * vis) as u8);
-            }
-            let fg_code = if is_act { accent_fg(pal.accent) } else { pal.ink_primary };
-            let fg_name = if is_act { accent_fg(pal.accent) } else { pal.ink_secondary };
-            self.text.draw(fb, FontKind::MonoRegular, 11, px + 10, py + 11, code, fg_code, (250.0 * vis) as u8);
-            self.text.draw_clipped(fb, FontKind::SansSemiBold, 11, px + 32, py + 11, px + pill_w - 6, name, fg_name, (245.0 * vis) as u8);
+            // Mini code badge chip (`26×18`)
+            let chip_bg = if is_act { pal.ink_on_accent } else { pal.card_elevated };
+            let chip_a = if is_act { (36.0 * vis) as u8 } else { (220.0 * vis) as u8 };
+            fill_rounded_rect(fb, px + 7, py + 8, 26, 18, 5.0, chip_bg, chip_a);
+            let cw = self.text.measure(FontKind::MonoMedium, 10, code);
+            let fg_code = if is_act { pal.ink_on_accent } else { pal.ink_primary };
+            let fg_name = if is_act { pal.ink_on_accent } else { pal.ink_secondary };
+            self.text.draw(fb, FontKind::MonoMedium, 10, px + 7 + (26 - cw) / 2, py + 12, code, fg_code, (252.0 * vis) as u8);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 11, px + 39, py + 11, px + pill_w - 6, name, fg_name, (248.0 * vis) as u8);
         }
     }
 
@@ -3875,25 +4835,79 @@ impl Desktop {
         }
     }
 
+    fn pulse_layout_rect(hit_count: usize) -> (i32, i32, i32, i32) {
+        let px = 360;
+        let py = 148;
+        let pw = 560;
+        let rows = hit_count.min(5) as i32;
+        // Header (56) + Filter strip (34) + Rows (rows * 50 + 10, or 72 empty) + Footer hint bar (28)
+        let body_h = if rows == 0 { 72 } else { rows * 50 + 10 };
+        let ph = 56 + 34 + body_h + 28;
+        (px, py, pw, ph)
+    }
+
     fn pulse_results(&self) -> Vec<PulseHit> {
         let q = self.pulse_query.trim();
         let mut out: Vec<PulseHit> = Vec::new();
+        let f = self.pulse_filter % 4; // 0=All, 1=Apps, 2=Files, 3=Actions
 
         if q.is_empty() {
-            for (id, sub) in [
-                (AppId::Vault, "Folders and documents"),
-                (AppId::CodexNotes, "Notes and checklists"),
-                (AppId::ForgeIde, "Editor and source control"),
-                (AppId::Settings, "System preferences"),
-                (AppId::Monitor, "CPU, memory, disk & network"),
-            ] {
-                let meta = &APP_CATALOG[id as usize];
+            if f == 0 || f == 1 {
+                for (id, sub) in [
+                    (AppId::Vault, "Folders and documents"),
+                    (AppId::CodexNotes, "Notes and checklists"),
+                    (AppId::ForgeIde, "Editor and source control"),
+                    (AppId::Settings, "System preferences"),
+                    (AppId::Monitor, "CPU, memory, disk & network"),
+                ] {
+                    let meta = &APP_CATALOG[id as usize];
+                    out.push(PulseHit {
+                        kind: PulseKind::App(id as usize),
+                        icon_slot: id.icon_idx(),
+                        title: meta.name.into(),
+                        subtitle: sub.into(),
+                        badge: "Application",
+                        badge_col: MUTED,
+                    });
+                }
+            } else if f == 2 {
+                for (fname, folder, icon_slot) in [
+                    ("Design Notes.md", "Documents", AppId::CodexNotes.icon_idx()),
+                    ("Architecture Guide.pdf", "Documents", AppId::FolioReader.icon_idx()),
+                    ("Quarterly Budget.csv", "Documents", AppId::SqlVault.icon_idx()),
+                ] {
+                    out.push(PulseHit {
+                        kind: PulseKind::File(fname),
+                        icon_slot,
+                        title: fname.into(),
+                        subtitle: folder.into(),
+                        badge: "Document",
+                        badge_col: MUTED,
+                    });
+                }
+            } else {
                 out.push(PulseHit {
-                    kind: PulseKind::App(id as usize),
-                    icon_slot: id.icon_idx(),
-                    title: meta.name.into(),
-                    subtitle: sub.into(),
-                    badge: "Application",
+                    kind: PulseKind::CheckUpdates,
+                    icon_slot: AppId::Settings.icon_idx(),
+                    title: "Software Update".into(),
+                    subtitle: "Check for Ammqr OS updates".into(),
+                    badge: "Setting",
+                    badge_col: MUTED,
+                });
+                out.push(PulseHit {
+                    kind: PulseKind::Lock,
+                    icon_slot: AppId::Settings.icon_idx(),
+                    title: "Lock Screen".into(),
+                    subtitle: "Lock this workstation".into(),
+                    badge: "Action",
+                    badge_col: MUTED,
+                });
+                out.push(PulseHit {
+                    kind: PulseKind::Atrium,
+                    icon_slot: AppId::Orb.icon_idx(),
+                    title: "Browse All Applications".into(),
+                    subtitle: "Open Atrium App Drawer".into(),
+                    badge: "Action",
                     badge_col: MUTED,
                 });
             }
@@ -3903,117 +4917,144 @@ impl Desktop {
         let ql = q.to_ascii_lowercase();
         let mut ranked: Vec<(u16, PulseHit)> = Vec::new();
 
-        // 1. Instant Calculator Evaluation
-        for hit in OmniSpot::query(q) {
-            if hit.kind == "calc" {
-                ranked.push((
-                    120,
-                    PulseHit {
-                        kind: PulseKind::Calc(hit.title.clone()),
-                        icon_slot: AppId::LedgerCalc.icon_idx(),
-                        title: hit.title,
-                        subtitle: format!("= {q}"),
-                        badge: "Calculator",
-                        badge_col: MUTED,
-                    },
-                ));
-                break;
+        // 1. Instant Calculator Evaluation (clean `= 1458` headline + `24 * 60 + 18 · Open in Calculator`!)
+        if f == 0 || f == 3 {
+            for hit in OmniSpot::query(q) {
+                if hit.kind == "calc" {
+                    let val = hit
+                        .action
+                        .strip_prefix("copy:")
+                        .unwrap_or_else(|| hit.title.rsplit('=').next().unwrap_or(&hit.title).trim())
+                        .to_string();
+                    ranked.push((
+                        120,
+                        PulseHit {
+                            kind: PulseKind::Calc(val.clone()),
+                            icon_slot: AppId::LedgerCalc.icon_idx(),
+                            title: format!("= {val}"),
+                            subtitle: format!("{q}  ·  Open in Calculator"),
+                            badge: "Calculator",
+                            badge_col: MUTED,
+                        },
+                    ));
+                    break;
+                }
             }
         }
 
         // 2. Clean System Settings & Actions
-        if "software update updates version check".contains(&ql) || ql.contains("upd") {
-            ranked.push((
-                112,
-                PulseHit {
-                    kind: PulseKind::CheckUpdates,
-                    icon_slot: AppId::Settings.icon_idx(),
-                    title: "Software Update".into(),
-                    subtitle: "Settings".into(),
-                    badge: "Setting",
-                    badge_col: MUTED,
-                },
-            ));
-        }
-        if "lock screen sleep".contains(&ql) && ql.len() >= 2 {
-            ranked.push((
-                104,
-                PulseHit {
-                    kind: PulseKind::Lock,
-                    icon_slot: AppId::Settings.icon_idx(),
-                    title: "Lock Screen".into(),
-                    subtitle: "Lock this workstation".into(),
-                    badge: "Action",
-                    badge_col: MUTED,
-                },
-            ));
-        }
-
-        // 3. Clean Visible Applications Only (Zero legacy jargon!)
-        for (i, meta) in APP_CATALOG.iter().enumerate() {
-            if !meta.visible_in_apps {
-                continue;
-            }
-            let name_l = meta.name.to_ascii_lowercase();
-            let sub_l = meta.subtitle.to_ascii_lowercase();
-            let kw = Self::app_search_keywords(meta.id);
-            let score = if name_l == ql {
-                118
-            } else if name_l.starts_with(&ql) {
-                105
-            } else if name_l.contains(&ql) {
-                88
-            } else if sub_l.contains(&ql) {
-                70
-            } else if kw.contains(&ql) {
-                60
-            } else {
-                0
-            };
-            if score > 0 {
+        if f == 0 || f == 3 {
+            if "software update updates version check".contains(&ql) || ql.contains("upd") {
                 ranked.push((
-                    score,
+                    112,
                     PulseHit {
-                        kind: PulseKind::App(i),
-                        icon_slot: meta.id.icon_idx(),
-                        title: meta.name.into(),
-                        subtitle: meta.subtitle.into(),
-                        badge: "Application",
+                        kind: PulseKind::CheckUpdates,
+                        icon_slot: AppId::Settings.icon_idx(),
+                        title: "Software Update".into(),
+                        subtitle: "Settings".into(),
+                        badge: "Setting",
                         badge_col: MUTED,
                     },
                 ));
+            }
+            if "lock screen sleep".contains(&ql) && ql.len() >= 2 {
+                ranked.push((
+                    104,
+                    PulseHit {
+                        kind: PulseKind::Lock,
+                        icon_slot: AppId::Settings.icon_idx(),
+                        title: "Lock Screen".into(),
+                        subtitle: "Lock this workstation".into(),
+                        badge: "Action",
+                        badge_col: MUTED,
+                    },
+                ));
+            }
+        }
+
+        // 3. Clean Visible Applications Only (Zero legacy jargon!)
+        if f == 0 || f == 1 {
+            for (i, meta) in APP_CATALOG.iter().enumerate() {
+                if !meta.visible_in_apps {
+                    continue;
+                }
+                let name_l = meta.name.to_ascii_lowercase();
+                let sub_l = meta.subtitle.to_ascii_lowercase();
+                let kw = Self::app_search_keywords(meta.id);
+                let score = if name_l == ql {
+                    118
+                } else if name_l.starts_with(&ql) {
+                    105
+                } else if name_l.contains(&ql) {
+                    88
+                } else if sub_l.contains(&ql) {
+                    70
+                } else if kw.contains(&ql) {
+                    60
+                } else {
+                    0
+                };
+                if score > 0 {
+                    ranked.push((
+                        score,
+                        PulseHit {
+                            kind: PulseKind::App(i),
+                            icon_slot: meta.id.icon_idx(),
+                            title: meta.name.into(),
+                            subtitle: meta.subtitle.into(),
+                            badge: "Application",
+                            badge_col: MUTED,
+                        },
+                    ));
+                }
             }
         }
 
         // 4. Clean User Documents
-        let docs: [(&str, &str, usize); 3] = [
-            ("Design Notes.md", "Documents", AppId::CodexNotes.icon_idx()),
-            ("Architecture Guide.pdf", "Documents", AppId::FolioReader.icon_idx()),
-            ("Quarterly Budget.csv", "Documents", AppId::SqlVault.icon_idx()),
-        ];
-        for (fname, folder, icon_slot) in docs {
-            if fname.to_ascii_lowercase().contains(&ql) {
-                ranked.push((
-                    92,
-                    PulseHit {
-                        kind: PulseKind::File(fname),
-                        icon_slot,
-                        title: fname.into(),
-                        subtitle: folder.into(),
-                        badge: "Document",
-                        badge_col: MUTED,
-                    },
-                ));
+        if f == 0 || f == 2 {
+            let docs: [(&str, &str, usize); 3] = [
+                ("Design Notes.md", "Documents", AppId::CodexNotes.icon_idx()),
+                ("Architecture Guide.pdf", "Documents", AppId::FolioReader.icon_idx()),
+                ("Quarterly Budget.csv", "Documents", AppId::SqlVault.icon_idx()),
+            ];
+            for (fname, folder, icon_slot) in docs {
+                if fname.to_ascii_lowercase().contains(&ql) {
+                    ranked.push((
+                        92,
+                        PulseHit {
+                            kind: PulseKind::File(fname),
+                            icon_slot,
+                            title: fname.into(),
+                            subtitle: folder.into(),
+                            badge: "Document",
+                            badge_col: MUTED,
+                        },
+                    ));
+                }
             }
         }
 
         ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
         out.extend(ranked.into_iter().take(5).map(|(_, h)| h));
+        // Explicit discoverable Terminal command fallback when query matches nothing in catalog!
+        if out.is_empty() && (f == 0 || f == 3) {
+            out.push(PulseHit {
+                kind: PulseKind::ShellCmd(q.to_string()),
+                icon_slot: AppId::ShellX.icon_idx(),
+                title: format!("Run “{q}” in Terminal"),
+                subtitle: "Execute command in aqsh shell".into(),
+                badge: "Terminal",
+                badge_col: MUTED,
+            });
+        }
         out
     }
 
     fn execute_pulse_hit(&mut self, hit: PulseHit) {
+        let prev_query = self.pulse_query.clone();
         self.pulse_open = false;
+        self.pulse_query.clear();
+        self.pulse_selected = 0;
         match hit.kind {
             PulseKind::App(app_i) => {
                 self.focus_window(app_i);
@@ -4026,6 +5067,11 @@ impl Desktop {
                 self.toast(&format!("Opened {fname} in Files"));
             }
             PulseKind::Calc(res) => {
+                if let Some(v) = ammqr_core::apps_core::CalcEngine::eval(&prev_query) {
+                    self.extra_apps.prod.set_calc_from_pulse(&prev_query, v);
+                } else if let Ok(v) = res.trim().parse::<i64>() {
+                    self.extra_apps.prod.set_calc_from_pulse(&res, v);
+                }
                 self.focus_window(AppId::LedgerCalc as usize);
                 self.toast(&format!("Calculator: {res}"));
             }
@@ -4050,10 +5096,9 @@ impl Desktop {
             self.execute_pulse_hit(hit);
             return;
         }
-        let q = self.pulse_query.trim().to_string();
         self.pulse_open = false;
-        self.focus_window(AppId::ShellX as usize);
-        self.exec_shell(if q.is_empty() { "ls" } else { &q });
+        self.pulse_query.clear();
+        self.pulse_selected = 0;
     }
 
     fn on_tick(&mut self, dt_ms: u32) {
@@ -4068,6 +5113,12 @@ impl Desktop {
             self.alt_shift_hud_anim = (self.alt_shift_hud_anim + (dt_ms as f32) / 180.0).min(1.0);
         } else {
             self.alt_shift_hud_anim = 0.0;
+        }
+        let target_sel = (self.settings_app.store.keyboard_layout_idx % 3) as f32;
+        let step_sel = ((dt_ms as f32) / 70.0).clamp(0.08, 1.0);
+        self.alt_shift_sel_x += (target_sel - self.alt_shift_sel_x) * step_sel;
+        if (target_sel - self.alt_shift_sel_x).abs() < 0.01 {
+            self.alt_shift_sel_x = target_sel;
         }
         if self.mission_control_open {
             self.mc_anim = (self.mc_anim + (dt_ms as f32) / 190.0).min(1.0);
@@ -4164,7 +5215,8 @@ impl Desktop {
             self.hb_samples[43] = hb;
         }
 
-        // Smooth Window Maximize / Restore Rect Interpolation
+        // Smooth Window Maximize / Restore Rect Interpolation (re-lays out Atlas at destination width!)
+        let mut atlas_relayout_w: Option<i32> = None;
         for ra in &mut self.rect_anims {
             ra.elapsed_ms = ra.elapsed_ms.saturating_add(dt_ms);
             let p = (ra.elapsed_ms as f32 / (ra.duration_ms.max(1) as f32)).clamp(0.0, 1.0);
@@ -4175,8 +5227,14 @@ impl Desktop {
             w.y = (ra.from.1 as f32 + (ra.to.1 - ra.from.1) as f32 * e).round() as i32;
             w.w = (ra.from.2 as f32 + (ra.to.2 - ra.from.2) as f32 * e).round() as i32;
             w.h = (ra.from.3 as f32 + (ra.to.3 - ra.from.3) as f32 * e).round() as i32;
+            if w.app == AppId::NavisBrowser && ra.elapsed_ms >= ra.duration_ms {
+                atlas_relayout_w = Some(w.w);
+            }
         }
         self.rect_anims.retain(|ra| ra.elapsed_ms < ra.duration_ms);
+        if let Some(aw) = atlas_relayout_w {
+            self.atlas_app.relayout_visible(aw);
+        }
 
         // Advance Active macOS Genie / Spring Open-Close-Minimize Animations
         let mut impact_events: Vec<(usize, u8)> = Vec::new();
@@ -4215,22 +5273,43 @@ impl Desktop {
         if (target_w - self.dock_anim_w).abs() < 0.4 {
             self.dock_anim_w = target_w;
         }
-        let (_, (dock_x, dock_y, _, _)) = self.dock_layout_rects();
-        let s_i = stride.round() as i32;
+        let (_, (dock_x, dock_y, _, dock_h)) = self.dock_layout_rects();
+        // Smooth Auto-Hide slide animation (zero instant pop-in or blind hidden clicks!)
+        let want_dock = !self.design.dock_auto_hide
+            || self.atrium_open
+            || self.mouse_y >= HEIGHT as i32 - 8
+            || (self.dock_reveal > 0.35 && self.mouse_y >= dock_y - 10);
+        let rev_target = if want_dock { 1.0f32 } else { 0.0f32 };
+        self.dock_reveal += (rev_target - self.dock_reveal) * (dt * 14.0).min(1.0);
+        if (rev_target - self.dock_reveal).abs() < 0.01 {
+            self.dock_reveal = rev_target;
+        }
+
+        let overlay_blocks_dock = self.atrium_open
+            || self.mission_control_open
+            || self.pulse_open
+            || self.control_center_open
+            || self.setup_studio.open
+            || self.system_dialog.is_some()
+            || self.ctx_menu.open
+            || self.active_menu_bar.is_some();
+        let centers = self.dock_slot_centers(&items, dock_x, stride);
         let in_band = self.stage == Stage::Desktop
-            && !self.atrium_open
+            && !overlay_blocks_dock
             && self.design.dock_magnify
-            && self.mouse_y >= dock_y - 24
-            && self.mouse_y <= 718;
+            && self.dock_reveal > 0.85
+            && self.mouse_y >= dock_y - 6
+            && self.mouse_y <= (dock_y + dock_h + 12).min(HEIGHT as i32 - 1);
+        let mag_boost = if self.design.dock_style == DockStyle::Compact { 0.14 } else { 0.24 };
 
         for i in 0..MAX_DOCK_SLOTS {
-            let cx = Self::dock_slot_center_x_stride(dock_x, i, s_i) as f32;
+            let cx = centers.get(i).copied().unwrap_or(dock_x) as f32;
             let target = if in_band && i < items.len() {
                 let dist = (self.mouse_x as f32 - cx).abs();
-                if dist < 110.0 {
-                    let norm = 1.0 - dist / 110.0;
+                if dist < 104.0 {
+                    let norm = 1.0 - dist / 104.0;
                     let smooth = norm * norm * (3.0 - 2.0 * norm);
-                    1.0 + 0.30 * smooth
+                    1.0 + mag_boost * smooth
                 } else {
                     1.0
                 }
@@ -4260,9 +5339,108 @@ impl Desktop {
         }
     }
 
+    fn handle_wine_mouse_down(&mut self, x: i32, y: i32, button: u32) -> bool {
+        if !self.wine_ui.has_open_window() {
+            return false;
+        }
+        let (min_y, dock_top) = self.wm_work_bounds();
+        let wact = self.wine_ui.on_mouse_down(x, y, button, self.tick_ms as u32, min_y, dock_top, self.locale);
+        if let Some(app) = wact.installed_app {
+            let desk_id = self.files_app.engine.desktop_id;
+            let exe_name = format!("{}.exe", app.display_name);
+            let _ = self.files_app.engine.terminal_create_file(
+                desk_id,
+                &exe_name,
+                app.exe_win_path.as_bytes(),
+            );
+            self.sync_desktop_from_files(None);
+        }
+        if let Some(slug) = wact.uninstalled_slug {
+            let desk_id = self.files_app.engine.desktop_id;
+            let kids: Vec<u32> = self
+                .files_app
+                .engine
+                .nodes
+                .values()
+                .filter(|n| n.parent_id == Some(desk_id) && n.name.to_ascii_lowercase().replace(' ', "-").contains(&slug))
+                .map(|n| n.id)
+                .collect();
+            if !kids.is_empty() {
+                let _ = self.files_app.engine.move_to_trash(&kids);
+                self.sync_desktop_from_files(None);
+            }
+        }
+        if let Some(msg) = wact.toast {
+            self.toast(&msg);
+        }
+        if wact.consumed {
+            self.raise_wine();
+            return true;
+        }
+        false
+    }
+
     fn on_mouse_down(&mut self, x: i32, y: i32, button: u32) {
         self.mouse_x = x;
         self.mouse_y = y;
+
+        // 0000. Encrypted PBKDF2 Lock Screen (HIGHEST PRIORITY — desktop modals/menus can NEVER intercept!)
+        if self.stage == Stage::Lock {
+            // Mode pills (y 304..=334 — exact match with draw_lock_screen!)
+            if (304..=334).contains(&y) {
+                if (504..=634).contains(&x) {
+                    self.password_mode = false;
+                    zeroize_string(&mut self.secret_input);
+                    if self.accounts.remaining_lockout_ms("mohamed", self.tick_ms) == 0 {
+                        self.auth_error.clear();
+                    }
+                    return;
+                } else if (646..=776).contains(&x) {
+                    self.password_mode = true;
+                    zeroize_string(&mut self.secret_input);
+                    if self.accounts.remaining_lockout_ms("mohamed", self.tick_ms) == 0 {
+                        self.auth_error.clear();
+                    }
+                    return;
+                }
+            }
+            // Unlock button (x 520..=760, y 398..=434)
+            if (520..=760).contains(&x) && (398..=434).contains(&y) {
+                self.attempt_login();
+                return;
+            }
+            // Numeric PIN Pad (when in PIN mode, x 528..=752, y 466..=626)
+            if !self.password_mode && (528..=752).contains(&x) && (466..=626).contains(&y) {
+                let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "OK"];
+                for (ki, key) in keys.iter().enumerate() {
+                    let col = (ki % 3) as i32;
+                    let row = (ki / 3) as i32;
+                    let bx = 528 + col * 78;
+                    let by = 466 + row * 42;
+                    if (bx..=bx + 68).contains(&x) && (by..=by + 34).contains(&y) {
+                        match *key {
+                            "CLR" => {
+                                zeroize_string(&mut self.secret_input);
+                                if self.accounts.remaining_lockout_ms("mohamed", self.tick_ms) == 0 {
+                                    self.auth_error.clear();
+                                }
+                            }
+                            "OK" => self.attempt_login(),
+                            d => {
+                                if self.secret_input.len() < 12 {
+                                    self.secret_input.push_str(d);
+                                    if self.accounts.remaining_lockout_ms("mohamed", self.tick_ms) == 0 {
+                                        self.auth_error.clear();
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
 
         // 000. Full-Screen Cinematic "Make It Yours" Setup Studio Overlay
         if self.setup_studio.open {
@@ -4314,7 +5492,7 @@ impl Desktop {
                     return;
                 }
                 SystemDialog::InstallingApp { .. } => {
-                    self.system_dialog = None;
+                    // Do not abort an active installer on stray clicks!
                     return;
                 }
                 SystemDialog::MalwareBlocked { filename, .. } => {
@@ -4338,11 +5516,11 @@ impl Desktop {
                 SystemDialog::CrashRecovered { .. } => {
                     let (dx, dy, dw, dh) = (430, 170, 420, 344);
                     if (dx..=dx + dw).contains(&x) && (dy..=dy + dh).contains(&y) {
-                        if (dy + dh - 52..=dy + dh - 14).contains(&y) {
-                            if (dx + 20..=dx + 204).contains(&x) {
+                        if (dy + dh - 50..=dy + dh - 16).contains(&y) {
+                            if (dx + 24..=dx + 204).contains(&x) {
                                 self.system_dialog = None;
                                 self.toast("Crash log kept locally in /var/crash/");
-                            } else if (dx + 216..=dx + 400).contains(&x) {
+                            } else if (dx + 216..=dx + 396).contains(&x) {
                                 self.system_dialog = None;
                                 self.toast("Anonymous crash report sent · AQR-REP-7F2B91");
                             }
@@ -4355,12 +5533,71 @@ impl Desktop {
             }
         }
 
-        // 00b. Active Floating `Files` Overlay / Context Menu / Popover (highest priority over sibling windows)
-        if self.windows[AppId::Vault as usize].open && self.files_app.has_floating_popup() {
+        // 00a. Raycast-Style Floating Pulse Search (ABOVE app popovers so Pulse is NEVER intercepted underneath!)
+        if self.pulse_open {
+            let hits = self.pulse_results();
+            let (px, py, pw, ph) = Self::pulse_layout_rect(hits.len());
+            if (px..=px + pw).contains(&x) && (py..=py + ph).contains(&y) {
+                // Right-side `×` clear pill when query non-empty (or `ESC` pill when empty)
+                if (px + pw - 52..=px + pw - 14).contains(&x) && (py + 14..=py + 42).contains(&y) {
+                    if !self.pulse_query.is_empty() {
+                        self.pulse_query.clear();
+                        self.pulse_selected = 0;
+                    } else {
+                        self.pulse_open = false;
+                    }
+                    return;
+                }
+                // Filter pills row (`y: py + 62..=py + 84`: All | Apps | Files | Actions)
+                if (py + 62..=py + 84).contains(&y) {
+                    let labels = ["All", "Apps", "Files", "Actions"];
+                    let mut fx = px + 16;
+                    for (fi, lbl) in labels.iter().enumerate() {
+                        let fw = self.text.measure(FontKind::SansSemiBold, 11, lbl) + 22;
+                        if (fx..=fx + fw).contains(&x) {
+                            self.pulse_filter = fi;
+                            self.pulse_selected = 0;
+                            return;
+                        }
+                        fx += fw + 8;
+                    }
+                }
+                // Exact hit-test on result row pills (`px+10..=px+pw-10`, `ry..=ry+44`)
+                let rows_y0 = py + 94;
+                if (px + 10..=px + pw - 10).contains(&x) && y >= rows_y0 {
+                    for (ri, hit) in hits.iter().take(5).enumerate() {
+                        let ry = rows_y0 + (ri as i32) * 50;
+                        if (ry..=ry + 44).contains(&y) {
+                            self.execute_pulse_hit(hit.clone());
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            self.pulse_open = false;
+            self.pulse_query.clear();
+            self.pulse_selected = 0;
+            return;
+        }
+
+        // 00b. Active Floating `Files` Overlay / Context Menu / Popover (gated on topmost or active modal!)
+        if self.windows[AppId::Vault as usize].open
+            && self.files_app.has_floating_popup()
+            && (self.top_window_idx() == Some(AppId::Vault as usize) || self.files_app.overlay.is_some())
+        {
             let w = self.windows[AppId::Vault as usize].clone();
             let act = self.files_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h, button, self.tick_ms);
             self.apply_files_action(act);
             return;
+        } else if self.files_app.ctx_menu.open
+            || self.files_app.transfers_popover_open
+            || self.files_app.history_popover_open
+        {
+            self.files_app.ctx_menu.open = false;
+            self.files_app.ctx_menu.quick_actions_open = false;
+            self.files_app.transfers_popover_open = false;
+            self.files_app.history_popover_open = false;
         }
 
         // 00c. Active Floating `Atlas` Command Bar / Downloads Popover (only when Atlas is topmost!)
@@ -4390,10 +5627,20 @@ impl Desktop {
         if self.ctx_menu.open {
             let mx = self.ctx_menu.x;
             let my = self.ctx_menu.y;
-            let mw = 228;
+            let mw = 232;
+            let desktop_can_pin = |id: u32| -> bool {
+                self.desktop_ws.items.iter().find(|i| i.id == id).is_some_and(|it| {
+                    matches!(
+                        it.kind,
+                        DesktopItemKind::Folder { .. }
+                            | DesktopItemKind::AqpApp { .. }
+                            | DesktopItemKind::WinExe { .. }
+                    )
+                })
+            };
             let mh = match self.ctx_menu.target {
                 ContextMenuTarget::EmptyDesktop => 274,
-                ContextMenuTarget::DesktopItem(_) => 176,
+                ContextMenuTarget::DesktopItem(id) => if desktop_can_pin(id) { 210 } else { 182 },
                 ContextMenuTarget::DockPinned(_) => 76,
                 ContextMenuTarget::VaultItem(_) => 214,
                 ContextMenuTarget::VaultEmpty => 126,
@@ -4405,7 +5652,7 @@ impl Desktop {
                 self.ctx_menu.open = false;
                 match target {
                     ContextMenuTarget::EmptyDesktop => {
-                        if (6..=34).contains(&ry) {
+                        if (8..=32).contains(&ry) {
                             let desk_id = self.files_app.engine.desktop_id;
                             let fs_nid = self.files_app.engine.create_folder(desk_id, "New Folder");
                             self.sync_desktop_from_files(Some((fs_nid, mx, my)));
@@ -4413,7 +5660,7 @@ impl Desktop {
                                 self.begin_desktop_rename(id);
                             }
                             self.toast("Type a folder name and press Enter");
-                        } else if (36..=64).contains(&ry) {
+                        } else if (38..=62).contains(&ry) {
                             let desk_id = self.files_app.engine.desktop_id;
                             let fs_nid = self.files_app.engine.create_document(
                                 desk_id,
@@ -4425,7 +5672,7 @@ impl Desktop {
                                 self.begin_desktop_rename(id);
                             }
                             self.toast("Type a document name and press Enter");
-                        } else if (72..=104).contains(&ry) {
+                        } else if (74..=102).contains(&ry) {
                             if (106..=143).contains(&rx) {
                                 self.desktop_ws.set_icon_size(DesktopIconSize::Small);
                             } else if (144..=181).contains(&rx) {
@@ -4433,27 +5680,52 @@ impl Desktop {
                             } else if (182..=222).contains(&rx) {
                                 self.desktop_ws.set_icon_size(DesktopIconSize::Large);
                             }
-                        } else if (110..=138).contains(&ry) {
+                        } else if (110..=134).contains(&ry) {
                             self.desktop_ws.auto_arrange = !self.desktop_ws.auto_arrange;
                             if self.desktop_ws.auto_arrange {
                                 self.desktop_ws.layout_grid(false);
                             }
-                        } else if (140..=168).contains(&ry) {
+                        } else if (140..=164).contains(&ry) {
                             let next = self.desktop_ws.sort_mode.next();
                             self.desktop_ws.sort_and_arrange(next);
-                        } else if (170..=198).contains(&ry) {
+                        } else if (170..=194).contains(&ry) {
                             self.desktop_ws.layout_grid(false);
-                        } else if (204..=232).contains(&ry) {
+                        } else if (205..=229).contains(&ry) {
                             self.desktop_ws.show_icons = !self.desktop_ws.show_icons;
-                        } else if (236..=268).contains(&ry) {
+                        } else if (237..=264).contains(&ry) {
                             self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
                             self.focus_window(AppId::Settings as usize);
                         }
                     }
                     ContextMenuTarget::DesktopItem(id) => {
-                        if (6..=36).contains(&ry) {
+                        let can_pin = desktop_can_pin(id);
+                        let rename_y = if can_pin { 118 } else { 92 };
+                        let dup_y = if can_pin { 144 } else { 118 };
+                        let trash_y = if can_pin { 176 } else { 150 };
+                        if (8..=32).contains(&ry) {
                             self.open_desktop_icon(id);
-                        } else if (38..=68).contains(&ry) {
+                        } else if (34..=58).contains(&ry) {
+                            // Preview (Space)
+                            if let Some(it) = self.desktop_ws.items.iter().find(|i| i.id == id).cloned()
+                                && let Some(nid) = it.fs_node_id
+                            {
+                                self.files_app.open_folder_direct(self.files_app.engine.desktop_id);
+                                self.files_app.cur_tab_mut().active_mut().selected_ids = vec![nid];
+                                self.files_app.open_space_preview_for(nid);
+                                self.focus_window(AppId::Vault as usize);
+                            }
+                        } else if (60..=84).contains(&ry) {
+                            // Get Info
+                            if let Some(it) = self.desktop_ws.items.iter().find(|i| i.id == id).cloned()
+                                && let Some(nid) = it.fs_node_id
+                            {
+                                self.files_app.open_folder_direct(self.files_app.engine.desktop_id);
+                                self.files_app.cur_tab_mut().active_mut().selected_ids = vec![nid];
+                                self.files_app.dismiss_transient_popups();
+                                self.files_app.overlay = Some(FilesOverlay::GetInfo { node_id: nid, optimize_msg: None });
+                                self.focus_window(AppId::Vault as usize);
+                            }
+                        } else if can_pin && (92..=116).contains(&ry) {
                             if let Some(it) = self.desktop_ws.items.iter().find(|i| i.id == id).cloned() {
                                 if self.desktop_ws.is_pinned_on_dock(&it.name) {
                                     self.desktop_ws.unpin_from_dock(&it.name);
@@ -4480,27 +5752,20 @@ impl Desktop {
                                             app_idx: Some(AppId::Vault as usize),
                                             launch_cmd: "ls".into(),
                                         },
-                                        DesktopItemKind::ImageFile { .. } => DockPinnedShortcut {
+                                        _ => DockPinnedShortcut {
                                             name: it.name.clone(),
-                                            icon_slot: AppId::FolioReader.icon_idx(),
+                                            icon_slot: AppId::Vault.icon_idx(),
                                             is_win_exe: false,
-                                            app_idx: Some(AppId::FolioReader as usize),
+                                            app_idx: Some(AppId::Vault as usize),
                                             launch_cmd: "ls".into(),
-                                        },
-                                        DesktopItemKind::DocFile { .. } => DockPinnedShortcut {
-                                            name: it.name.clone(),
-                                            icon_slot: AppId::CodexNotes.icon_idx(),
-                                            is_win_exe: false,
-                                            app_idx: Some(AppId::CodexNotes as usize),
-                                            launch_cmd: "cat example.rs".into(),
                                         },
                                     };
                                     self.desktop_ws.pin_to_dock(shortcut);
                                 }
                             }
-                        } else if (70..=100).contains(&ry) {
+                        } else if (rename_y..=rename_y + 24).contains(&ry) {
                             self.begin_desktop_rename(id);
-                        } else if (102..=132).contains(&ry) {
+                        } else if (dup_y..=dup_y + 24).contains(&ry) {
                             if let Some(fs_nid) = self
                                 .desktop_ws
                                 .items
@@ -4518,15 +5783,10 @@ impl Desktop {
                             } else {
                                 let _ = self.desktop_ws.duplicate_icon(id);
                             }
-                        } else if (138..=170).contains(&ry) {
-                            if let Some(fs_nid) = self
-                                .desktop_ws
-                                .items
-                                .iter()
-                                .find(|i| i.id == id)
-                                .and_then(|i| i.fs_node_id)
-                            {
-                                let moved = self.files_app.engine.move_to_trash(&[fs_nid]);
+                        } else if (trash_y..=trash_y + 24).contains(&ry) {
+                            let sel_fs = self.desktop_ws.selected_fs_node_ids();
+                            if !sel_fs.is_empty() {
+                                let moved = self.files_app.engine.move_to_trash(&sel_fs);
                                 self.sync_desktop_from_files(None);
                                 if moved > 0 {
                                     self.toast("Moved to Trash (Cmd+Z to undo)");
@@ -4647,82 +5907,24 @@ impl Desktop {
             self.commit_inline_rename();
         }
 
-        // 1. Encrypted PBKDF2 Lock Screen
-        if self.stage == Stage::Lock {
-            // Mode pills (y 308..338)
-            if (308..=338).contains(&y) {
-                if (504..=634).contains(&x) {
-                    self.password_mode = false;
-                    zeroize_string(&mut self.secret_input);
-                    self.auth_error.clear();
-                    return;
-                } else if (646..=776).contains(&x) {
-                    self.password_mode = true;
-                    zeroize_string(&mut self.secret_input);
-                    self.auth_error.clear();
-                    return;
-                }
-            }
-            // Sign In button (x 520..760, y 398..434)
-            if (520..=760).contains(&x) && (398..=434).contains(&y) {
-                self.attempt_login();
-                return;
-            }
-            // Numeric PIN Pad (when in PIN mode, x 528..752, y 466..626)
-            if !self.password_mode && (528..=752).contains(&x) && (466..=626).contains(&y) {
-                let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "OK"];
-                for (ki, key) in keys.iter().enumerate() {
-                    let col = (ki % 3) as i32;
-                    let row = (ki / 3) as i32;
-                    let bx = 528 + col * 78;
-                    let by = 466 + row * 42;
-                    if (bx..=bx + 68).contains(&x) && (by..=by + 34).contains(&y) {
-                        match *key {
-                            "CLR" => {
-                                zeroize_string(&mut self.secret_input);
-                                if !self.auth_error.starts_with("Locked for ") {
-                                    self.auth_error.clear();
-                                }
-                            }
-                            "OK" => self.attempt_login(),
-                            d => {
-                                if self.secret_input.len() < 12 {
-                                    self.secret_input.push_str(d);
-                                    if !self.auth_error.starts_with("Locked for ") {
-                                        self.auth_error.clear();
-                                    }
-                                }
-                            }
-                        }
-                        return;
+        // 1c. Mission Control Window Switcher Overlay Click (shared per-row centered cards + Close `×` button!)
+        let bar_hit_y = if self.design.topbar_style == TopBarStyle::FloatingPills { 35 } else { 29 };
+        if self.mission_control_open && y > bar_hit_y {
+            let open_list = self.mission_control_open_list();
+            for (ci, &wi) in open_list.iter().enumerate() {
+                let (cx, cy, card_w, card_h) = Self::mission_control_card_rect(ci, open_list.len(), 0);
+                let close_cx = cx + card_w - 22;
+                let close_cy = cy + 20;
+                if (x - close_cx).abs() <= 12 && (y - close_cy).abs() <= 12 {
+                    self.close_window_animated(wi);
+                    let rem = self.mission_control_open_list().len();
+                    if rem == 0 {
+                        self.mission_control_open = false;
+                    } else if self.mc_selected >= rem {
+                        self.mc_selected = rem - 1;
                     }
+                    return;
                 }
-            }
-            return;
-        }
-
-        // 1c. Mission Control Window Switcher Overlay Click
-        if self.mission_control_open && y > 30 {
-            let mut open_list: Vec<usize> = self
-                .windows
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.open || w.minimized)
-                .map(|(i, _)| i)
-                .collect();
-            open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
-            open_list.truncate(9);
-            let card_w = 340;
-            let card_h = 160;
-            let gap = 24;
-            let grid_w = 3 * card_w + 2 * gap;
-            let x0 = (WIDTH as i32 - grid_w) / 2;
-            let y0 = 104;
-            for (ci, &wi) in open_list.iter().take(9).enumerate() {
-                let col = (ci % 3) as i32;
-                let row = (ci / 3) as i32;
-                let cx = x0 + col * (card_w + gap);
-                let cy = y0 + row * (card_h + gap);
                 if (cx..=cx + card_w).contains(&x) && (cy..=cy + card_h).contains(&y) {
                     self.mission_control_open = false;
                     self.focus_window(wi);
@@ -4733,37 +5935,55 @@ impl Desktop {
             return;
         }
 
-        // 1d. Active Top Menu Bar Dropdown Click
-        let bar_hit_y = if self.design.topbar_style == TopBarStyle::FloatingPills { 38 } else { 30 };
+        // 1d. Active Top Menu Bar Dropdown Click (exact row hit-test + zero click-through on outside dismiss!)
         if let Some(mi) = self.active_menu_bar
             && y > bar_hit_y
         {
             let top = self.top_window_idx();
             let slots = self.menu_bar_slots(top);
-            let mx = slots[mi.min(3)].0.clamp(12, WIDTH as i32 - 240);
-            let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 42 } else { 32 };
-            let mw = 232;
-            let mh = 14 + 5 * 28;
+            let mx = if mi == 4 { 10 } else { slots[mi.min(3)].0.clamp(12, WIDTH as i32 - 260) };
+            let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 30 };
+            let mw = 248;
+            let items = self.top_menu_items(mi);
+            let div_count = items.iter().filter(|it| it.3).count() as i32;
+            let mh = 14 + (items.len() as i32) * 28 + div_count * 7;
             if (mx..=mx + mw).contains(&x) && (my..=my + mh).contains(&y) {
-                let row = ((y - (my + 7)) / 28).clamp(0, 4) as usize;
-                self.execute_top_menu_item(mi, row);
+                if button == 0 && (mx + 6..=mx + mw - 6).contains(&x) {
+                    let mut ry = my + 7;
+                    for (ri, &(_, _, enabled, div_before)) in items.iter().enumerate() {
+                        if div_before {
+                            ry += 7;
+                        }
+                        if (ry..=ry + 24).contains(&y) {
+                            if enabled {
+                                self.execute_top_menu_item(mi, ri);
+                            }
+                            return;
+                        }
+                        ry += 28;
+                    }
+                }
                 return;
             }
             self.active_menu_bar = None;
+            return;
         }
 
         // 2. Top Horizon Bar / Detached Forest×Canvas Floating Top Pills
         if y <= bar_hit_y {
             self.mission_control_open = false;
-            if (8..=40).contains(&x) {
-                self.active_menu_bar = None;
-                self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
-                self.focus_window(AppId::Settings as usize);
-                self.toast("Opened Appearance & Personalization Studio");
-                return;
-            }
+            self.atrium_open = false;
             let top = self.top_window_idx();
             let slots = self.menu_bar_slots(top);
+            let rlay = self.top_bar_right_layout();
+
+            // Ammqr Diamond System Menu (`12..=34`)
+            if (12..=34).contains(&x) {
+                self.active_menu_bar = if self.active_menu_bar == Some(4) { None } else { Some(4) };
+                self.control_center_open = false;
+                self.pulse_open = false;
+                return;
+            }
             for (mi, &(sx, sw)) in slots.iter().enumerate() {
                 if (sx..=sx + sw).contains(&x) {
                     self.active_menu_bar = if self.active_menu_bar == Some(mi) { None } else { Some(mi) };
@@ -4773,93 +5993,160 @@ impl Desktop {
                 }
             }
             self.active_menu_bar = None;
-            // 1-Click Tri-Mode Theme Pill (`Day` -> `Night` -> `Midnight`)
-            if (WIDTH as i32 - 332..=WIDTH as i32 - 252).contains(&x) {
+
+            // Right Status Capsule Controls (exact 1:1 shared layout coordinates!)
+            if (rlay.th_x..=rlay.th_x + rlay.th_w).contains(&x) {
                 let next_mode = self.design.mode.next();
                 self.apply_theme_mode_now(next_mode);
+                self.control_center_open = false;
+                self.pulse_open = false;
                 self.state_dirty = true;
                 self.toast(&format!("Mode -> {}", next_mode.label()));
                 return;
             }
-            // Search icon in right top capsule (`WIDTH - 246..=WIDTH - 216`)
-            if (WIDTH as i32 - 246..=WIDTH as i32 - 216).contains(&x) {
+            if (rlay.search_x - 6..=rlay.search_x + 18).contains(&x) {
                 self.pulse_open = !self.pulse_open;
                 self.pulse_selected = 0;
                 self.control_center_open = false;
                 return;
             }
-            if x >= WIDTH as i32 - 215 {
+            if (rlay.wifi_x - 11..=rlay.wifi_x + 11).contains(&x) {
+                self.wifi_enabled = !self.wifi_enabled;
+                self.settings_app.store.wifi_enabled = self.wifi_enabled;
+                self.state_dirty = true;
+                self.toast(if self.wifi_enabled { "Wi-Fi Connected" } else { "Wi-Fi Off" });
+                return;
+            }
+            if (rlay.sound_x - 11..=rlay.sound_x + 11).contains(&x) {
+                let next_v = if self.volume_pct > 0 { 0 } else { 74 };
+                self.volume_pct = next_v;
+                self.settings_app.store.output_volume = next_v;
+                self.extra_apps.media.audio_volume = next_v as u32;
+                self.state_dirty = true;
+                self.toast(if next_v == 0 { "Audio Muted" } else { "Audio Unmuted (74%)" });
+                return;
+            }
+            if (rlay.bat_x - 4..=rlay.right_x + rlay.right_w).contains(&x) {
                 self.control_center_open = !self.control_center_open;
                 self.pulse_open = false;
                 return;
             }
+            // Clicking empty gap between floating pills dismisses popovers cleanly
+            self.control_center_open = false;
+            self.pulse_open = false;
             return;
         }
 
-        // 3. Bento Control Center Popover (`312 × 364` at `WIDTH - 324, 42`)
+        // 3. Bento Control Center Popover (`336 × 432` with live draggable sliders & Now Playing!)
         if self.control_center_open {
-            let cx = WIDTH as i32 - 324;
-            let cy = 42;
-            let cw = 312;
-            let ch = 364;
+            let cx = WIDTH as i32 - 348;
+            let cy = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 32 };
+            let cw = 336;
+            let ch = 432;
             if (cx..=cx + cw).contains(&x) && (cy..=cy + ch).contains(&y) {
+                if button != 0 {
+                    return;
+                }
                 let rx = x - cx;
                 let ry = y - cy;
-                // Row 1 (`14..70`): Wi-Fi & Bluetooth Bento Tiles
+                // Row 1 (`14..=70`): Wi-Fi & Bluetooth Bento Tiles (`w = 150`)
                 if (14..=70).contains(&ry) {
-                    if (14..=150).contains(&rx) {
+                    if (14..=164).contains(&rx) {
                         self.wifi_enabled = !self.wifi_enabled;
                         self.settings_app.store.wifi_enabled = self.wifi_enabled;
-                    } else if (160..=298).contains(&rx) {
+                        self.state_dirty = true;
+                    } else if (172..=322).contains(&rx) {
                         self.bt_enabled = !self.bt_enabled;
                         self.settings_app.store.bluetooth_enabled = self.bt_enabled;
+                        self.state_dirty = true;
                     }
                     return;
                 }
-                // Row 2 (`78..134`): Night Warmth & Tri-Mode Theme Switcher Bento Tiles
+                // Row 2 (`78..=134`): Night Warmth & Tri-Mode Appearance Switcher (`w = 150`)
                 if (78..=134).contains(&ry) {
-                    if (14..=150).contains(&rx) {
+                    if (14..=164).contains(&rx) {
                         self.design.night_warmth = !self.design.night_warmth;
                         self.night_shift = self.design.night_warmth;
                         self.settings_app.store.night_warmth = self.design.night_warmth;
-                        self.toast(if self.design.night_warmth { "Night Warmth On" } else { "Night Warmth Off" });
-                    } else if (160..=298).contains(&rx) {
+                        self.state_dirty = true;
+                        self.toast(if self.locale == 1 {
+                            if self.design.night_warmth { "Gece Işığı Açık" } else { "Gece Işığı Kapalı" }
+                        } else if self.design.night_warmth {
+                            "Night Warmth On"
+                        } else {
+                            "Night Warmth Off"
+                        });
+                    } else if (172..=322).contains(&rx) {
                         let next_mode = self.design.mode.next();
                         self.apply_theme_mode_now(next_mode);
-                        self.toast(&format!("Mode -> {}", next_mode.label()));
+                        self.state_dirty = true;
+                        let tr = self.locale == 1;
+                        self.toast(&format!("{} -> {}", if tr { "Mod" } else { "Mode" }, next_mode.label_i18n(tr)));
                     }
                     return;
                 }
-                // Row 3 (`144..202`): Live Display Brightness Slider (`45..=100%`)
-                if (144..=202).contains(&ry) && (20..=292).contains(&rx) {
-                    let p = ((rx - 26).clamp(0, 260) as f32) / 260.0;
+                // Row 3 (`144..=202`): Live Draggable Display Brightness Slider (`45..=100%`)
+                if (168..=198).contains(&ry) && (44..=314).contains(&rx) {
+                    let p = slider_pct_for_track(rx, 48, 262);
                     let br = (45.0 + p * 55.0).round() as u8;
                     self.brightness_pct = br;
                     self.design.brightness_pct = br;
+                    self.cc_drag_slider = Some(0);
+                    self.state_dirty = true;
                     return;
                 }
-                // Row 4 (`212..270`): Live Sound Volume Slider (`0..=100%`)
-                if (212..=270).contains(&ry) && (20..=292).contains(&rx) {
-                    let v = (((rx - 26).clamp(0, 260) * 100) / 260).clamp(0, 100) as u8;
-                    self.volume_pct = v;
-                    self.settings_app.store.output_volume = v;
-                    return;
-                }
-                // Row 5 (`280..350`): Personalize + Activity + Lock Quick Actions
-                if (280..=350).contains(&ry) {
-                    self.control_center_open = false;
-                    if rx < 118 {
-                        self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
-                        self.focus_window(AppId::Settings as usize);
-                    } else if rx < 224 {
-                        self.focus_window(AppId::Monitor as usize);
-                    } else {
-                        self.lock_now();
+                // Row 4 (`212..=270`): Mute Icon + Live Draggable Sound Volume Slider (`0..=100%`)
+                if (234..=266).contains(&ry) {
+                    if (20..=44).contains(&rx) {
+                        let v = if self.volume_pct > 0 { 0 } else { 74 };
+                        self.volume_pct = v;
+                        self.settings_app.store.output_volume = v;
+                        self.extra_apps.media.audio_volume = v as u32;
+                        self.state_dirty = true;
+                        return;
+                    }
+                    if (44..=314).contains(&rx) {
+                        let p = slider_pct_for_track(rx, 48, 262);
+                        let v = (p * 100.0).round().clamp(0.0, 100.0) as u8;
+                        self.volume_pct = v;
+                        self.settings_app.store.output_volume = v;
+                        self.extra_apps.media.audio_volume = v as u32;
+                        self.cc_drag_slider = Some(1);
+                        self.state_dirty = true;
+                        return;
                     }
                 }
+                // Row 5 (`280..=338`): Live Now Playing Media Module (`Prev` | `Play/Pause` | `Next`)
+                if (280..=338).contains(&ry) && (14..=322).contains(&rx) {
+                    if (218..=246).contains(&rx) {
+                        self.extra_apps.media.audio_track = (self.extra_apps.media.audio_track + 3) % 4;
+                    } else if (250..=282).contains(&rx) {
+                        self.extra_apps.media.audio_playing = !self.extra_apps.media.audio_playing;
+                    } else if (286..=314).contains(&rx) {
+                        self.extra_apps.media.audio_track = (self.extra_apps.media.audio_track + 1) % 4;
+                    }
+                    return;
+                }
+                // Row 6 (`348..=418`): Equal-Width Icon Quick Actions (`Personalize` | `Activity` | `Lock`)
+                if (348..=418).contains(&ry) {
+                    if (14..=112).contains(&rx) {
+                        self.control_center_open = false;
+                        self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+                        self.focus_window(AppId::Settings as usize);
+                    } else if (119..=217).contains(&rx) {
+                        self.control_center_open = false;
+                        self.focus_window(AppId::Monitor as usize);
+                    } else if (224..=322).contains(&rx) {
+                        self.control_center_open = false;
+                        self.lock_now();
+                    }
+                    return;
+                }
+                // Clicks in internal gaps/padding stay safely inside Control Center!
                 return;
             }
             self.control_center_open = false;
+            return;
         }
 
         // 4a. Active Sequoia Vault Modal (Get Info / Package Contents / AppCleaner / Compress Studio / Archive QuickPeek / DMG Installer)
@@ -4875,18 +6162,24 @@ impl Desktop {
             }
             match modal {
                 VaultModal::GetInfo(bid) => {
-                    if (my + 254..=my + 312).contains(&y)
+                    if (my + 266..=my + 310).contains(&y)
+                        && (mx + 24..=mx + 608).contains(&x)
                         && let Some(b) = self.launch_services.bundles.iter_mut().find(|b| b.bundle_id == bid)
                     {
-                        let idx = ((x - (mx + 24)) / 148).clamp(0, 3);
-                        match idx {
-                            0 => b.perms.network = !b.perms.network,
-                            1 => b.perms.files = !b.perms.files,
-                            2 => b.perms.camera = !b.perms.camera,
-                            _ => b.perms.clipboard = !b.perms.clipboard,
+                        for pi in 0..4usize {
+                            let px = mx + 24 + (pi as i32) * 148;
+                            if (px..=px + 140).contains(&x) {
+                                match pi {
+                                    0 => b.perms.network = !b.perms.network,
+                                    1 => b.perms.files = !b.perms.files,
+                                    2 => b.perms.camera = !b.perms.camera,
+                                    _ => b.perms.clipboard = !b.perms.clipboard,
+                                }
+                                let dname = b.display_name.clone();
+                                self.toast(&format!("Updated permissions for {dname}"));
+                                break;
+                            }
                         }
-                        let dname = b.display_name.clone();
-                        self.toast(&format!("Updated permissions for {dname}"));
                     }
                     if (my + mh - 52..=my + mh - 16).contains(&y) {
                         if (mx + 24..=mx + 224).contains(&x) {
@@ -4909,7 +6202,16 @@ impl Desktop {
                         self.vault_modal = Some(VaultModal::GetInfo(bid));
                     }
                 }
-                VaultModal::AppCleaner(plan) => {
+                VaultModal::AppCleaner(mut plan) => {
+                    // Toggle individual support-file cleanup checkboxes!
+                    if (mx + 24..=mx + mw - 24).contains(&x) && y >= my + 78 && y < my + mh - 74 {
+                        let ii = ((y - (my + 78)) / 52) as usize;
+                        if let Some(it) = plan.items.get_mut(ii) {
+                            it.checked = !it.checked;
+                            self.vault_modal = Some(VaultModal::AppCleaner(plan));
+                            return;
+                        }
+                    }
                     if (my + mh - 52..=my + mh - 16).contains(&y) {
                         if (mx + 24..=mx + 190).contains(&x) {
                             let freed = self.launch_services.execute_app_cleaner(&plan);
@@ -5100,35 +6402,32 @@ impl Desktop {
             return;
         }
 
-        // 5. Floating Spotlight-Minimal Search Bar (`540x326`, centered at 370, 154 — zero "Pulse" header!)
-        if self.pulse_open {
-            let px = 370;
-            let py = 154;
-            let pw = 540;
-            let ph = 326;
-            if (px..=px + pw).contains(&x) && (py..=py + ph).contains(&y) {
-                if y >= py + 58 {
-                    let row = ((y - (py + 64)) / 50).max(0) as usize;
-                    let hits = self.pulse_results();
-                    if let Some(hit) = hits.get(row).cloned() {
-                        self.execute_pulse_hit(hit);
-                        return;
-                    }
-                }
-                return;
-            }
-            self.pulse_open = false;
-        }
-
-        // 5b. Full-Screen Frosted Glass Atrium App Drawer (26 Sovereign Apps)
+        // 5b. Full-Screen Frosted Glass Atrium App Drawer (exact bounds + centered 7-col grid + clear button!)
         if self.atrium_open {
-            // Close button top-right (1114..1204, 54..84)
-            if (1114..=1214).contains(&x) && (52..=88).contains(&y) {
+            let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
+            let drawer_x = 62;
+            let drawer_y = 44;
+            let drawer_w = WIDTH as i32 - 124;
+            let drawer_h = (dock_y - 14 - drawer_y).clamp(480, 586);
+            // Click anywhere outside the 2D drawer bounds dismisses Atrium cleanly!
+            if !(drawer_x..=drawer_x + drawer_w).contains(&x) || !(drawer_y..=drawer_y + drawer_h).contains(&y) {
                 self.atrium_open = false;
+                self.atrium_query.clear();
                 return;
             }
-            // Category pills (y 106..138, 6 pills starting x=188, w=142, gap=10)
-            if (104..=140).contains(&y) {
+            // Close button top-right (1114..=1204, 54..=86 — exact drawn bounds!)
+            if (1114..=1204).contains(&x) && (54..=86).contains(&y) {
+                self.atrium_open = false;
+                self.atrium_query.clear();
+                return;
+            }
+            // Search box `×` clear button
+            if !self.atrium_query.is_empty() && (788..=812).contains(&x) && (56..=84).contains(&y) {
+                self.atrium_query.clear();
+                return;
+            }
+            // Category pills (y 106..=136, 6 pills starting x=188, w=142, gap=10)
+            if (106..=136).contains(&y) {
                 for ci in 0..CATEGORY_LABELS.len() {
                     let cx = 188 + (ci as i32) * 152;
                     if (cx..=cx + 142).contains(&x) {
@@ -5137,135 +6436,129 @@ impl Desktop {
                     }
                 }
             }
-            // 7-column sculpted icon grid starting at (94, 158), cell 156x114
-            if (154..=636).contains(&y) && (86..=1194).contains(&x) {
-                let col = ((x - 94) / 156).clamp(0, 6) as usize;
-                let row = ((y - 158) / 114).max(0) as usize;
-                let filtered = self.atrium_filtered_apps();
-                if let Some(&app_idx) = filtered.get(row * 7 + col) {
+            // Exact tile hit-test on centered 7-column grid (gx = 100, stride 156x114, tile 144x104)
+            let filtered = self.atrium_filtered_apps();
+            for (gi, &app_idx) in filtered.iter().take(28).enumerate() {
+                let col = (gi % 7) as i32;
+                let row = (gi / 7) as i32;
+                let gx = 100 + col * 156;
+                let gy = 154 + row * 114;
+                if gy + 104 > drawer_y + drawer_h - 8 {
+                    break;
+                }
+                if (gx..=gx + 144).contains(&x) && (gy..=gy + 104).contains(&y) {
+                    self.atrium_open = false;
+                    self.atrium_query.clear();
                     self.focus_window(app_idx);
                     self.toast(&format!("Launched {}", APP_CATALOG[app_idx].name));
                     return;
                 }
-            }
-            // Click outside grid closes Atrium
-            if !(52..638).contains(&y) {
-                self.atrium_open = false;
             }
             return;
         }
 
         // 6. Floating Glass Deck Dock (Split Utility Pill + Live-Sized App Launcher Pill!)
         let (util_rect, (dock_x, dock_y, dock_w, dock_h)) = self.dock_layout_rects();
-        if (!self.design.dock_auto_hide || self.mouse_y >= 632) && (dock_y - 24..=dock_y + dock_h + 10).contains(&y) {
-            // Left Slate Utility Pill (`Clock/Date` | `Search` | `Control Center`)
+        if self.dock_reveal > 0.85 && (dock_y - 4..=dock_y + dock_h + 12).contains(&y) {
+            // Left Slate Utility Pill (`Apps/Clock` | `Search` | `Control Center`)
             if let Some((ux, uy, uw, uh)) = util_rect
                 && (ux..=ux + uw).contains(&x)
                 && (uy..=uy + uh).contains(&y)
             {
-                let rx = x - ux;
-                if rx >= uw - 34 {
-                    self.control_center_open = !self.control_center_open;
-                    self.pulse_open = false;
-                } else if rx >= uw - 66 {
-                    self.pulse_open = !self.pulse_open;
-                    self.pulse_selected = 0;
-                    self.control_center_open = false;
-                } else {
-                    self.atrium_open = !self.atrium_open;
+                if button == 0 {
+                    let rx = x - ux;
+                    if (uw - 32..=uw - 6).contains(&rx) {
+                        self.control_center_open = !self.control_center_open;
+                        self.pulse_open = false;
+                    } else if (uw - 60..=uw - 34).contains(&rx) {
+                        self.pulse_open = !self.pulse_open;
+                        self.pulse_selected = 0;
+                        self.control_center_open = false;
+                    } else if (6..=uw - 66).contains(&rx) {
+                        self.atrium_open = !self.atrium_open;
+                    }
                 }
                 return;
             }
             let items = self.dock_items();
-            let s_i = self.dock_slot_stride().round() as i32;
-            let hit_half = (s_i / 2).max(22);
-            if (dock_x..=dock_x + dock_w).contains(&x) {
-                for (slot, item) in items.iter().enumerate() {
-                    let cx = Self::dock_slot_center_x_stride(dock_x, slot, s_i);
-                    if (x - cx).abs() <= hit_half {
-                        match *item {
-                            DockItem::Trash => {
+            let stride = self.dock_slot_stride();
+            let centers = self.dock_slot_centers(&items, dock_x, stride);
+            let hit_half = (stride.round() as i32 / 2).max(22);
+            if (dock_x..=dock_x + dock_w).contains(&x) && (dock_y - 4..=dock_y + dock_h + 10).contains(&y) {
+                // Single closest-slot winner matching hover tooltip 1:1!
+                let best = centers
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &cx)| (slot, (x - cx).abs()))
+                    .filter(|&(_, dist)| dist <= hit_half)
+                    .min_by_key(|&(_, dist)| dist);
+                if let Some((slot, _)) = best
+                    && let Some(&item) = items.get(slot)
+                {
+                    match item {
+                        DockItem::Trash => {
+                            if button == 0 {
                                 self.files_app.open_trash();
                                 self.focus_window(AppId::Vault as usize);
                                 self.trigger_dock_hop(slot, 1);
                             }
-                            DockItem::App(i) => {
+                        }
+                        DockItem::Atrium => {
+                            if button == 0 {
+                                self.atrium_open = !self.atrium_open;
+                                self.trigger_dock_hop(slot, 1);
+                            }
+                        }
+                        DockItem::App(i) => {
+                            if button == 0 {
                                 if self.windows[i].open && self.top_window_idx() == Some(i) {
                                     self.minimize_window_animated(i);
                                 } else {
                                     self.focus_window(i);
                                 }
                             }
-                            DockItem::PinnedShortcut(pi) => {
-                                if button == 2 {
-                                    self.ctx_menu = ContextMenu {
-                                        open: true,
-                                        x: (x - 80).clamp(16, WIDTH as i32 - 252),
-                                        y: 556,
-                                        target: ContextMenuTarget::DockPinned(pi),
-                                    };
-                                } else {
-                                    self.launch_dock_pinned(pi, slot);
-                                }
+                        }
+                        DockItem::PinnedShortcut(pi) => {
+                            if button == 2 {
+                                self.ctx_menu = ContextMenu {
+                                    open: true,
+                                    x: (x - 80).clamp(16, WIDTH as i32 - 252),
+                                    y: (dock_y - 84).max(40),
+                                    target: ContextMenuTarget::DockPinned(pi),
+                                };
+                            } else if button == 0 {
+                                self.launch_dock_pinned(pi, slot);
                             }
-                            DockItem::ClosingApp(i, _, _) => {
+                        }
+                        DockItem::ClosingApp(i, _, _) => {
+                            if button == 0 {
                                 self.focus_window(i);
                             }
                         }
-                        return;
                     }
+                    return;
                 }
                 return;
             }
         }
 
-        // 6b. Native Binary Wayland Windows (`WinRAR.exe`, `Chrome`, Dynamic `.exe`/`.msi` & `Bottles Studio`)
-        if self.wine_ui.has_open_window() {
-            let wact = self.wine_ui.on_mouse_down(x, y, self.tick_ms as u32);
-            if let Some(app) = wact.installed_app {
-                let desk_id = self.files_app.engine.desktop_id;
-                let exe_name = format!("{}.exe", app.display_name);
-                let _ = self.files_app.engine.terminal_create_file(
-                    desk_id,
-                    &exe_name,
-                    app.exe_win_path.as_bytes(),
-                );
-                self.sync_desktop_from_files(None);
-            }
-            if let Some(slug) = wact.uninstalled_slug {
-                let desk_id = self.files_app.engine.desktop_id;
-                let kids: Vec<u32> = self
-                    .files_app
-                    .engine
-                    .nodes
-                    .values()
-                    .filter(|n| n.parent_id == Some(desk_id) && n.name.to_ascii_lowercase().replace(' ', "-").contains(&slug))
-                    .map(|n| n.id)
-                    .collect();
-                if !kids.is_empty() {
-                    let _ = self.files_app.engine.move_to_trash(&kids);
-                    self.sync_desktop_from_files(None);
-                }
-            }
-            if let Some(msg) = wact.toast {
-                self.toast(&msg);
-            }
-            if wact.consumed {
-                return;
-            }
+        // 6b. True Z-Order Hit-Testing between WineBridge v2 & Native OS Windows (zero always-on-top trap!)
+        let wine_top_before = self.wine_is_topmost();
+        if wine_top_before && self.handle_wine_mouse_down(x, y, button) {
+            return;
         }
 
         // 7. Windows hit test (top to bottom)
         let order = self.sorted_open_indices();
         for &idx in order.iter().rev() {
             let w = self.windows[idx].clone();
-            // Edge & Corner Resize Halo extends 5..6px outside window bounds to match hover cursor 1:1!
+            // Edge & Corner Resize Halo extends 5..6px outside window bounds (all 8 edges/corners!)
             if button == 0 {
                 let edge = Self::detect_resize_edge(&w, x, y);
                 if edge != 0 {
                     self.focus_window(idx);
                     self.resize_idx = Some((idx, edge));
-                    self.cursor_kind = edge as u32;
+                    self.cursor_kind = Self::resize_edge_to_cursor(edge);
                     return;
                 }
             }
@@ -5273,29 +6566,41 @@ impl Desktop {
                 let rx = x - w.x;
                 let ry = y - w.y;
 
-                // Traffic light buttons (red=animated close to Dock, amber=macOS Genie minimize, green=smooth maximize)
-                if (12..=31).contains(&rx) && (12..=30).contains(&ry) {
-                    self.close_window_animated(idx);
-                    return;
-                }
-                if (33..=51).contains(&rx) && (12..=30).contains(&ry) {
-                    self.minimize_window_animated(idx);
-                    return;
-                }
-                if (53..=71).contains(&rx) && (12..=30).contains(&ry) {
-                    self.focus_window(idx);
-                    self.toggle_maximize(idx);
-                    return;
+                // Traffic light buttons (STRICTLY left-click `button == 0`, contiguous `12..=32`, `33..=52`, `53..=72`!)
+                if button == 0 && (10..=32).contains(&ry) {
+                    if (12..=32).contains(&rx) {
+                        self.close_window_animated(idx);
+                        return;
+                    }
+                    if (33..=52).contains(&rx) {
+                        self.minimize_window_animated(idx);
+                        return;
+                    }
+                    if (53..=72).contains(&rx) {
+                        self.focus_window(idx);
+                        self.toggle_maximize(idx);
+                        return;
+                    }
                 }
                 self.focus_window(idx);
 
-                // ShellX Integrated Tab Bar clicks before drag (matches rendered 112px tab width / 118px stride 1:1!)
-                if w.app == AppId::ShellX && ry <= 42 {
-                    let mut tx = 86;
-                    for ti in 0..self.shell_tabs.len() {
-                        if (tx..=tx + 112).contains(&rx) {
-                            // Click on `x` close icon of active tab when > 1 tab
-                            if ti == self.active_shell_tab && self.shell_tabs.len() > 1 && rx >= tx + 90 {
+                // ShellX Integrated Tab Bar clicks before drag (unified layout prevents overlap at any width!)
+                if w.app == AppId::ShellX && (8..=34).contains(&ry) {
+                    let tab_count = self.shell_tabs.len();
+                    let (tab_w, stride, plus_x, split_x) = Self::shell_tab_bar_layout(w.w, tab_count);
+                    // Check right-side `Split btop` toggle pill first so it is never shadowed
+                    if (split_x..=split_x + 100).contains(&rx) {
+                        self.toggle_terminal_split();
+                        return;
+                    }
+                    for ti in 0..tab_count {
+                        let tx = 86 + (ti as i32) * stride;
+                        if (tx..=tx + tab_w).contains(&rx) {
+                            // Tight `x` close icon hitbox of active tab when > 1 tab
+                            if ti == self.active_shell_tab
+                                && tab_count > 1
+                                && (tx + tab_w - 20..=tx + tab_w - 4).contains(&rx)
+                            {
                                 self.shell_tabs.remove(ti);
                                 if self.active_shell_tab >= self.shell_tabs.len() {
                                     self.active_shell_tab = self.shell_tabs.len() - 1;
@@ -5305,37 +6610,22 @@ impl Desktop {
                             }
                             return;
                         }
-                        tx += 118;
                     }
-                    // `+` new tab button
-                    if (tx..=tx + 28).contains(&rx) && self.shell_tabs.len() < 3 {
+                    // `+` new tab button (uniform `~` cwd)
+                    if tab_count < 3 && (plus_x..=plus_x + 24).contains(&rx) {
                         self.shell_tabs.push(ShellTab {
                             title: "aqsh".into(),
-                            cwd: "~/projects/os".into(),
+                            cwd: "~".into(),
                             blocks: Vec::new(),
                             input: String::new(),
+                            cursor_char_idx: 0,
+                            scroll_offset: 0,
+                            tab_cycle_idx: 0,
                             history: Vec::new(),
                             hist_idx: None,
                             remote_ssh: None,
                         });
                         self.active_shell_tab = self.shell_tabs.len() - 1;
-                        return;
-                    }
-                    // Right-side `Split btop` toggle pill
-                    if (w.w - 118..=w.w - 12).contains(&rx) {
-                        self.terminal_split_btop = !self.terminal_split_btop;
-                        if self.terminal_split_btop {
-                            let sw = &mut self.windows[AppId::ShellX as usize];
-                            if sw.w < 820 {
-                                sw.w = 820;
-                                sw.x = ((WIDTH as i32) - sw.w) / 2;
-                            }
-                        }
-                        self.toast(if self.terminal_split_btop {
-                            "Split btop++ Oscilloscope enabled"
-                        } else {
-                            "Single Terminal pane restored"
-                        });
                         return;
                     }
                 }
@@ -5352,11 +6642,9 @@ impl Desktop {
                         }
                         self.last_title_click_win = Some(idx);
                         self.last_title_click_ms = self.tick_ms;
-                        if !self.windows[idx].maximized {
-                            self.drag_idx = Some(idx);
-                            self.drag_ox = rx;
-                            self.drag_oy = ry;
-                        }
+                        self.drag_idx = Some(idx);
+                        self.drag_ox = rx;
+                        self.drag_oy = ry;
                         return;
                     }
                     let act = self.files_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h, button, self.tick_ms);
@@ -5376,11 +6664,9 @@ impl Desktop {
                         }
                         self.last_title_click_win = Some(idx);
                         self.last_title_click_ms = self.tick_ms;
-                        if !self.windows[idx].maximized {
-                            self.drag_idx = Some(idx);
-                            self.drag_ox = rx;
-                            self.drag_oy = ry;
-                        }
+                        self.drag_idx = Some(idx);
+                        self.drag_ox = rx;
+                        self.drag_oy = ry;
                         return;
                     }
                     let ctx = self.make_settings_ctx();
@@ -5401,11 +6687,9 @@ impl Desktop {
                         }
                         self.last_title_click_win = Some(idx);
                         self.last_title_click_ms = self.tick_ms;
-                        if !self.windows[idx].maximized {
-                            self.drag_idx = Some(idx);
-                            self.drag_ox = rx;
-                            self.drag_oy = ry;
-                        }
+                        self.drag_idx = Some(idx);
+                        self.drag_ox = rx;
+                        self.drag_oy = ry;
                         return;
                     }
                     let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
@@ -5420,36 +6704,75 @@ impl Desktop {
 
                 // Notes minimalist top-bar icons ([New Note] in sidebar, [Checklist | Aa | Trash] top-right)
                 if w.app == AppId::CodexNotes
-                    && ry <= 42
-                    && ((164..=204).contains(&rx) || rx >= w.w - 106)
+                    && (6..=38).contains(&ry)
+                    && ((168..=202).contains(&rx)
+                        || (!self.extra_apps.prod.notes.is_empty() && (w.w - 104..=w.w - 12).contains(&rx)))
                 {
-                    let _ = self.extra_apps.on_mouse_down(AppId::CodexNotes, rx, ry, w.w, w.h, self.tick_ms);
+                    let res = self.extra_apps.on_mouse_down(AppId::CodexNotes, rx, ry, w.w, w.h, self.tick_ms);
+                    if res.mark_dirty {
+                        self.state_dirty = true;
+                    }
                     return;
                 }
 
-                // Activity Segmented Header Tabs (`CPU` | `Memory` | `Disk` | `Network`) before titlebar drag
-                if w.app == AppId::Monitor && ry <= 42 {
-                    let seg_w = 296;
-                    let seg_x = (w.w - seg_w) / 2;
-                    if (seg_x..=seg_x + seg_w).contains(&rx) {
-                        let ti = ((rx - seg_x) / 74).clamp(0, 3) as usize;
-                        self.activity_tab = ti;
+                // Store (`Orb`) Detail View `< Discover` back button BEFORE titlebar drag so 100% of button works!
+                if w.app == AppId::Orb && self.store_detail_idx.is_some() && (16..=48).contains(&ry) {
+                    let sb_w = 168;
+                    let pane_x = sb_w + 1;
+                    let pane_w = w.w - sb_w - 2;
+                    let lw_card = (pane_w - 44).min(520);
+                    let lx = pane_x + (pane_w - lw_card) / 2;
+                    if (lx..=lx + 104).contains(&rx) {
+                        self.store_detail_idx = None;
                         return;
                     }
                 }
 
-                // Code full-height sidebar topbar & Run / Save button clicks before titlebar drag
-                if w.app == AppId::ForgeIde && ry <= 42 && rx >= w.w - 152 {
-                    if (w.w - 152..=w.w - 82).contains(&rx) {
+                // Activity Segmented Header Tabs (`CPU` | `Memory` | `Disk` | `Network`) & visible Filter box BEFORE titlebar drag!
+                if matches!(w.app, AppId::Monitor | AppId::XRay | AppId::PacketScope)
+                    && (8..=34).contains(&ry)
+                {
+                    let (seg_x, seg_w, filter_x, filter_w) = Self::activity_header_layout(w.w);
+                    if (seg_x..=seg_x + seg_w).contains(&rx) {
+                        let ti = ((rx - seg_x - 2) / 68).clamp(0, 3) as usize;
+                        self.activity_tab = ti;
+                        self.activity_sort_col = match ti {
+                            1 => 1, // Memory -> RAM
+                            2 | 3 => 3, // Disk / Network -> I/O
+                            _ => 0, // CPU -> CPU%
+                        };
+                        self.activity_sort_asc = false;
+                        self.activity_filter_focused = false;
+                        return;
+                    }
+                    if (filter_x..=filter_x + filter_w).contains(&rx) {
+                        if !self.activity_filter.is_empty() && rx >= filter_x + filter_w - 22 {
+                            self.activity_filter.clear();
+                            self.monitor_selected = 0;
+                            self.monitor_scroll = 0;
+                        }
+                        self.activity_filter_focused = true;
+                        return;
+                    }
+                }
+
+                // Code full-height sidebar topbar & Run / Save button clicks strictly gated on `code_tab == 0`!
+                if w.app == AppId::ForgeIde && self.extra_apps.dev.code_tab == 0 && (8..=34).contains(&ry) {
+                    if self.extra_apps.dev.should_show_save() && (w.w - 146..=w.w - 84).contains(&rx) {
                         self.save_active_code_document();
                         return;
                     }
-                    let res = self.extra_apps.on_mouse_down(AppId::ForgeIde, rx, ry, w.w, w.h, self.tick_ms);
-                    if let Some(cmd) = res.shell_cmd {
-                        self.focus_window(AppId::ShellX as usize);
-                        self.exec_shell(&cmd);
+                    if (w.w - 76..=w.w - 14).contains(&rx) {
+                        let res = self.extra_apps.on_mouse_down(AppId::ForgeIde, rx, ry, w.w, w.h, self.tick_ms);
+                        if let Some(msg) = res.toast {
+                            self.toast(&msg);
+                        }
+                        if let Some(cmd) = res.shell_cmd {
+                            self.focus_window(AppId::ShellX as usize);
+                            self.exec_shell(&cmd);
+                        }
+                        return;
                     }
-                    return;
                 }
 
                 // Titlebar drag & double-click maximize/restore
@@ -5464,18 +6787,23 @@ impl Desktop {
                         }
                         self.last_title_click_win = Some(idx);
                         self.last_title_click_ms = self.tick_ms;
-                        if !self.windows[idx].maximized {
-                            self.drag_idx = Some(idx);
-                            self.drag_ox = rx;
-                            self.drag_oy = ry;
-                        }
+                        self.drag_idx = Some(idx);
+                        self.drag_ox = rx;
+                        self.drag_oy = ry;
                     }
                     return;
                 }
 
                 // App body interactions
                 match w.app {
-                    AppId::ShellX | AppId::Vault | AppId::Settings => {}
+                    AppId::Vault | AppId::Settings => {}
+                    AppId::ShellX => {
+                        let split_on = self.terminal_split_btop && w.w >= 540;
+                        let left_w = if split_on { (w.w * 54) / 100 } else { w.w };
+                        if split_on && rx >= left_w && (44..=68).contains(&ry) {
+                            self.focus_window(AppId::Monitor as usize);
+                        }
+                    }
                     AppId::Orb => {
                         let sb_w = 168;
                         if rx < sb_w {
@@ -5483,6 +6811,7 @@ impl Desktop {
                                 let ty = 56 + (ti as i32) * 34;
                                 if (ty..=ty + 30).contains(&ry) {
                                     self.orb_tab = ti;
+                                    self.orb_scroll = 0;
                                     self.store_detail_idx = None;
                                     return;
                                 }
@@ -5495,138 +6824,110 @@ impl Desktop {
                         let lx = pane_x + (pane_w - lw_card) / 2;
 
                         if let Some(di) = self.store_detail_idx {
-                            // Detail View: `< Back` or top-right `Get`/`Open` button
-                            if (lx..=lx + 96).contains(&rx) && (22..=54).contains(&ry) {
+                            // Detail View: `< Discover` back (also handled above titlebar) & exact `Get`/`Open` button `(108..=136)`
+                            if (lx..=lx + 104).contains(&rx) && (16..=48).contains(&ry) {
                                 self.store_detail_idx = None;
                                 return;
                             }
-                            if (lx + lw_card - 90..=lx + lw_card - 10).contains(&rx) && (86..=122).contains(&ry) {
-                                let names = ["Activity", "Neovim", "Ripgrep", "WinRAR"];
-                                let icons = [
-                                    AppId::Monitor.icon_idx(),
-                                    AppId::ForgeIde.icon_idx(),
-                                    AppId::Vault.icon_idx(),
-                                    AppId::ArchiveBox.icon_idx(),
-                                ];
-                                let app_idx_opt = [Some(AppId::Monitor as usize), Some(AppId::ForgeIde as usize), None, None][di.min(3)];
-                                if self.alchemy_installed[di.min(3)] {
-                                    if let Some(ai) = app_idx_opt {
-                                        self.focus_window(ai);
-                                    } else {
-                                        self.toast(&format!("Opened {}", names[di.min(3)]));
-                                    }
-                                } else {
-                                    self.alchemy_installed[di.min(3)] = true;
-                                    self.system_dialog = Some(SystemDialog::InstallingApp {
-                                        app_name: names[di.min(3)].into(),
-                                        icon_slot: icons[di.min(3)],
-                                        is_win_exe: di == 3,
-                                        preparing: true,
-                                        elapsed_ms: 0,
-                                    });
-                                }
+                            if (lx + lw_card - 90..=lx + lw_card - 16).contains(&rx) && (108..=136).contains(&ry) {
+                                self.install_or_open_store_app(di);
                             }
                             return;
                         }
 
                         if self.orb_tab == 2 {
-                            // Updates tab: single "Update All" button
-                            if (lx + lw_card - 122..=lx + lw_card - 12).contains(&rx) && (76..=114).contains(&ry) {
-                                self.toast("All apps are up to date");
+                            // Updates tab: exact `"Check Again"` / `"Update All"` hitbox (`cy = 74`, button at `cy + 26..cy + 56` -> `100..=130`)
+                            if (lx + lw_card - 122..=lx + lw_card - 16).contains(&rx) && (100..=130).contains(&ry) {
+                                if self.update_state == UpdateCheckState::Available {
+                                    self.start_ota();
+                                    self.toast("Downloading Ammqr OS update...");
+                                } else {
+                                    self.start_check_updates();
+                                    self.toast("Checking for app & system updates...");
+                                }
                             }
                             return;
                         }
 
-                        let bx = lx + lw_card - 92;
-                        if (lx..=lx + lw_card).contains(&rx) && (74..=74 + 80 * 4).contains(&ry) {
-                            let pi = ((ry - 74) / 80).clamp(0, 3) as usize;
-                            if !(bx..=bx + 76).contains(&rx) && self.orb_tab == 0 {
-                                // Click on row opens clean App Detail View (with subtle Information row at bottom)
-                                self.store_detail_idx = Some(pi);
-                                return;
-                            }
-                            if self.orb_tab == 0 {
-                                let specs: [(&str, usize, Option<usize>, &str, bool); 4] = [
-                                    ("Activity", AppId::Monitor.icon_idx(), Some(AppId::Monitor as usize), "activity", false),
-                                    ("Neovim", AppId::ForgeIde.icon_idx(), Some(AppId::ForgeIde as usize), "pkg install neovim", false),
-                                    ("Ripgrep", AppId::Vault.icon_idx(), None, "pkg install ripgrep", false),
-                                    ("WinRAR", AppId::ArchiveBox.icon_idx(), None, "run WinRAR.exe", true),
-                                ];
-                                let (app_name, icon_slot, app_idx, launch_cmd, is_exe) = specs[pi];
-                                if self.alchemy_installed[pi] {
-                                    if let Some(ai) = app_idx {
-                                        self.focus_window(ai);
-                                    } else {
-                                        self.system_dialog = Some(SystemDialog::InstallingApp {
-                                            app_name: app_name.into(),
-                                            icon_slot,
-                                            is_win_exe: is_exe,
-                                            preparing: false,
-                                            elapsed_ms: 0,
-                                        });
-                                    }
+                        let card_y = 74;
+                        let row_h = 80;
+                        let bx = lx + lw_card - 90;
+                        if self.orb_tab == 0 {
+                            let list_h = row_h * (STORE_CATALOG.len() as i32);
+                            if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + list_h).contains(&ry) {
+                                let rel_y = ry - card_y;
+                                let pi = (rel_y / row_h).clamp(0, STORE_CATALOG.len() as i32 - 1) as usize;
+                                let row_ry = rel_y % row_h;
+                                let hit_btn = (bx..=bx + 74).contains(&rx) && (26..=54).contains(&row_ry);
+                                if hit_btn {
+                                    self.install_or_open_store_app(pi);
                                 } else {
-                                    self.alchemy_installed[pi] = true;
-                                    self.system_dialog = Some(SystemDialog::InstallingApp {
-                                        app_name: app_name.into(),
-                                        icon_slot,
-                                        is_win_exe: is_exe,
-                                        preparing: true,
-                                        elapsed_ms: 0,
-                                    });
-                                    self.finalize_install_shortcuts(
-                                        app_name,
-                                        DesktopItemKind::AqpApp {
-                                            icon_slot,
-                                            app_idx,
-                                            pkg_cmd: launch_cmd.into(),
-                                        },
-                                        "Installed from Store",
-                                        DockPinnedShortcut {
-                                            name: app_name.into(),
-                                            icon_slot,
-                                            is_win_exe: is_exe,
-                                            app_idx,
-                                            launch_cmd: launch_cmd.into(),
-                                        },
-                                    );
+                                    self.store_detail_idx = Some(pi);
                                 }
-                            } else {
-                                let installed_apps = [
-                                    AppId::NavisBrowser as usize,
-                                    AppId::ForgeIde as usize,
-                                    AppId::CodexNotes as usize,
-                                    AppId::FolioReader as usize,
-                                ];
-                                self.focus_window(installed_apps[pi]);
+                            }
+                        } else {
+                            let installed = self.orb_installed_entries();
+                            let vis_h = (w.h - card_y - 18).max(80);
+                            if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + vis_h).contains(&ry) {
+                                let rel_y = ry - card_y + self.orb_scroll;
+                                if rel_y >= 0 {
+                                    let pi = (rel_y / row_h) as usize;
+                                    let row_ry = rel_y % row_h;
+                                    if let Some(&(_, _, _, app_idx, store_idx, _)) = installed.get(pi) {
+                                        let hit_btn = (bx..=bx + 74).contains(&rx) && (26..=54).contains(&row_ry);
+                                        if hit_btn || store_idx.is_none() {
+                                            if let Some(si) = store_idx {
+                                                self.install_or_open_store_app(si);
+                                            } else if let Some(ai) = app_idx {
+                                                self.focus_window(ai);
+                                            }
+                                        } else if let Some(si) = store_idx {
+                                            self.store_detail_idx = Some(si);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    AppId::XRay => {
-                        self.focus_window(AppId::Monitor as usize);
-                    }
-                    AppId::Monitor => {
+                    AppId::Monitor | AppId::XRay | AppId::PacketScope => {
+                        self.activity_filter_focused = false;
                         let card_x = 18;
                         let full_w = w.w - 36;
-                        // Filter input box in header right (`w.w - 156..w.w - 18`)
-                        self.activity_filter_focused = (w.w - 166..=w.w - 16).contains(&rx) && (46..=72).contains(&ry);
-                        // Sort column headers inside Processes table (`ry 294..316`)
                         let tbl_y = 290;
-                        if (tbl_y..=tbl_y + 24).contains(&ry) {
-                            if rx >= card_x + full_w - 260 && rx < card_x + full_w - 190 {
-                                self.activity_sort_col = 2; // PID
-                            } else if rx >= card_x + full_w - 190 && rx < card_x + full_w - 126 {
-                                self.activity_sort_col = 0; // CPU
-                            } else if rx >= card_x + full_w - 126 && rx < card_x + full_w - 60 {
-                                self.activity_sort_col = 1; // RAM
-                            } else if rx >= card_x + full_w - 60 {
-                                self.activity_sort_col = 3; // I/O
+                        let tbl_h = (w.h - 342).max(56);
+                        // Sort column headers inside Processes table (`ry tbl_y..tbl_y+24`) with bounded X hitboxes + asc/desc toggle
+                        if (tbl_y..=tbl_y + 24).contains(&ry) && (card_x..=card_x + full_w).contains(&rx) {
+                            let clicked_col = if rx < card_x + full_w - 274 {
+                                Some(4) // PROCESS
+                            } else if rx < card_x + full_w - 208 {
+                                Some(2) // PID
+                            } else if rx < card_x + full_w - 144 {
+                                Some(0) // CPU%
+                            } else if rx < card_x + full_w - 80 {
+                                Some(1) // RAM
+                            } else {
+                                Some(3) // I/O
+                            };
+                            if let Some(col) = clicked_col {
+                                if self.activity_sort_col == col {
+                                    self.activity_sort_asc = !self.activity_sort_asc;
+                                } else {
+                                    self.activity_sort_col = col;
+                                    self.activity_sort_asc = col == 4 || col == 2;
+                                }
+                                self.monitor_scroll = 0;
                             }
                             return;
                         }
-                        // Process rows (`ry tbl_y + 26 .. w.h - 52`)
-                        if ry >= tbl_y + 26 && ry <= w.h - 52 {
-                            let row = ((ry - (tbl_y + 26)) / 24).max(0) as usize;
+                        // Process rows (exclude bottom Inspect drawer bar when open!)
+                        let rows_bot = if self.activity_inspect_open {
+                            tbl_y + tbl_h - 34
+                        } else {
+                            tbl_y + tbl_h - 4
+                        };
+                        if ry >= tbl_y + 26 && ry < rows_bot && (card_x..=card_x + full_w).contains(&rx) {
+                            let vis_row = ((ry - (tbl_y + 26)) / 24).max(0) as usize;
+                            let row = self.monitor_scroll + vis_row;
                             let count = self.filtered_sorted_procs().len();
                             if row < count {
                                 self.monitor_selected = row;
@@ -5635,18 +6936,7 @@ impl Desktop {
                         // Bottom-right `End Process` & `Inspect` buttons
                         if (w.h - 42..=w.h - 12).contains(&ry) {
                             if (w.w - 246..=w.w - 142).contains(&rx) {
-                                let list = self.filtered_sorted_procs();
-                                if let Some((pid, name, _, _, _, _, is_sys)) = list.get(self.monitor_selected).cloned() {
-                                    if is_sys {
-                                        self.toast(&format!("Protected system daemon: {name} (PID {pid})"));
-                                    } else {
-                                        self.activity_procs.retain(|p| p.0 != pid);
-                                        if self.monitor_selected > 0 {
-                                            self.monitor_selected -= 1;
-                                        }
-                                        self.toast(&format!("Terminated {name} (PID {pid}) cleanly"));
-                                    }
-                                }
+                                self.end_selected_monitor_proc();
                             } else if (w.w - 134..=w.w - 18).contains(&rx) {
                                 self.activity_inspect_open = !self.activity_inspect_open;
                             }
@@ -5655,7 +6945,23 @@ impl Desktop {
                     extra_app => {
                         let res = self.extra_apps.on_mouse_down(extra_app, rx, ry, w.w, w.h, self.tick_ms);
                         if let Some(a) = res.new_accent {
-                            self.accent_idx = a;
+                            let idx_a = a % ACCENTS.len();
+                            self.custom_accent = None;
+                            self.accent_idx = idx_a;
+                            self.design.accent_idx = idx_a;
+                            self.state_dirty = true;
+                        }
+                        if let Some(v) = res.set_volume_pct {
+                            self.volume_pct = v;
+                            self.settings_app.store.output_volume = v;
+                            self.state_dirty = true;
+                        }
+                        if let Some(clip) = res.copy_text {
+                            self.clipboard_out = clip.clone();
+                            self.clipboard.copy("App", ClipboardPayload::Text(clip));
+                        }
+                        if res.mark_dirty {
+                            self.state_dirty = true;
                         }
                         if res.toggle_slot_b {
                             self.ota_slot_b = !self.ota_slot_b;
@@ -5673,19 +6979,38 @@ impl Desktop {
             }
         }
 
-        // 8. Live Desktop Wallpaper & Icons (Left-click select/drag/double-click/marquee + Right-click Context Menu)
+        // If no native window consumed the click, check WineBridge windows underneath & raise them!
+        if !wine_top_before && self.handle_wine_mouse_down(x, y, button) {
+            return;
+        }
+
+        // 8. Live Desktop Icons FIRST, then Interactive Desktop Widgets & Empty Wallpaper (never swallows icons near widgets!)
         self.desktop_focused = true;
         if let Some(hit_id) = self.desktop_ws.hit_test(x, y) {
-            self.desktop_ws.select_only(Some(hit_id));
+            let already_sel = self.desktop_ws.items.iter().any(|i| i.id == hit_id && i.selected);
             if button == 2 {
+                // Preserve multi-selection when right-clicking an already-selected Desktop icon!
+                if !already_sel {
+                    self.desktop_ws.select_only(Some(hit_id));
+                }
+                let can_pin = self.desktop_ws.items.iter().find(|i| i.id == hit_id).is_some_and(|it| {
+                    matches!(
+                        it.kind,
+                        DesktopItemKind::Folder { .. }
+                            | DesktopItemKind::AqpApp { .. }
+                            | DesktopItemKind::WinExe { .. }
+                    )
+                });
+                let mh = if can_pin { 210 } else { 182 };
                 self.ctx_menu = ContextMenu {
                     open: true,
                     x: x.clamp(14, WIDTH as i32 - 250),
-                    y: y.clamp(34, HEIGHT as i32 - 200),
+                    y: y.clamp(36, HEIGHT as i32 - mh - 86),
                     target: ContextMenuTarget::DesktopItem(hit_id),
                 };
                 return;
             }
+            self.desktop_ws.select_only(Some(hit_id));
             if self.last_icon_click_id == Some(hit_id)
                 && self.tick_ms.saturating_sub(self.last_icon_click_ms) <= 460
             {
@@ -5700,12 +7025,26 @@ impl Desktop {
                 self.drag_icon_ox = x - it.x.round() as i32;
                 self.drag_icon_oy = y - it.y.round() as i32;
             }
+        } else if button == 0 && self.design.desktop_widgets {
+            let wx = WIDTH as i32 - 224;
+            let wy = 56;
+            if (wx..=wx + 208).contains(&x) && (wy..=wy + 68).contains(&y) {
+                self.focus_window(AppId::Monitor as usize);
+                return;
+            }
+            if ((WIDTH as i32) / 2 - 160..=(WIDTH as i32) / 2 + 160).contains(&x) && (132..=168).contains(&y) {
+                self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+                self.focus_window(AppId::Settings as usize);
+                return;
+            }
+            self.desktop_ws.select_only(None);
+            self.marquee_start = Some((x, y));
         } else if button == 2 {
             self.desktop_ws.select_only(None);
             self.ctx_menu = ContextMenu {
                 open: true,
                 x: x.clamp(14, WIDTH as i32 - 250),
-                y: y.clamp(34, HEIGHT as i32 - 294),
+                y: y.clamp(36, HEIGHT as i32 - 274 - 86),
                 target: ContextMenuTarget::EmptyDesktop,
             };
         } else {
@@ -5717,8 +7056,62 @@ impl Desktop {
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.mouse_x = x;
         self.mouse_y = y;
+        // Lock Screen & modal overlays NEVER leak background window resize cursors or hovers!
+        if self.stage == Stage::Lock {
+            self.cursor_kind = 0;
+            return;
+        }
         if self.setup_studio.open {
-            self.setup_studio.on_mouse_move(x);
+            self.cursor_kind = 0;
+            self.setup_studio.on_mouse_move(x, y);
+            return;
+        }
+        if self.system_dialog.is_some() || self.atrium_open || self.mission_control_open {
+            self.cursor_kind = 0;
+            return;
+        }
+        // Live 60 FPS Control Center Slider Drag + Popover Hover Isolation
+        if self.control_center_open {
+            let cx = WIDTH as i32 - 348;
+            let cy = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 32 };
+            if let Some(which) = self.cc_drag_slider {
+                let rx = x - cx;
+                let p = slider_pct_for_track(rx, 48, 262);
+                if which == 0 {
+                    let br = (45.0 + p * 55.0).round() as u8;
+                    self.brightness_pct = br;
+                    self.design.brightness_pct = br;
+                } else {
+                    let v = (p * 100.0).round().clamp(0.0, 100.0) as u8;
+                    self.volume_pct = v;
+                    self.settings_app.store.output_volume = v;
+                    self.extra_apps.media.audio_volume = v as u32;
+                }
+                self.state_dirty = true;
+                self.cursor_kind = 0;
+                return;
+            }
+            if (cx..=cx + 336).contains(&x) && (cy..=cy + 432).contains(&y) {
+                self.cursor_kind = 0;
+                return;
+            }
+        }
+        // Seamless Hover-to-Switch across open Top Bar Menus (`Ammqr` / `File` / `Edit` / `View` / `Window`)
+        let bar_hit_y = if self.design.topbar_style == TopBarStyle::FloatingPills { 35 } else { 29 };
+        if self.active_menu_bar.is_some() && y <= bar_hit_y {
+            if (12..=34).contains(&x) {
+                self.active_menu_bar = Some(4);
+            } else {
+                let top = self.top_window_idx();
+                let slots = self.menu_bar_slots(top);
+                for (mi, &(sx, sw)) in slots.iter().enumerate() {
+                    if (sx..=sx + sw).contains(&x) {
+                        self.active_menu_bar = Some(mi);
+                        break;
+                    }
+                }
+            }
+            self.cursor_kind = 0;
             return;
         }
         if let Some(id) = self.drag_icon_id {
@@ -5738,66 +7131,129 @@ impl Desktop {
             return;
         }
         if self.pulse_open {
-            let px = 370;
-            let py = 154; // Fixed exact match with draw_pulse_palette (`py = 154`, rows at `py + 64`, stride `50`)!
-            let pw = 540;
-            if (px + 10..=px + pw - 10).contains(&x) && (py + 64..py + 314).contains(&y) {
-                let row = ((y - (py + 64)) / 50) as usize;
-                let count = self.pulse_results().len().min(5);
-                if row < count {
-                    self.pulse_selected = row;
+            self.cursor_kind = 0;
+            let hits = self.pulse_results();
+            let (px, py, pw, _) = Self::pulse_layout_rect(hits.len());
+            let rows_y0 = py + 94;
+            if (px + 10..=px + pw - 10).contains(&x) && y >= rows_y0 {
+                for ri in 0..hits.len().min(5) {
+                    let ry = rows_y0 + (ri as i32) * 50;
+                    if (ry..=ry + 44).contains(&y) {
+                        self.pulse_selected = ri;
+                        break;
+                    }
                 }
             }
             return;
         }
+        if self.wine_ui.drag_state.is_some() {
+            let (min_y, dock_top) = self.wm_work_bounds();
+            self.wine_ui.on_mouse_move(x, y, min_y, dock_top);
+            self.cursor_kind = 0;
+            return;
+        }
         if let Some((idx, edge)) = self.resize_idx {
-            let wx = self.windows[idx].x;
-            let wy = self.windows[idx].y;
-            if edge == 1 || edge == 3 {
-                let max_w = (WIDTH as i32 - wx - 8).max(440);
-                self.windows[idx].w = (x - wx).clamp(440, max_w);
+            let (min_y, dock_top) = self.wm_work_bounds();
+            let (min_w, min_h) = self.app_min_size(self.windows[idx].app);
+            let old_x = self.windows[idx].x;
+            let old_y = self.windows[idx].y;
+            let old_r = old_x + self.windows[idx].w;
+            let old_b = old_y + self.windows[idx].h;
+            if (edge & 2) != 0 {
+                let max_w = (WIDTH as i32 - old_x - 12).max(min_w);
+                self.windows[idx].w = (x - old_x).clamp(min_w, max_w);
             }
-            if edge == 2 || edge == 3 {
-                let max_h = (HEIGHT as i32 - wy - 76).max(320);
-                self.windows[idx].h = (y - wy).clamp(320, max_h);
+            if (edge & 1) != 0 {
+                let new_x = x.clamp(12, old_r - min_w);
+                self.windows[idx].x = new_x;
+                self.windows[idx].w = (old_r - new_x).max(min_w);
+            }
+            if (edge & 8) != 0 {
+                let max_h = (dock_top - 6 - old_y).max(min_h);
+                self.windows[idx].h = (y - old_y).clamp(min_h, max_h);
+            }
+            if (edge & 4) != 0 {
+                let new_y = y.clamp(min_y, old_b - min_h);
+                self.windows[idx].y = new_y;
+                self.windows[idx].h = (old_b - new_y).max(min_h);
             }
             if self.windows[idx].app == AppId::NavisBrowser {
                 let nw = self.windows[idx].w;
                 self.atlas_app.relayout_visible(nw);
             }
-            self.cursor_kind = edge as u32;
+            self.cursor_kind = Self::resize_edge_to_cursor(edge);
             return;
         }
         if let Some(idx) = self.drag_idx {
+            let (min_y, dock_top) = self.wm_work_bounds();
+            if self.windows[idx].maximized {
+                let start_x = self.windows[idx].x + self.drag_ox;
+                let start_y = self.windows[idx].y + self.drag_oy;
+                if (x - start_x).abs() + (y - start_y).abs() < 6 {
+                    return;
+                }
+                let (_, _, pw, ph) = self.windows[idx].prev_rect;
+                let (mw, mh) = self.app_min_size(self.windows[idx].app);
+                let rest_w = pw.max(mw);
+                let rest_h = ph.max(mh);
+                self.windows[idx].maximized = false;
+                self.windows[idx].w = rest_w;
+                self.windows[idx].h = rest_h;
+                if self.windows[idx].app == AppId::NavisBrowser {
+                    self.atlas_app.relayout_visible(rest_w);
+                }
+                self.drag_ox = rest_w / 2;
+                self.drag_oy = 18;
+            }
             let w = self.windows[idx].w;
-            let h = self.windows[idx].h;
-            self.windows[idx].x = (x - self.drag_ox).clamp(12, WIDTH as i32 - w - 12);
-            self.windows[idx].y = (y - self.drag_oy).clamp(36, HEIGHT as i32 - h.min(140) - 96);
+            let max_x = (WIDTH as i32 - w - 12).max(12);
+            let max_y = (dock_top - 52).max(min_y);
+            self.windows[idx].x = (x - self.drag_ox).clamp(12, max_x);
+            self.windows[idx].y = (y - self.drag_oy).clamp(min_y, max_y);
+            self.snap_preview = if x <= 18 {
+                Some(0)
+            } else if x >= WIDTH as i32 - 18 {
+                Some(1)
+            } else if y <= min_y + 4 {
+                Some(2)
+            } else {
+                None
+            };
             self.cursor_kind = 0;
             return;
         }
         self.cursor_kind = 0;
-        let order = self.sorted_open_indices();
-        for &idx in order.iter().rev() {
-            let w = &self.windows[idx];
-            let edge = Self::detect_resize_edge(w, x, y);
-            if edge != 0 {
-                self.cursor_kind = edge as u32;
-                break;
-            }
-            if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
-                break;
+        let (min_y, dock_top) = self.wm_work_bounds();
+        let over_chrome_or_modal = y <= min_y - 2
+            || (self.dock_reveal > 0.85 && y >= dock_top - 4)
+            || self.ctx_menu.open
+            || self.quickpeek_open
+            || self.vault_modal.is_some()
+            || self.active_menu_bar.is_some()
+            || (self.wine_is_topmost() && self.wine_ui.hit_test_any(x, y));
+        if !over_chrome_or_modal {
+            let order = self.sorted_open_indices();
+            for &idx in order.iter().rev() {
+                let w = &self.windows[idx];
+                let edge = Self::detect_resize_edge(w, x, y);
+                if edge != 0 {
+                    self.cursor_kind = Self::resize_edge_to_cursor(edge);
+                    break;
+                }
+                if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
+                    break;
+                }
             }
         }
-        // Forward hover, marquee & spring-loaded drag tracking to `Files` when open
+        // Forward hover, marquee, continuous slider drag & spring-loaded drag tracking to `Files` when open
         if self.windows[AppId::Vault as usize].open {
             let w = self.windows[AppId::Vault as usize].clone();
-            self.files_app.on_mouse_move(x, y, w.x, w.y, w.w);
+            self.files_app.on_mouse_move(x, y, w.x, w.y, w.w, w.h);
         }
-        // Forward multi-monitor Arrangement & real-time 60 FPS slider dragging to `Settings` when open
-        if self.windows[AppId::Settings as usize].open {
+        // Forward hover, multi-monitor Arrangement & real-time 60 FPS slider dragging to `Settings` when open
+        if self.windows[AppId::Settings as usize].open && !self.windows[AppId::Settings as usize].minimized {
             let w = self.windows[AppId::Settings as usize].clone();
-            let sact = self.settings_app.on_mouse_move(x, y, w.x, w.y, w.w);
+            let sact = self.settings_app.on_mouse_move(x, y, w.x, w.y, w.w, w.h);
             self.apply_settings_action(sact);
         }
         // Forward freehand paint strokes when Canvas Studio is focused
@@ -5810,16 +7266,26 @@ impl Desktop {
     }
 
     fn on_mouse_up(&mut self) {
+        let preview = self.snap_preview.take();
         if let Some(idx) = self.drag_idx.take() {
-            if self.mouse_x <= 18 {
-                self.snap_window(idx, 0);
-                self.toast("Snapped window to Left Half");
-            } else if self.mouse_x >= WIDTH as i32 - 18 {
-                self.snap_window(idx, 1);
-                self.toast("Snapped window to Right Half");
+            match preview {
+                Some(0) => {
+                    self.snap_window(idx, 0);
+                    self.toast(if self.locale == 1 { "Pencere sol yarıya yaslandı" } else { "Snapped window to Left Half" });
+                }
+                Some(1) => {
+                    self.snap_window(idx, 1);
+                    self.toast(if self.locale == 1 { "Pencere sağ yarıya yaslandı" } else { "Snapped window to Right Half" });
+                }
+                Some(2) if !self.windows[idx].maximized => {
+                    self.toggle_maximize(idx);
+                }
+                _ => {}
             }
         }
+        self.wine_ui.on_mouse_up();
         self.resize_idx = None;
+        self.cc_drag_slider = None;
         if let Some(id) = self.drag_icon_id.take() {
             if self.desktop_ws.auto_arrange {
                 self.desktop_ws.layout_grid(false);
@@ -5839,10 +7305,23 @@ impl Desktop {
     }
 
     fn on_mouse_wheel(&mut self, x: i32, y: i32, delta_y: i32) {
-        if self.stage != Stage::Desktop || delta_y == 0 {
+        if self.stage != Stage::Desktop
+            || delta_y == 0
+            || self.setup_studio.open
+            || self.system_dialog.is_some()
+            || self.mission_control_open
+            || self.atrium_open
+            || self.pulse_open
+            || self.control_center_open
+            || self.quickpeek_open
+            || self.vault_modal.is_some()
+        {
             return;
         }
         let adj_delta = if self.settings_app.store.natural_scrolling { delta_y } else { -delta_y };
+        if self.wine_is_topmost() && self.wine_ui.on_mouse_wheel(x, y, adj_delta) {
+            return;
+        }
         // Route wheel scrolling to topmost window under pointer (Files / Settings / Atlas / Activity)
         let order = self.sorted_open_indices();
         for &idx in order.iter().rev() {
@@ -5850,23 +7329,42 @@ impl Desktop {
             if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
                 match w.app {
                     AppId::Vault => {
-                        self.files_app.on_mouse_wheel(adj_delta);
+                        self.files_app.on_mouse_wheel(x - w.x, y - w.y, w.w, w.h, adj_delta);
                     }
                     AppId::Settings => {
-                        self.settings_app.on_mouse_wheel(adj_delta, w.h);
+                        self.settings_app.on_mouse_wheel(adj_delta, w.w, w.h);
                     }
                     AppId::NavisBrowser => {
-                        self.atlas_app.on_mouse_wheel(x - w.x, w.w, adj_delta);
+                        self.atlas_app.on_mouse_wheel(x - w.x, y - w.y, w.w, w.h, adj_delta);
                     }
-                    AppId::Monitor | AppId::XRay | AppId::PacketScope => {
-                        let count = self.activity_procs.len().max(1);
-                        if adj_delta > 0 {
-                            self.monitor_selected = (self.monitor_selected + 1).min(count - 1);
+                    AppId::ShellX => {
+                        let tab = &mut self.shell_tabs[self.active_shell_tab];
+                        if adj_delta < 0 {
+                            tab.scroll_offset = tab.scroll_offset.saturating_add(3).min(400);
                         } else {
-                            self.monitor_selected = self.monitor_selected.saturating_sub(1);
+                            tab.scroll_offset = tab.scroll_offset.saturating_sub(3);
                         }
                     }
-                    _ => {}
+                    AppId::Orb if self.orb_tab == 1 && self.store_detail_idx.is_none() => {
+                        let total_h = (self.orb_installed_entries().len() as i32) * 80;
+                        let vis_h = (w.h - 92).max(80);
+                        let max_scroll = (total_h - vis_h).max(0);
+                        let step = if adj_delta > 0 { 40 } else { -40 };
+                        self.orb_scroll = (self.orb_scroll + step).clamp(0, max_scroll);
+                    }
+                    AppId::Monitor | AppId::XRay | AppId::PacketScope => {
+                        let count = self.filtered_sorted_procs().len();
+                        let max_rows = self.monitor_max_rows(w.h);
+                        let max_scroll = count.saturating_sub(max_rows);
+                        if adj_delta > 0 {
+                            self.monitor_scroll = (self.monitor_scroll + 1).min(max_scroll);
+                        } else {
+                            self.monitor_scroll = self.monitor_scroll.saturating_sub(1);
+                        }
+                    }
+                    extra_app => {
+                        self.extra_apps.on_mouse_wheel(extra_app, x - w.x, y - w.y, w.w, w.h, adj_delta);
+                    }
                 }
                 return;
             }
@@ -5883,12 +7381,29 @@ impl Desktop {
             if c == 0xE020 { Some(' ') } else { char::from_u32(c) }
         };
 
-        // 0000. Lock Screen Guard (highest priority — NEVER allow Alt+Tab, Ctrl+Space, F3, Ctrl+W, etc. to bypass!)
+        // 0000a. Animated `Alt+Shift` Keyboard Layout Switcher (`0xE029`) — allowed on Lock Screen too!
+        if ch == 0xE029 {
+            let next_layout = (self.settings_app.store.keyboard_layout_idx + 1) % 3;
+            self.settings_app.store.keyboard_layout_idx = next_layout;
+            self.atlas_app.eco.settings.accept_lang_idx = match next_layout {
+                1 => 2, // Turkish (tr-TR)
+                2 => 3, // German (de-DE)
+                _ => 1, // English (en-US)
+            };
+            if self.alt_shift_hud_ttl_ms == 0 {
+                self.alt_shift_hud_anim = 0.0;
+                self.alt_shift_sel_x = next_layout as f32;
+            }
+            self.alt_shift_hud_ttl_ms = 1450;
+            return;
+        }
+
+        // 0000b. Lock Screen Guard (highest priority — NEVER allow Alt+Tab, Ctrl+Space, F3, Ctrl+W, etc. to bypass!)
         if self.stage == Stage::Lock {
             if ch == 9 {
                 self.password_mode = !self.password_mode;
                 zeroize_string(&mut self.secret_input);
-                if !self.auth_error.starts_with("Locked for ") {
+                if self.accounts.remaining_lockout_ms("mohamed", self.tick_ms) == 0 {
                     self.auth_error.clear();
                 }
             } else if ch == 13 {
@@ -5898,39 +7413,57 @@ impl Desktop {
             } else if ch == 0xE02B {
                 zeroize_string(&mut self.secret_input);
             } else if is_printable_unicode(ch)
-                && self.secret_input.len() < 24
+                && self.secret_input.len() < if self.password_mode { 24 } else { 12 }
                 && let Some(c) = to_text_char(ch)
                 && (self.password_mode || c.is_ascii_digit())
             {
                 self.secret_input.push(c);
-                if !self.auth_error.starts_with("Locked for ") {
+                if self.accounts.remaining_lockout_ms("mohamed", self.tick_ms) == 0 {
                     self.auth_error.clear();
                 }
             }
             return;
         }
 
-        // 000a. Animated `Alt+Shift` Keyboard Layout Switcher (`0xE029`)
-        // Switches keyboard layout + Atlas Accept-Language cleanly without abruptly translating OS chrome!
-        if ch == 0xE029 {
-            let next_layout = (self.settings_app.store.keyboard_layout_idx + 1) % 3;
-            self.settings_app.store.keyboard_layout_idx = next_layout;
-            self.atlas_app.eco.settings.accept_lang_idx = match next_layout {
-                1 => 2, // Turkish (tr-TR)
-                2 => 3, // German (de-DE)
-                _ => 1, // English (en-US)
-            };
-            self.alt_shift_hud_ttl_ms = 1450;
-            self.alt_shift_hud_anim = 0.0;
+        // Guard modal Setup Studio & System Dialogs before desktop global shortcuts
+        if self.setup_studio.open {
+            if ch == 27 && !self.setup_studio.is_running() {
+                self.setup_studio.open = false;
+            }
+            return;
+        }
+        if let Some(dlg) = self.system_dialog.clone() {
+            if ch == 27 {
+                if !matches!(dlg, SystemDialog::InstallingApp { .. }) {
+                    self.system_dialog = None;
+                }
+            } else if ch == 13 {
+                match dlg {
+                    SystemDialog::PermissionAlert { .. } => {
+                        self.system_dialog = None;
+                        self.toast("Permission allowed");
+                    }
+                    SystemDialog::CrashRecovered { .. } => {
+                        self.system_dialog = None;
+                        self.toast("Anonymous crash report sent · AQR-REP-7F2B91");
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
 
-        // Guard modal Setup Studio & System Dialogs before desktop global shortcuts
-        if self.setup_studio.open || self.system_dialog.is_some() {
-            if ch == 27 {
-                self.setup_studio.open = false;
-                self.system_dialog = None;
-            }
+        // Escape cleanly closes open Top Bar Menus, Control Center, Vault Modals, and Context Menus!
+        if ch == 27
+            && (self.active_menu_bar.is_some()
+                || self.control_center_open
+                || self.ctx_menu.open
+                || self.vault_modal.is_some())
+        {
+            self.active_menu_bar = None;
+            self.control_center_open = false;
+            self.ctx_menu.open = false;
+            self.vault_modal = None;
             return;
         }
 
@@ -5940,7 +7473,15 @@ impl Desktop {
             self.mission_control_open = false;
             self.control_center_open = false;
             self.atrium_open = false;
+            self.files_app.ctx_menu.open = false;
+            self.files_app.transfers_popover_open = false;
+            self.files_app.history_popover_open = false;
+            self.atlas_app.menu_open = false;
+            self.atlas_app.engine.downloads_open = false;
             self.pulse_open = !self.pulse_open;
+            if !self.pulse_open {
+                self.pulse_query.clear();
+            }
             self.pulse_selected = 0;
             return;
         }
@@ -5975,16 +7516,13 @@ impl Desktop {
         if ch == 0xE025 || ch == 0xE026 {
             self.active_menu_bar = None;
             self.pulse_open = false;
+            self.pulse_query.clear();
+            self.atrium_open = false;
+            self.atrium_query.clear();
+            self.quickpeek_open = false;
+            self.vault_modal = None;
             self.control_center_open = false;
-            let mut open_list: Vec<usize> = self
-                .windows
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.open || w.minimized)
-                .map(|(i, _)| i)
-                .collect();
-            open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
-            open_list.truncate(9);
+            let open_list = self.mission_control_open_list();
             if ch == 0xE026 {
                 self.mission_control_open = !self.mission_control_open;
                 if self.mission_control_open {
@@ -6001,15 +7539,7 @@ impl Desktop {
             return;
         }
         if self.mission_control_open {
-            let mut open_list: Vec<usize> = self
-                .windows
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| w.open || w.minimized)
-                .map(|(i, _)| i)
-                .collect();
-            open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
-            open_list.truncate(9);
+            let open_list = self.mission_control_open_list();
             if ch == 27 {
                 self.mission_control_open = false;
             } else if ch == 13 {
@@ -6019,10 +7549,21 @@ impl Desktop {
                 } else {
                     self.mission_control_open = false;
                 }
-            } else if (ch == 9 || ch == 19 || ch == 17) && !open_list.is_empty() {
+            } else if (ch == 9 || ch == 19) && !open_list.is_empty() {
                 self.mc_selected = (self.mc_selected + 1) % open_list.len();
-            } else if (ch == 18 || ch == 16) && !open_list.is_empty() {
+            } else if ch == 18 && !open_list.is_empty() {
                 self.mc_selected = if self.mc_selected == 0 { open_list.len() - 1 } else { self.mc_selected - 1 };
+            } else if ch == 17 && !open_list.is_empty() {
+                // ArrowDown moves down one row (+3 in 3-col grid)
+                let next = self.mc_selected + 3;
+                self.mc_selected = if next < open_list.len() { next } else { self.mc_selected % 3 };
+            } else if ch == 16 && !open_list.is_empty() {
+                // ArrowUp moves up one row (-3 in 3-col grid)
+                self.mc_selected = if self.mc_selected >= 3 {
+                    self.mc_selected - 3
+                } else {
+                    open_list.len() - 1
+                };
             }
             return;
         }
@@ -6039,9 +7580,64 @@ impl Desktop {
             }
             return;
         }
-        if ch == 0xE022 && self.top_window_idx() != Some(AppId::NavisBrowser as usize) {
+        // Smart `Ctrl+W` (0xE022) & `Alt+F4` (0xE031) — closes active tab first, then window (including single-tab Atlas & WineBridge!)
+        if ch == 0xE022 || ch == 0xE031 {
+            if self.wine_is_topmost() {
+                if let Some(msg) = self.wine_ui.close_focused_window() {
+                    self.toast(msg);
+                }
+                return;
+            }
             if let Some(ti) = self.top_window_idx() {
+                let app = self.windows[ti].app;
+                if ch == 0xE022 {
+                    if app == AppId::NavisBrowser && self.atlas_app.engine.tabs.len() > 1 {
+                        let ww = self.windows[ti].w;
+                        let _ = self.atlas_app.on_key_char(0xE022, ww);
+                        return;
+                    }
+                    if app == AppId::Vault && self.files_app.tabs.len() > 1 {
+                        let cur = self.files_app.active_tab;
+                        self.files_app.close_tab(cur);
+                        return;
+                    }
+                    if app == AppId::ShellX && self.shell_tabs.len() > 1 {
+                        self.shell_tabs.remove(self.active_shell_tab);
+                        if self.active_shell_tab >= self.shell_tabs.len() {
+                            self.active_shell_tab = self.shell_tabs.len() - 1;
+                        }
+                        return;
+                    }
+                }
                 self.close_window_animated(ti);
+            }
+            return;
+        }
+        // Standard WM Snap / Maximize / Restore shortcuts (`Alt+Left/Right/Up/Down`)
+        if matches!(ch, 0xE032..=0xE035) {
+            if let Some(ti) = self.top_window_idx() {
+                match ch {
+                    0xE032 => {
+                        self.snap_window(ti, 0);
+                        self.toast(if self.locale == 1 { "Pencere sol yarıya yaslandı" } else { "Snapped Left Half" });
+                    }
+                    0xE033 => {
+                        self.snap_window(ti, 1);
+                        self.toast(if self.locale == 1 { "Pencere sağ yarıya yaslandı" } else { "Snapped Right Half" });
+                    }
+                    0xE034 => {
+                        if !self.windows[ti].maximized {
+                            self.toggle_maximize(ti);
+                        }
+                    }
+                    _ => {
+                        if self.windows[ti].maximized {
+                            self.toggle_maximize(ti);
+                        } else {
+                            self.minimize_window_animated(ti);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -6054,25 +7650,62 @@ impl Desktop {
             return;
         }
 
-        // 00b. Activity Process Filter Input when focused
-        if self.activity_filter_focused
-            && self.top_window_idx() == Some(AppId::Monitor as usize)
-        {
-            if ch == 27 {
-                self.activity_filter.clear();
-                self.activity_filter_focused = false;
-            } else if ch == 8 {
-                self.activity_filter.pop();
-            } else if ch == 13 {
-                self.activity_filter_focused = false;
-            } else if is_printable_unicode(ch)
-                && let Some(c) = to_text_char(ch)
-                && self.activity_filter.len() < 24
-            {
-                self.activity_filter.push(c);
-                self.monitor_selected = 0;
+        // 00b. Activity Process Filter Input & Keyboard Navigation when Activity Monitor is topmost
+        let top_is_monitor = self.top_window_idx().is_some_and(|ti| {
+            matches!(
+                self.windows[ti].app,
+                AppId::Monitor | AppId::XRay | AppId::PacketScope
+            )
+        });
+        if top_is_monitor {
+            if ch == 0xE023 {
+                // Ctrl/Cmd+F focuses Activity process filter box!
+                self.activity_filter_focused = true;
+                return;
             }
-            return;
+            if self.activity_filter_focused {
+                if ch == 27 {
+                    self.activity_filter.clear();
+                    self.activity_filter_focused = false;
+                    self.monitor_selected = 0;
+                    self.monitor_scroll = 0;
+                } else if ch == 8 {
+                    self.activity_filter.pop();
+                    self.monitor_selected = 0;
+                    self.monitor_scroll = 0;
+                } else if ch == 13 {
+                    self.activity_filter_focused = false;
+                } else if is_printable_unicode(ch)
+                    && let Some(c) = to_text_char(ch)
+                    && self.activity_filter.chars().count() < 24
+                {
+                    self.activity_filter.push(c);
+                    self.monitor_selected = 0;
+                    self.monitor_scroll = 0;
+                }
+                return;
+            }
+            if matches!(ch, 16 | 17 | 13 | 0xE01C) {
+                let count = self.filtered_sorted_procs().len();
+                let win_h = self.top_window_idx().map(|i| self.windows[i].h).unwrap_or(560);
+                let max_rows = self.monitor_max_rows(win_h);
+                if ch == 16 && count > 0 {
+                    self.monitor_selected = self.monitor_selected.saturating_sub(1);
+                    if self.monitor_selected < self.monitor_scroll {
+                        self.monitor_scroll = self.monitor_selected;
+                    }
+                } else if ch == 17 && count > 0 {
+                    self.monitor_selected = (self.monitor_selected + 1).min(count - 1);
+                    if self.monitor_selected >= self.monitor_scroll + max_rows {
+                        self.monitor_scroll = self.monitor_selected + 1 - max_rows;
+                    }
+                } else if ch == 13 {
+                    self.activity_inspect_open = !self.activity_inspect_open;
+                } else if ch == 0xE01C {
+                    self.end_selected_monitor_proc();
+                }
+                return;
+            }
         }
 
         // 0. Active Inline Desktop Icon Rename (Select-All highlight, full Unicode/Turkish, Enter saves, Esc cancels!)
@@ -6110,8 +7743,11 @@ impl Desktop {
         if self.atrium_open {
             if ch == 27 {
                 self.atrium_open = false;
+                self.atrium_query.clear();
             } else if ch == 13 {
                 if let Some(&first) = self.atrium_filtered_apps().first() {
+                    self.atrium_open = false;
+                    self.atrium_query.clear();
                     self.focus_window(first);
                 }
             } else if ch == 8 {
@@ -6133,10 +7769,12 @@ impl Desktop {
             return;
         }
 
-        // 3. Raycast Pulse Command Palette keys (Up/Dn nav, Tab clear/cycle, Enter launch, Esc close)
+        // 3. Raycast Pulse Command Palette keys (Up/Dn nav, Tab cycles filter cleanly, Enter launch, Esc close)
         if self.pulse_open {
             if ch == 27 {
                 self.pulse_open = false;
+                self.pulse_query.clear();
+                self.pulse_selected = 0;
             } else if ch == 16 {
                 // ArrowUp
                 let count = self.pulse_results().len().max(1);
@@ -6150,12 +7788,8 @@ impl Desktop {
                 let count = self.pulse_results().len().max(1);
                 self.pulse_selected = (self.pulse_selected + 1) % count;
             } else if ch == 9 {
-                // Tab: clear query if typing, otherwise cycle filter pill cleanly
-                if !self.pulse_query.is_empty() {
-                    self.pulse_query.clear();
-                } else {
-                    self.pulse_filter = (self.pulse_filter + 1) % 4;
-                }
+                // Tab: cycle All / Apps / Files / Actions filter pills cleanly WITHOUT destroying typed query!
+                self.pulse_filter = (self.pulse_filter + 1) % 4;
                 self.pulse_selected = 0;
             } else if ch == 13 {
                 self.run_pulse_action();
@@ -6179,9 +7813,9 @@ impl Desktop {
             return;
         }
 
-        // 3b. Native Binary Wayland `Google Chrome` Omnibox XKB v1 Keyboard Input
+        // 3b. Native Binary Wayland WineBridge Keyboard Input (STRICTLY gated on WineBridge being topmost!)
         let text_ch = if ch == 0xE020 { 32 } else { ch };
-        if self.wine_ui.on_key_char(text_ch) {
+        if self.wine_is_topmost() && self.wine_ui.on_key_char(text_ch) {
             return;
         }
 
@@ -6281,11 +7915,8 @@ impl Desktop {
             return;
         }
 
-        // 4. v4.2 `Settings` Instant Search & Sign-In Sheet Keyboard Input
-        if self.windows[AppId::Settings as usize].open
-            && (self.settings_app.overlay.is_some()
-                || self.settings_app.search_focused
-                || self.top_window_idx() == Some(AppId::Settings as usize))
+        // 4. v4.2 `Settings` Instant Search & Sign-In Sheet Keyboard Input (only when Settings is topmost!)
+        if self.top_window_idx() == Some(AppId::Settings as usize)
             && (self.settings_app.overlay.is_some() || self.settings_app.search_focused)
         {
             let act = self.settings_app.on_key_char(text_ch);
@@ -6293,11 +7924,10 @@ impl Desktop {
             return;
         }
 
-        // 4. v4.0 `Files` Full Keyboard Control (Cmd+1/2/3/4, Cmd+T/D/K/Z, Space Preview, Arrows, Tab, Type-Ahead, Inline Rename)
+        // 4. v4.0 `Files` Full Keyboard Control (ONLY when topmost or modal active — NEVER steals keys from sibling windows!)
         if self.windows[AppId::Vault as usize].open
             && (self.files_app.overlay.is_some()
-                || self.top_window_idx() == Some(AppId::Vault as usize)
-                || (0xE001..=0xE019).contains(&ch))
+                || self.top_window_idx() == Some(AppId::Vault as usize))
         {
             let act = self.files_app.on_key_char(ch);
             self.apply_files_action(act);
@@ -6313,44 +7943,154 @@ impl Desktop {
             }
             if matches!(
                 top_app,
-                AppId::CodexNotes | AppId::LedgerCalc | AppId::Agenda | AppId::ForgeIde | AppId::SqlVault
+                AppId::CodexNotes
+                    | AppId::LedgerCalc
+                    | AppId::Agenda
+                    | AppId::ForgeIde
+                    | AppId::SqlVault
+                    | AppId::CanvasStudio
             ) {
-                self.extra_apps.on_key_char(top_app, text_ch);
+                let kc = if ch == 0xE017 { ch } else { text_ch };
+                if self.extra_apps.on_key_char(top_app, kc) {
+                    self.state_dirty = true;
+                }
                 return;
             }
         }
 
-        // 5. ShellX interactive terminal keys (history Up=16/Down=17, Tab=9, Enter=13, BS=8, Esc=27)
+        // 5. ShellX interactive terminal keys — STRICTLY gated on Terminal being open & topmost!
+        if self.top_window_idx() != Some(AppId::ShellX as usize)
+            || !self.windows[AppId::ShellX as usize].open
+        {
+            return;
+        }
+        if ch == 0xE015 {
+            // Ctrl/Cmd+D toggles Split btop++
+            self.toggle_terminal_split();
+            return;
+        }
+        if ch == 0xE014 && self.shell_tabs.len() < 3 {
+            // Ctrl/Cmd+T opens a new Terminal tab in `~`
+            self.shell_tabs.push(ShellTab {
+                title: "aqsh".into(),
+                cwd: "~".into(),
+                blocks: Vec::new(),
+                input: String::new(),
+                cursor_char_idx: 0,
+                scroll_offset: 0,
+                tab_cycle_idx: 0,
+                history: Vec::new(),
+                hist_idx: None,
+                remote_ssh: None,
+            });
+            self.active_shell_tab = self.shell_tabs.len() - 1;
+            return;
+        }
+        let ch_orig = ch;
         let ch = text_ch;
-        let tab = &mut self.shell_tabs[self.active_shell_tab];
+        if ch_orig == 0xE01C {
+            // Forward Delete at inline cursor
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            let len = tab.input.chars().count();
+            let pos = tab.cursor_char_idx.min(len);
+            if pos < len
+                && let Some((byte_i, _)) = tab.input.char_indices().nth(pos)
+            {
+                tab.input.remove(byte_i);
+            }
+            return;
+        }
         if ch == 27 {
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
             tab.input.clear();
+            tab.cursor_char_idx = 0;
+            tab.tab_cycle_idx = 0;
         } else if ch == 13 {
-            let line = std::mem::take(&mut tab.input);
+            let line = std::mem::take(&mut self.shell_tabs[self.active_shell_tab].input);
+            self.shell_tabs[self.active_shell_tab].cursor_char_idx = 0;
+            self.shell_tabs[self.active_shell_tab].tab_cycle_idx = 0;
             self.exec_shell(&line);
         } else if ch == 8 {
-            tab.input.pop();
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            let len = tab.input.chars().count();
+            let pos = tab.cursor_char_idx.min(len);
+            if pos > 0
+                && let Some((byte_i, _)) = tab.input.char_indices().nth(pos - 1)
+            {
+                tab.input.remove(byte_i);
+                tab.cursor_char_idx = pos - 1;
+            }
+            tab.tab_cycle_idx = 0;
+        } else if ch == 18 {
+            // ArrowLeft inline cursor
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            tab.cursor_char_idx = tab.cursor_char_idx.saturating_sub(1);
+        } else if ch == 19 {
+            // ArrowRight inline cursor
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            let len = tab.input.chars().count();
+            tab.cursor_char_idx = (tab.cursor_char_idx + 1).min(len);
         } else if ch == 9 {
-            let cur = tab.input.trim().to_string();
+            // Tab completion: skip when empty, complete core commands + cwd children with `/` and cycle matches!
+            let cur = self.shell_tabs[self.active_shell_tab].input.trim().to_string();
+            if cur.is_empty() {
+                return;
+            }
             let completions = [
-                "neofetch", "pwd", "whoami", "uname -a", "history", "tree", "date", "env",
-                "theme light", "theme dark", "snap left", "snap right", "mission",
-                "bottles", "btop", "setup", "kbench", "kprobe", "sysdiag", "sys update",
-                "curl https://ammqr.org/api/v1/health", "js 21 * 2", "cat example.rs",
-                "omni (10+20)*3-4", "dnf install ripgrep", "phoenix", "lock",
+                "help", "clear", "ls", "ls -l", "cd ", "cat ", "echo ", "touch ", "mkdir ",
+                "rm ", "cp ", "mv ", "grep ", "find ", "tree", "pwd", "whoami", "uname -a",
+                "history", "date", "env", "neofetch", "theme day", "theme night", "theme midnight",
+                "snap left", "snap right", "mission", "activity", "bottles", "btop", "setup",
+                "kbench", "kprobe", "sysdiag", "sys update", "curl https://ammqr.org/api/v1/health",
+                "js 21 * 2", "calc (10+20)*3-4", "cat example.rs", "omni (10+20)*3-4",
+                "dnf install ripgrep", "phoenix", "lock",
             ];
-            if let Some(&m) = completions.iter().find(|&&c| c.starts_with(cur.as_str()) && c != cur) {
-                tab.input = m.to_string();
-            } else if let Some((cmd_p, arg_p)) = cur.split_once(' ') {
+            if let Some((cmd_p, arg_p)) = cur.split_once(' ') {
                 let arg_low = arg_p.trim().to_ascii_lowercase();
-                if let Some(n) = self.files_app.engine.nodes.values().find(|n| {
-                    n.trashed_from.is_none() && n.name.to_ascii_lowercase().starts_with(&arg_low)
-                }) {
-                    self.shell_tabs[self.active_shell_tab].input = format!("{cmd_p} {}", n.name);
+                let dir_id = self.resolve_shell_cwd_node();
+                let mut matches: Vec<String> = self
+                    .files_app
+                    .engine
+                    .children_sorted(dir_id, ammqr_core::files_engine::SortColumn::Name, true)
+                    .into_iter()
+                    .filter_map(|cid| self.files_app.engine.nodes.get(&cid))
+                    .filter(|n| n.trashed_from.is_none() && n.name.to_ascii_lowercase().starts_with(&arg_low))
+                    .map(|n| if n.is_dir() { format!("{}/", n.name) } else { n.name.clone() })
+                    .collect();
+                if matches.is_empty() {
+                    matches = self
+                        .files_app
+                        .engine
+                        .nodes
+                        .values()
+                        .filter(|n| n.trashed_from.is_none() && n.name.to_ascii_lowercase().starts_with(&arg_low))
+                        .map(|n| if n.is_dir() { format!("{}/", n.name) } else { n.name.clone() })
+                        .collect();
+                }
+                if !matches.is_empty() {
+                    let tab = &mut self.shell_tabs[self.active_shell_tab];
+                    let pick = &matches[tab.tab_cycle_idx % matches.len()];
+                    tab.tab_cycle_idx = tab.tab_cycle_idx.wrapping_add(1);
+                    tab.input = format!("{cmd_p} {pick}");
+                    tab.cursor_char_idx = tab.input.chars().count();
+                }
+            } else {
+                let matches: Vec<&str> = completions
+                    .iter()
+                    .copied()
+                    .filter(|c| c.starts_with(cur.as_str()) && *c != cur.as_str())
+                    .collect();
+                if !matches.is_empty() {
+                    let tab = &mut self.shell_tabs[self.active_shell_tab];
+                    let pick = matches[tab.tab_cycle_idx % matches.len()];
+                    tab.tab_cycle_idx = tab.tab_cycle_idx.wrapping_add(1);
+                    tab.input = pick.to_string();
+                    tab.cursor_char_idx = tab.input.chars().count();
                 }
             }
         } else if ch == 16 {
             // ArrowUp command history
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
             if !tab.history.is_empty() {
                 let next = match tab.hist_idx {
                     None => tab.history.len() - 1,
@@ -6358,23 +8098,38 @@ impl Desktop {
                 };
                 tab.hist_idx = Some(next);
                 tab.input = tab.history[next].clone();
+                tab.cursor_char_idx = tab.input.chars().count();
             }
         } else if ch == 17 {
             // ArrowDown command history
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
             if let Some(i) = tab.hist_idx {
                 if i + 1 < tab.history.len() {
                     tab.hist_idx = Some(i + 1);
                     tab.input = tab.history[i + 1].clone();
+                    tab.cursor_char_idx = tab.input.chars().count();
                 } else {
                     tab.hist_idx = None;
                     tab.input.clear();
+                    tab.cursor_char_idx = 0;
                 }
             }
-        } else if (0x20..=0x7E).contains(&ch)
-            && tab.input.len() < 96
-            && let Some(c) = char::from_u32(ch)
+        } else if is_printable_unicode(ch)
+            && self.shell_tabs[self.active_shell_tab].input.chars().count() < 120
+            && let Some(c) = to_text_char(ch)
         {
-            tab.input.push(c);
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            let pos = tab.cursor_char_idx.min(tab.input.chars().count());
+            let byte_i = tab
+                .input
+                .char_indices()
+                .nth(pos)
+                .map(|(b, _)| b)
+                .unwrap_or(tab.input.len());
+            tab.input.insert(byte_i, c);
+            tab.cursor_char_idx = pos + 1;
+            tab.tab_cycle_idx = 0;
+            tab.scroll_offset = 0;
         }
     }
 
@@ -6396,11 +8151,11 @@ impl Desktop {
             return;
         }
 
-        // 1a. Live Interactive Desktop Icons + Optional Canvas OS Floating Clock & Status Widgets
-        self.draw_desktop_icons(fb, atlas, atlas_ready);
+        // 1a. Canvas OS Floating Clock & System Pulse Widgets (drawn BEFORE Desktop Icons & Marquee for clean Z-order!)
         if self.design.desktop_widgets {
             self.draw_desktop_widgets(fb, blur);
         }
+        self.draw_desktop_icons(fb, atlas, atlas_ready);
 
         // 1b. Lazily capture crisp offscreen RGBA snapshots for any freshly started Genie/Spring animations
         let pending_caps: Vec<_> = self
@@ -6437,10 +8192,34 @@ impl Desktop {
             }
         }
 
-        // 2. Open macOS Sequoia vibrancy windows (skip windows currently mid-OpenFromDock emerge)
+        // 2. Open macOS Sequoia vibrancy windows + WineBridge v2 in TRUE shared Z-order + live Drag-to-Snap preview!
+        let pal_win = self.design.palette();
         let order = self.sorted_open_indices();
-        let top = order.last().copied();
-        for idx in order {
+        let wine_top = self.wine_is_topmost();
+        let top = if wine_top { None } else { order.last().copied() };
+
+        // Live frosted translucent Drag-to-Snap Preview behind the dragged window!
+        if let Some(side) = self.snap_preview
+            && let Some(didx) = self.drag_idx
+        {
+            let (min_y, dock_top) = self.wm_work_bounds();
+            let (min_w, min_h) = self.app_min_size(self.windows[didx].app);
+            let snap_h = (dock_top - min_y - 10).max(min_h).min(HEIGHT as i32 - min_y - 12);
+            let half_w = 620.max(min_w).min(WIDTH as i32 - 28);
+            let (sx, sy, sw, sh) = match side {
+                0 => (14, min_y, half_w, snap_h),
+                1 => ((WIDTH as i32 - half_w - 14).max(14), min_y, half_w, snap_h),
+                _ => (20, min_y, WIDTH as i32 - 40, snap_h),
+            };
+            fill_rounded_rect(fb, sx, sy, sw, sh, pal_win.radius, pal_win.accent, if pal_win.is_light { 36 } else { 48 });
+            draw_rounded_border(fb, sx, sy, sw, sh, pal_win.radius, pal_win.accent, 210);
+        }
+
+        // Draw native windows BELOW WineBridge Z-layer first
+        for &idx in &order {
+            if self.wine_ui.has_open_window() && self.windows[idx].z > self.wine_z {
+                continue;
+            }
             let emerging = self
                 .win_anims
                 .iter()
@@ -6450,27 +8229,38 @@ impl Desktop {
             }
         }
 
-        // 2a. Native Binary Wayland Windows (`WinRAR.exe` + Multi-Process `Google Chrome` via WineBridge)
+        // 2a. Native Tri-Mode Wayland Windows (`WinRAR`, `Chrome`, Dynamic `.exe`, `Bottles Studio` — ZERO pixel inversion!)
         if self.wine_ui.has_open_window() {
-            let (acc, _) = self.accent();
-            self.wine_ui.draw(fb, &mut self.text, acc);
-            if self.light_mode {
-                let rects = [
-                    (self.wine_ui.rt.bottle_studio_open, self.wine_ui.studio_rect),
-                    (self.wine_ui.rt.dynamic_app.as_ref().is_some_and(|d| d.open), self.wine_ui.dynamic_rect),
-                    (self.wine_ui.rt.winrar.open, self.wine_ui.winrar_rect),
-                    (self.wine_ui.rt.chrome.open, self.wine_ui.chrome_rect),
-                ];
-                for (open, (rx, ry, rw, rh)) in rects {
-                    if open {
-                        remap_rect_to_glacier_light(fb, rx, ry, rw, rh, 14.0);
-                        draw_rounded_border(fb, rx, ry, rw, rh, 14.0, 0x0284C7, 130);
-                    }
+            self.wine_ui.draw(
+                fb,
+                blur,
+                &mut self.text,
+                &pal_win,
+                self.mouse_x,
+                self.mouse_y,
+                self.locale,
+                self.high_contrast,
+                wine_top,
+            );
+        }
+
+        // Draw native windows ABOVE WineBridge Z-layer cleanly on top!
+        if self.wine_ui.has_open_window() {
+            for &idx in &order {
+                if self.windows[idx].z <= self.wine_z {
+                    continue;
+                }
+                let emerging = self
+                    .win_anims
+                    .iter()
+                    .any(|wa| wa.app_idx == idx && wa.kind == WinAnimKind::OpenFromDock);
+                if !emerging {
+                    self.draw_window(fb, blur, atlas, atlas_ready, idx, top == Some(idx));
                 }
             }
         }
 
-        // 2b. Real Pixel-Warped macOS Genie / Spring-Scale Window Animations (slips smoothly into/out of Dock!)
+        // 2b. Real Pixel-Warped macOS Genie / Spring-Scale Window Animations (uses live `pal.radius`!)
         let (acc, _) = self.accent();
         for wa in &self.win_anims {
             let p = (wa.elapsed_ms as f32 / (wa.duration_ms.max(1) as f32)).clamp(0.0, 1.0);
@@ -6490,6 +8280,7 @@ impl Desktop {
                 p,
                 mode,
                 acc,
+                pal_win.radius,
             );
         }
 
@@ -6504,22 +8295,21 @@ impl Desktop {
         // 4. Floating frosted-glass Deck dock (6 Core + Atrium + up to 3 Running Extra Apps)
         self.draw_deck_dock(fb, blur, atlas, atlas_ready, top);
 
-        // 4b. Full-Screen Frosted Glass Atrium App Drawer (26 Sovereign Apps)
+        // 4b. Full-Screen Frosted Glass Atrium App Drawer (Visible Sovereign Apps)
         if self.atrium_open {
             self.draw_atrium_drawer(fb, blur, atlas, atlas_ready);
         }
 
-        // 5. Raycast-style floating Pulse overlay
-        if self.pulse_open {
-            self.draw_pulse_palette(fb, blur, atlas, atlas_ready);
-        }
+        let pal = self.design.palette();
 
-        // 6. v4.0 `Files` Floating Overlays, Popovers & Context Menu (above all windows!)
+        // 6. v4.0 `Files` Floating Overlays, Popovers & Context Menu (above all windows when topmost or modal active!)
         if self.windows[AppId::Vault as usize].open
             && self.files_app.has_floating_popup_or_closing()
+            && (top == Some(AppId::Vault as usize)
+                || self.files_app.overlay.is_some()
+                || self.files_app.closing_preview.is_some())
         {
             let w = self.windows[AppId::Vault as usize].clone();
-            let (acc, acc_hi) = self.accent();
             self.files_app.draw_popups_and_overlays(
                 fb,
                 blur,
@@ -6529,8 +8319,7 @@ impl Desktop {
                 w.x,
                 w.y,
                 w.w,
-                acc,
-                acc_hi,
+                &pal,
             );
         }
         if self.quickpeek_open {
@@ -6540,27 +8329,39 @@ impl Desktop {
             self.draw_vault_modal(fb, blur, atlas, atlas_ready);
         }
 
-        let pal = self.design.palette();
-
-        // 6b. Settings Floating Glass Overlays (`Sign In` & `Outgoing Telemetry Payload`)
-        if self.windows[AppId::Settings as usize].open && self.settings_app.has_floating_overlay() {
+        // 6b. Settings Floating Glass Overlays (`Sign In` & `Outgoing Telemetry Payload` — only when topmost!)
+        if top == Some(AppId::Settings as usize) && self.settings_app.has_floating_overlay() {
             let w = self.windows[AppId::Settings as usize].clone();
             self.settings_app
                 .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, pal.accent, &pal);
         }
 
-        // 6c. v4.3 `Atlas` Browser Floating Overlays (`Arc Command Bar` & `Downloads Popover` — only when topmost!)
+        // 6c. v4.3 `Atlas` Browser Floating Overlays (`Autocomplete`, `Menu` & `Downloads Popover` — only when topmost!)
         if top == Some(AppId::NavisBrowser as usize) && self.atlas_app.has_floating_overlay() {
             let w = self.windows[AppId::NavisBrowser as usize].clone();
-            let (acc, _) = self.accent();
             self.atlas_app.last_locale = self.locale;
             self.atlas_app
-                .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, acc);
+                .draw_overlays(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, &pal, self.mouse_x, self.mouse_y);
         }
 
-        // 6d. v5.2 Cinematic "Make It Yours" Setup Studio Overlay (above all windows & Dock!)
+        // 6d. Raycast-style floating Pulse overlay (ABOVE app popovers so it is NEVER buried underneath!)
+        if self.pulse_open {
+            self.draw_pulse_palette(fb, blur, atlas, atlas_ready);
+        }
+
+        // 6e. v5.2 Cinematic "Make It Yours" Setup Studio Overlay (above all windows & Dock!)
         if self.setup_studio.open {
-            self.setup_studio.draw(fb, blur, &mut self.text, atlas, atlas_ready, &pal);
+            self.setup_studio.draw(
+                fb,
+                blur,
+                &mut self.text,
+                atlas,
+                atlas_ready,
+                &pal,
+                self.design.mode,
+                self.high_contrast,
+                self.tick_ms,
+            );
         }
 
         // 7. Control Center Bento popover
@@ -6568,26 +8369,81 @@ impl Desktop {
             self.draw_control_center(fb, blur, atlas, atlas_ready);
         }
 
-        // 7b. Subtle 3-second `Seal Unlocked` capsule toast (`achievementd`)
-        let seal_y = if self.gaming_toast.active { 134 } else { 44 };
-        let seal_visible = self.settings_app.achievements.active_toast.is_some();
-        self.settings_app.draw_seal_toast(fb, blur, &mut self.text, seal_y, &pal);
+        // Shared non-overlapping Toast column right-edge (shifts cleanly left of open Control Center!)
+        let toast_right_x = if self.control_center_open {
+            WIDTH as i32 - 362
+        } else {
+            WIDTH as i32 - 16
+        };
+        let gaming_slot_h = if self.gaming_toast.active {
+            let el = self.gaming_toast.elapsed_ms;
+            let dur = self.gaming_toast.duration_ms.max(700);
+            let slide_ms = 300u32;
+            let exit_keep = if el > dur.saturating_sub(slide_ms) {
+                1.0 - ((el - dur.saturating_sub(slide_ms)) as f32 / slide_ms as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (92.0 * exit_keep).round() as i32
+        } else {
+            0
+        };
 
-        // 8. Quiet frosted toast pill (stacks cleanly below Seal toast so toasts NEVER overlap!)
+        // 7b. Subtle 3-second `Seal Unlocked` capsule toast (`achievementd`)
+        let seal_y = 44 + gaming_slot_h;
+        let seal_visible = self.settings_app.achievements.active_toast.is_some();
+        self.settings_app
+            .draw_seal_toast(fb, blur, &mut self.text, toast_right_x, seal_y, self.high_contrast, &pal);
+
+        // 8. Quiet frosted toast pill (unified right-edge column + smooth fade-in/fade-out!)
         if self.toast_ttl_ms > 0 && !self.toast_text.is_empty() {
-            let tw = (self.text.measure(FontKind::SansMedium, 12, &self.toast_text) + 42).clamp(200, 440);
-            let tx = WIDTH as i32 - tw - 16;
-            let ty = if seal_visible { seal_y + 44 } else { seal_y };
-            draw_soft_shadow(fb, tx, ty, tw, 36, 12.0);
-            fill_vibrancy_glass(fb, blur, tx, ty, tw, 36, 12.0, pal.topbar_bg, 236, pal.topbar_rim, pal.topbar_rim_alpha);
-            fill_aa_circle(fb, (tx + 16) as f32, (ty + 18) as f32, 3.8, pal.accent, 255);
-            let msg = self.toast_text.clone();
-            self.text.draw_clipped(fb, FontKind::SansMedium, 12, tx + 28, ty + 11, tx + tw - 12, &msg, pal.ink_primary, 252);
+            let total = self.toast_total_ms.max(600);
+            let elapsed = total.saturating_sub(self.toast_ttl_ms);
+            let enter_p = (elapsed as f32 / 160.0).clamp(0.0, 1.0);
+            let inv = 1.0 - enter_p;
+            let enter_e = 1.0 - inv * inv * inv;
+            let exit_e = (self.toast_ttl_ms as f32 / 220.0).clamp(0.0, 1.0);
+            let vis = (enter_e * exit_e).clamp(0.0, 1.0);
+            if vis >= 0.02 {
+                let tw = (self.text.measure(FontKind::SansMedium, 12, &self.toast_text) + 42).clamp(180, 420);
+                let slide_off = ((1.0 - enter_e) * 14.0).round() as i32;
+                let tx = (toast_right_x - tw + slide_off).max(16);
+                let ty = if seal_visible { seal_y + 44 } else { seal_y };
+                let base_a = if self.high_contrast { 250.0 } else { 238.0 };
+                let toast_rad = pal.radius.clamp(8.0, 14.0);
+                draw_subtle_shadow(fb, tx, ty, tw, 36, toast_rad, 12, 5, 76.0 * vis);
+                fill_vibrancy_glass(
+                    fb,
+                    blur,
+                    tx,
+                    ty,
+                    tw,
+                    36,
+                    toast_rad,
+                    pal.topbar_bg,
+                    (base_a * vis) as u8,
+                    pal.topbar_rim,
+                    ((pal.topbar_rim_alpha as f32) * vis) as u8,
+                );
+                fill_aa_circle(fb, (tx + 16) as f32, (ty + 18) as f32, 3.8, pal.accent, (255.0 * vis) as u8);
+                let msg = self.toast_text.clone();
+                self.text.draw_clipped(
+                    fb,
+                    FontKind::SansMedium,
+                    12,
+                    tx + 28,
+                    ty + 11,
+                    tx + tw - 12,
+                    &msg,
+                    pal.ink_primary,
+                    (252.0 * vis) as u8,
+                );
+            }
         }
 
         // 9. Animated Right-to-Left Slide-In "GAMING MODE ON" HUD Toast & Animated `Alt+Shift` Layout HUD
         if self.gaming_toast.active {
-            self.draw_gaming_toast(fb, blur, atlas, atlas_ready);
+            self.draw_gaming_toast(fb, blur, atlas, atlas_ready, toast_right_x);
         }
         if self.alt_shift_hud_ttl_ms > 0 {
             self.draw_alt_shift_hud(fb, blur);
@@ -6618,233 +8474,203 @@ impl Desktop {
         let Some(dlg) = self.system_dialog.clone() else {
             return;
         };
-        let (acc, _) = self.accent();
-        let p_fg = accent_fg(acc);
+        let pal = self.design.palette();
+        // Semantic modal backdrop scrim so Day & Midnight OLED dialogs pop cleanly above windows!
+        let scrim_col = if pal.is_light { 0x0F172A } else { 0x030712 };
+        let scrim_a = if pal.is_light { 68 } else { 128 };
+        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
+
+        let dlg_rad = pal.radius.clamp(8.0, 18.0);
+        let dlg_alpha = if self.high_contrast { 252 } else { pal.window_alpha.max(244) };
+        let dest_bg = 0xDC2626u32;
+        let dest_hov = 0xB91C1Cu32;
         match dlg {
             SystemDialog::PermissionAlert { icon_slot, title, message } => {
-                // Fixed 320px wide macOS frosted permission prompt (`[Don't Allow]` | `[Allow]`)
                 let (dx, dy, dw, dh) = (480, 232, 320, 224);
-                draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1C1C23, 248, 0xFFFFFF, 30);
+                draw_soft_shadow(fb, dx, dy, dw, dh, dlg_rad);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, dlg_rad, pal.window_bg, dlg_alpha, pal.border, pal.border_alpha.saturating_add(24));
 
-                blit_squircle_icon(fb, dx + (dw - 48) / 2, dy + 22, 48, 12.0, atlas, icon_slot, atlas_ready, 0xFFFFFF, 36);
+                blit_squircle_icon(fb, dx + (dw - 48) / 2, dy + 22, 48, 12.0, atlas, icon_slot, atlas_ready, pal.card_border, 48);
 
-                // Word-wrapped bold centered title
+                let by = dy + dh - 48;
                 let mut ty = dy + 84;
                 let max_w = dw - 44;
                 let mut line = String::new();
                 for word in title.split_whitespace() {
                     let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
                     if self.text.measure(FontKind::SansSemiBold, 14, &cand) > max_w && !line.is_empty() {
-                        let lw = self.text.measure(FontKind::SansSemiBold, 14, &line);
-                        self.text.draw(fb, FontKind::SansSemiBold, 14, dx + (dw - lw) / 2, ty, &line, INK, 255);
+                        if ty < by - 26 {
+                            let lw = self.text.measure(FontKind::SansSemiBold, 14, &line);
+                            self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &line, pal.ink_primary, 255);
+                        }
                         ty += 19;
                         line = word.to_string();
                     } else {
                         line = cand;
                     }
                 }
-                if !line.is_empty() {
+                if !line.is_empty() && ty < by - 24 {
                     let lw = self.text.measure(FontKind::SansSemiBold, 14, &line);
-                    self.text.draw(fb, FontKind::SansSemiBold, 14, dx + (dw - lw) / 2, ty, &line, INK, 255);
+                    self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &line, pal.ink_primary, 255);
                     ty += 24;
                 }
 
-                // Word-wrapped muted 1-sentence subtitle
                 let mut sub = String::new();
                 for word in message.split_whitespace() {
                     let cand = if sub.is_empty() { word.to_string() } else { format!("{sub} {word}") };
                     if self.text.measure(FontKind::SansRegular, 12, &cand) > max_w && !sub.is_empty() {
-                        let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
-                        self.text.draw(fb, FontKind::SansRegular, 12, dx + (dw - lw) / 2, ty, &sub, MUTED, 232);
+                        if ty + 14 < by - 8 {
+                            let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
+                            self.text.draw_clipped(fb, FontKind::SansRegular, 12, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &sub, pal.ink_secondary, 238);
+                        }
                         ty += 16;
                         sub = word.to_string();
                     } else {
                         sub = cand;
                     }
                 }
-                if !sub.is_empty() {
+                if !sub.is_empty() && ty + 14 < by - 6 {
                     let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
-                    self.text.draw(fb, FontKind::SansRegular, 12, dx + (dw - lw) / 2, ty, &sub, MUTED, 232);
+                    self.text.draw_clipped(fb, FontKind::SansRegular, 12, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &sub, pal.ink_secondary, 238);
                 }
 
-                // Equal side-by-side buttons: [Don't Allow] | [Allow]
-                let by = dy + dh - 48;
-                draw_neutral_btn(fb, &mut self.text, dx + 18, by, 136, 32, "Don't Allow", false);
-                fill_rounded_rect(fb, dx + 166, by, 136, 32, 8.0, acc, 252);
+                let hov_no = (dx + 18..=dx + 154).contains(&self.mouse_x) && (by..=by + 32).contains(&self.mouse_y);
+                let hov_yes = (dx + 166..=dx + 302).contains(&self.mouse_x) && (by..=by + 32).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, dx + 18, by, 136, 32, "Don't Allow", hov_no);
+                fill_rounded_rect(fb, dx + 166, by, 136, 32, 8.0, if hov_yes { pal.accent_hi } else { pal.accent }, 255);
                 let aw = self.text.measure(FontKind::SansSemiBold, 12, "Allow");
-                self.text.draw(fb, FontKind::SansSemiBold, 12, dx + 166 + (136 - aw) / 2, by + 9, "Allow", p_fg, 255);
+                self.text.draw(fb, FontKind::SansSemiBold, 12, dx + 166 + (136 - aw) / 2, by + 9, "Allow", pal.ink_on_accent, 255);
             }
             SystemDialog::ConfirmRemove { title, message, .. } => {
-                // Fixed 320px wide confirmation alert (`[Cancel]` | `[Remove]`)
                 let (dx, dy, dw, dh) = (480, 256, 320, 174);
-                draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1C1C23, 248, 0xFFFFFF, 30);
+                draw_soft_shadow(fb, dx, dy, dw, dh, dlg_rad);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, dlg_rad, pal.window_bg, dlg_alpha, pal.border, pal.border_alpha.saturating_add(24));
 
+                let by = dy + dh - 48;
                 let tw = self.text.measure(FontKind::SansSemiBold, 15, &title);
-                self.text.draw(fb, FontKind::SansSemiBold, 15, dx + (dw - tw) / 2, dy + 28, &title, INK, 255);
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + ((dw - tw) / 2).max(18), dy + 26, dx + dw - 18, &title, pal.ink_primary, 255);
 
                 let max_w = dw - 44;
-                let mut ty = dy + 58;
+                let mut ty = dy + 56;
                 let mut sub = String::new();
                 for word in message.split_whitespace() {
                     let cand = if sub.is_empty() { word.to_string() } else { format!("{sub} {word}") };
                     if self.text.measure(FontKind::SansRegular, 12, &cand) > max_w && !sub.is_empty() {
-                        let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
-                        self.text.draw(fb, FontKind::SansRegular, 12, dx + (dw - lw) / 2, ty, &sub, MUTED, 232);
+                        if ty + 14 < by - 8 {
+                            let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
+                            self.text.draw_clipped(fb, FontKind::SansRegular, 12, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &sub, pal.ink_secondary, 238);
+                        }
                         ty += 17;
                         sub = word.to_string();
                     } else {
                         sub = cand;
                     }
                 }
-                if !sub.is_empty() {
+                if !sub.is_empty() && ty + 14 < by - 6 {
                     let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
-                    self.text.draw(fb, FontKind::SansRegular, 12, dx + (dw - lw) / 2, ty, &sub, MUTED, 232);
+                    self.text.draw_clipped(fb, FontKind::SansRegular, 12, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &sub, pal.ink_secondary, 238);
                 }
 
-                let by = dy + dh - 48;
-                draw_neutral_btn(fb, &mut self.text, dx + 18, by, 136, 32, "Cancel", false);
-                fill_rounded_rect(fb, dx + 166, by, 136, 32, 8.0, CRIMSON, 250);
+                let hov_cancel = (dx + 18..=dx + 154).contains(&self.mouse_x) && (by..=by + 32).contains(&self.mouse_y);
+                let hov_rm = (dx + 166..=dx + 302).contains(&self.mouse_x) && (by..=by + 32).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, dx + 18, by, 136, 32, "Cancel", hov_cancel);
+                fill_rounded_rect(fb, dx + 166, by, 136, 32, 8.0, if hov_rm { dest_hov } else { dest_bg }, 255);
                 let rw = self.text.measure(FontKind::SansSemiBold, 12, "Remove");
                 self.text.draw(fb, FontKind::SansSemiBold, 12, dx + 166 + (136 - rw) / 2, by + 9, "Remove", 0xFFFFFF, 255);
             }
             SystemDialog::InstallingApp { app_name, icon_slot, is_win_exe, preparing, elapsed_ms } => {
-                // Transparent human install/open sheet (`Installing "WinRAR"...` / `Preparing support files...`)
                 let (dx, dy, dw, dh) = (480, 268, 320, 152);
-                draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1C1C23, 248, 0xFFFFFF, 30);
+                draw_soft_shadow(fb, dx, dy, dw, dh, dlg_rad);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, dlg_rad, pal.window_bg, dlg_alpha, pal.border, pal.border_alpha.saturating_add(24));
 
                 let ix = dx + 22;
                 let iy = dy + 28;
                 if is_win_exe {
-                    draw_win_exe_icon(fb, ix, iy, 44, acc, false);
+                    draw_win_exe_icon(fb, ix, iy, 44, pal.accent, false);
                 } else {
-                    blit_squircle_icon(fb, ix, iy, 44, 11.0, atlas, icon_slot, atlas_ready, 0xFFFFFF, 34);
+                    blit_squircle_icon(fb, ix, iy, 44, 11.0, atlas, icon_slot, atlas_ready, pal.card_border, 48);
                 }
                 let heading = if preparing {
                     format!("Installing “{app_name}”...")
                 } else {
                     format!("Opening “{app_name}”...")
                 };
-                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, dx + 80, dy + 32, dx + dw - 20, &heading, INK, 255);
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, dx + 80, dy + 32, dx + dw - 20, &heading, pal.ink_primary, 255);
                 let sub = if preparing { "Preparing support files..." } else { "Almost ready..." };
-                self.text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 80, dy + 54, dx + dw - 20, sub, MUTED, 225);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 80, dy + 54, dx + dw - 20, sub, pal.ink_secondary, 236);
 
-                // Single clean 4px accent progress bar
                 let pct = ((elapsed_ms as f32 / 2200.0).clamp(0.18, 0.96) * 100.0) as i32;
-                fill_rounded_rect(fb, dx + 22, dy + 106, dw - 44, 4, 2.0, 0x2C2C36, 255);
-                fill_rounded_rect(fb, dx + 22, dy + 106, ((dw - 44) * pct) / 100, 4, 2.0, acc, 255);
+                fill_rounded_rect(fb, dx + 22, dy + 106, dw - 44, 5, 2.5, pal.control_track, 240);
+                fill_rounded_rect(fb, dx + 22, dy + 106, ((dw - 44) * pct) / 100, 5, 2.5, pal.accent, 255);
             }
             SystemDialog::MalwareBlocked { filename, threat_name, risk_score, reason } => {
-                // Clean 360px macOS frosted Gatekeeper / Malware Guard alert
                 let (dx, dy, dw, dh) = (460, 214, 360, 256);
-                draw_soft_shadow(fb, dx, dy, dw, dh, 14.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 14.0, 0x1A1820, 250, 0xFFFFFF, 30);
+                draw_soft_shadow(fb, dx, dy, dw, dh, dlg_rad);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, dlg_rad, pal.window_bg, dlg_alpha, pal.border, pal.border_alpha.saturating_add(24));
 
-                // Minimal monochrome crimson shield emblem
                 let cx = dx + dw / 2;
-                fill_rounded_rect(fb, cx - 24, dy + 22, 48, 48, 13.0, CRIMSON, 42);
-                draw_rounded_border(fb, cx - 24, dy + 22, 48, 48, 13.0, CRIMSON, 170);
+                let by = dy + dh - 50;
+                fill_rounded_rect(fb, cx - 24, dy + 22, 48, 48, 13.0, pal.status_red, if pal.is_light { 28 } else { 42 });
+                draw_rounded_border(fb, cx - 24, dy + 22, 48, 48, 13.0, pal.status_red, 175);
                 let ex_w = self.text.measure(FontKind::SansSemiBold, 22, "!");
-                self.text.draw(fb, FontKind::SansSemiBold, 22, cx - ex_w / 2, dy + 32, "!", CRIMSON, 255);
+                self.text.draw(fb, FontKind::SansSemiBold, 22, cx - ex_w / 2, dy + 32, "!", pal.status_red, 255);
 
                 let heading = format!("“{filename}” was blocked");
                 let hw = self.text.measure(FontKind::SansSemiBold, 14, &heading);
-                self.text.draw_clipped(
-                    fb,
-                    FontKind::SansSemiBold,
-                    14,
-                    dx + ((dw - hw) / 2).max(18),
-                    dy + 84,
-                    dx + dw - 18,
-                    &heading,
-                    INK,
-                    255,
-                );
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, dx + ((dw - hw) / 2).max(18), dy + 84, dx + dw - 18, &heading, pal.ink_primary, 255);
 
-                // Subtle classification pill
                 let badge = format!("{threat_name} · Risk {risk_score}/100");
                 let bw = (self.text.measure(FontKind::MonoRegular, 10, &badge) + 20).min(dw - 36);
                 let bx = dx + (dw - bw) / 2;
-                fill_rounded_rect(fb, bx, dy + 110, bw, 22, 6.0, CRIMSON, 32);
-                draw_rounded_border(fb, bx, dy + 110, bw, 22, 6.0, CRIMSON, 110);
+                fill_rounded_rect(fb, bx, dy + 110, bw, 22, 6.0, pal.status_red, if pal.is_light { 24 } else { 36 });
+                draw_rounded_border(fb, bx, dy + 110, bw, 22, 6.0, pal.status_red, 120);
                 let btw = self.text.measure(FontKind::MonoRegular, 10, &badge);
-                self.text.draw_clipped(
-                    fb,
-                    FontKind::MonoRegular,
-                    10,
-                    bx + ((bw - btw) / 2).max(8),
-                    dy + 115,
-                    bx + bw - 8,
-                    &badge,
-                    0xFF9EA8,
-                    255,
-                );
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, bx + ((bw - btw) / 2).max(8), dy + 115, bx + bw - 8, &badge, if pal.is_light { 0xB91C1C } else { 0xFCA5A5 }, 255);
 
-                // Word-wrapped calm explanation
                 let max_w = dw - 44;
                 let mut ty = dy + 144;
                 let mut sub = String::new();
                 for word in reason.split_whitespace() {
                     let cand = if sub.is_empty() { word.to_string() } else { format!("{sub} {word}") };
                     if self.text.measure(FontKind::SansRegular, 12, &cand) > max_w && !sub.is_empty() {
-                        let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
-                        self.text.draw(fb, FontKind::SansRegular, 12, dx + (dw - lw) / 2, ty, &sub, MUTED, 232);
+                        if ty + 14 < by - 8 {
+                            let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
+                            self.text.draw_clipped(fb, FontKind::SansRegular, 12, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &sub, pal.ink_secondary, 238);
+                        }
                         ty += 16;
                         sub = word.to_string();
                     } else {
                         sub = cand;
                     }
                 }
-                if !sub.is_empty() {
+                if !sub.is_empty() && ty + 14 < by - 6 {
                     let lw = self.text.measure(FontKind::SansRegular, 12, &sub);
-                    self.text.draw(fb, FontKind::SansRegular, 12, dx + (dw - lw) / 2, ty, &sub, MUTED, 232);
+                    self.text.draw_clipped(fb, FontKind::SansRegular, 12, dx + ((dw - lw) / 2).max(18), ty, dx + dw - 18, &sub, pal.ink_secondary, 238);
                 }
 
-                let by = dy + dh - 50;
-                draw_neutral_btn(fb, &mut self.text, dx + 20, by, 154, 34, "Keep Quarantined", false);
-                fill_rounded_rect(fb, dx + 186, by, 154, 34, 8.0, CRIMSON, 250);
+                let hov_keep = (dx + 20..=dx + 174).contains(&self.mouse_x) && (by..=by + 34).contains(&self.mouse_y);
+                let hov_trash = (dx + 186..=dx + 340).contains(&self.mouse_x) && (by..=by + 34).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, dx + 20, by, 154, 34, "Keep Quarantined", hov_keep);
+                fill_rounded_rect(fb, dx + 186, by, 154, 34, 8.0, if hov_trash { dest_hov } else { dest_bg }, 255);
                 let mw = self.text.measure(FontKind::SansSemiBold, 12, "Move to Trash");
                 self.text.draw(fb, FontKind::SansSemiBold, 12, dx + 186 + (154 - mw) / 2, by + 10, "Move to Trash", 0xFFFFFF, 255);
             }
             SystemDialog::CrashRecovered { headline, resolved_sym, qr_url } => {
-                // Clean 420px macOS post-crash recovery sheet with scannable Offline QR Panic Code
                 let (dx, dy, dw, dh) = (430, 170, 420, 344);
-                draw_soft_shadow(fb, dx, dy, dw, dh, 16.0);
-                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, 16.0, 0x1A1B23, 252, 0xFFFFFF, 32);
+                draw_soft_shadow(fb, dx, dy, dw, dh, dlg_rad);
+                fill_vibrancy_glass(fb, blur, dx, dy, dw, dh, dlg_rad, pal.window_bg, dlg_alpha, pal.border, pal.border_alpha.saturating_add(24));
 
                 let hw = self.text.measure(FontKind::SansSemiBold, 15, &headline);
-                self.text.draw_clipped(
-                    fb,
-                    FontKind::SansSemiBold,
-                    15,
-                    dx + ((dw - hw) / 2).max(20),
-                    dy + 22,
-                    dx + dw - 20,
-                    &headline,
-                    INK,
-                    255,
-                );
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 15, dx + ((dw - hw) / 2).max(20), dy + 22, dx + dw - 20, &headline, pal.ink_primary, 255);
                 let sub = "AQFS snapshot restored cleanly. Scan QR or send anonymously:";
                 let sw = self.text.measure(FontKind::SansRegular, 11, sub);
-                self.text.draw_clipped(
-                    fb,
-                    FontKind::SansRegular,
-                    11,
-                    dx + ((dw - sw) / 2).max(20),
-                    dy + 44,
-                    dx + dw - 20,
-                    sub,
-                    MUTED,
-                    225,
-                );
+                self.text.draw_clipped(fb, FontKind::SansRegular, 11, dx + ((dw - sw) / 2).max(20), dy + 44, dx + dw - 20, sub, pal.ink_secondary, 236);
 
-                // Left: crisp 15x15 Offline QR Panic Matrix on white rounded card
                 let card_x = dx + 24;
                 let card_y = dy + 74;
                 let card_sz = 124;
-                fill_rounded_rect(fb, card_x, card_y, card_sz, card_sz, 10.0, 0xF7F8FA, 255);
+                fill_rounded_rect(fb, card_x, card_y, card_sz, card_sz, 10.0, 0xFFFFFF, 255);
+                draw_rounded_border(fb, card_x, card_y, card_sz, card_sz, 10.0, pal.card_border, pal.card_border_alpha);
                 let qx = card_x + 12;
                 let qy = card_y + 12;
                 let cell = 6;
@@ -6869,47 +8695,28 @@ impl Desktop {
                     }
                 }
 
-                // Right: DWARF frame + zero-PII guarantee
                 let rx = dx + 164;
-                let rw = dw - 186;
-                fill_rounded_rect(fb, rx, card_y, rw, 124, 10.0, 0x11121A, 220);
-                draw_rounded_border(fb, rx, card_y, rw, 124, 10.0, 0xFFFFFF, 22);
-                self.text.draw(fb, FontKind::SansSemiBold, 11, rx + 12, card_y + 12, "DWARF Stack Frame", INK, 240);
-                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 32, rx + rw - 10, &resolved_sym, GOLD_HI, 255);
-                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 52, rx + rw - 10, "PCI: 144d:a808 · NVMe", MUTED, 230);
-                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 72, rx + rw - 10, "PII Scrubbed: 0 IPs / 0 Users", VERDIGRIS, 255);
-                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 94, rx + rw - 10, &qr_url, acc, 240);
+                let rw = dw - 188;
+                fill_rounded_rect(fb, rx, card_y, rw, 124, 10.0, pal.card_bg, 245);
+                draw_rounded_border(fb, rx, card_y, rw, 124, 10.0, pal.card_border, pal.card_border_alpha);
+                self.text.draw(fb, FontKind::SansSemiBold, 11, rx + 12, card_y + 12, "DWARF Stack Frame", pal.ink_primary, 248);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 32, rx + rw - 10, &resolved_sym, pal.status_amber, 255);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 52, rx + rw - 10, "PCI: 144d:a808 · NVMe", pal.ink_secondary, 236);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 72, rx + rw - 10, "PII Scrubbed: 0 IPs / 0 Users", pal.status_green, 255);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, card_y + 94, rx + rw - 10, &qr_url, pal.accent, 245);
 
-                // Bottom clean human summary bar
-                fill_rounded_rect(fb, dx + 24, dy + 214, dw - 48, 56, 9.0, 0xFFFFFF, 12);
-                self.text.draw_clipped(
-                    fb,
-                    FontKind::SansRegular,
-                    11,
-                    dx + 36,
-                    dy + 224,
-                    dx + dw - 36,
-                    "Includes kernel build, hardware PCI IDs, and scrubbed stack frames.",
-                    INK,
-                    235,
-                );
-                self.text.draw_clipped(
-                    fb,
-                    FontKind::SansRegular,
-                    11,
-                    dx + 36,
-                    dy + 244,
-                    dx + dw - 36,
-                    "No personal files, passwords, usernames, or IP addresses are sent.",
-                    MUTED,
-                    220,
-                );
+                fill_rounded_rect(fb, dx + 24, dy + 214, dw - 48, 56, 9.0, pal.card_elevated, 240);
+                draw_rounded_border(fb, dx + 24, dy + 214, dw - 48, 56, 9.0, pal.card_border, pal.card_border_alpha);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 36, dy + 224, dx + dw - 36, "Includes kernel build, hardware PCI IDs, and scrubbed stack frames.", pal.ink_primary, 240);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 11, dx + 36, dy + 244, dx + dw - 36, "No personal files, passwords, usernames, or IP addresses are sent.", pal.ink_secondary, 230);
 
                 let by = dy + dh - 50;
-                draw_neutral_btn(fb, &mut self.text, dx + 24, by, 180, 34, "Ignore", false);
-                fill_rounded_rect(fb, dx + 216, by, 180, 34, 8.0, acc, 252);
+                let hov_ign = (dx + 24..=dx + 204).contains(&self.mouse_x) && (by..=by + 34).contains(&self.mouse_y);
+                let hov_send = (dx + 216..=dx + 396).contains(&self.mouse_x) && (by..=by + 34).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, dx + 24, by, 180, 34, "Ignore", hov_ign);
+                fill_rounded_rect(fb, dx + 216, by, 180, 34, 8.0, if hov_send { pal.accent_hi } else { pal.accent }, 255);
                 let sw2 = self.text.measure(FontKind::SansSemiBold, 12, "Send to Ammqr");
-                self.text.draw(fb, FontKind::SansSemiBold, 12, dx + 216 + (180 - sw2) / 2, by + 10, "Send to Ammqr", p_fg, 255);
+                self.text.draw(fb, FontKind::SansSemiBold, 12, dx + 216 + (180 - sw2) / 2, by + 10, "Send to Ammqr", pal.ink_on_accent, 255);
             }
         }
     }
@@ -6923,7 +8730,9 @@ impl Desktop {
         if !self.desktop_ws.show_icons {
             return;
         }
-        let (acc, acc_hi) = self.accent();
+        let pal = self.design.palette();
+        let acc = pal.accent;
+        let acc_hi = pal.accent_hi;
         let (cw, ch) = self.desktop_ws.icon_size.cell_dims();
         let base_px = self.desktop_ws.anim_icon_px;
         let items = self.desktop_ws.items.clone();
@@ -6939,7 +8748,7 @@ impl Desktop {
 
             if it.selected {
                 fill_rounded_rect(fb, cell_x, cell_y, cell_w, cell_h, 11.0, acc, 42);
-                draw_rounded_border(fb, cell_x, cell_y, cell_w, cell_h, 11.0, acc_hi, 138);
+                draw_rounded_border(fb, cell_x, cell_y, cell_w, cell_h, 11.0, acc_hi, 145);
             }
 
             match &it.kind {
@@ -6961,41 +8770,62 @@ impl Desktop {
                     draw_image_artwork(fb, &it.name, *accent, *rot_deg, ix, iy, sz, sz, r);
                 }
                 DesktopItemKind::DocFile { accent } => {
-                    draw_file_icon_scaled(fb, ix, iy, sz, *accent);
+                    draw_file_icon_scaled_themed(fb, ix, iy, sz, *accent, pal.is_light);
                 }
             }
 
-            // Label pill or crisp centered inline live keyboard rename input (with select-all highlight & blinking caret!)
+            // Label pill or crisp Tri-Mode centered inline live keyboard rename input (stem-only select-all!)
             let ly = iy + sz + 5;
             if self.renaming_icon_id == Some(it.id) {
-                let buf = self.rename_buf.clone();
-                let text_w = self.text.measure(FontKind::SansSemiBold, 11, &buf);
+                let stem = self.rename_buf.clone();
+                let shown = format!("{stem}{}", self.rename_ext);
+                let text_w = self.text.measure(FontKind::SansSemiBold, 11, &shown);
+                let stem_w = self.text.measure(FontKind::SansSemiBold, 11, &stem);
                 let edit_w = (text_w + 18).clamp(84, 176);
                 let ex = (cell_x + (cell_w - edit_w) / 2).clamp(8, WIDTH as i32 - edit_w - 8);
-                fill_rounded_rect(fb, ex, ly - 3, edit_w, 22, 6.0, 0x0E0F14, 252);
-                draw_rounded_border(fb, ex, ly - 3, edit_w, 22, 6.0, acc_hi, 235);
+                fill_rounded_rect(fb, ex, ly - 3, edit_w, 22, 6.0, pal.card_bg, 254);
+                draw_rounded_border(fb, ex, ly - 3, edit_w, 22, 6.0, pal.accent, 240);
                 let drawn_w = text_w.min(edit_w - 14);
                 let tx = ex + (edit_w - drawn_w) / 2;
-                if self.rename_select_all && !buf.is_empty() {
-                    fill_rounded_rect(fb, tx - 3, ly - 1, drawn_w + 6, 18, 3.5, acc, 128);
+                let hl_w = stem_w.min(edit_w - 12);
+                if self.rename_select_all && !stem.is_empty() {
+                    fill_rounded_rect(fb, tx - 2, ly - 1, hl_w + 4, 18, 3.5, pal.accent, if pal.is_light { 75 } else { 125 });
                 }
-                self.text.draw_clipped(fb, FontKind::SansSemiBold, 11, tx, ly + 1, ex + edit_w - 6, &buf, INK, 255);
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 11, tx, ly + 1, ex + edit_w - 6, &shown, pal.ink_primary, 255);
                 if !self.rename_select_all && (self.tick_ms / 420).is_multiple_of(2) {
-                    let cx = (tx + drawn_w + 1).min(ex + edit_w - 5);
-                    fill_rect_alpha(fb, cx, ly + 1, 2, 14, acc_hi, 250);
+                    let cx = (tx + hl_w + 1).min(ex + edit_w - 5);
+                    fill_rect_alpha(fb, cx, ly + 1, 2, 14, pal.accent, 250);
                 }
             } else {
                 let fsz = if self.desktop_ws.icon_size == DesktopIconSize::Small { 10 } else { 11 };
-                let max_lw = cell_w + 34;
-                let lw = self.text.measure(FontKind::SansSemiBold, fsz, &it.name).min(max_lw);
-                let lx = (cell_x + (cell_w - lw) / 2).clamp(8, WIDTH as i32 - lw - 8);
-                if self.light_mode {
-                    fill_rounded_rect(fb, lx - 6, ly - 1, lw + 12, 17, 6.0, 0xFFFFFF, if it.selected { 242 } else { 205 });
-                    draw_rounded_border(fb, lx - 6, ly - 1, lw + 12, 17, 6.0, if it.selected { 0x0284C7 } else { 0xCBD5E1 }, if it.selected { 220 } else { 145 });
-                    self.text.draw_clipped(fb, FontKind::SansSemiBold, fsz, lx, ly + 1, lx + lw + 2, &it.name, 0x0F172A, 252);
+                // Clean ellipsis truncation fitting cell width so long filenames NEVER overflow pill edges!
+                let max_lw = (cell_w + 14).max(74);
+                let display = if self.text.measure(FontKind::SansSemiBold, fsz, &it.name) <= max_lw {
+                    it.name.clone()
                 } else {
-                    fill_rounded_rect(fb, lx - 5, ly - 1, lw + 10, 17, 5.0, 0x0A0B0F, if it.selected { 210 } else { 145 });
-                    self.text.draw_clipped(fb, FontKind::SansSemiBold, fsz, lx, ly + 1, lx + lw + 2, &it.name, INK, 250);
+                    let mut out = String::new();
+                    for ch in it.name.chars() {
+                        let cand = format!("{out}{ch}…");
+                        if self.text.measure(FontKind::SansSemiBold, fsz, &cand) > max_lw {
+                            break;
+                        }
+                        out.push(ch);
+                    }
+                    format!("{out}…")
+                };
+                let lw = self.text.measure(FontKind::SansSemiBold, fsz, &display).min(max_lw);
+                let pill_w = lw + 14;
+                let px = (cell_x + (cell_w - pill_w) / 2).clamp(6, WIDTH as i32 - pill_w - 6);
+                let lx = px + 7;
+                let bright_desk = self.design.mode == ThemeMode::Day
+                    || matches!(self.design.wallpaper_idx, 0 | 4 | 5 | 10);
+                if bright_desk {
+                    fill_rounded_rect(fb, px, ly - 1, pill_w, 18, 6.0, 0xFFFFFF, if it.selected { 248 } else { 228 });
+                    draw_rounded_border(fb, px, ly - 1, pill_w, 18, 6.0, if it.selected { acc } else { 0x94A3B8 }, if it.selected { 235 } else { 155 });
+                    self.text.draw_clipped(fb, FontKind::SansSemiBold, fsz, lx, ly + 1, px + pill_w - 5, &display, 0x0F172A, 255);
+                } else {
+                    fill_rounded_rect(fb, px, ly - 1, pill_w, 18, 6.0, 0x0A0B0F, if it.selected { 220 } else { 165 });
+                    self.text.draw_clipped(fb, FontKind::SansSemiBold, fsz, lx, ly + 1, px + pill_w - 5, &display, INK, 252);
                 }
             }
         }
@@ -7023,14 +8853,25 @@ impl Desktop {
         let mx = self.ctx_menu.x;
         let my = self.ctx_menu.y;
         let mw = 232;
+        let desktop_can_pin = |id: u32| -> bool {
+            self.desktop_ws.items.iter().find(|i| i.id == id).is_some_and(|it| {
+                matches!(
+                    it.kind,
+                    DesktopItemKind::Folder { .. }
+                        | DesktopItemKind::AqpApp { .. }
+                        | DesktopItemKind::WinExe { .. }
+                )
+            })
+        };
         let mh = match self.ctx_menu.target {
             ContextMenuTarget::EmptyDesktop => 274,
-            ContextMenuTarget::DesktopItem(_) => 176,
+            ContextMenuTarget::DesktopItem(id) => if desktop_can_pin(id) { 210 } else { 182 },
             ContextMenuTarget::DockPinned(_) => 76,
             ContextMenuTarget::VaultItem(_) => 214,
             ContextMenuTarget::VaultEmpty => 126,
         };
-        draw_soft_shadow(fb, mx, my, mw, mh, 13.0);
+        let cm_rad = pal.radius.clamp(8.0, 16.0);
+        draw_soft_shadow(fb, mx, my, mw, mh, cm_rad);
         fill_vibrancy_glass(
             fb,
             blur,
@@ -7038,7 +8879,7 @@ impl Desktop {
             my,
             mw,
             mh,
-            13.0,
+            cm_rad,
             pal.window_bg,
             242,
             pal.border,
@@ -7071,8 +8912,8 @@ impl Desktop {
 
         match self.ctx_menu.target {
             ContextMenuTarget::EmptyDesktop => {
-                draw_row(fb, &mut self.text, 8, "New Folder", "", ink, in_x && (6..=34).contains(&rmy));
-                draw_row(fb, &mut self.text, 38, "New Document", "", ink, in_x && (36..=64).contains(&rmy));
+                draw_row(fb, &mut self.text, 8, "New Folder", "", ink, in_x && (8..=32).contains(&rmy));
+                draw_row(fb, &mut self.text, 38, "New Document", "", ink, in_x && (38..=62).contains(&rmy));
                 fill_rect_alpha(fb, mx + 12, my + 69, mw - 24, 1, pal.divider, pal.divider_alpha);
 
                 self.text.draw(fb, FontKind::SansRegular, 12, mx + 14, my + 82, "Icon Size", muted, 235);
@@ -7083,9 +8924,11 @@ impl Desktop {
                 ];
                 for (sz, lbl, sx) in sizes {
                     let act = self.desktop_ws.icon_size == sz;
-                    fill_rounded_rect(fb, mx + sx, my + 77, 34, 22, 6.0, if act { acc } else { pal.pill_bg }, 245);
+                    let pill_hov = (mx + sx..=mx + sx + 34).contains(&self.mouse_x) && (my + 77..=my + 99).contains(&self.mouse_y);
+                    let bg = if act { acc } else if pill_hov { pal.card_hover } else { pal.pill_bg };
+                    fill_rounded_rect(fb, mx + sx, my + 77, 34, 22, 6.0, bg, 245);
                     if !act {
-                        draw_rounded_border(fb, mx + sx, my + 77, 34, 22, 6.0, pal.card_border, pal.card_border_alpha);
+                        draw_rounded_border(fb, mx + sx, my + 77, 34, 22, 6.0, if pill_hov { acc } else { pal.card_border }, pal.card_border_alpha);
                     }
                     let lw = self.text.measure(FontKind::SansSemiBold, 10, lbl);
                     self.text.draw(fb, FontKind::SansSemiBold, 10, mx + sx + (34 - lw) / 2, my + 82, lbl, if act { p_fg } else { ink }, 252);
@@ -7099,11 +8942,11 @@ impl Desktop {
                     "Auto-Arrange Grid",
                     if self.desktop_ws.auto_arrange { "On" } else { "Off" },
                     ink,
-                    in_x && (110..=138).contains(&rmy),
+                    in_x && (110..=134).contains(&rmy),
                 );
                 let sort_lbl = format!("Sort By: {}", self.desktop_ws.sort_mode.label());
-                draw_row(fb, &mut self.text, 140, &sort_lbl, "", ink, in_x && (140..=168).contains(&rmy));
-                draw_row(fb, &mut self.text, 170, "Clean Up Grid", "", ink, in_x && (170..=198).contains(&rmy));
+                draw_row(fb, &mut self.text, 140, &sort_lbl, "", ink, in_x && (140..=164).contains(&rmy));
+                draw_row(fb, &mut self.text, 170, "Clean Up Grid", "", ink, in_x && (170..=194).contains(&rmy));
                 fill_rect_alpha(fb, mx + 12, my + 201, mw - 24, 1, pal.divider, pal.divider_alpha);
                 draw_row(
                     fb,
@@ -7112,31 +8955,42 @@ impl Desktop {
                     "Show Desktop Icons",
                     if self.desktop_ws.show_icons { "On" } else { "Off" },
                     ink,
-                    in_x && (204..=232).contains(&rmy),
+                    in_x && (205..=229).contains(&rmy),
                 );
-                draw_row(fb, &mut self.text, 237, "Appearance Settings...", "", ink, in_x && (236..=268).contains(&rmy));
+                draw_row(fb, &mut self.text, 237, "Appearance Settings...", "", ink, in_x && (237..=264).contains(&rmy));
             }
             ContextMenuTarget::DesktopItem(id) => {
+                let can_pin = desktop_can_pin(id);
                 let pinned = self
                     .desktop_ws
                     .items
                     .iter()
                     .find(|i| i.id == id)
                     .is_some_and(|i| self.desktop_ws.is_pinned_on_dock(&i.name));
-                draw_row(fb, &mut self.text, 8, "Open", "", ink, in_x && (6..=36).contains(&rmy));
-                draw_row(
-                    fb,
-                    &mut self.text,
-                    38,
-                    if pinned { "Remove from Dock" } else { "Keep in Dock" },
-                    "",
-                    ink,
-                    in_x && (38..=68).contains(&rmy),
-                );
-                draw_row(fb, &mut self.text, 70, "Rename", "", ink, in_x && (70..=100).contains(&rmy));
-                draw_row(fb, &mut self.text, 102, "Duplicate", "", ink, in_x && (102..=132).contains(&rmy));
-                fill_rect_alpha(fb, mx + 12, my + 134, mw - 24, 1, pal.divider, pal.divider_alpha);
-                draw_row(fb, &mut self.text, 140, "Move to Trash", "", danger, in_x && (138..=170).contains(&rmy));
+                draw_row(fb, &mut self.text, 8, "Open", "", ink, in_x && (8..=32).contains(&rmy));
+                draw_row(fb, &mut self.text, 34, "Preview", "Space", ink, in_x && (34..=58).contains(&rmy));
+                draw_row(fb, &mut self.text, 60, "Get Info", "", ink, in_x && (60..=84).contains(&rmy));
+                fill_rect_alpha(fb, mx + 12, my + 88, mw - 24, 1, pal.divider, pal.divider_alpha);
+                let mut ry = 92;
+                if can_pin {
+                    draw_row(
+                        fb,
+                        &mut self.text,
+                        ry,
+                        if pinned { "Remove from Dock" } else { "Keep in Dock" },
+                        "",
+                        ink,
+                        in_x && (ry..=ry + 24).contains(&rmy),
+                    );
+                    ry += 26;
+                }
+                draw_row(fb, &mut self.text, ry, "Rename", "", ink, in_x && (ry..=ry + 24).contains(&rmy));
+                ry += 26;
+                draw_row(fb, &mut self.text, ry, "Duplicate", "", ink, in_x && (ry..=ry + 24).contains(&rmy));
+                ry += 28;
+                fill_rect_alpha(fb, mx + 12, my + ry, mw - 24, 1, pal.divider, pal.divider_alpha);
+                ry += 4;
+                draw_row(fb, &mut self.text, ry, "Move to Trash", "", danger, in_x && (ry..=ry + 24).contains(&rmy));
             }
             ContextMenuTarget::DockPinned(_) => {
                 draw_row(fb, &mut self.text, 8, "Open", "", ink, in_x && (6..=36).contains(&rmy));
@@ -7163,97 +9017,121 @@ impl Desktop {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_gaming_toast(
         &mut self,
         fb: &mut [u8; FB_LEN],
         blur: &[u8; FB_LEN],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
+        right_x: i32,
     ) {
-        let (acc, acc_hi) = self.accent();
-        let gw = 382i32;
+        let pal = self.design.palette();
+        let gw = 412i32;
         let gh = 86i32;
         let gy = 40i32;
-        let target_x = WIDTH as i32 - gw - 18;
+        let target_x = (right_x - gw).max(16);
         let start_x = WIDTH as i32 + 24;
 
         let el = self.gaming_toast.elapsed_ms;
         let dur = self.gaming_toast.duration_ms.max(700);
         let slide_ms = 300u32;
 
-        // Smooth Right-to-Left Spring Slide-In -> Hold -> Smooth Slide-Out
-        let gx = if el < slide_ms {
+        // Smooth Right-to-Left Spring Slide-In -> Hold -> Smooth Slide-Out + shadow fade!
+        let (gx, vis) = if el < slide_ms {
             let p = (el as f32 / slide_ms as f32).clamp(0.0, 1.0);
             let inv = 1.0 - p;
             let ease = 1.0 - inv * inv * inv + 0.028 * (p * std::f32::consts::PI).sin();
-            (start_x as f32 + (target_x - start_x) as f32 * ease).round() as i32
+            ((start_x as f32 + (target_x - start_x) as f32 * ease).round() as i32, p)
         } else if el > dur.saturating_sub(slide_ms) {
             let p = ((el - dur.saturating_sub(slide_ms)) as f32 / slide_ms as f32).clamp(0.0, 1.0);
             let ease = p * p * p;
-            (target_x as f32 + (start_x - target_x) as f32 * ease).round() as i32
+            ((target_x as f32 + (start_x - target_x) as f32 * ease).round() as i32, (1.0 - p).clamp(0.0, 1.0))
         } else {
-            target_x
+            (target_x, 1.0)
         };
+        if vis < 0.02 {
+            return;
+        }
 
-        draw_soft_shadow(fb, gx, gy, gw, gh, 14.0);
-        fill_vibrancy_glass(fb, blur, gx, gy, gw, gh, 14.0, 0x111319, 238, VERDIGRIS, 152);
+        let green = if pal.is_light { 0x047857 } else { pal.status_green };
+        let rad = pal.radius.clamp(8.0, 18.0);
+        let base_a = if self.high_contrast { 252.0 } else { pal.topbar_alpha.max(238) as f32 };
+        draw_subtle_shadow(fb, gx, gy, gw, gh, rad, 14, 6, 88.0 * vis);
+        fill_vibrancy_glass(fb, blur, gx, gy, gw, gh, rad, pal.topbar_bg, (base_a * vis) as u8, green, (158.0 * vis) as u8);
 
-        // Breathing Emerald-Gold Energy Bar on Left Edge
+        // Breathing Emerald Energy Bar on Left Edge
         let pulse = 0.72 + 0.28 * ((self.tick_ms as f32) * 0.008).sin().abs();
-        fill_rounded_rect(fb, gx + 6, gy + 12, 4, gh - 24, 2.0, VERDIGRIS, (255.0 * pulse) as u8);
+        fill_rounded_rect(fb, gx + 6, gy + 12, 4, gh - 24, 2.0, green, (255.0 * pulse * vis) as u8);
 
         // Sculpted Gaming Shield Emblem with subtle expanding energy halo ring
         let icx = (gx + 38) as f32;
         let icy = (gy + 43) as f32;
         if el < 680 {
             let rp = (el as f32 / 680.0).clamp(0.0, 1.0);
-            draw_ring_glow(fb, icx, icy, 18.0 + rp * 14.0, 2.0, VERDIGRIS, ((1.0 - rp) * 180.0) as u8);
+            draw_ring_glow(fb, icx, icy, 18.0 + rp * 14.0, 2.0, green, ((1.0 - rp) * 180.0 * vis) as u8);
         }
-        blit_squircle_icon(fb, gx + 18, gy + 22, 40, 10.0, atlas, AppId::XRay.icon_idx(), atlas_ready, VERDIGRIS, 130);
+        blit_squircle_icon(fb, gx + 18, gy + 22, 40, 10.0, atlas, AppId::XRay.icon_idx(), atlas_ready, green, 128);
 
-        // Header Row: "GAMING MODE ON" + Live Glowing Dot + Predicted FPS Pill
-        fill_aa_circle(fb, (gx + 72) as f32, (gy + 19) as f32, 3.8, VERDIGRIS, (255.0 * pulse) as u8);
-        self.text.draw(fb, FontKind::MonoMedium, 11, gx + 82, gy + 13, "GAMING MODE ON", VERDIGRIS, 255);
+        // Header Row: "GAMING MODE ON" + Live Glowing Dot + WCAG-AA Predicted FPS Pill
+        fill_aa_circle(fb, (gx + 72) as f32, (gy + 19) as f32, 3.8, green, (255.0 * pulse * vis) as u8);
+        self.text.draw(fb, FontKind::MonoMedium, 11, gx + 82, gy + 13, "GAMING MODE ON", green, (255.0 * vis) as u8);
 
-        let fps_lbl = self.gaming_toast.fps_badge.clone();
-        let fw = self.text.measure(FontKind::MonoMedium, 10, &fps_lbl) + 16;
-        let fx = gx + gw - fw - 12;
-        fill_rounded_rect(fb, fx, gy + 11, fw, 19, 5.0, acc, 240);
-        self.text.draw(fb, FontKind::MonoMedium, 10, fx + 8, gy + 15, &fps_lbl, 0x09090B, 255);
+        let fps_lbl = self.gaming_toast.fps_badge.trim().to_string();
+        if !fps_lbl.is_empty() {
+            let fw = self.text.measure(FontKind::MonoMedium, 10, &fps_lbl) + 16;
+            let fx = gx + gw - fw - 12;
+            fill_rounded_rect(fb, fx, gy + 11, fw, 19, 6.0, pal.accent, (248.0 * vis) as u8);
+            self.text.draw(fb, FontKind::MonoMedium, 10, fx + 8, gy + 15, &fps_lbl, pal.ink_on_accent, (255.0 * vis) as u8);
+        }
 
-        // Title Row: Game Name + Engine
-        let title_line = format!("{}  ·  {}", self.gaming_toast.game_title, self.gaming_toast.engine_line);
-        self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, gx + 68, gy + 34, gx + gw - 14, &title_line, INK, 252);
+        // Title Row: Game Name + Engine (zero stray " · " if either empty!)
+        let title_line = match (self.gaming_toast.game_title.trim(), self.gaming_toast.engine_line.trim()) {
+            ("", "") => String::from("WineBridge Gaming Pipeline Active"),
+            (g, "") => g.to_string(),
+            ("", e) => e.to_string(),
+            (g, e) => format!("{g}  ·  {e}"),
+        };
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, gx + 68, gy + 34, gx + gw - 12, &title_line, pal.ink_primary, (252.0 * vis) as u8);
 
-        // Bottom 4 Micro Technical Pills (DX12 VKD3D · DLSS 3.5 · REFLEX · ORACLE AI)
+        // Bottom 4 Micro Technical Pills (WCAG-AA calibrated in Day, Night, and Midnight OLED!)
         let pills = self.gaming_toast.pills;
         let mut px = gx + 68;
         for (pi, pill) in pills.iter().enumerate() {
+            if pill.is_empty() {
+                continue;
+            }
             let pw_p = self.text.measure(FontKind::MonoMedium, 9, pill) + 12;
             if px + pw_p > gx + gw - 10 {
                 break;
             }
             let pcol = match pi {
-                0 => acc_hi,
-                1 => VERDIGRIS,
-                2 => AZURE,
-                _ => if self.telemetry_cfg.enabled { acc } else { MUTED },
+                0 => pal.accent,
+                1 => green,
+                2 => if pal.is_light { 0x1D4ED8 } else { 0x60A5FA },
+                _ => if self.telemetry_cfg.enabled {
+                    if pal.is_light { 0x6D28D9 } else { 0xC4B5FD }
+                } else {
+                    pal.ink_secondary
+                },
             };
-            fill_rounded_rect(fb, px, gy + 57, pw_p, 18, 5.0, pcol, 32);
-            draw_rounded_border(fb, px, gy + 57, pw_p, 18, 5.0, pcol, 78);
-            self.text.draw(fb, FontKind::MonoMedium, 9, px + 6, gy + 61, pill, pcol, 245);
+            fill_rounded_rect(fb, px, gy + 57, pw_p, 18, 5.0, pcol, if pal.is_light { 24 } else { 36 });
+            draw_rounded_border(fb, px, gy + 57, pw_p, 18, 5.0, pcol, if pal.is_light { 110 } else { 90 });
+            self.text.draw(fb, FontKind::MonoMedium, 9, px + 6, gy + 61, pill, pcol, (248.0 * vis) as u8);
             px += pw_p + 5;
         }
     }
 
-    fn draw_traffic_lights(&self, fb: &mut [u8; FB_LEN], wx: i32, wy: i32) {
-        let hover = (wx + 12..=wx + 72).contains(&self.mouse_x)
+    fn draw_traffic_lights(&self, fb: &mut [u8; FB_LEN], wx: i32, wy: i32, focused: bool, pal: &crate::theme::ThemePalette) {
+        let hover = focused
+            && (wx + 12..=wx + 72).contains(&self.mouse_x)
             && (wy + 10..=wy + 32).contains(&self.mouse_y);
-        fill_aa_circle(fb, (wx + 22) as f32, (wy + 21) as f32, 6.0, 0xFF5F56, 255);
-        fill_aa_circle(fb, (wx + 42) as f32, (wy + 21) as f32, 6.0, 0xFFBD2E, 255);
-        fill_aa_circle(fb, (wx + 62) as f32, (wy + 21) as f32, 6.0, 0x27C93F, 255);
+        let lit = focused || hover;
+        let muted = pal.control_track;
+        fill_aa_circle(fb, (wx + 22) as f32, (wy + 21) as f32, 6.0, if lit { 0xFF5F56 } else { muted }, 255);
+        fill_aa_circle(fb, (wx + 42) as f32, (wy + 21) as f32, 6.0, if lit { 0xFFBD2E } else { muted }, 255);
+        fill_aa_circle(fb, (wx + 62) as f32, (wy + 21) as f32, 6.0, if lit { 0x27C93F } else { muted }, 255);
         if hover {
-            // Crisp macOS hover glyphs: x, -, +
             draw_aa_line(fb, (wx + 19) as f32, (wy + 18) as f32, (wx + 25) as f32, (wy + 24) as f32, 0.8, 0x4A0F0C, 220);
             draw_aa_line(fb, (wx + 25) as f32, (wy + 18) as f32, (wx + 19) as f32, (wy + 24) as f32, 0.8, 0x4A0F0C, 220);
             draw_aa_line(fb, (wx + 39) as f32, (wy + 21) as f32, (wx + 45) as f32, (wy + 21) as f32, 0.85, 0x4F3606, 220);
@@ -7265,39 +9143,86 @@ impl Desktop {
     /// Canvas OS-inspired floating desktop clock & minimal translucent status widget on open wallpaper.
     fn draw_desktop_widgets(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
         let pal = self.design.palette();
+        let w_rad = pal.radius.clamp(8.0, 18.0);
+        let w_alpha = if self.high_contrast { 248 } else { pal.topbar_alpha };
+
         if !self.pulse_open {
             let (hrs, mins, _, wday) = self.live_clock_hm_wday();
             let clk = format!("{hrs:02}:{mins:02}");
             let cw = self.text.measure(FontKind::SansSemiBold, 48, &clk);
             let cx = (WIDTH as i32 - cw) / 2;
-            // Subtle soft shadow behind white/slate hero desktop clock for high legibility on all 12 wallpapers
-            let clk_col = if matches!(self.design.wallpaper_idx, 5 | 10) { 0x1E1B4B } else { 0xFFFFFF };
-            if clk_col == 0xFFFFFF {
-                self.text.draw(fb, FontKind::SansSemiBold, 48, cx + 1, 78, &clk, 0x05070B, 90);
+            // Adaptive contrast across all 12 curated wallpapers (including Canvas Botanical #4, HitOS #5, Blush #10!)
+            let dark_ink = matches!(self.design.wallpaper_idx, 4 | 5 | 10);
+            if dark_ink {
+                self.text.draw(fb, FontKind::SansSemiBold, 48, cx, 77, &clk, 0xFFFFFF, 115);
+                self.text.draw(fb, FontKind::SansSemiBold, 48, cx, 76, &clk, 0x0F172A, 248);
+            } else {
+                let sh_a = if self.design.wallpaper_idx == 0 { 135 } else { 98 };
+                self.text.draw(fb, FontKind::SansSemiBold, 48, cx, 79, &clk, 0x05070B, sh_a / 2);
+                self.text.draw(fb, FontKind::SansSemiBold, 48, cx + 1, 78, &clk, 0x05070B, sh_a);
+                self.text.draw(fb, FontKind::SansSemiBold, 48, cx, 76, &clk, 0xFFFFFF, 252);
             }
-            self.text.draw(fb, FontKind::SansSemiBold, 48, cx, 76, &clk, clk_col, 248);
 
             let theme_name = OS_THEMES[self.design.active_theme_idx.min(OS_THEMES.len() - 1)].name;
             let sub = format!("{wday} · Ammqr OS 1.0 · {theme_name}");
             let sw = self.text.measure(FontKind::SansMedium, 12, &sub);
-            let pill_w = (sw + 32).clamp(180, 320);
+            let pill_w = (sw + 32).clamp(180, 324);
             let pill_x = (WIDTH as i32 - pill_w) / 2;
-            fill_vibrancy_glass(fb, blur, pill_x, 136, pill_w, 28, 14.0, pal.topbar_bg, 198, pal.topbar_rim, pal.topbar_rim_alpha);
-            self.text.draw(fb, FontKind::SansMedium, 12, pill_x + (pill_w - sw) / 2, 143, &sub, pal.ink_primary, 244);
+            let pill_hov = (pill_x..=pill_x + pill_w).contains(&self.mouse_x) && (136..=164).contains(&self.mouse_y);
+            draw_subtle_shadow(fb, pill_x, 136, pill_w, 28, 14.0, 10, 4, 64.0);
+            fill_vibrancy_glass(
+                fb,
+                blur,
+                pill_x,
+                136,
+                pill_w,
+                28,
+                14.0,
+                pal.topbar_bg,
+                w_alpha,
+                if pill_hov { pal.accent } else { pal.topbar_rim },
+                if pill_hov { 175 } else { pal.topbar_rim_alpha },
+            );
+            let tx = pill_x + ((pill_w - sw) / 2).max(12);
+            self.text.draw_clipped(fb, FontKind::SansMedium, 12, tx, 143, pill_x + pill_w - 12, &sub, pal.ink_primary, 248);
         }
 
-        // Compact Canvas-style translucent status card top-right (`208 × 68`, clear of desktop icons on left!)
-        let wx = WIDTH as i32 - 224;
-        let wy = 56;
-        fill_vibrancy_glass(fb, blur, wx, wy, 208, 68, 16.0, pal.topbar_bg, 192, pal.topbar_rim, pal.topbar_rim_alpha);
-        let cpu_pct = ((self.cpu_samples[39] * 12.0).round() as u32).max(1);
-        let bat = self.settings_app.store.battery_pct;
-        self.text.draw(fb, FontKind::SansSemiBold, 11, wx + 14, wy + 12, "System Pulse", pal.ink_secondary, 232);
-        fill_aa_circle(fb, (wx + 190) as f32, (wy + 18) as f32, 3.8, pal.status_green, 252);
-        let m1 = format!("CPU {cpu_pct}%  ·  RAM 68 MiB");
-        self.text.draw(fb, FontKind::MonoMedium, 11, wx + 14, wy + 31, &m1, pal.ink_primary, 248);
-        let m2 = format!("Battery {bat}% · {}", if self.wifi_enabled { "Wi-Fi 6E" } else { "Offline" });
-        self.text.draw(fb, FontKind::SansRegular, 10, wx + 14, wy + 48, &m2, pal.ink_secondary, 230);
+        // Compact Canvas-style translucent System Pulse card (cleanly yields when Control Center is open!)
+        if !self.control_center_open {
+            let wx = WIDTH as i32 - 224;
+            let wy = 56;
+            let pulse_hov = (wx..=wx + 208).contains(&self.mouse_x) && (wy..=wy + 68).contains(&self.mouse_y);
+            draw_subtle_shadow(fb, wx, wy, 208, 68, w_rad, 12, 5, 72.0);
+            fill_vibrancy_glass(
+                fb,
+                blur,
+                wx,
+                wy,
+                208,
+                68,
+                w_rad,
+                pal.topbar_bg,
+                w_alpha,
+                if pulse_hov { pal.accent } else { pal.topbar_rim },
+                if pulse_hov { 175 } else { pal.topbar_rim_alpha },
+            );
+            let cpu_pct = self.live_cpu_pct();
+            let ram_mib = self.live_ram_mib();
+            let bat = self.settings_app.store.battery_pct;
+            // Clear primary header hierarchy (`System Pulse` / `Sistem Nabzı` bright primary, telemetry crisp secondary!)
+            let tr = self.locale == 1;
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, wx + 14, wy + 11, wx + 178, if tr { "Sistem Nabzı" } else { "System Pulse" }, pal.ink_primary, 255);
+            let dot_col = if self.wifi_enabled { pal.status_green } else { pal.status_amber };
+            fill_aa_circle(fb, (wx + 190) as f32, (wy + 18) as f32, 3.8, dot_col, 252);
+            let m1 = format!("CPU {cpu_pct}%  ·  RAM {ram_mib} MiB");
+            self.text.draw_clipped(fb, FontKind::MonoMedium, 11, wx + 14, wy + 31, wx + 196, &m1, pal.ink_secondary, 242);
+            let m2 = if tr {
+                format!("Pil %{bat} · {}", if self.wifi_enabled { "Wi-Fi 6E" } else { "Çevrimdışı" })
+            } else {
+                format!("Battery {bat}% · {}", if self.wifi_enabled { "Wi-Fi 6E" } else { "Offline" })
+            };
+            self.text.draw_clipped(fb, FontKind::SansRegular, 10, wx + 14, wy + 49, wx + 196, &m2, pal.ink_tertiary, 235);
+        }
     }
 
     fn draw_horizon_bar(
@@ -7312,104 +9237,170 @@ impl Desktop {
         let floating = self.design.topbar_style == TopBarStyle::FloatingPills;
         let bar_y = if floating { 7 } else { 0 };
         let bar_h = 28;
-        let text_y = bar_y + 7;
+        let text_y = if self.design.font_scale_mode == 2 { bar_y + 6 } else { bar_y + 7 };
         let icon_y = (bar_y + 14) as f32;
+        let bar_a = if self.high_contrast { 248 } else { pal.topbar_alpha };
 
-        let active_name = if self.pulse_open {
-            "Search"
-        } else if let Some(i) = top
-            && let Some(m) = APP_CATALOG.get(i)
-        {
-            m.short_name
-        } else {
-            "Desktop"
-        };
-        let name_w = self.text.measure(FontKind::SansSemiBold, 13, active_name);
+        let active_name = self.active_bar_app_name(top);
         let slots = self.menu_bar_slots(top);
-        let left_pill_end = slots.last().map(|&(sx, sw)| sx + sw + 14).unwrap_or((36 + name_w + 20).max(160));
+        let rlay = self.top_bar_right_layout();
+        let left_w = slots
+            .last()
+            .map(|&(sx, sw)| (sx + sw + 10) - 10)
+            .unwrap_or(160);
 
         if floating {
-            // Forest OS × Canvas OS Detached Left & Right Floating Frosted Capsules!
-            draw_soft_shadow(fb, 10, bar_y, left_pill_end - 6, bar_h, 14.0);
-            fill_vibrancy_glass(fb, blur, 10, bar_y, left_pill_end - 6, bar_h, 14.0, pal.topbar_bg, pal.topbar_alpha, pal.topbar_rim, pal.topbar_rim_alpha);
+            // Forest OS × Canvas OS Detached Left & Right Floating Frosted Capsules (calibrated pill shadow!)
+            draw_subtle_shadow(fb, 10, bar_y, left_w, bar_h, 14.0, 10, 4, 62.0);
+            fill_vibrancy_glass(fb, blur, 10, bar_y, left_w, bar_h, 14.0, pal.topbar_bg, bar_a, pal.topbar_rim, pal.topbar_rim_alpha);
 
-            let right_w = 326;
-            let right_x = WIDTH as i32 - right_w - 10;
-            draw_soft_shadow(fb, right_x, bar_y, right_w, bar_h, 14.0);
-            fill_vibrancy_glass(fb, blur, right_x, bar_y, right_w, bar_h, 14.0, pal.topbar_bg, pal.topbar_alpha, pal.topbar_rim, pal.topbar_rim_alpha);
+            draw_subtle_shadow(fb, rlay.right_x, bar_y, rlay.right_w, bar_h, 14.0, 10, 4, 62.0);
+            fill_vibrancy_glass(fb, blur, rlay.right_x, bar_y, rlay.right_w, bar_h, 14.0, pal.topbar_bg, bar_a, pal.topbar_rim, pal.topbar_rim_alpha);
         } else {
-            // Classic Unified Full-Width Frosted Top Bar (semantic Day/Night/Midnight!)
+            // Classic Unified Full-Width Frosted Top Bar with subtle skylight sheen + high_contrast parity
             let tr = (pal.topbar_bg >> 16) & 0xFF;
             let tg = (pal.topbar_bg >> 8) & 0xFF;
             let tb = pal.topbar_bg & 0xFF;
-            let a = pal.topbar_alpha as u32;
+            let a = bar_a as u32;
             let inv = 255 - a;
             for y in 0..28usize {
                 let row = y * WIDTH * 4;
+                let sheen = if y < 8 { (8 - y) as u32 } else { 0 };
                 for x in 0..WIDTH {
                     let off = row + x * 4;
-                    fb[off] = ((tr * a + (blur[off] as u32) * inv) / 255) as u8;
-                    fb[off + 1] = ((tg * a + (blur[off + 1] as u32) * inv) / 255) as u8;
-                    fb[off + 2] = ((tb * a + (blur[off + 2] as u32) * inv) / 255) as u8;
+                    fb[off] = (((tr * a + (blur[off] as u32) * inv) / 255) + sheen).min(255) as u8;
+                    fb[off + 1] = (((tg * a + (blur[off + 1] as u32) * inv) / 255) + sheen).min(255) as u8;
+                    fb[off + 2] = (((tb * a + (blur[off + 2] as u32) * inv) / 255) + sheen).min(255) as u8;
                     fb[off + 3] = 255;
                 }
             }
             fill_rect_alpha(fb, 0, 28, WIDTH as i32, 1, pal.divider, pal.divider_alpha);
         }
 
-        // Left: Minimal Ammqr diamond mark + active app name + clean menus
-        draw_ammqr_diamond(fb, 24, bar_y + 14, 5, pal.accent);
-        self.text.draw(fb, FontKind::SansSemiBold, 13, 38, text_y, active_name, pal.ink_primary, 255);
-        let mut mx = (38 + name_w + 20).max(116);
-        for (mi, lbl) in ["File", "Edit", "View", "Window"].iter().enumerate() {
-            let lw = self.text.measure(FontKind::SansMedium, 12, lbl);
+        let in_bar_y = self.mouse_y >= bar_y && self.mouse_y <= bar_y + bar_h;
+
+        // Left: Interactive Ammqr Diamond System Menu + Active App Name + Exact Slot Menus
+        let dia_active = self.active_menu_bar == Some(4);
+        let dia_hover = in_bar_y && (12..=34).contains(&self.mouse_x);
+        if dia_active || dia_hover {
+            fill_rounded_rect(
+                fb,
+                13,
+                bar_y + 3,
+                22,
+                22,
+                9.0,
+                if dia_active { pal.accent } else { pal.pill_bg },
+                if dia_active { 242 } else { 195 },
+            );
+        }
+        draw_ammqr_diamond(fb, 24, bar_y + 14, 5, if dia_active { pal.ink_on_accent } else { pal.accent });
+        self.text.draw(fb, FontKind::SansSemiBold, 13, 38, text_y, &active_name, pal.ink_primary, 255);
+
+        for (mi, lbl) in self.top_menu_labels().iter().enumerate() {
+            let (sx, sw) = slots[mi];
             let active_m = self.active_menu_bar == Some(mi);
-            let hover_m = self.mouse_y <= bar_y + bar_h + 2 && (mx - 8..=mx + lw + 8).contains(&self.mouse_x);
+            let hover_m = in_bar_y && (sx..=sx + sw).contains(&self.mouse_x);
             if active_m || hover_m {
                 fill_rounded_rect(
                     fb,
-                    mx - 7,
+                    sx,
                     bar_y + 3,
-                    lw + 14,
+                    sw,
                     22,
                     9.0,
                     if active_m { pal.accent } else { pal.pill_bg },
-                    if active_m { 235 } else { 195 },
+                    if active_m { 242 } else { 195 },
                 );
             }
             let lbl_col = if active_m { pal.ink_on_accent } else { pal.ink_primary };
-            self.text.draw(fb, FontKind::SansMedium, 12, mx, text_y, lbl, lbl_col, if active_m { 255 } else { 232 });
-            mx += lw + 20;
+            self.text.draw(fb, FontKind::SansMedium, 12, sx + 7, text_y, lbl, lbl_col, if active_m { 255 } else { 236 });
         }
 
-        // Right Status Cluster: 1-Click Tri-Mode Pill (`Day`/`Night`/`Midnight`) + Search + Wi-Fi + Sound + Battery + CC + Live Clock
+        // Right Status Cluster (1:1 shared layout with hit-testing — zero overflow at Compact/Balanced/Large!)
         let (hrs, mins, _, wday) = self.live_clock_hm_wday();
-        let th_x = WIDTH as i32 - 328;
-        let th_hover = self.mouse_y <= bar_y + bar_h + 2 && (th_x..=th_x + 74).contains(&self.mouse_x);
-        fill_rounded_rect(fb, th_x, bar_y + 4, 74, 20, 10.0, if th_hover { pal.pill_active_bg } else { pal.pill_bg }, 240);
-        fill_aa_circle(fb, (th_x + 12) as f32, icon_y, 4.0, pal.accent, 255);
-        self.text.draw(fb, FontKind::SansSemiBold, 10, th_x + 21, bar_y + 8, self.design.mode.label(), pal.ink_primary, 252);
-
-        let sx = WIDTH as i32 - 236;
-        let search_hover = self.mouse_y <= bar_y + bar_h + 2 && (sx - 6..=sx + 18).contains(&self.mouse_x);
-        if search_hover || self.pulse_open {
-            fill_rounded_rect(fb, sx - 5, bar_y + 4, 22, 20, 8.0, pal.accent_soft, if self.pulse_open { 95 } else { 48 });
+        let th_hover = in_bar_y && (rlay.th_x..=rlay.th_x + rlay.th_w).contains(&self.mouse_x);
+        if floating || th_hover {
+            fill_rounded_rect(
+                fb,
+                rlay.th_x,
+                bar_y + 4,
+                rlay.th_w,
+                20,
+                10.0,
+                if th_hover { pal.pill_active_bg } else { pal.pill_bg },
+                if floating { 240 } else { 215 },
+            );
+            if floating {
+                draw_rounded_border(fb, rlay.th_x, bar_y + 4, rlay.th_w, 20, 10.0, pal.card_border, pal.card_border_alpha);
+            }
         }
-        draw_icon_search(fb, (sx + 6) as f32, icon_y, 4.2, pal.ink_primary, 235);
+        fill_aa_circle(fb, (rlay.th_x + 11) as f32, icon_y, 3.8, pal.accent, 255);
+        self.text.draw_clipped(
+            fb,
+            FontKind::SansSemiBold,
+            10,
+            rlay.th_x + 20,
+            bar_y + 7,
+            rlay.th_x + rlay.th_w - 6,
+            self.design.mode.label_i18n(self.locale == 1),
+            pal.ink_primary,
+            252,
+        );
 
-        draw_sym_wifi(fb, (WIDTH as i32 - 202) as f32, icon_y, pal.ink_primary, if self.wifi_enabled { 240 } else { 90 });
-        draw_sym_sound(fb, (WIDTH as i32 - 174) as f32, icon_y, pal.ink_primary, if self.volume_pct > 0 { 240 } else { 90 });
-        draw_sym_battery(fb, WIDTH as i32 - 154, bar_y + 9, self.settings_app.store.battery_pct, pal.ink_primary, 235);
-
-        let ccx = WIDTH as i32 - 118;
-        let cc_hover = self.mouse_y <= bar_y + bar_h + 2 && (ccx - 5..=ccx + 19).contains(&self.mouse_x);
-        if cc_hover || self.control_center_open {
-            fill_rounded_rect(fb, ccx - 5, bar_y + 4, 24, 20, 8.0, pal.accent_soft, if self.control_center_open { 95 } else { 48 });
+        let search_hover = in_bar_y && (rlay.search_x - 6..=rlay.search_x + 18).contains(&self.mouse_x);
+        if self.pulse_open {
+            fill_rounded_rect(fb, rlay.search_x - 5, bar_y + 4, 22, 20, 8.0, pal.accent, 242);
+        } else if search_hover {
+            fill_rounded_rect(fb, rlay.search_x - 5, bar_y + 4, 22, 20, 8.0, pal.pill_bg, 210);
         }
-        draw_sym_sliders(fb, ccx, bar_y + 7, pal.ink_primary, 240);
+        draw_icon_search(
+            fb,
+            (rlay.search_x + 5) as f32,
+            icon_y - 0.5,
+            4.2,
+            if self.pulse_open { pal.ink_on_accent } else { pal.ink_primary },
+            240,
+        );
+
+        let wifi_hover = in_bar_y && (rlay.wifi_x - 11..=rlay.wifi_x + 11).contains(&self.mouse_x);
+        if wifi_hover {
+            fill_rounded_rect(fb, rlay.wifi_x - 11, bar_y + 4, 22, 20, 8.0, pal.pill_bg, 210);
+        }
+        if self.wifi_enabled {
+            draw_sym_wifi(fb, rlay.wifi_x as f32, icon_y, pal.ink_primary, 240);
+        } else {
+            draw_sym_wifi_off(fb, rlay.wifi_x as f32, icon_y, pal.ink_secondary, 220);
+        }
+
+        let snd_hover = in_bar_y && (rlay.sound_x - 11..=rlay.sound_x + 11).contains(&self.mouse_x);
+        if snd_hover {
+            fill_rounded_rect(fb, rlay.sound_x - 11, bar_y + 4, 22, 20, 8.0, pal.pill_bg, 210);
+        }
+        if self.volume_pct > 0 {
+            draw_sym_sound(fb, rlay.sound_x as f32, icon_y, pal.ink_primary, 240);
+        } else {
+            draw_sym_sound_muted(fb, rlay.sound_x as f32, icon_y, pal.ink_secondary, 225);
+        }
+
+        draw_sym_battery(fb, rlay.bat_x, bar_y + 9, self.settings_app.store.battery_pct, pal.ink_primary, 238);
+
+        let cc_hover = in_bar_y && (rlay.cc_x - 5..=rlay.cc_x + 19).contains(&self.mouse_x);
+        if self.control_center_open {
+            fill_rounded_rect(fb, rlay.cc_x - 5, bar_y + 4, 24, 20, 8.0, pal.accent, 242);
+        } else if cc_hover {
+            fill_rounded_rect(fb, rlay.cc_x - 5, bar_y + 4, 24, 20, 8.0, pal.pill_bg, 210);
+        }
+        draw_sym_sliders(
+            fb,
+            rlay.cc_x,
+            bar_y + 7,
+            if self.control_center_open { pal.ink_on_accent } else { pal.ink_primary },
+            245,
+        );
 
         let clk = format!("{wday} {hrs:02}:{mins:02}");
-        self.text.draw(fb, FontKind::SansMedium, 12, WIDTH as i32 - 86, text_y, &clk, pal.ink_primary, 252);
+        self.text.draw(fb, FontKind::SansMedium, 12, rlay.clk_x, text_y, &clk, pal.ink_primary, 252);
     }
 
     fn draw_window(
@@ -7424,18 +9415,28 @@ impl Desktop {
         let w = self.windows[idx].clone();
         let pal = self.design.palette();
         let rad = pal.radius;
-        draw_soft_shadow(fb, w.x, w.y, w.w, w.h, rad);
+        if focused {
+            draw_soft_shadow(fb, w.x, w.y, w.w, w.h, rad);
+        } else {
+            draw_subtle_shadow(fb, w.x, w.y, w.w, w.h, rad, 13, 5, 68.0);
+        }
         let tint_a = if self.high_contrast { 248 } else { pal.window_alpha };
-        let rim_a = if focused { pal.border_alpha.saturating_add(18) } else { pal.border_alpha / 2 };
+        let rim_a = if focused {
+            pal.border_alpha.saturating_add(if pal.is_oled { 46 } else { 24 })
+        } else if pal.is_oled {
+            pal.border_alpha.max(40)
+        } else {
+            pal.border_alpha.saturating_sub(14)
+        };
         fill_vibrancy_glass(fb, blur, w.x, w.y, w.w, w.h, rad, pal.window_bg, tint_a, pal.border, rim_a);
 
-        // macOS Sequoia Traffic Lights with hover glyphs
-        self.draw_traffic_lights(fb, w.x, w.y);
-
         match w.app {
-            AppId::ShellX => self.draw_shellx(fb, atlas, atlas_ready, &w),
+            AppId::ShellX => {
+                self.draw_shellx(fb, atlas, atlas_ready, &w, focused);
+                draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
+                self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
+            }
             AppId::Vault => {
-                let (acc, acc_hi) = self.accent();
                 self.files_app.draw(
                     fb,
                     blur,
@@ -7446,48 +9447,54 @@ impl Desktop {
                     w.y,
                     w.w,
                     w.h,
-                    acc,
-                    acc_hi,
+                    &pal,
                 );
+                draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
+                self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
             }
-            AppId::Settings => self.draw_settings(fb, blur, atlas, atlas_ready, &w),
+            AppId::Settings => self.draw_settings(fb, blur, atlas, atlas_ready, &w, focused),
             AppId::NavisBrowser => {
-                let (acc, _) = self.accent();
                 self.atlas_app.last_locale = self.locale;
                 self.atlas_app
-                    .draw(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, acc, self.light_mode);
-                self.draw_traffic_lights(fb, w.x, w.y);
+                    .draw(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, &pal, self.mouse_x, self.mouse_y);
+                draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
+                self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
             }
-            AppId::Orb => self.draw_orb(fb, blur, atlas, atlas_ready, &w),
-            AppId::XRay | AppId::Monitor | AppId::PacketScope => self.draw_monitor(fb, atlas, atlas_ready, &w),
+            AppId::Orb => {
+                self.draw_orb(fb, blur, atlas, atlas_ready, &w);
+                draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
+                self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
+            }
+            AppId::XRay | AppId::Monitor | AppId::PacketScope => {
+                self.draw_monitor(fb, atlas, atlas_ready, &w);
+                draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
+                self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
+            }
             extra_app => {
-                let (acc, acc_hi) = self.accent();
+                let (hrs, mins, secs, _) = self.live_clock_hm_wday();
                 self.extra_apps.draw(
                     extra_app,
                     fb,
+                    blur,
                     &mut self.text,
                     atlas,
                     atlas_ready,
+                    &pal,
                     w.x,
                     w.y,
                     w.w,
                     w.h,
+                    self.mouse_x,
+                    self.mouse_y,
                     self.tick_ms,
+                    (hrs, mins, secs),
                     self.ota_slot_b,
-                    acc,
-                    acc_hi,
                 );
+                draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
+                self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
             }
         }
-        // Settings & Atlas render 100% natively in Day/Night/Midnight — ZERO pixel inversion!
-        if self.light_mode && w.app != AppId::NavisBrowser && w.app != AppId::Settings {
-            remap_rect_to_glacier_light(fb, w.x, w.y, w.w, w.h, rad);
-            if w.app == AppId::Vault {
-                self.files_app.redraw_light_true_color_art(fb, atlas, atlas_ready);
-            }
-            draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.card_border, if focused { 185 } else { 130 });
-            self.draw_traffic_lights(fb, w.x, w.y);
-        }
+        // 100% of all 26 OS apps now render natively across Day / Night / Midnight — ZERO pixel inversion!
     }
 
     fn draw_shellx(
@@ -7496,167 +9503,323 @@ impl Desktop {
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
         w: &Window,
+        focused: bool,
     ) {
+        let pal = self.design.palette();
         let (acc, _) = self.accent();
-        // Clean Ghostty / macOS Terminal Tab Bar (ZERO VT100 badge, ZERO Warp quick-action chips!)
-        fill_rect_alpha(fb, w.x + 1, w.y + 41, w.w - 2, 1, 0xFFFFFF, 16);
-        let mut tx = w.x + 86;
+        let acc_fg = accent_fg(acc);
+
+        // Native Tri-Mode Terminal Tab Bar (`Day` porcelain / `Night` obsidian / `Midnight` OLED)
+        fill_rect_alpha(fb, w.x + 1, w.y + 41, w.w - 2, 1, pal.divider, pal.divider_alpha);
         let tab_count = self.shell_tabs.len();
+        let (tab_w, stride, plus_rel_x, split_rel_x) = Self::shell_tab_bar_layout(w.w, tab_count);
         for ti in 0..tab_count {
+            let tx = w.x + 86 + (ti as i32) * stride;
             let active = ti == self.active_shell_tab;
+            let hov = (tx..=tx + tab_w).contains(&self.mouse_x)
+                && (w.y + 8..=w.y + 34).contains(&self.mouse_y);
             let title = self.shell_tabs[ti].title.clone();
             if active {
-                fill_rounded_rect(fb, tx, w.y + 8, 112, 26, 7.0, 0x26262F, 240);
-                draw_rounded_border(fb, tx, w.y + 8, 112, 26, 7.0, 0xFFFFFF, 22);
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, tx + 14, w.y + 14, tx + 92, &title, INK, 248);
+                fill_rounded_rect(fb, tx, w.y + 8, tab_w, 26, 7.0, pal.card_bg, 246);
+                draw_rounded_border(fb, tx, w.y + 8, tab_w, 26, 7.0, pal.card_border, pal.card_border_alpha);
+                let title_clip = if tab_count > 1 { tx + tab_w - 22 } else { tx + tab_w - 8 };
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, tx + 11, w.y + 14, title_clip, &title, pal.ink_primary, 252);
                 if tab_count > 1 {
-                    draw_aa_line(fb, (tx + 95) as f32, (w.y + 18) as f32, (tx + 101) as f32, (w.y + 24) as f32, 0.75, MUTED, 190);
-                    draw_aa_line(fb, (tx + 101) as f32, (w.y + 18) as f32, (tx + 95) as f32, (w.y + 24) as f32, 0.75, MUTED, 190);
+                    let cx_x = tx + tab_w - 14;
+                    let x_hov = (tx + tab_w - 20..=tx + tab_w - 4).contains(&self.mouse_x)
+                        && (w.y + 8..=w.y + 34).contains(&self.mouse_y);
+                    if x_hov {
+                        fill_rounded_rect(fb, cx_x - 4, w.y + 13, 16, 16, 4.0, pal.card_hover, 220);
+                    }
+                    let x_col = if x_hov { pal.ink_primary } else { pal.ink_secondary };
+                    draw_aa_line(fb, (cx_x + 1) as f32, (w.y + 18) as f32, (cx_x + 7) as f32, (w.y + 24) as f32, 0.85, x_col, 215);
+                    draw_aa_line(fb, (cx_x + 7) as f32, (w.y + 18) as f32, (cx_x + 1) as f32, (w.y + 24) as f32, 0.85, x_col, 215);
                 }
             } else {
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, tx + 14, w.y + 14, tx + 104, &title, MUTED, 190);
+                if hov {
+                    fill_rounded_rect(fb, tx, w.y + 8, tab_w, 26, 7.0, pal.card_hover, 175);
+                }
+                self.text.draw_clipped(fb, FontKind::SansRegular, 12, tx + 11, w.y + 14, tx + tab_w - 8, &title, pal.ink_secondary, 225);
             }
-            tx += 118;
         }
-        // Clean monochrome `+` new tab icon
+        // Clean monochrome `+` new tab button
         if tab_count < 3 {
-            draw_aa_line(fb, (tx + 8) as f32, (w.y + 21) as f32, (tx + 16) as f32, (w.y + 21) as f32, 0.8, MUTED, 210);
-            draw_aa_line(fb, (tx + 12) as f32, (w.y + 17) as f32, (tx + 12) as f32, (w.y + 25) as f32, 0.8, MUTED, 210);
+            let px = w.x + plus_rel_x;
+            let p_hov = (px..=px + 24).contains(&self.mouse_x)
+                && (w.y + 8..=w.y + 34).contains(&self.mouse_y);
+            if p_hov {
+                fill_rounded_rect(fb, px, w.y + 9, 24, 24, 6.0, pal.card_hover, 220);
+            }
+            let p_col = if p_hov { pal.ink_primary } else { pal.ink_secondary };
+            draw_aa_line(fb, (px + 8) as f32, (w.y + 21) as f32, (px + 16) as f32, (w.y + 21) as f32, 0.9, p_col, 230);
+            draw_aa_line(fb, (px + 12) as f32, (w.y + 17) as f32, (px + 12) as f32, (w.y + 25) as f32, 0.9, p_col, 230);
         }
-        // Right-side `Split btop` toggle pill
-        let sb_x = w.x + w.w - 114;
-        fill_rounded_rect(
-            fb,
-            sb_x,
-            w.y + 9,
-            100,
-            24,
-            12.0,
-            if self.terminal_split_btop { acc } else { 0x162235 },
-            if self.terminal_split_btop { 220 } else { 235 },
-        );
-        draw_rounded_border(fb, sb_x, w.y + 9, 100, 24, 12.0, 0x38BDF8, if self.terminal_split_btop { 220 } else { 90 });
+        // Right-side `Split btop` toggle pill (WCAG-AA contrast in Day/Night/Midnight!)
+        let sb_x = w.x + split_rel_x;
+        let sb_hov = (sb_x..=sb_x + 100).contains(&self.mouse_x)
+            && (w.y + 8..=w.y + 34).contains(&self.mouse_y);
+        let (sb_bg, sb_bg_a, sb_rim, sb_rim_a, sb_fg) = if self.terminal_split_btop {
+            (acc, 248, acc, 255, acc_fg)
+        } else if sb_hov {
+            (pal.card_hover, 245, pal.accent, 145, pal.ink_primary)
+        } else {
+            (pal.pill_bg, 240, pal.card_border, pal.card_border_alpha, pal.ink_primary)
+        };
+        fill_rounded_rect(fb, sb_x, w.y + 9, 100, 24, 12.0, sb_bg, sb_bg_a);
+        draw_rounded_border(fb, sb_x, w.y + 9, 100, 24, 12.0, sb_rim, sb_rim_a);
         let sb_lbl = if self.terminal_split_btop { "btop Split" } else { "Split btop" };
         let sb_w = self.text.measure(FontKind::SansSemiBold, 10, sb_lbl);
-        self.text.draw(
-            fb,
-            FontKind::SansSemiBold,
-            10,
-            sb_x + (100 - sb_w) / 2,
-            w.y + 15,
-            sb_lbl,
-            if self.terminal_split_btop { 0x05101F } else { 0xBAE6FD },
-            250,
-        );
+        self.text.draw(fb, FontKind::SansSemiBold, 10, sb_x + (100 - sb_w) / 2, w.y + 15, sb_lbl, sb_fg, 255);
 
-        // Deep Midnight-Sapphire Terminal Canvas (rounded bottom corners match window radius cleanly)
-        fill_rounded_rect(fb, w.x + 1, w.y + 42, w.w - 2, w.h - 43, 14.0, 0x09111E, 238);
-        fill_rect_alpha(fb, w.x + 1, w.y + 42, w.w - 2, 16, 0x09111E, 238);
+        // Single-pass bottom-rounded Terminal canvas (zero double-alpha seam band, exact window radius match!)
+        let (canvas_bg, canvas_alpha) = if pal.is_light {
+            (0xFAFCFFu32, 248u8)
+        } else if pal.is_oled {
+            (0x05070Du32, 250u8)
+        } else {
+            (0x0B1220u32, 244u8)
+        };
+        fill_bottom_rounded_rect(
+            fb,
+            w.x + 1,
+            w.y + 42,
+            w.w - 2,
+            w.h - 43,
+            (pal.radius - 1.0).max(0.0),
+            canvas_bg,
+            canvas_alpha,
+        );
         let split_on = self.terminal_split_btop && w.w >= 540;
         let left_w = if split_on { (w.w * 54) / 100 } else { w.w };
-        let left_clip = w.x + left_w - 16;
+        let left_clip = w.x + left_w - 18;
+        let wrap_px = (left_w - 40).max(120);
 
         let tab = self.shell_tabs[self.active_shell_tab].clone();
-        let mut cy = w.y + 56;
-        let max_y = w.y + w.h - 32;
-
         let host_prefix = tab
             .remote_ssh
             .as_ref()
             .map(|(_, h)| h.as_str())
-            .unwrap_or("ammar@ammqr");
+            .unwrap_or("mohamed@ammqr");
 
+        let prompt_col = if tab.remote_ssh.is_some() {
+            pal.status_green
+        } else if pal.is_light {
+            acc
+        } else {
+            0x38BDF8
+        };
+        let map_term_col = |c: u32| -> u32 {
+            if c == INK {
+                pal.ink_primary
+            } else if c == MUTED || c == DIM {
+                pal.ink_secondary
+            } else if c == VERDIGRIS {
+                pal.status_green
+            } else if c == CRIMSON {
+                pal.status_red
+            } else if c == GOLD || c == GOLD_HI || c == AZURE {
+                if pal.is_light { acc } else { 0x38BDF8 }
+            } else {
+                c
+            }
+        };
+
+        // Flatten history blocks into soft-wrapped display lines so long outputs never clip mid-word and prompt stays pinned!
+        enum TermRow {
+            Prompt { prefix: String, cmd: String },
+            Text { text: String, col: u32 },
+            Gap,
+        }
+        let mut rows: Vec<TermRow> = Vec::new();
         for blk in &tab.blocks {
-            if cy + 20 > max_y {
+            let prefix = format!("{host_prefix} {} > ", blk.cwd);
+            rows.push(TermRow::Prompt {
+                prefix,
+                cmd: blk.cmd.clone(),
+            });
+            for (line, col) in &blk.lines {
+                let mapped = map_term_col(*col);
+                for seg in Self::wrap_mono_line(&mut self.text, line, wrap_px) {
+                    rows.push(TermRow::Text { text: seg, col: mapped });
+                }
+            }
+            rows.push(TermRow::Gap);
+        }
+
+        let top_y = w.y + 54;
+        let prompt_y_floor = w.y + w.h - 28;
+        let avail_h = (prompt_y_floor - top_y).max(18);
+        let row_h = 18;
+        let max_hist_rows = (avail_h / row_h).max(0) as usize;
+        let total_rows = rows.len();
+        let max_scroll = total_rows.saturating_sub(max_hist_rows);
+        let eff_scroll = tab.scroll_offset.min(max_scroll);
+        if eff_scroll != tab.scroll_offset {
+            self.shell_tabs[self.active_shell_tab].scroll_offset = eff_scroll;
+        }
+        let end_idx = total_rows.saturating_sub(eff_scroll);
+        let start_idx = end_idx.saturating_sub(max_hist_rows);
+
+        let mut cy = top_y;
+        for row in &rows[start_idx..end_idx] {
+            match row {
+                TermRow::Prompt { prefix, cmd } => {
+                    let pw = self.text.measure(FontKind::MonoRegular, 11, prefix);
+                    self.text.draw_clipped(fb, FontKind::MonoRegular, 11, w.x + 18, cy, left_clip, prefix, prompt_col, 245);
+                    self.text.draw_clipped(fb, FontKind::MonoMedium, 11, w.x + 18 + pw, cy, left_clip, cmd, pal.ink_primary, 255);
+                }
+                TermRow::Text { text, col } => {
+                    self.text.draw_clipped(fb, FontKind::MonoRegular, 11, w.x + 18, cy, left_clip, text, *col, 240);
+                }
+                TermRow::Gap => {}
+            }
+            cy += row_h;
+        }
+
+        // Subtle `4px` Terminal scrollback bar whenever transcript exceeds viewport height
+        if total_rows > max_hist_rows && max_hist_rows > 0 {
+            let sb_track_x = w.x + left_w - 9;
+            let sb_track_y = top_y;
+            let sb_track_h = (avail_h + 10).max(24);
+            fill_rounded_rect(fb, sb_track_x, sb_track_y, 4, sb_track_h, 2.0, pal.control_track, 105);
+            let thumb_h = ((sb_track_h * max_hist_rows as i32) / total_rows as i32).clamp(20, sb_track_h);
+            let frac = if max_scroll == 0 {
+                1.0
+            } else {
+                1.0 - (eff_scroll as f32 / max_scroll as f32)
+            };
+            let thumb_y = sb_track_y + ((sb_track_h - thumb_h) as f32 * frac).round() as i32;
+            fill_rounded_rect(fb, sb_track_x, thumb_y, 4, thumb_h, 2.0, pal.ink_secondary, 170);
+        }
+
+        // Always-visible Live Interactive Prompt with horizontal panning & focus-gated blinking cursor
+        let prompt_y = cy.min(prompt_y_floor);
+        let prefix = format!("{host_prefix} {} > ", tab.cwd);
+        let pw = self.text.measure(FontKind::MonoRegular, 11, &prefix);
+        self.text.draw_clipped(fb, FontKind::MonoRegular, 11, w.x + 18, prompt_y, left_clip, &prefix, prompt_col, 245);
+
+        let input_x = w.x + 18 + pw;
+        let input_max_w = (left_clip - input_x - 10).max(32);
+        let chars: Vec<char> = tab.input.chars().collect();
+        let cur_pos = tab.cursor_char_idx.min(chars.len());
+        let mut pan_start = 0usize;
+        while pan_start < cur_pos {
+            let slice_to_cur: String = chars[pan_start..cur_pos].iter().collect();
+            if self.text.measure(FontKind::MonoMedium, 11, &slice_to_cur) <= input_max_w - 8 {
                 break;
             }
-            let prefix = format!("{host_prefix} {} > ", blk.cwd);
-            let pw = self.text.measure(FontKind::MonoRegular, 11, &prefix);
-            self.text.draw_clipped(fb, FontKind::MonoRegular, 11, w.x + 18, cy, left_clip, &prefix, if tab.remote_ssh.is_some() { VERDIGRIS } else { 0x38BDF8 }, 235);
-            self.text.draw_clipped(fb, FontKind::MonoMedium, 11, w.x + 18 + pw, cy, left_clip, &blk.cmd, INK, 252);
-            cy += 20;
-            for (line, col) in &blk.lines {
-                if cy + 17 > max_y {
-                    break;
-                }
-                let text_col = if *col == GOLD || *col == GOLD_HI { 0x38BDF8 } else { *col };
-                self.text.draw_clipped(fb, FontKind::MonoRegular, 11, w.x + 18, cy, left_clip, line, text_col, 230);
-                cy += 18;
-            }
-            cy += 8;
+            pan_start += 1;
+        }
+        let visible_input: String = chars[pan_start..].iter().collect();
+        let visible_to_cur: String = chars[pan_start..cur_pos].iter().collect();
+        self.text.draw_clipped(fb, FontKind::MonoMedium, 11, input_x, prompt_y, left_clip - 8, &visible_input, pal.ink_primary, 255);
+        let iw = self.text.measure(FontKind::MonoMedium, 11, &visible_to_cur);
+        let cursor_x = input_x + iw + 1;
+        if focused && (self.tick_ms / 500).is_multiple_of(2) && cursor_x + 7 < left_clip {
+            fill_rounded_rect(fb, cursor_x, prompt_y - 1, 7, 14, 1.5, if pal.is_light { acc } else { 0x00E5FF }, 245);
         }
 
-        // Live Inline Interactive Prompt + Glowing Cyan Cursor
-        if cy + 18 <= w.y + w.h - 14 {
-            let prefix = format!("{host_prefix} {} > ", tab.cwd);
-            let pw = self.text.measure(FontKind::MonoRegular, 11, &prefix);
-            self.text.draw_clipped(fb, FontKind::MonoRegular, 11, w.x + 18, cy, left_clip, &prefix, if tab.remote_ssh.is_some() { VERDIGRIS } else { 0x38BDF8 }, 235);
-            self.text.draw_clipped(fb, FontKind::MonoMedium, 11, w.x + 18 + pw, cy, left_clip - 10, &tab.input, INK, 252);
-            let iw = self.text.measure(FontKind::MonoMedium, 11, &tab.input);
-            let cursor_x = w.x + 18 + pw + iw + 2;
-            if (self.tick_ms / 500).is_multiple_of(2) && cursor_x + 8 < left_clip {
-                fill_rounded_rect(fb, cursor_x, cy - 1, 7, 14, 1.5, 0x00E5FF, 245);
-            }
-        }
-
-        // Right Split Pane: Launch-Film Scene 3 `btop++` Oscilloscope + Dense Core/Memory Matrix!
+        // Right Split Pane: Native Tri-Mode `btop++` Oscilloscope + Responsive 8-Core & Memory Telemetry!
         if split_on {
             let rx = w.x + left_w;
             let rw = w.w - left_w - 10;
-            fill_rect_alpha(fb, rx - 4, w.y + 42, 1, w.h - 44, 0x38BDF8, 86);
-            self.text.draw(fb, FontKind::MonoMedium, 11, rx + 8, w.y + 52, "btop++  ·  LeanCore EEVDF", 0x38BDF8, 245);
-            let cpu_pct = ((self.cpu_samples[39] * 14.0).round() as u32).max(1);
-            let clbl = format!("CPU {cpu_pct}.4%");
+            let right_clip = rx + rw - 6;
+            let wave_tint = if pal.is_light { acc } else { 0x00E5FF };
+            let teal_col = if pal.is_light { pal.status_green } else { 0x2DD4BF };
+            let card_bg = if pal.is_light { pal.card_bg } else if pal.is_oled { 0x0B0E17 } else { 0x10192B };
+            let card_bdr = if pal.is_light { pal.card_border } else { pal.divider };
+            let card_bdr_a = if pal.is_light { pal.card_border_alpha } else { 115 };
+
+            fill_rect_alpha(fb, rx - 4, w.y + 42, 1, w.h - 44, pal.divider, pal.divider_alpha);
+
+            // Clickable `btop++` header opens full Activity Monitor!
+            let hdr_hov = (rx..=rx + rw).contains(&self.mouse_x)
+                && (w.y + 44..=w.y + 68).contains(&self.mouse_y);
+            if hdr_hov {
+                fill_rounded_rect(fb, rx + 4, w.y + 46, rw - 6, 22, 6.0, pal.card_hover, 175);
+            }
+            let (cpu_i, cpu_d) = self.live_cpu_tenths();
+            let clbl = format!("CPU {cpu_i}.{cpu_d}%");
             let cw = self.text.measure(FontKind::MonoMedium, 11, &clbl);
-            self.text.draw(fb, FontKind::MonoMedium, 11, rx + rw - cw - 6, w.y + 52, &clbl, 0x2DD4BF, 250);
+            let hdr_lbl = if rw < 290 { "btop++ · EEVDF" } else { "btop++ · LeanCore EEVDF" };
+            self.text.draw_clipped(fb, FontKind::MonoMedium, 11, rx + 8, w.y + 51, right_clip - cw - 8, hdr_lbl, if pal.is_light { acc } else { 0x38BDF8 }, 250);
+            self.text.draw_clipped(fb, FontKind::MonoMedium, 11, (right_clip - cw).max(rx + 90), w.y + 51, right_clip, &clbl, teal_col, 252);
 
-            draw_oscilloscope_wave(fb, rx + 6, w.y + 72, rw - 10, 108, &self.cpu_samples, self.tick_ms, acc);
+            // Responsive vertical budget so default height has ZERO dead void and `min_h = 360` never overlaps!
+            let cap_h = 46;
+            let cap_y = w.y + w.h - cap_h - 14;
+            let show_strip = w.h >= 390;
+            let strip_h = if show_strip { 42 } else { 0 };
+            let strip_y = cap_y - strip_h - if show_strip { 10 } else { 0 };
+            let core_rows_h = 4 * 17;
+            let cores_y = strip_y - core_rows_h - 10;
+            let wave_y = w.y + 72;
+            let wave_h = (cores_y - wave_y - 10).clamp(62, 148);
 
-            // 8-core EEVDF load matrix (2 columns x 4 rows) + live RAM/AQFS telemetry
-            let mut my = w.y + 190;
-            let col_w = ((rw - 18) / 2).max(96);
+            draw_oscilloscope_wave_themed(fb, rx + 6, wave_y, rw - 10, wave_h, &self.cpu_samples, self.tick_ms, &pal, 8, wave_tint);
+
+            // 8-core EEVDF load matrix (2 columns x 4 rows) with exact clipping
+            let col_w = ((rw - 20) / 2).max(90);
             for r in 0..4usize {
+                let my = cores_y + (r as i32) * 17;
                 for side in 0..2usize {
                     let c = side * 4 + r;
                     let load = ((self.cpu_samples[24 + c * 2] * 72.0 + (c as f32) * 3.5) as i32).clamp(6, 92);
                     let cx0 = rx + 8 + (side as i32) * (col_w + 8);
                     let lbl = format!("C{c}");
-                    self.text.draw(fb, FontKind::MonoRegular, 10, cx0, my, &lbl, 0x7DD3FC, 235);
-                    let bx = cx0 + 22;
-                    let bw = (col_w - 58).max(34);
-                    fill_rounded_rect(fb, bx, my + 3, bw, 6, 3.0, 0x132036, 250);
+                    self.text.draw(fb, FontKind::MonoRegular, 10, cx0, my, &lbl, pal.ink_secondary, 238);
+                    let bx = cx0 + 20;
+                    let bw = (col_w - 52).max(26);
+                    fill_rounded_rect(fb, bx, my + 3, bw, 6, 3.0, pal.control_track, if pal.is_light { 195 } else { 235 });
                     fill_rounded_rect(
                         fb,
                         bx,
                         my + 3,
-                        (bw * load) / 100,
+                        ((bw * load) / 100).max(4),
                         6,
                         3.0,
-                        if load > 55 { 0x00E5FF } else { 0x38BDF8 },
+                        if load > 55 { wave_tint } else { acc },
                         245,
                     );
                     let pct = format!("{load:2}%");
-                    self.text.draw(fb, FontKind::MonoRegular, 10, bx + bw + 6, my, &pct, 0xBAE6FD, 230);
+                    self.text.draw_clipped(fb, FontKind::MonoRegular, 10, bx + bw + 5, my, cx0 + col_w + 2, &pct, pal.ink_primary, 240);
                 }
-                my += 17;
             }
-            // Live AQFS / Kernel Memory telemetry strip right above the two metric capsules
-            let mem_y = my + 8;
-            if mem_y + 42 < w.y + w.h - 68 {
-                draw_glass_panel_specular(fb, rx + 6, mem_y, rw - 10, 44, 10.0, 0x0A1628, 0x0D1D34, 240, 0x38BDF8, 86);
-                self.text.draw(fb, FontKind::MonoMedium, 10, rx + 14, mem_y + 8, "KERNEL  4.2M   ·   APP  31.4M   ·   ZRAM  14.8M", 0xBAE6FD, 235);
-                self.text.draw(fb, FontKind::MonoRegular, 10, rx + 14, mem_y + 24, "AQFS CoW OK    ·   PCID TLB 99.4%   ·   60 FPS", 0x2DD4BF, 230);
-            }
-            // Frosted metric capsules at bottom of split pane
-            let cap_y = w.y + w.h - 62;
-            let cap_w = ((rw - 16) / 2).max(96);
-            draw_glass_panel_specular(fb, rx + 6, cap_y, cap_w, 48, 22.0, 0x0D1F38, 0x081426, 242, 0x38BDF8, 175);
-            self.text.draw(fb, FontKind::SansSemiBold, 14, rx + 18, cap_y + 8, "68 MiB", INK, 255);
-            self.text.draw(fb, FontKind::MonoRegular, 9, rx + 18, cap_y + 28, "Idle RAM", 0x7DD3FC, 235);
 
-            draw_glass_panel_specular(fb, rx + 12 + cap_w, cap_y, cap_w, 48, 22.0, 0x0D1F38, 0x081426, 242, 0x2DD4BF, 175);
-            self.text.draw(fb, FontKind::SansSemiBold, 14, rx + 24 + cap_w, cap_y + 8, "0.7s", INK, 255);
-            self.text.draw(fb, FontKind::MonoRegular, 9, rx + 24 + cap_w, cap_y + 28, "Cold Boot", 0x5EEAD4, 235);
+            // Live AQFS / Memory / Net telemetry strip (compacts cleanly when narrow & always clipped!)
+            let ram_mib = self.live_ram_mib();
+            let net_kb = ((self.net_samples[39] * 480.0).round() as u32).max(18);
+            if show_strip && strip_y > cores_y + core_rows_h {
+                fill_rounded_rect(fb, rx + 6, strip_y, rw - 10, strip_h, 10.0, card_bg, 244);
+                draw_rounded_border(fb, rx + 6, strip_y, rw - 10, strip_h, 10.0, card_bdr, card_bdr_a);
+                let strip_clip = rx + rw - 10;
+                let line1 = if rw < 320 {
+                    format!("MEM {ram_mib}M · ZRAM 14.8M · NET {net_kb}K/s")
+                } else {
+                    format!("KERNEL 4.2M · ACTIVE {ram_mib}M · ZRAM 14.8M · NET {net_kb}K/s")
+                };
+                let line2 = if rw < 320 {
+                    "AQFS CoW OK · TLB 99.4% · 60 FPS"
+                } else {
+                    "AQFS CoW OK · PCID TLB 99.4% · 60 FPS"
+                };
+                self.text.draw_clipped(fb, FontKind::MonoMedium, 10, rx + 14, strip_y + 7, strip_clip, &line1, pal.ink_primary, 242);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 14, strip_y + 23, strip_clip, line2, teal_col, 240);
+            }
+
+            // Frosted metric capsules at bottom of split pane (100% bounded & dynamic RAM!)
+            let cap_w = ((rw - 18) / 2).max(90);
+            fill_rounded_rect(fb, rx + 6, cap_y, cap_w, cap_h, 14.0, card_bg, 246);
+            draw_rounded_border(fb, rx + 6, cap_y, cap_w, cap_h, 14.0, acc, if pal.is_light { 135 } else { 155 });
+            let ram_s = format!("{ram_mib} MiB");
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, rx + 16, cap_y + 7, rx + 6 + cap_w - 8, &ram_s, pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::MonoRegular, 9, rx + 16, cap_y + 27, rx + 6 + cap_w - 8, "Active RAM", if pal.is_light { acc } else { 0x7DD3FC }, 240);
+
+            let cap2_x = rx + 12 + cap_w;
+            fill_rounded_rect(fb, cap2_x, cap_y, cap_w, cap_h, 14.0, card_bg, 246);
+            draw_rounded_border(fb, cap2_x, cap_y, cap_w, cap_h, 14.0, teal_col, if pal.is_light { 135 } else { 155 });
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, cap2_x + 10, cap_y + 7, cap2_x + cap_w - 8, "0.7s", pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::MonoRegular, 9, cap2_x + 10, cap_y + 27, cap2_x + cap_w - 8, "Cold Boot", teal_col, 240);
         }
     }
 
@@ -7674,7 +9837,8 @@ impl Desktop {
         // Full-height macOS Finder Translucent Left Sidebar (ONLY 5 clean monochrome items!)
         fill_vibrancy_glass(fb, blur, w.x, w.y, sb_w, w.h, 14.0, SIDEBAR_TINT, 212, 0xFFFFFF, 16);
         fill_rect_alpha(fb, w.x + sb_w, w.y + 1, 1, w.h - 2, 0xFFFFFF, 16);
-        self.draw_traffic_lights(fb, w.x, w.y);
+        let pal = self.design.palette();
+        self.draw_traffic_lights(fb, w.x, w.y, true, &pal);
 
         let nav = ["Applications", "Desktop", "Documents", "Downloads", "Trash"];
         for (ni, label) in nav.iter().enumerate() {
@@ -7913,15 +10077,18 @@ impl Desktop {
         let Some(modal) = self.vault_modal.clone() else {
             return;
         };
-        let (acc, _) = self.accent();
-        let p_fg = accent_fg(acc);
+        let pal = self.design.palette();
+        let acc = pal.accent;
+        let p_fg = pal.ink_on_accent;
         let (mx, my, mw, mh) = (320, 140, 640, 392);
+        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 56 } else { 108 });
         draw_soft_shadow(fb, mx, my, mw, mh, 16.0);
-        fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 16.0, 0x16161C, 244, 0xFFFFFF, 28);
+        fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 16.0, pal.window_bg, 248, pal.border, pal.border_alpha);
 
         // Clean close cap
-        fill_rounded_rect(fb, mx + mw - 56, my + 14, 42, 22, 6.0, 0x262632, 235);
-        self.text.draw(fb, FontKind::SansRegular, 10, mx + mw - 45, my + 19, "ESC", MUTED, 235);
+        fill_rounded_rect(fb, mx + mw - 56, my + 14, 42, 22, 6.0, pal.pill_bg, 245);
+        draw_rounded_border(fb, mx + mw - 56, my + 14, 42, 22, 6.0, pal.card_border, pal.card_border_alpha);
+        self.text.draw(fb, FontKind::SansSemiBold, 10, mx + mw - 45, my + 19, "ESC", pal.ink_secondary, 240);
 
         match modal {
             VaultModal::GetInfo(bid) => {
@@ -7934,29 +10101,26 @@ impl Desktop {
                         AppId::NavisBrowser.icon_idx()
                     };
                     blit_squircle_icon(fb, mx + 24, my + 18, 48, 11.0, atlas, slot, atlas_ready, 0xFFFFFF, 34);
-                    self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 86, my + 22, &b.display_name, INK, 255);
+                    self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 86, my + 22, &b.display_name, pal.ink_primary, 255);
                     let ver_line = format!("Application  ·  Version {}", b.version);
-                    self.text.draw(fb, FontKind::SansRegular, 12, mx + 86, my + 44, &ver_line, MUTED, 235);
+                    self.text.draw(fb, FontKind::SansRegular, 12, mx + 86, my + 44, &ver_line, pal.ink_secondary, 240);
 
-                    fill_rounded_rect(fb, mx + 24, my + 82, mw - 48, 148, 10.0, BLOCK_BG, 235);
-                    draw_rounded_border(fb, mx + 24, my + 82, mw - 48, 148, 10.0, 0xFFFFFF, 16);
+                    fill_rounded_rect(fb, mx + 24, my + 82, mw - 48, 148, 10.0, pal.card_bg, pal.card_alpha);
+                    draw_rounded_border(fb, mx + 24, my + 82, mw - 48, 148, 10.0, pal.card_border, pal.card_border_alpha);
                     let rows = [
                         ("Location", "/Applications".to_string()),
-                        (
-                            "Size",
-                            format!("{:.1} MB on disk", b.aqfs_compressed_bytes as f32 / 1_048_576.0),
-                        ),
+                        ("Size", format!("{:.1} MB on disk", b.aqfs_compressed_bytes as f32 / 1_048_576.0)),
                         ("Version", b.version.clone()),
                         ("Permissions", "Isolated app sandbox".to_string()),
                         ("Compatibility", "Ready".to_string()),
                     ];
                     for (ri, (k, v)) in rows.iter().enumerate() {
                         let ry = my + 94 + (ri as i32) * 26;
-                        self.text.draw(fb, FontKind::SansRegular, 12, mx + 38, ry, k, MUTED, 230);
-                        self.text.draw_clipped(fb, FontKind::SansRegular, 12, mx + 150, ry, mx + mw - 38, v, INK, 245);
+                        self.text.draw(fb, FontKind::SansRegular, 12, mx + 38, ry, k, pal.ink_secondary, 235);
+                        self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 150, ry, mx + mw - 38, v, pal.ink_primary, 248);
                     }
 
-                    self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 24, my + 244, "Permissions", INK, 245);
+                    self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 24, my + 244, "Permissions", pal.ink_primary, 250);
                     let perms = [
                         ("Network", b.perms.network),
                         ("Files", b.perms.files),
@@ -7965,121 +10129,131 @@ impl Desktop {
                     ];
                     for (pi, (plbl, on)) in perms.iter().enumerate() {
                         let px = mx + 24 + (pi as i32) * 148;
-                        fill_rounded_rect(fb, px, my + 266, 140, 44, 9.0, BLOCK_BG, 235);
-                        draw_rounded_border(fb, px, my + 266, 140, 44, 9.0, 0xFFFFFF, 18);
-                        self.text.draw(fb, FontKind::SansRegular, 12, px + 12, my + 281, plbl, INK, 245);
+                        fill_rounded_rect(fb, px, my + 266, 140, 44, 9.0, pal.card_bg, pal.card_alpha);
+                        draw_rounded_border(fb, px, my + 266, 140, 44, 9.0, pal.card_border, pal.card_border_alpha);
+                        self.text.draw(fb, FontKind::SansMedium, 12, px + 12, my + 281, plbl, pal.ink_primary, 248);
                         draw_toggle(fb, px + 92, my + 278, *on, acc);
                     }
 
-                    draw_neutral_btn(fb, &mut self.text, mx + 24, my + mh - 50, 194, 34, "Show Package Contents", false);
-                    fill_rounded_rect(fb, mx + 234, my + mh - 50, 152, 34, 8.0, CRIMSON, 230);
+                    let pkg_hov = (mx + 24..=mx + 218).contains(&self.mouse_x) && (my + mh - 50..=my + mh - 16).contains(&self.mouse_y);
+                    draw_neutral_btn_themed(fb, &mut self.text, &pal, mx + 24, my + mh - 50, 194, 34, "Show Package Contents", pkg_hov);
+                    fill_rounded_rect(fb, mx + 234, my + mh - 50, 152, 34, 8.0, pal.status_red, 240);
                     let rw = self.text.measure(FontKind::SansSemiBold, 12, "Move to Trash");
                     self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 234 + (152 - rw) / 2, my + mh - 40, "Move to Trash", 0xFFFFFF, 255);
                 }
             }
             VaultModal::PkgContents(bid) => {
                 if let Some(b) = self.launch_services.bundles.iter().find(|x| x.bundle_id == bid).cloned() {
-                    self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Package Contents", MUTED, 230);
-                    self.text.draw(fb, FontKind::SansSemiBold, 15, mx + 24, my + 38, &b.display_name, INK, 252);
+                    self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Package Contents", pal.ink_secondary, 235);
+                    self.text.draw(fb, FontKind::SansSemiBold, 15, mx + 24, my + 38, &b.display_name, pal.ink_primary, 252);
                     for (ci, item) in b.package_contents.iter().take(7).enumerate() {
                         let ry = my + 74 + (ci as i32) * 34;
-                        fill_rounded_rect(fb, mx + 24, ry, mw - 48, 28, 7.0, BLOCK_BG, 228);
-                        self.text.draw_clipped(fb, FontKind::MonoRegular, 11, mx + 38, ry + 8, mx + mw - 36, item, INK, 240);
+                        fill_rounded_rect(fb, mx + 24, ry, mw - 48, 28, 7.0, pal.card_bg, pal.card_alpha);
+                        draw_rounded_border(fb, mx + 24, ry, mw - 48, 28, 7.0, pal.card_border, pal.card_border_alpha);
+                        self.text.draw_clipped(fb, FontKind::MonoRegular, 11, mx + 38, ry + 8, mx + mw - 36, item, pal.ink_primary, 245);
                     }
-                    draw_neutral_btn(fb, &mut self.text, mx + 24, my + mh - 50, 140, 34, "< Back", false);
+                    let bhov = (mx + 24..=mx + 164).contains(&self.mouse_x) && (my + mh - 50..=my + mh - 16).contains(&self.mouse_y);
+                    draw_neutral_btn_themed(fb, &mut self.text, &pal, mx + 24, my + mh - 50, 140, 34, "< Back", bhov);
                 }
             }
             VaultModal::AppCleaner(plan) => {
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Remove Application", MUTED, 230);
-                self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 24, my + 38, &format!("Remove “{}”?", plan.display_name), INK, 255);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Remove Application", pal.ink_secondary, 235);
+                self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 24, my + 38, &format!("Remove “{}”?", plan.display_name), pal.ink_primary, 255);
                 for (ii, it) in plan.items.iter().enumerate() {
                     let ry = my + 78 + (ii as i32) * 52;
-                    fill_rounded_rect(fb, mx + 24, ry, mw - 48, 44, 9.0, BLOCK_BG, 232);
-                    draw_rounded_border(fb, mx + 24, ry, mw - 48, 44, 9.0, 0xFFFFFF, 16);
-                    draw_checkbox(fb, mx + 36, ry + 13, it.checked, acc);
-                    self.text.draw_clipped(fb, FontKind::SansRegular, 12, mx + 62, ry + 8, mx + mw - 124, &it.path, INK, 248);
-                    self.text.draw(fb, FontKind::SansRegular, 11, mx + 62, ry + 25, it.kind, MUTED, 220);
+                    fill_rounded_rect(fb, mx + 24, ry, mw - 48, 44, 9.0, pal.card_bg, pal.card_alpha);
+                    draw_rounded_border(fb, mx + 24, ry, mw - 48, 44, 9.0, pal.card_border, pal.card_border_alpha);
+                    draw_checkbox_themed(fb, mx + 36, ry + 13, it.checked, acc, p_fg, pal.input_bg, pal.card_border, pal.card_border_alpha);
+                    self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 62, ry + 8, mx + mw - 124, &it.path, pal.ink_primary, 250);
+                    self.text.draw(fb, FontKind::SansRegular, 11, mx + 62, ry + 25, it.kind, pal.ink_secondary, 230);
                     let sz_s = format!("{:.1} MB", it.bytes as f32 / 1_048_576.0);
-                    self.text.draw(fb, FontKind::SansRegular, 11, mx + mw - 102, ry + 16, &sz_s, MUTED, 235);
+                    self.text.draw(fb, FontKind::SansRegular, 11, mx + mw - 102, ry + 16, &sz_s, pal.ink_secondary, 235);
                 }
                 let tot = format!("Frees {:.1} MB including support files", plan.total_reclaimable_bytes() as f32 / 1_048_576.0);
-                self.text.draw(fb, FontKind::SansRegular, 11, mx + 24, my + mh - 74, &tot, MUTED, 230);
-                fill_rounded_rect(fb, mx + 24, my + mh - 50, 164, 34, 8.0, CRIMSON, 240);
+                self.text.draw(fb, FontKind::SansRegular, 11, mx + 24, my + mh - 74, &tot, pal.ink_secondary, 235);
+                fill_rounded_rect(fb, mx + 24, my + mh - 50, 164, 34, 8.0, pal.status_red, 245);
                 let rw = self.text.measure(FontKind::SansSemiBold, 12, "Move to Trash");
                 self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 24 + (164 - rw) / 2, my + mh - 40, "Move to Trash", 0xFFFFFF, 255);
-                draw_neutral_btn(fb, &mut self.text, mx + 204, my + mh - 50, 112, 34, "Cancel", false);
+                let chov = (mx + 204..=mx + 316).contains(&self.mouse_x) && (my + mh - 50..=my + mh - 16).contains(&self.mouse_y);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, mx + 204, my + mh - 50, 112, 34, "Cancel", chov);
             }
             VaultModal::CompressStudio => {
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Archive", MUTED, 230);
-                self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 24, my + 38, "Compress Options", INK, 255);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Archive", pal.ink_secondary, 235);
+                self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 24, my + 38, "Compress Options", pal.ink_primary, 255);
 
                 let fmts = ["Zstd (.tar.zst)", "XZ (.tar.xz)", "7-Zip (.7z)", "ZIP (.zip)"];
                 for (fi, lbl) in fmts.iter().enumerate() {
                     let fx = mx + 24 + (fi as i32) * 148;
                     let act = self.compress_fmt == fi;
-                    fill_rounded_rect(fb, fx, my + 74, 140, 32, 8.0, if act { acc } else { 0x242430 }, 242);
+                    fill_rounded_rect(fb, fx, my + 74, 140, 32, 8.0, if act { acc } else { pal.pill_bg }, 246);
+                    if !act {
+                        draw_rounded_border(fb, fx, my + 74, 140, 32, 8.0, pal.card_border, pal.card_border_alpha);
+                    }
                     let lw = self.text.measure(FontKind::SansSemiBold, 11, lbl);
-                    self.text.draw(fb, FontKind::SansSemiBold, 11, fx + (140 - lw) / 2, my + 84, lbl, if act { p_fg } else { INK }, 252);
+                    self.text.draw(fb, FontKind::SansSemiBold, 11, fx + (140 - lw) / 2, my + 84, lbl, if act { p_fg } else { pal.ink_primary }, 252);
                 }
 
                 let lvl_lbl = format!("Compression Level: {} / 22", self.compress_level);
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 138, &lvl_lbl, INK, 248);
-                fill_rounded_rect(fb, mx + 236, my + 132, 32, 26, 6.0, 0x262632, 240);
-                self.text.draw(fb, FontKind::SansSemiBold, 14, mx + 248, my + 136, "-", INK, 255);
-                fill_rounded_rect(fb, mx + 276, my + 132, 32, 26, 6.0, 0x262632, 240);
-                self.text.draw(fb, FontKind::SansSemiBold, 14, mx + 287, my + 136, "+", INK, 255);
-                fill_rounded_rect(fb, mx + 322, my + 141, 292, 8, 4.0, 0x0E0E13, 250);
+                self.text.draw(fb, FontKind::SansMedium, 12, mx + 24, my + 138, &lvl_lbl, pal.ink_primary, 250);
+                fill_rounded_rect(fb, mx + 236, my + 132, 32, 26, 6.0, pal.pill_bg, 245);
+                draw_rounded_border(fb, mx + 236, my + 132, 32, 26, 6.0, pal.card_border, pal.card_border_alpha);
+                self.text.draw(fb, FontKind::SansSemiBold, 14, mx + 248, my + 136, "-", pal.ink_primary, 255);
+                fill_rounded_rect(fb, mx + 276, my + 132, 32, 26, 6.0, pal.pill_bg, 245);
+                draw_rounded_border(fb, mx + 276, my + 132, 32, 26, 6.0, pal.card_border, pal.card_border_alpha);
+                self.text.draw(fb, FontKind::SansSemiBold, 14, mx + 287, my + 136, "+", pal.ink_primary, 255);
+                fill_rounded_rect(fb, mx + 322, my + 141, 292, 8, 4.0, pal.control_track, 255);
                 let bw = ((292 * (self.compress_level as i32)) / 22).max(16);
                 fill_rounded_rect(fb, mx + 322, my + 141, bw, 8, 4.0, acc, 250);
 
-                draw_checkbox(fb, mx + 24, my + 186, self.compress_encrypt, acc);
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 48, my + 187, "Encrypt archive with password", INK, 245);
-                draw_checkbox(fb, mx + 336, my + 186, self.compress_split, acc);
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 360, my + 187, "Split into volumes", INK, 245);
+                draw_checkbox_themed(fb, mx + 24, my + 186, self.compress_encrypt, acc, p_fg, pal.input_bg, pal.card_border, pal.card_border_alpha);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 48, my + 187, "Encrypt archive with password", pal.ink_primary, 248);
+                draw_checkbox_themed(fb, mx + 336, my + 186, self.compress_split, acc, p_fg, pal.input_bg, pal.card_border, pal.card_border_alpha);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 360, my + 187, "Split into volumes", pal.ink_primary, 248);
 
-                fill_rounded_rect(fb, mx + 24, my + 230, mw - 48, 82, 10.0, BLOCK_BG, 236);
-                draw_rounded_border(fb, mx + 24, my + 230, mw - 48, 82, 10.0, 0xFFFFFF, 16);
-                self.text.draw(fb, FontKind::SansSemiBold, 11, mx + 36, my + 244, "Status", MUTED, 235);
+                fill_rounded_rect(fb, mx + 24, my + 230, mw - 48, 82, 10.0, pal.card_bg, pal.card_alpha);
+                draw_rounded_border(fb, mx + 24, my + 230, mw - 48, 82, 10.0, pal.card_border, pal.card_border_alpha);
+                self.text.draw(fb, FontKind::SansSemiBold, 11, mx + 36, my + 244, "Status", pal.ink_secondary, 235);
                 let rline = self.compress_result_line.clone();
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, mx + 36, my + 266, mx + mw - 36, &rline, INK, 245);
-                self.text.draw(fb, FontKind::SansRegular, 11, mx + 36, my + 290, "Supports ZIP, Zstd, XZ, 7z, and RAR archives", DIM, 220);
+                self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 36, my + 266, mx + mw - 36, &rline, pal.ink_primary, 248);
+                self.text.draw(fb, FontKind::SansRegular, 11, mx + 36, my + 290, "Supports ZIP, Zstd, XZ, 7z, and RAR archives", pal.ink_tertiary, 230);
 
                 fill_rounded_rect(fb, mx + 24, my + mh - 54, 188, 36, 8.0, acc, 250);
                 let cw = self.text.measure(FontKind::SansSemiBold, 12, "Compress");
                 self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 24 + (188 - cw) / 2, my + mh - 43, "Compress", p_fg, 255);
-                draw_neutral_btn(fb, &mut self.text, mx + 224, my + mh - 54, 190, 36, "Optimize File Size", false);
-                draw_neutral_btn(fb, &mut self.text, mx + 426, my + mh - 54, 190, 36, "Remove Duplicates", false);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, mx + 224, my + mh - 54, 190, 36, "Optimize File Size", false);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, mx + 426, my + mh - 54, 190, 36, "Remove Duplicates", false);
             }
             VaultModal::ArchivePeek { title, entries, .. } => {
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Archive Preview", MUTED, 230);
-                self.text.draw(fb, FontKind::SansSemiBold, 15, mx + 24, my + 38, &title, INK, 255);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Archive Preview", pal.ink_secondary, 235);
+                self.text.draw(fb, FontKind::SansSemiBold, 15, mx + 24, my + 38, &title, pal.ink_primary, 255);
                 for (ei, e) in entries.iter().take(6).enumerate() {
                     let ry = my + 76 + (ei as i32) * 42;
-                    fill_rounded_rect(fb, mx + 24, ry, mw - 48, 36, 8.0, BLOCK_BG, 230);
-                    self.text.draw_clipped(fb, FontKind::SansRegular, 12, mx + 36, ry + 11, mx + 360, &e.name, INK, 248);
+                    fill_rounded_rect(fb, mx + 24, ry, mw - 48, 36, 8.0, pal.card_bg, pal.card_alpha);
+                    draw_rounded_border(fb, mx + 24, ry, mw - 48, 36, 8.0, pal.card_border, pal.card_border_alpha);
+                    self.text.draw_clipped(fb, FontKind::SansMedium, 12, mx + 36, ry + 11, mx + 360, &e.name, pal.ink_primary, 250);
                     let meta = format!("{} B", e.logical_size);
                     let sw = self.text.measure(FontKind::SansRegular, 11, &meta);
-                    self.text.draw(fb, FontKind::SansRegular, 11, mx + mw - 38 - sw, ry + 12, &meta, MUTED, 225);
+                    self.text.draw(fb, FontKind::SansRegular, 11, mx + mw - 38 - sw, ry + 12, &meta, pal.ink_secondary, 230);
                 }
                 fill_rounded_rect(fb, mx + 24, my + mh - 52, 220, 34, 8.0, acc, 248);
                 let ew = self.text.measure(FontKind::SansSemiBold, 12, "Extract to Desktop");
                 self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 24 + (220 - ew) / 2, my + mh - 41, "Extract to Desktop", p_fg, 255);
             }
             VaultModal::DmgInstall { app_name, .. } => {
-                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Disk Image", MUTED, 230);
-                self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 24, my + 38, &format!("Install {app_name}"), INK, 255);
-                fill_rounded_rect(fb, mx + 24, my + 82, mw - 48, 210, 14.0, BLOCK_BG, 235);
-                draw_rounded_border(fb, mx + 24, my + 82, mw - 48, 210, 14.0, 0xFFFFFF, 18);
+                self.text.draw(fb, FontKind::SansRegular, 12, mx + 24, my + 18, "Disk Image", pal.ink_secondary, 235);
+                self.text.draw(fb, FontKind::SansSemiBold, 16, mx + 24, my + 38, &format!("Install {app_name}"), pal.ink_primary, 255);
+                fill_rounded_rect(fb, mx + 24, my + 82, mw - 48, 210, 14.0, pal.card_bg, pal.card_alpha);
+                draw_rounded_border(fb, mx + 24, my + 82, mw - 48, 210, 14.0, pal.card_border, pal.card_border_alpha);
                 blit_squircle_icon(fb, mx + 124, my + 132, 74, 16.0, atlas, AppId::ArchiveBox.icon_idx(), atlas_ready, 0xFFFFFF, 36);
-                self.text.draw(fb, FontKind::SansSemiBold, 13, mx + 134, my + 218, &app_name, INK, 252);
-                self.text.draw(fb, FontKind::SansRegular, 18, mx + 296, my + 158, "→", MUTED, 240);
+                self.text.draw(fb, FontKind::SansSemiBold, 13, mx + 134, my + 218, &app_name, pal.ink_primary, 252);
+                self.text.draw(fb, FontKind::SansRegular, 18, mx + 296, my + 158, "→", pal.ink_secondary, 240);
                 draw_folder_icon_scaled(fb, mx + 436, my + 134, 72, false);
-                self.text.draw(fb, FontKind::SansSemiBold, 13, mx + 434, my + 218, "Applications", INK, 252);
+                self.text.draw(fb, FontKind::SansSemiBold, 13, mx + 434, my + 218, "Applications", pal.ink_primary, 252);
 
                 fill_rounded_rect(fb, mx + 24, my + mh - 54, 210, 36, 8.0, acc, 250);
                 let iw = self.text.measure(FontKind::SansSemiBold, 12, "Install to Applications");
                 self.text.draw(fb, FontKind::SansSemiBold, 12, mx + 24 + (210 - iw) / 2, my + mh - 43, "Install to Applications", p_fg, 255);
-                draw_neutral_btn(fb, &mut self.text, mx + 248, my + mh - 54, 132, 36, "Eject", false);
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, mx + 248, my + mh - 54, 132, 36, "Eject", false);
             }
         }
     }
@@ -8092,62 +10266,119 @@ impl Desktop {
         atlas_ready: bool,
     ) {
         let pal = self.design.palette();
-        let px = 370;
-        let py = 154;
-        let pw = 540;
-        let ph = 326;
-
-        draw_soft_shadow(fb, px, py, pw, ph, 16.0);
-        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 16.0, pal.window_bg, 242, pal.border, pal.border_alpha);
-
         let hits = self.pulse_results();
         if self.pulse_selected >= hits.len() {
             self.pulse_selected = 0;
         }
+        let (px, py, pw, ph) = Self::pulse_layout_rect(hits.len());
+        let rad = pal.radius.clamp(8.0, 20.0);
+        let glass_a = if self.high_contrast { 252 } else { pal.window_alpha.max(242) };
 
-        draw_icon_search(fb, (px + 26) as f32, (py + 29) as f32, 7.2, pal.ink_secondary, 240);
+        draw_soft_shadow(fb, px, py, pw, ph, rad);
+        fill_vibrancy_glass(fb, blur, px, py, pw, ph, rad, pal.window_bg, glass_a, pal.border, pal.border_alpha);
+
+        // Top Search Input Bar (`y: py..py+56`)
+        draw_icon_search(fb, (px + 26) as f32, (py + 29) as f32, 7.2, pal.ink_secondary, 242);
         let q_str = self.pulse_query.clone();
+        let right_limit = px + pw - 58;
         if q_str.is_empty() {
-            self.text.draw(fb, FontKind::SansRegular, 18, px + 48, py + 18, "Search apps, files, settings...", pal.ink_tertiary, 225);
             if (self.tick_ms / 480).is_multiple_of(2) {
-                fill_rect_alpha(fb, px + 48, py + 17, 2, 23, pal.accent, 235);
+                fill_rect_alpha(fb, px + 46, py + 17, 2, 23, pal.accent, 235);
             }
+            self.text.draw_clipped(fb, FontKind::SansRegular, 18, px + 52, py + 18, right_limit, "Search apps, files, settings...", pal.ink_tertiary, 228);
+            // Subtle `ESC` keycap on right
+            let esc_hov = (px + pw - 50..=px + pw - 14).contains(&self.mouse_x) && (py + 16..=py + 40).contains(&self.mouse_y);
+            fill_rounded_rect(fb, px + pw - 48, py + 17, 34, 22, 6.0, if esc_hov { pal.card_hover } else { pal.pill_bg }, 240);
+            draw_rounded_border(fb, px + pw - 48, py + 17, 34, 22, 6.0, pal.card_border, pal.card_border_alpha);
+            let ew = self.text.measure(FontKind::MonoMedium, 10, "ESC");
+            self.text.draw(fb, FontKind::MonoMedium, 10, px + pw - 48 + (34 - ew) / 2, py + 22, "ESC", pal.ink_secondary, 235);
         } else {
-            self.text.draw_clipped(fb, FontKind::SansMedium, 18, px + 48, py + 18, px + pw - 64, &q_str, pal.ink_primary, 255);
-            let qx = px + 48 + self.text.measure(FontKind::SansMedium, 18, &q_str) + 2;
-            if (self.tick_ms / 480).is_multiple_of(2) && qx < px + pw - 60 {
+            // Tail-scroll long queries so the caret NEVER disappears past the right gutter!
+            let max_q_w = (right_limit - (px + 48) - 6).max(80);
+            let mut disp = q_str.as_str();
+            while self.text.measure(FontKind::SansMedium, 18, disp) > max_q_w {
+                let mut chars = disp.chars();
+                chars.next();
+                disp = chars.as_str();
+                if disp.is_empty() {
+                    break;
+                }
+            }
+            self.text.draw_clipped(fb, FontKind::SansMedium, 18, px + 48, py + 18, right_limit, disp, pal.ink_primary, 255);
+            let qx = (px + 48 + self.text.measure(FontKind::SansMedium, 18, disp) + 2).min(right_limit);
+            if (self.tick_ms / 480).is_multiple_of(2) {
                 fill_rect_alpha(fb, qx, py + 17, 2, 23, pal.accent, 248);
             }
+            // Clickable `×` clear pill
+            let clr_hov = (px + pw - 44..=px + pw - 16).contains(&self.mouse_x) && (py + 15..=py + 41).contains(&self.mouse_y);
+            fill_aa_circle(fb, (px + pw - 28) as f32, (py + 28) as f32, 11.0, if clr_hov { pal.card_hover } else { pal.pill_bg }, 245);
+            draw_aa_line(fb, (px + pw - 32) as f32, (py + 24) as f32, (px + pw - 24) as f32, (py + 32) as f32, 1.3, pal.ink_secondary, 245);
+            draw_aa_line(fb, (px + pw - 24) as f32, (py + 24) as f32, (px + pw - 32) as f32, (py + 32) as f32, 1.3, pal.ink_secondary, 245);
         }
 
         fill_rect_alpha(fb, px + 1, py + 56, pw - 2, 1, pal.divider, pal.divider_alpha);
 
-        if hits.is_empty() {
-            let empty_msg = "No Results";
-            let ew = self.text.measure(FontKind::SansRegular, 14, empty_msg);
-            self.text.draw(fb, FontKind::SansRegular, 14, px + (pw - ew) / 2, py + 176, empty_msg, pal.ink_tertiary, 235);
-            return;
-        }
-
-        for (ri, hit) in hits.iter().take(5).enumerate() {
-            let ry = py + 64 + (ri as i32) * 50;
-            let selected = ri == self.pulse_selected;
-
-            if selected {
-                fill_rounded_rect(fb, px + 10, ry, pw - 20, 44, 10.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
-                draw_rounded_border(fb, px + 10, ry, pw - 20, 44, 10.0, pal.accent, 110);
+        // Compact Interactive Filter Strip (`All | Apps | Files | Actions`, synced with `Tab`!)
+        let filter_labels = ["All", "Apps", "Files", "Actions"];
+        let mut fx = px + 16;
+        let fy = py + 62;
+        for (fi, lbl) in filter_labels.iter().enumerate() {
+            let fw = self.text.measure(FontKind::SansSemiBold, 11, lbl) + 22;
+            let active = fi == (self.pulse_filter % 4);
+            let hov = (fx..=fx + fw).contains(&self.mouse_x) && (fy..=fy + 22).contains(&self.mouse_y);
+            if active {
+                fill_rounded_rect(fb, fx, fy, fw, 22, 11.0, pal.accent, 252);
+            } else {
+                fill_rounded_rect(fb, fx, fy, fw, 22, 11.0, if hov { pal.card_hover } else { pal.pill_bg }, 230);
+                draw_rounded_border(fb, fx, fy, fw, 22, 11.0, pal.card_border, pal.card_border_alpha);
             }
-
-            blit_squircle_icon(fb, px + 20, ry + 6, 32, 8.0, atlas, hit.icon_slot, atlas_ready, 0xFFFFFF, 28);
-
-            let bw_txt = self.text.measure(FontKind::SansMedium, 11, hit.badge);
-            let badge_x = px + pw - 22 - bw_txt;
-            self.text.draw(fb, FontKind::SansMedium, 11, badge_x, ry + 16, hit.badge, if selected { pal.accent } else { pal.ink_tertiary }, 235);
-
-            let text_max_x = badge_x - 12;
-            self.text.draw_clipped(fb, FontKind::SansSemiBold, 13, px + 62, ry + 7, text_max_x, &hit.title, pal.ink_primary, 255);
-            self.text.draw_clipped(fb, FontKind::SansRegular, 11, px + 62, ry + 25, text_max_x, &hit.subtitle, pal.ink_secondary, 235);
+            let fg = if active { pal.ink_on_accent } else { pal.ink_secondary };
+            self.text.draw(fb, FontKind::SansSemiBold, 11, fx + 11, fy + 5, lbl, fg, 252);
+            fx += fw + 8;
         }
+        fill_rect_alpha(fb, px + 1, py + 89, pw - 2, 1, pal.divider, pal.divider_alpha);
+
+        let rows_y0 = py + 94;
+        if hits.is_empty() {
+            let empty_msg = "No matching items in this filter";
+            let ew = self.text.measure(FontKind::SansRegular, 13, empty_msg);
+            self.text.draw(fb, FontKind::SansRegular, 13, px + (pw - ew) / 2, rows_y0 + 24, empty_msg, pal.ink_tertiary, 235);
+        } else {
+            for (ri, hit) in hits.iter().take(5).enumerate() {
+                let ry = rows_y0 + (ri as i32) * 50;
+                let selected = ri == self.pulse_selected;
+
+                if selected {
+                    fill_rounded_rect(fb, px + 10, ry, pw - 20, 44, 10.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
+                    draw_rounded_border(fb, px + 10, ry, pw - 20, 44, 10.0, pal.accent, 128);
+                }
+
+                blit_squircle_icon(fb, px + 20, ry + 6, 32, 8.0, atlas, hit.icon_slot, atlas_ready, pal.card_border, 40);
+
+                // WCAG-AA badge pill (`pal.accent` + `pal.ink_on_accent` when selected, subtle neutral pill when unselected!)
+                let bw_txt = self.text.measure(FontKind::SansMedium, 10, hit.badge);
+                let pill_bw = bw_txt + 16;
+                let badge_x = px + pw - 20 - pill_bw;
+                if selected {
+                    fill_rounded_rect(fb, badge_x, ry + 12, pill_bw, 20, 10.0, pal.accent, 248);
+                    self.text.draw(fb, FontKind::SansSemiBold, 10, badge_x + 8, ry + 16, hit.badge, pal.ink_on_accent, 255);
+                } else {
+                    fill_rounded_rect(fb, badge_x, ry + 12, pill_bw, 20, 10.0, pal.pill_bg, 220);
+                    self.text.draw(fb, FontKind::SansMedium, 10, badge_x + 8, ry + 16, hit.badge, pal.ink_secondary, 235);
+                }
+
+                let text_max_x = badge_x - 12;
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 13, px + 62, ry + 7, text_max_x, &hit.title, pal.ink_primary, 255);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 11, px + 62, ry + 25, text_max_x, &hit.subtitle, pal.ink_secondary, 238);
+            }
+        }
+
+        // Crisp subtle keyboard hint footer (`28px`)
+        let foot_y = py + ph - 28;
+        fill_rect_alpha(fb, px + 1, foot_y, pw - 2, 1, pal.divider, pal.divider_alpha);
+        let hint = "↑↓ Navigate   ·   Enter Open   ·   Tab Filter   ·   Esc Close";
+        let hw = self.text.measure(FontKind::SansRegular, 10, hint);
+        self.text.draw(fb, FontKind::SansRegular, 10, px + (pw - hw) / 2, foot_y + 8, hint, pal.ink_tertiary, 230);
     }
 
     fn draw_quickpeek(
@@ -8157,33 +10388,38 @@ impl Desktop {
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
-        let (acc, _) = self.accent();
-        let p_fg = accent_fg(acc);
+        let pal = self.design.palette();
+        let acc = pal.accent;
+        let p_fg = pal.ink_on_accent;
         let entries = self.vault_entries();
         let Some(sel) = self.vault_selected.and_then(|i| entries.get(i)) else {
             return;
         };
         let (px, py, pw, ph) = (370, 168, 540, 360);
+        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 56 } else { 108 });
         draw_soft_shadow(fb, px, py, pw, ph, 14.0);
-        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 14.0, 0x18181E, 244, 0xFFFFFF, 28);
+        fill_vibrancy_glass(fb, blur, px, py, pw, ph, 14.0, pal.window_bg, 248, pal.border, pal.border_alpha);
 
-        // Slim Top Header: filename left + ONE clean "Open in Preview" button top-right (NEVER says "QuickPeek"!)
-        self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, px + 20, py + 15, px + pw - 154, &sel.name, INK, 252);
+        // Slim Top Header: filename left + ONE clean "Open in Preview" button top-right
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, px + 20, py + 15, px + pw - 154, &sel.name, pal.ink_primary, 255);
         let btn_w = 124;
         fill_rounded_rect(fb, px + pw - btn_w - 14, py + 10, btn_w, 26, 7.0, acc, 250);
         let ow = self.text.measure(FontKind::SansSemiBold, 11, "Open in Preview");
         self.text.draw(fb, FontKind::SansSemiBold, 11, px + pw - btn_w - 14 + (btn_w - ow) / 2, py + 17, "Open in Preview", p_fg, 255);
-        fill_rect_alpha(fb, px + 1, py + 46, pw - 2, 1, 0xFFFFFF, 16);
+        fill_rect_alpha(fb, px + 1, py + 46, pw - 2, 1, pal.divider, pal.divider_alpha);
 
-        // Full Clean Content Preview Canvas (Edge-to-edge quiet reading frame, ZERO status footer!)
         let bx = px + 16;
         let by = py + 58;
         let bw = pw - 32;
         let bh = ph - 74;
-        fill_rounded_rect(fb, bx, by, bw, bh, 10.0, 0x111116, 242);
-        draw_rounded_border(fb, bx, by, bw, bh, 10.0, 0xFFFFFF, 14);
+        fill_rounded_rect(fb, bx, by, bw, bh, 10.0, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, bx, by, bw, bh, 10.0, pal.card_border, pal.card_border_alpha);
 
-        if sel.name.ends_with(".zip") || sel.name.ends_with(".rar") {
+        if sel.name.ends_with(".png") || sel.name.ends_with(".jpg") || sel.name.ends_with(".webp") {
+            let iw = (bw - 48).min(360);
+            let ih = (bh - 40).min(220);
+            draw_image_artwork(fb, &sel.name, acc, 0, bx + (bw - iw) / 2, by + (bh - ih) / 2, iw, ih, 10.0);
+        } else if sel.name.ends_with(".zip") || sel.name.ends_with(".rar") {
             let list = if sel.name.ends_with(".rar") {
                 parse_rar_archive(&self.demo_rar5).map(|r| r.entries).unwrap_or_default()
             } else {
@@ -8192,13 +10428,13 @@ impl Desktop {
             for (i, item) in list.iter().take(6).enumerate() {
                 let ry = by + 16 + (i as i32) * 38;
                 if i > 0 {
-                    fill_rect_alpha(fb, bx + 16, ry - 4, bw - 32, 1, 0xFFFFFF, 10);
+                    fill_rect_alpha(fb, bx + 16, ry - 4, bw - 32, 1, pal.divider, pal.divider_alpha);
                 }
-                draw_sym_doc(fb, (bx + 26) as f32, (ry + 12) as f32, MUTED, 230);
-                self.text.draw_clipped(fb, FontKind::SansRegular, 13, bx + 44, ry + 5, bx + bw - 92, &item.name, INK, 245);
+                draw_sym_doc(fb, (bx + 26) as f32, (ry + 12) as f32, pal.ink_secondary, 235);
+                self.text.draw_clipped(fb, FontKind::SansMedium, 13, bx + 44, ry + 5, bx + bw - 92, &item.name, pal.ink_primary, 250);
                 let sz = format!("{} B", item.compressed_size);
                 let sw = self.text.measure(FontKind::SansRegular, 11, &sz);
-                self.text.draw(fb, FontKind::SansRegular, 11, bx + bw - 18 - sw, ry + 7, &sz, MUTED, 215);
+                self.text.draw(fb, FontKind::SansRegular, 11, bx + bw - 18 - sw, ry + 7, &sz, pal.ink_secondary, 225);
             }
         } else if sel.is_win_exe || sel.bundle_id.is_some() || sel.name.ends_with(".dmg") || sel.name.ends_with(".iso") {
             let ic_x = bx + (bw - 64) / 2;
@@ -8206,17 +10442,16 @@ impl Desktop {
             if sel.is_win_exe {
                 draw_win_exe_icon(fb, ic_x, ic_y, 64, acc, false);
             } else if sel.name.ends_with(".dmg") || sel.name.ends_with(".iso") {
-                draw_rounded_border(fb, ic_x + 4, ic_y + 4, 56, 56, 28.0, 0xFFFFFF, 40);
-                draw_rounded_border(fb, ic_x + 22, ic_y + 22, 20, 20, 10.0, MUTED, 140);
+                draw_rounded_border(fb, ic_x + 4, ic_y + 4, 56, 56, 28.0, pal.card_border, 160);
+                draw_rounded_border(fb, ic_x + 22, ic_y + 22, 20, 20, 10.0, pal.ink_secondary, 160);
             } else {
                 blit_squircle_icon(fb, ic_x, ic_y, 64, 15.0, atlas, sel.aqp_icon_slot.unwrap_or(3), atlas_ready, 0xFFFFFF, 38);
             }
             let nw = self.text.measure(FontKind::SansSemiBold, 16, &sel.name);
-            self.text.draw(fb, FontKind::SansSemiBold, 16, bx + (bw - nw) / 2, ic_y + 84, &sel.name, INK, 252);
+            self.text.draw(fb, FontKind::SansSemiBold, 16, bx + (bw - nw) / 2, ic_y + 84, &sel.name, pal.ink_primary, 255);
             let pw_t = self.text.measure(FontKind::SansRegular, 12, &sel.preview).min(bw - 48);
-            self.text.draw_clipped(fb, FontKind::SansRegular, 12, bx + (bw - pw_t) / 2, ic_y + 112, bx + bw - 24, &sel.preview, MUTED, 230);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 12, bx + (bw - pw_t) / 2, ic_y + 112, bx + bw - 24, &sel.preview, pal.ink_secondary, 235);
         } else {
-            // Crisp word-wrapped text/markdown/JSON preview (zero horizontal mid-word clipping!)
             let mut cy = by + 20;
             let max_y = by + bh - 16;
             let is_code = sel.name.ends_with(".json") || sel.name.ends_with(".rs");
@@ -8228,12 +10463,12 @@ impl Desktop {
                     break;
                 }
                 if li == 0 && !is_code {
-                    self.text.draw_clipped(fb, FontKind::SansSemiBold, 16, bx + 20, cy, bx + bw - 20, line, INK, 252);
+                    self.text.draw_clipped(fb, FontKind::SansSemiBold, 16, bx + 20, cy, bx + bw - 20, line, pal.ink_primary, 255);
                     cy += 28;
                 } else if line.trim().is_empty() {
                     cy += 12;
                 } else if is_code {
-                    self.text.draw_clipped(fb, font, fsz, bx + 20, cy, bx + bw - 20, line, 0xD6D6DE, 238);
+                    self.text.draw_clipped(fb, font, fsz, bx + 20, cy, bx + bw - 20, line, pal.ink_secondary, 245);
                     cy += 22;
                 } else {
                     let mut buf = String::new();
@@ -8243,7 +10478,7 @@ impl Desktop {
                             if cy + 22 > max_y {
                                 break;
                             }
-                            self.text.draw_clipped(fb, font, fsz, bx + 20, cy, bx + bw - 20, &buf, 0xD6D6DE, 238);
+                            self.text.draw_clipped(fb, font, fsz, bx + 20, cy, bx + bw - 20, &buf, pal.ink_secondary, 245);
                             cy += 22;
                             buf = word.to_string();
                         } else {
@@ -8251,7 +10486,7 @@ impl Desktop {
                         }
                     }
                     if !buf.is_empty() && cy + 22 <= max_y {
-                        self.text.draw_clipped(fb, font, fsz, bx + 20, cy, bx + bw - 20, &buf, 0xD6D6DE, 238);
+                        self.text.draw_clipped(fb, font, fsz, bx + 20, cy, bx + bw - 20, &buf, pal.ink_secondary, 245);
                         cy += 22;
                     }
                 }
@@ -8267,44 +10502,58 @@ impl Desktop {
         _atlas_ready: bool,
     ) {
         let pal = self.design.palette();
-        let cx = WIDTH as i32 - 324;
-        let cy = 42;
-        let cw = 312;
-        let ch = 364;
-        draw_soft_shadow(fb, cx, cy, cw, ch, 18.0);
-        fill_vibrancy_glass(fb, blur, cx, cy, cw, ch, 18.0, pal.window_bg, pal.window_alpha.max(228), pal.border, pal.border_alpha);
+        let tr = self.locale == 1;
+        let floating = self.design.topbar_style == TopBarStyle::FloatingPills;
+        let cx = WIDTH as i32 - 348;
+        let cy = if floating { 40 } else { 32 };
+        let cw = 336;
+        let ch = 432;
+        let win_rad = pal.radius;
+        let card_rad = pal.card_radius;
+        let win_a = if self.high_contrast { 250 } else { pal.window_alpha.max(216) };
+        let on_rim_a = if pal.is_light { 210 } else { 155 };
+        let off_rim_a = if self.high_contrast { pal.card_border_alpha } else if pal.is_light { 165 } else { 42 };
 
-        // Row 1 (`14..70`): Wi-Fi & Bluetooth Bento Tiles
+        draw_soft_shadow(fb, cx, cy, cw, ch, win_rad);
+        fill_vibrancy_glass(fb, blur, cx, cy, cw, ch, win_rad, pal.window_bg, win_a, pal.border, pal.border_alpha);
+
+        // Row 1 (`14..70`): Wi-Fi & Bluetooth Bento Tiles (`w = 150`, spacious at all font scales!)
         let row1 = [
-            (14, "Wi-Fi", if self.wifi_enabled { "Ammqr-6E" } else { "Off" }, self.wifi_enabled, 0),
-            (160, "Bluetooth", if self.bt_enabled { "Active" } else { "Off" }, self.bt_enabled, 1),
+            (14, "Wi-Fi", if self.wifi_enabled { "Ammqr-6E" } else if tr { "Kapalı" } else { "Off" }, self.wifi_enabled, 0),
+            (172, "Bluetooth", if self.bt_enabled { if tr { "Aktif" } else { "Active" } } else if tr { "Kapalı" } else { "Off" }, self.bt_enabled, 1),
         ];
         for (tx, title, sub, on, kind) in row1 {
             let x = cx + tx;
             let y = cy + 14;
-            fill_rounded_rect(fb, x, y, 138, 56, 13.0, pal.card_bg, pal.card_alpha);
-            draw_rounded_border(fb, x, y, 138, 56, 13.0, if on { pal.accent } else { pal.card_border }, if on { 120 } else { pal.card_border_alpha });
+            let hov = (x..=x + 150).contains(&self.mouse_x) && (y..=y + 56).contains(&self.mouse_y);
+            fill_rounded_rect(fb, x, y, 150, 56, card_rad, if hov { pal.card_hover } else { pal.card_bg }, pal.card_alpha);
+            draw_rounded_border(fb, x, y, 150, 56, card_rad, if on || hov { pal.accent } else { pal.card_border }, if on { on_rim_a } else if hov { 145 } else { off_rim_a });
             fill_aa_circle(fb, (x + 25) as f32, (y + 28) as f32, 15.0, if on { pal.accent } else { pal.control_track }, 252);
             let ic_fg = if on { pal.ink_on_accent } else { pal.ink_secondary };
             if kind == 0 {
-                draw_sym_wifi(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 255);
+                if on {
+                    draw_sym_wifi(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 255);
+                } else {
+                    draw_sym_wifi_off(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 240);
+                }
             } else {
                 draw_sym_bluetooth(fb, (x + 25) as f32, (y + 28) as f32, ic_fg, 255);
             }
-            self.text.draw(fb, FontKind::SansSemiBold, 12, x + 48, y + 14, title, pal.ink_primary, 255);
-            self.text.draw(fb, FontKind::SansRegular, 11, x + 48, y + 32, sub, pal.ink_secondary, 235);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, x + 46, y + 14, x + 144, title, pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, x + 46, y + 32, x + 144, sub, pal.ink_secondary, 235);
         }
 
-        // Row 2 (`78..134`): Night Shift & Tri-Mode Theme Switcher Bento Tiles
+        // Row 2 (`78..134`): Night Warmth & Tri-Mode Appearance Switcher (`w = 150`, zero right-edge touch!)
         let row2 = [
-            (14, "Night Shift", if self.design.night_warmth { "Amber On" } else { "Off" }, self.design.night_warmth, 2),
-            (160, "Appearance", self.design.mode.label(), true, 3),
+            (14, if tr { "Gece Işığı" } else { "Night Warmth" }, if self.design.night_warmth { if tr { "Açık" } else { "Amber On" } } else if tr { "Kapalı" } else { "Off" }, self.design.night_warmth, 2),
+            (172, if tr { "Görünüm" } else { "Appearance" }, self.design.mode.label_i18n(tr), true, 3),
         ];
         for (tx, title, sub, on, kind) in row2 {
             let x = cx + tx;
             let y = cy + 78;
-            fill_rounded_rect(fb, x, y, 138, 56, 13.0, pal.card_bg, pal.card_alpha);
-            draw_rounded_border(fb, x, y, 138, 56, 13.0, if on { pal.accent } else { pal.card_border }, if on { 120 } else { pal.card_border_alpha });
+            let hov = (x..=x + 150).contains(&self.mouse_x) && (y..=y + 56).contains(&self.mouse_y);
+            fill_rounded_rect(fb, x, y, 150, 56, card_rad, if hov { pal.card_hover } else { pal.card_bg }, pal.card_alpha);
+            draw_rounded_border(fb, x, y, 150, 56, card_rad, if on || hov { pal.accent } else { pal.card_border }, if on { on_rim_a } else if hov { 145 } else { off_rim_a });
             fill_aa_circle(fb, (x + 25) as f32, (y + 28) as f32, 15.0, if on { pal.accent } else { pal.control_track }, 252);
             let ic_fg = if on { pal.ink_on_accent } else { pal.ink_secondary };
             if kind == 2 {
@@ -8312,54 +10561,112 @@ impl Desktop {
             } else {
                 draw_ammqr_diamond(fb, x + 25, y + 28, 5, ic_fg);
             }
-            self.text.draw(fb, FontKind::SansSemiBold, 12, x + 48, y + 14, title, pal.ink_primary, 255);
-            self.text.draw(fb, FontKind::SansRegular, 11, x + 48, y + 32, sub, pal.ink_secondary, 235);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, x + 46, y + 14, x + 144, title, pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, x + 46, y + 32, x + 144, sub, pal.ink_secondary, 235);
         }
 
-        // Row 3 (`144..202`): Live Display Brightness Pill Slider
+        // Row 3 (`144..202`): Live Draggable Flagship Display Brightness Slider (`w = 308`, track `262`)
         let dy = cy + 144;
-        fill_rounded_rect(fb, cx + 14, dy, 284, 58, 13.0, pal.card_bg, pal.card_alpha);
-        draw_rounded_border(fb, cx + 14, dy, 284, 58, 13.0, pal.card_border, pal.card_border_alpha);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, cx + 26, dy + 10, "Display Brightness", pal.ink_primary, 252);
+        fill_rounded_rect(fb, cx + 14, dy, 308, 58, card_rad, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, cx + 14, dy, 308, 58, card_rad, pal.card_border, off_rim_a);
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, cx + 26, dy + 10, cx + 252, if tr { "Ekran Parlaklığı" } else { "Display Brightness" }, pal.ink_primary, 252);
         let b_pct = format!("{}%", self.design.brightness_pct);
-        let bw_t = self.text.measure(FontKind::SansMedium, 11, &b_pct);
-        self.text.draw(fb, FontKind::SansMedium, 11, cx + 286 - bw_t, dy + 11, &b_pct, pal.accent, 245);
-        fill_rounded_rect(fb, cx + 26, dy + 32, 260, 14, 7.0, pal.control_track, 250);
-        let b_norm = ((self.design.brightness_pct.saturating_sub(45) as i32) * 260 / 55).clamp(24, 260);
-        fill_rounded_rect(fb, cx + 26, dy + 32, b_norm, 14, 7.0, pal.accent, 245);
-        fill_aa_circle(fb, (cx + 26 + b_norm - 7) as f32, (dy + 39) as f32, 6.2, 0xFFFFFF, 255);
+        let bw_t = self.text.measure(FontKind::SansSemiBold, 11, &b_pct);
+        self.text.draw(fb, FontKind::SansSemiBold, 11, cx + 310 - bw_t, dy + 11, &b_pct, pal.accent, 252);
+        draw_sym_display(fb, (cx + 32) as f32, (dy + 39) as f32, pal.ink_secondary, 230);
+        let b_f = (self.design.brightness_pct.clamp(45, 100).saturating_sub(45) as f32) / 55.0;
+        draw_tactile_slider(fb, cx + 48, dy + 30, 262, b_f, cy, cy + ch, pal.control_track, pal.card_border, pal.accent, pal.is_light);
 
-        // Row 4 (`212..270`): Live Sound Volume Pill Slider
+        // Row 4 (`212..270`): Mute Toggle Icon + Live Draggable Flagship Sound Volume Slider
         let sy = cy + 212;
-        fill_rounded_rect(fb, cx + 14, sy, 284, 58, 13.0, pal.card_bg, pal.card_alpha);
-        draw_rounded_border(fb, cx + 14, sy, 284, 58, 13.0, pal.card_border, pal.card_border_alpha);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, cx + 26, sy + 10, "Sound Volume", pal.ink_primary, 252);
-        let v_pct = format!("{}%", self.volume_pct);
-        let vw_t = self.text.measure(FontKind::SansMedium, 11, &v_pct);
-        self.text.draw(fb, FontKind::SansMedium, 11, cx + 286 - vw_t, sy + 11, &v_pct, pal.accent, 245);
-        fill_rounded_rect(fb, cx + 26, sy + 32, 260, 14, 7.0, pal.control_track, 250);
-        let v_fill = ((260 * (self.volume_pct as i32)) / 100).clamp(24, 260);
-        fill_rounded_rect(fb, cx + 26, sy + 32, v_fill, 14, 7.0, pal.accent, 245);
-        fill_aa_circle(fb, (cx + 26 + v_fill - 7) as f32, (sy + 39) as f32, 6.2, 0xFFFFFF, 255);
+        fill_rounded_rect(fb, cx + 14, sy, 308, 58, card_rad, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, cx + 14, sy, 308, 58, card_rad, pal.card_border, off_rim_a);
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, cx + 26, sy + 10, cx + 252, if tr { "Ses Düzeyi" } else { "Sound Volume" }, pal.ink_primary, 252);
+        let v_pct = if self.volume_pct == 0 {
+            String::from(if tr { "Sessiz" } else { "Muted" })
+        } else {
+            format!("{}%", self.volume_pct)
+        };
+        let vw_t = self.text.measure(FontKind::SansSemiBold, 11, &v_pct);
+        let v_col = if self.volume_pct == 0 { pal.ink_tertiary } else { pal.accent };
+        self.text.draw(fb, FontKind::SansSemiBold, 11, cx + 310 - vw_t, sy + 11, &v_pct, v_col, 252);
+        let mute_hov = (cx + 20..=cx + 44).contains(&self.mouse_x) && (sy + 26..=sy + 52).contains(&self.mouse_y);
+        if mute_hov {
+            fill_rounded_rect(fb, cx + 21, sy + 28, 22, 22, 7.0, pal.card_hover, 230);
+        }
+        if self.volume_pct > 0 {
+            draw_sym_sound(fb, (cx + 32) as f32, (sy + 39) as f32, pal.ink_secondary, 235);
+        } else {
+            draw_sym_sound_muted(fb, (cx + 32) as f32, (sy + 39) as f32, pal.ink_tertiary, 235);
+        }
+        let v_f = (self.volume_pct.min(100) as f32) / 100.0;
+        draw_tactile_slider(fb, cx + 48, sy + 30, 262, v_f, cy, cy + ch, pal.control_track, pal.card_border, pal.accent, pal.is_light);
 
-        // Row 5 (`280..350`): Quick Bento Actions (`Personalize` | `Activity` | `Lock`)
-        let my = cy + 280;
-        let cpu_pct = ((self.cpu_samples[39] * 12.0).round() as u32).max(1);
+        // Row 5 (`280..338`): Live Now Playing Media Module (`146px` unclipped track + subtitle room!)
+        let np_y = cy + 280;
+        fill_rounded_rect(fb, cx + 14, np_y, 308, 58, card_rad, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, cx + 14, np_y, 308, 58, card_rad, pal.card_border, off_rim_a);
+        let (t_name, t_art, _) = crate::apps::media_creative::SONATA_TRACKS
+            [self.extra_apps.media.audio_track % crate::apps::media_creative::SONATA_TRACKS.len()];
+        fill_rounded_rect(fb, cx + 24, np_y + 11, 36, 36, 9.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
+        for bi in 0..4 {
+            let bh = if self.extra_apps.media.audio_playing {
+                let b = self.extra_apps.media.spectrum_bars[(bi * 5) % 24];
+                (6.0 + b * 18.0).round().clamp(5.0, 22.0) as i32
+            } else {
+                5
+            };
+            fill_rounded_rect(fb, cx + 31 + (bi as i32) * 6, np_y + 39 - bh, 3, bh, 1.5, pal.accent, 245);
+        }
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, cx + 68, np_y + 13, cx + 214, t_name, pal.ink_primary, 252);
+        self.text.draw_clipped(fb, FontKind::SansRegular, 10, cx + 68, np_y + 31, cx + 214, t_art, pal.ink_secondary, 232);
+        // Prev / Play-Pause / Next transport buttons
+        let prev_hov = (cx + 218..=cx + 246).contains(&self.mouse_x) && (np_y + 13..=np_y + 45).contains(&self.mouse_y);
+        if prev_hov {
+            fill_rounded_rect(fb, cx + 219, np_y + 15, 26, 28, 8.0, pal.card_hover, 235);
+        }
+        draw_sym_media_prev(fb, (cx + 232) as f32, (np_y + 29) as f32, pal.ink_primary, 235);
+
+        let play_hov = (cx + 250..=cx + 282).contains(&self.mouse_x) && (np_y + 13..=np_y + 45).contains(&self.mouse_y);
+        fill_rounded_rect(fb, cx + 251, np_y + 14, 30, 30, 15.0, if play_hov { pal.accent_hi } else { pal.accent }, 248);
+        if self.extra_apps.media.audio_playing {
+            draw_sym_media_pause(fb, (cx + 266) as f32, (np_y + 29) as f32, pal.ink_on_accent, 255);
+        } else {
+            draw_sym_media_play(fb, (cx + 267) as f32, (np_y + 29) as f32, pal.ink_on_accent, 255);
+        }
+
+        let next_hov = (cx + 286..=cx + 314).contains(&self.mouse_x) && (np_y + 13..=np_y + 45).contains(&self.mouse_y);
+        if next_hov {
+            fill_rounded_rect(fb, cx + 287, np_y + 15, 26, 28, 8.0, pal.card_hover, 235);
+        }
+        draw_sym_media_next(fb, (cx + 300) as f32, (np_y + 29) as f32, pal.ink_primary, 235);
+
+        // Row 6 (`348..418`): Equal 3-Column Icon Quick Actions (`w = 98` each!)
+        let my = cy + 348;
+        let cpu_pct = self.live_cpu_pct();
         let act_stat = format!("CPU {cpu_pct}%");
         let btns = [
-            (14, 102, "Personalize", "Themes"),
-            (122, 100, "Activity", act_stat.as_str()),
-            (228, 70, "Lock", "PIN"),
+            (14, 98, if tr { "Özelleştir" } else { "Personalize" }, if tr { "Temalar" } else { "Themes" }, 0),
+            (119, 98, if tr { "Etkinlik" } else { "Activity" }, act_stat.as_str(), 1),
+            (224, 98, if tr { "Kilitle" } else { "Lock" }, "PIN", 2),
         ];
-        for (bx, bw, t1, t2) in btns {
+        for (bx, bw, t1, t2, icon_k) in btns {
             let x = cx + bx;
-            let hov = (x..=x + bw).contains(&self.mouse_x) && (my..=my + 68).contains(&self.mouse_y);
-            fill_rounded_rect(fb, x, my, bw, 68, 13.0, if hov { pal.card_hover } else { pal.card_bg }, pal.card_alpha);
-            draw_rounded_border(fb, x, my, bw, 68, 13.0, if hov { pal.accent } else { pal.card_border }, if hov { 150 } else { pal.card_border_alpha });
-            let w1 = self.text.measure(FontKind::SansSemiBold, 12, t1);
+            let hov = (x..=x + bw).contains(&self.mouse_x) && (my..=my + 70).contains(&self.mouse_y);
+            fill_rounded_rect(fb, x, my, bw, 70, card_rad, if hov { pal.card_hover } else { pal.card_bg }, pal.card_alpha);
+            draw_rounded_border(fb, x, my, bw, 70, card_rad, if hov { pal.accent } else { pal.card_border }, if hov { on_rim_a } else { off_rim_a });
+            let ic_cx = (x + bw / 2) as f32;
+            let ic_cy = (my + 20) as f32;
+            let ic_col = if hov { pal.accent } else { pal.ink_primary };
+            match icon_k {
+                0 => draw_sym_palette(fb, ic_cx, ic_cy, ic_col, 245),
+                1 => draw_sym_bolt(fb, ic_cx, ic_cy, ic_col, 245),
+                _ => draw_icon_lock(fb, ic_cx, ic_cy, ic_col, 245),
+            }
+            let w1 = self.text.measure(FontKind::SansSemiBold, 11, t1);
             let w2 = self.text.measure(FontKind::SansRegular, 10, t2);
-            self.text.draw(fb, FontKind::SansSemiBold, 12, x + (bw - w1) / 2, my + 20, t1, pal.ink_primary, 252);
-            self.text.draw(fb, FontKind::SansRegular, 10, x + (bw - w2) / 2, my + 39, t2, pal.ink_secondary, 232);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 11, x + ((bw - w1) / 2).max(4), my + 34, x + bw - 4, t1, pal.ink_primary, 252);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 10, x + ((bw - w2) / 2).max(4), my + 50, x + bw - 4, t2, pal.ink_secondary, 232);
         }
     }
 
@@ -8383,6 +10690,7 @@ impl Desktop {
             last_checked: self.last_checked_label.clone(),
             tick_ms: self.tick_ms,
             design: self.design.clone(),
+            locale: self.locale,
         }
     }
 
@@ -8392,6 +10700,8 @@ impl Desktop {
             self.design.apply_theme_preset(theme_idx);
             self.light_mode = self.design.mode == ThemeMode::Day;
             self.accent_idx = self.design.accent_idx;
+            self.win_anims.clear();
+            self.rect_anims.clear();
             self.apply_wallpaper_now(self.design.wallpaper_idx);
             self.state_dirty = true;
         }
@@ -8407,6 +10717,12 @@ impl Desktop {
         }
         if let Some(hc) = act.set_high_contrast {
             self.high_contrast = hc;
+            self.design.high_contrast = hc;
+            self.state_dirty = true;
+        }
+        if let Some(loc) = act.set_locale {
+            self.locale = loc % 10;
+            self.state_dirty = true;
         }
         if let Some(lm) = act.set_light_mode {
             self.set_light_mode(lm);
@@ -8416,7 +10732,7 @@ impl Desktop {
             self.state_dirty = true;
         }
         if let Some(op) = act.set_glass_opacity {
-            self.design.glass_opacity = op.clamp(170, 252);
+            self.design.glass_opacity = op.clamp(168, 252);
             self.state_dirty = true;
         }
         if let Some(rad) = act.set_corner_radius {
@@ -8535,7 +10851,7 @@ impl Desktop {
             self.focus_window(AppId::Monitor as usize);
         }
         if act.open_setup_studio {
-            self.setup_studio.launch();
+            self.setup_studio.launch(self.design.wallpaper_idx, self.design.accent_idx);
         }
         if act.lock_screen {
             self.lock_now();
@@ -8546,11 +10862,18 @@ impl Desktop {
     }
 
     fn apply_setup_studio_action(&mut self, act: SetupStudioAction) {
-        if let Some(pair) = act.set_accent {
-            self.custom_accent = Some(pair);
+        if let Some(mode) = act.set_theme_mode {
+            self.apply_theme_mode_now(mode);
+            self.state_dirty = true;
+        }
+        if let Some(acc_idx) = act.set_accent_idx {
+            self.custom_accent = None;
+            self.design.accent_idx = acc_idx % crate::theme::ACCENTS.len();
+            self.state_dirty = true;
         }
         if let Some(wp_idx) = act.set_wallpaper {
             self.apply_wallpaper_now(wp_idx);
+            self.state_dirty = true;
         }
         if let Some(pubk) = act.copy_clipboard {
             self.clipboard_out = pubk.clone();
@@ -8619,12 +10942,19 @@ impl Desktop {
             .filter(|p| q.is_empty() || p.1.to_ascii_lowercase().contains(&q))
             .cloned()
             .collect();
-        match self.activity_sort_col {
-            1 => list.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(core::cmp::Ordering::Equal)),
-            2 => list.sort_by_key(|a| a.0),
-            3 => list.sort_by(|a, b| b.4.cmp(&a.4)),
-            _ => list.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(core::cmp::Ordering::Equal)),
-        }
+        let asc = self.activity_sort_asc;
+        list.sort_by(|a, b| {
+            let ord = match self.activity_sort_col {
+                1 => a.3.partial_cmp(&b.3).unwrap_or(core::cmp::Ordering::Equal),
+                2 => a.0.cmp(&b.0),
+                3 => Self::parse_io_mb_s(&a.4)
+                    .partial_cmp(&Self::parse_io_mb_s(&b.4))
+                    .unwrap_or(core::cmp::Ordering::Equal),
+                4 => a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()),
+                _ => a.2.partial_cmp(&b.2).unwrap_or(core::cmp::Ordering::Equal),
+            };
+            if asc { ord } else { ord.reverse() }
+        });
         list
     }
 
@@ -8635,13 +10965,18 @@ impl Desktop {
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
         w: &Window,
+        focused: bool,
     ) {
         let (acc, _) = self.accent();
         let ctx = self.make_settings_ctx();
+        let pal = ctx.design.palette();
         self.settings_app
             .draw(fb, blur, &mut self.text, w.x, w.y, w.w, w.h, acc, &ctx);
-        // Traffic lights sit crisply at 14px inset above the full-height vibrancy sidebar
-        self.draw_traffic_lights(fb, w.x, w.y);
+        // Focused/unfocused outer specular hairline cleanly drawn on top of sidebar + stage
+        let rim_a = if focused { pal.border_alpha.saturating_add(18) } else { pal.border_alpha / 2 };
+        draw_rounded_border(fb, w.x, w.y, w.w, w.h, pal.radius, pal.border, rim_a);
+        // Traffic lights sit crisply at 14px inset above the full-height vibrancy sidebar (muted when unfocused!)
+        self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
     }
 
     fn draw_orb(
@@ -8652,28 +10987,45 @@ impl Desktop {
         atlas_ready: bool,
         w: &Window,
     ) {
+        let pal = self.design.palette();
         let (acc, _) = self.accent();
+        let acc_fg = accent_fg(acc);
         let sb_w = 168;
 
-        // Full-height macOS App Store Translucent Left Sidebar (traffic lights inset top-left)
-        fill_vibrancy_glass(fb, blur, w.x, w.y, sb_w, w.h, 14.0, SIDEBAR_TINT, 212, 0xFFFFFF, 16);
-        fill_rect_alpha(fb, w.x + sb_w, w.y + 1, 1, w.h - 2, 0xFFFFFF, 16);
-        self.draw_traffic_lights(fb, w.x, w.y);
+        // Native Tri-Mode Left Vibrancy Sidebar (left-only rounded corners matching Settings & Files 1:1!)
+        fill_vibrancy_glass_left_rounded(
+            fb,
+            blur,
+            w.x,
+            w.y,
+            sb_w,
+            w.h,
+            pal.radius,
+            pal.sidebar_bg,
+            pal.sidebar_alpha,
+        );
+        fill_rect_alpha(fb, w.x + sb_w, w.y + 1, 1, w.h - 2, pal.divider, pal.divider_alpha);
+        self.text.draw_clipped(fb, FontKind::SansSemiBold, 13, w.x + 82, w.y + 13, w.x + sb_w - 10, "Store", pal.ink_primary, 248);
 
         let nav = ["Discover", "Installed", "Updates"];
         for (ni, label) in nav.iter().enumerate() {
             let ny = w.y + 56 + (ni as i32) * 34;
             let active = self.orb_tab == ni;
+            let hov = (w.x + 10..=w.x + sb_w - 10).contains(&self.mouse_x)
+                && (ny..=ny + 30).contains(&self.mouse_y);
             if active {
-                fill_rounded_rect(fb, w.x + 10, ny, sb_w - 20, 30, 8.0, 0xFFFFFF, 22);
+                fill_rounded_rect(fb, w.x + 10, ny, sb_w - 20, 30, 8.0, pal.pill_active_bg, 238);
+                draw_rounded_border(fb, w.x + 10, ny, sb_w - 20, 30, 8.0, acc, if pal.is_light { 70 } else { 95 });
+            } else if hov {
+                fill_rounded_rect(fb, w.x + 10, ny, sb_w - 20, 30, 8.0, pal.card_hover, 185);
             }
-            let ic = if active { INK } else { MUTED };
+            let ic = if active { acc } else { pal.ink_secondary };
             let cx = (w.x + 28) as f32;
             let cy = (ny + 15) as f32;
             match ni {
-                0 => draw_sym_apps(fb, cx, cy, ic, 240),
-                1 => draw_sym_download(fb, cx, cy, ic, 240),
-                _ => draw_sym_refresh(fb, cx, cy, ic, 240),
+                0 => draw_sym_apps(fb, cx, cy, ic, 245),
+                1 => draw_sym_download(fb, cx, cy, ic, 245),
+                _ => draw_sym_refresh(fb, cx, cy, ic, 245),
             }
             self.text.draw(
                 fb,
@@ -8682,151 +11034,197 @@ impl Desktop {
                 w.x + 46,
                 ny + 8,
                 label,
-                if active { INK } else { MUTED },
-                if active { 252 } else { 232 },
+                if active { pal.ink_primary } else { pal.ink_secondary },
+                if active { 255 } else { 236 },
             );
         }
 
         let pane_x = w.x + sb_w + 1;
         let pane_w = w.w - sb_w - 2;
-        let lw_card = (pane_w - 44).min(520);
+        let lw_card = (pane_w - 44).clamp(260, 520);
         let lx = pane_x + (pane_w - lw_card) / 2;
+        let card_rad = pal.card_radius.min(14.0);
 
-        // Layer 2: Clean App Detail View with subtle bottom "Information" table
+        // Layer 2: App Detail View with `< Discover` back button + Information card
         if let Some(di) = self.store_detail_idx {
-            let specs = [
-                ("Activity", "Monitor CPU, memory, disk, and network", "Utilities", "4.2 MB", "3.9", AppId::Monitor.icon_idx(), false),
-                ("Neovim", "Fast, extensible keyboard-driven editor", "Developer", "11.8 MB", "0.11", AppId::ForgeIde.icon_idx(), false),
-                ("Ripgrep", "Instant text search across project folders", "Developer", "3.4 MB", "14.1", AppId::Vault.icon_idx(), false),
-                ("WinRAR", "Extract and manage multi-part archives", "Utilities", "14.6 MB", "7.11", AppId::ArchiveBox.icon_idx(), true),
-            ];
-            let (name, desc, cat, size_s, ver, slot, is_exe) = specs[di.min(3)];
-            draw_neutral_btn(fb, &mut self.text, lx, w.y + 24, 92, 28, "< Discover", false);
+            let entry = STORE_CATALOG[di.min(STORE_CATALOG.len() - 1)];
+            let back_hov = (lx..=lx + 104).contains(&self.mouse_x)
+                && (w.y + 16..=w.y + 46).contains(&self.mouse_y);
+            draw_neutral_btn_themed(fb, &mut self.text, &pal, lx, w.y + 18, 102, 28, "< Discover", back_hov);
 
             let hy = w.y + 74;
-            fill_rounded_rect(fb, lx, hy, lw_card, 96, 12.0, BLOCK_BG, 236);
-            draw_rounded_border(fb, lx, hy, lw_card, 96, 12.0, 0xFFFFFF, 18);
-            if is_exe {
+            fill_rounded_rect(fb, lx, hy, lw_card, 96, card_rad, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, lx, hy, lw_card, 96, card_rad, pal.card_border, pal.card_border_alpha);
+            if entry.is_win_exe {
                 draw_win_exe_icon(fb, lx + 18, hy + 20, 56, acc, false);
             } else {
-                blit_squircle_icon(fb, lx + 18, hy + 20, 56, 13.0, atlas, slot, atlas_ready, 0xFFFFFF, 34);
+                blit_squircle_icon(fb, lx + 18, hy + 20, 56, 13.0, atlas, entry.icon_app.icon_idx(), atlas_ready, pal.card_border, 46);
             }
-            self.text.draw(fb, FontKind::SansSemiBold, 17, lx + 88, hy + 24, name, INK, 255);
-            self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 88, hy + 50, lx + lw_card - 104, desc, MUTED, 230);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 17, lx + 88, hy + 24, lx + lw_card - 102, entry.name, pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 88, hy + 50, lx + lw_card - 102, entry.desc, pal.ink_secondary, 238);
 
-            let inst = self.alchemy_installed[di.min(3)];
+            let inst = self.alchemy_installed[di.min(STORE_CATALOG.len() - 1)];
             let bx = lx + lw_card - 90;
-            let by = hy + 34;
+            let by = hy + 34; // exact `ry = 108..=136`
+            let btn_hov = (bx..=bx + 74).contains(&self.mouse_x) && (by..=by + 28).contains(&self.mouse_y);
             if inst {
-                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, 0x26262F, 240);
-                draw_rounded_border(fb, bx, by, 74, 28, 14.0, 0xFFFFFF, 20);
+                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, if btn_hov { pal.card_hover } else { pal.pill_bg }, 248);
+                draw_rounded_border(fb, bx, by, 74, 28, 14.0, pal.card_border, pal.card_border_alpha);
                 let tw = self.text.measure(FontKind::SansSemiBold, 12, "Open");
-                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Open", INK, 244);
+                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Open", pal.ink_primary, 252);
             } else {
-                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, 0x2A2A36, 245);
-                draw_rounded_border(fb, bx, by, 74, 28, 14.0, acc, 70);
+                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, acc, if btn_hov { 255 } else { 244 });
                 let tw = self.text.measure(FontKind::SansSemiBold, 12, "Get");
-                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Get", acc, 255);
+                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Get", acc_fg, 255);
             }
 
-            // Bottom subtle "Information" card (Layer 2 Progressive Disclosure)
             let iy = hy + 116;
-            self.text.draw(fb, FontKind::SansSemiBold, 13, lx + 2, iy, "Information", INK, 245);
-            fill_rounded_rect(fb, lx, iy + 26, lw_card, 168, 12.0, BLOCK_BG, 235);
-            draw_rounded_border(fb, lx, iy + 26, lw_card, 168, 12.0, 0xFFFFFF, 18);
+            self.text.draw(fb, FontKind::SansSemiBold, 13, lx + 2, iy, "Information", pal.ink_primary, 248);
+            fill_rounded_rect(fb, lx, iy + 26, lw_card, 168, card_rad, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, lx, iy + 26, lw_card, 168, card_rad, pal.card_border, pal.card_border_alpha);
             let info_rows = [
-                ("Category", cat),
-                ("Size", size_s),
-                ("Version", ver),
+                ("Category", entry.category),
+                ("Size", entry.size),
+                ("Version", entry.version),
                 ("Compatibility", "Works on this workstation"),
             ];
             for (ri, (k, v)) in info_rows.iter().enumerate() {
                 let ry = iy + 26 + (ri as i32) * 42;
                 if ri > 0 {
-                    fill_rect_alpha(fb, lx + 16, ry, lw_card - 32, 1, 0xFFFFFF, 14);
+                    fill_rect_alpha(fb, lx + 16, ry, lw_card - 32, 1, pal.divider, pal.divider_alpha);
                 }
-                self.text.draw(fb, FontKind::SansRegular, 12, lx + 16, ry + 14, k, MUTED, 230);
+                self.text.draw(fb, FontKind::SansRegular, 12, lx + 16, ry + 14, k, pal.ink_secondary, 238);
                 let vw = self.text.measure(FontKind::SansRegular, 12, v);
-                self.text.draw(fb, FontKind::SansRegular, 12, lx + lw_card - 16 - vw, ry + 14, v, INK, 245);
+                let vx = (lx + lw_card - 16 - vw).max(lx + 116);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 12, vx, ry + 14, lx + lw_card - 14, v, pal.ink_primary, 250);
             }
             return;
         }
 
         let heading = nav[self.orb_tab.min(2)];
-        self.text.draw(fb, FontKind::SansSemiBold, 20, lx, w.y + 30, heading, INK, 255);
+        self.text.draw(fb, FontKind::SansSemiBold, 20, lx, w.y + 28, heading, pal.ink_primary, 255);
 
         if self.orb_tab == 2 {
             let cy = w.y + 74;
-            fill_rounded_rect(fb, lx, cy, lw_card, 84, 12.0, BLOCK_BG, 236);
-            draw_rounded_border(fb, lx, cy, lw_card, 84, 12.0, 0xFFFFFF, 18);
-            self.text.draw(fb, FontKind::SansSemiBold, 14, lx + 18, cy + 20, "All apps are up to date", INK, 252);
-            self.text.draw(fb, FontKind::SansRegular, 12, lx + 18, cy + 44, "Last checked today", MUTED, 225);
-            draw_neutral_btn(fb, &mut self.text, lx + lw_card - 118, cy + 26, 102, 30, "Check Again", false);
+            fill_rounded_rect(fb, lx, cy, lw_card, 84, card_rad, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, lx, cy, lw_card, 84, card_rad, pal.card_border, pal.card_border_alpha);
+            let (title_s, sub_s, btn_s) = match self.update_state {
+                UpdateCheckState::Checking => ("Checking for updates...", "Contacting ammqr.org signed manifest", "Checking"),
+                UpdateCheckState::Available => ("Ammqr OS 1.0.1 available", "Includes performance & UI improvements", "Update All"),
+                _ => ("All apps are up to date", "", "Check Again"),
+            };
+            let sub_owned = if sub_s.is_empty() {
+                format!("Last checked: {}", self.last_checked_label)
+            } else {
+                sub_s.to_string()
+            };
+            let text_x = if self.update_state == UpdateCheckState::Checking {
+                draw_sym_spinner(fb, (lx + 30) as f32, (cy + 42) as f32, 10.0, self.tick_ms, acc);
+                lx + 52
+            } else {
+                lx + 18
+            };
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, text_x, cy + 20, lx + lw_card - 130, title_s, pal.ink_primary, 252);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 12, text_x, cy + 44, lx + lw_card - 130, &sub_owned, pal.ink_secondary, 232);
+            let bx = lx + lw_card - 122;
+            let by = cy + 26; // exact `ry = 100..=130`
+            let btn_hov = (bx..=bx + 106).contains(&self.mouse_x) && (by..=by + 30).contains(&self.mouse_y);
+            if self.update_state == UpdateCheckState::Available {
+                fill_rounded_rect(fb, bx, by, 106, 30, 8.0, acc, if btn_hov { 255 } else { 244 });
+                let tw = self.text.measure(FontKind::SansSemiBold, 12, btn_s);
+                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (106 - tw) / 2, by + 8, btn_s, acc_fg, 255);
+            } else {
+                draw_neutral_btn_themed(fb, &mut self.text, &pal, bx, by, 106, 30, btn_s, btn_hov);
+            }
             return;
         }
 
         let card_y = w.y + 74;
         let row_h = 80;
-        fill_rounded_rect(fb, lx, card_y, lw_card, row_h * 4, 12.0, BLOCK_BG, 236);
-        draw_rounded_border(fb, lx, card_y, lw_card, row_h * 4, 12.0, 0xFFFFFF, 18);
 
         if self.orb_tab == 0 {
-            let apps = [
-                ("Activity", "Monitor CPU, memory, and network", AppId::Monitor.icon_idx(), false),
-                ("Neovim", "Fast, extensible keyboard code editor", AppId::ForgeIde.icon_idx(), false),
-                ("Ripgrep", "Instant search across project folders", AppId::Vault.icon_idx(), false),
-                ("WinRAR", "Extract and organize archive files", AppId::ArchiveBox.icon_idx(), true),
-            ];
-            for (i, (name, desc, icon_slot, is_exe)) in apps.iter().enumerate() {
+            let list_h = row_h * (STORE_CATALOG.len() as i32);
+            fill_rounded_rect(fb, lx, card_y, lw_card, list_h, card_rad, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, lx, card_y, lw_card, list_h, card_rad, pal.card_border, pal.card_border_alpha);
+
+            for (i, entry) in STORE_CATALOG.iter().enumerate() {
                 let ry = card_y + (i as i32) * row_h;
-                if i > 0 {
-                    fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, 0xFFFFFF, 14);
+                let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
+                if row_hov {
+                    fill_rounded_rect(fb, lx + 4, ry + 4, lw_card - 8, row_h - 8, 9.0, pal.card_hover, 165);
                 }
-                if *is_exe {
+                if i > 0 {
+                    fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, pal.divider, pal.divider_alpha);
+                }
+                if entry.is_win_exe {
                     draw_win_exe_icon(fb, lx + 16, ry + 18, 44, acc, false);
                 } else {
-                    blit_squircle_icon(fb, lx + 16, ry + 18, 44, 11.0, atlas, *icon_slot, atlas_ready, 0xFFFFFF, 34);
+                    blit_squircle_icon(fb, lx + 16, ry + 18, 44, 11.0, atlas, entry.icon_app.icon_idx(), atlas_ready, pal.card_border, 46);
                 }
-                self.text.draw(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 20, name, INK, 252);
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 41, lx + lw_card - 104, desc, MUTED, 228);
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 20, lx + lw_card - 102, entry.name, pal.ink_primary, 255);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 41, lx + lw_card - 102, entry.desc, pal.ink_secondary, 236);
 
                 let inst = self.alchemy_installed[i];
                 let bx = lx + lw_card - 90;
                 let by = ry + 26;
+                let btn_hov = (bx..=bx + 74).contains(&self.mouse_x) && (by..=by + 28).contains(&self.mouse_y);
                 if inst {
-                    fill_rounded_rect(fb, bx, by, 74, 28, 14.0, 0x26262F, 240);
-                    draw_rounded_border(fb, bx, by, 74, 28, 14.0, 0xFFFFFF, 20);
+                    fill_rounded_rect(fb, bx, by, 74, 28, 14.0, if btn_hov { pal.card_hover } else { pal.pill_bg }, 248);
+                    draw_rounded_border(fb, bx, by, 74, 28, 14.0, pal.card_border, pal.card_border_alpha);
                     let tw = self.text.measure(FontKind::SansSemiBold, 12, "Open");
-                    self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Open", INK, 244);
+                    self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Open", pal.ink_primary, 252);
                 } else {
-                    fill_rounded_rect(fb, bx, by, 74, 28, 14.0, 0x2A2A36, 245);
-                    draw_rounded_border(fb, bx, by, 74, 28, 14.0, acc, 70);
+                    fill_rounded_rect(fb, bx, by, 74, 28, 14.0, acc, if btn_hov { 255 } else { 244 });
                     let tw = self.text.measure(FontKind::SansSemiBold, 12, "Get");
-                    self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Get", acc, 255);
+                    self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Get", acc_fg, 255);
                 }
             }
         } else {
-            let apps = [
-                ("Atlas", "Fast private web browser", AppId::NavisBrowser.icon_idx()),
-                ("Code", "Editor and integrated source control", AppId::ForgeIde.icon_idx()),
-                ("Notes", "Clean writing and daily checklists", AppId::CodexNotes.icon_idx()),
-                ("Preview", "Documents, images, and quick views", AppId::FolioReader.icon_idx()),
-            ];
-            for (i, (name, desc, icon_slot)) in apps.iter().enumerate() {
-                let ry = card_y + (i as i32) * row_h;
-                if i > 0 {
-                    fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, 0xFFFFFF, 14);
+            // Dynamic `Installed` tab: core apps + any Store app installed by the user (with wheel scrolling!)
+            let installed = self.orb_installed_entries();
+            let total_h = (installed.len() as i32) * row_h;
+            let vis_h = (w.h - 92).max(80);
+            let card_h = total_h.min(vis_h);
+            let max_scroll = (total_h - vis_h).max(0);
+            self.orb_scroll = self.orb_scroll.clamp(0, max_scroll);
+
+            fill_rounded_rect(fb, lx, card_y, lw_card, card_h, card_rad, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, lx, card_y, lw_card, card_h, card_rad, pal.card_border, pal.card_border_alpha);
+
+            for (i, (name, desc, icon_slot, _, _, is_exe)) in installed.iter().enumerate() {
+                let ry = card_y + (i as i32) * row_h - self.orb_scroll;
+                if ry < card_y - 4 || ry + row_h > card_y + card_h + 4 {
+                    continue;
                 }
-                blit_squircle_icon(fb, lx + 16, ry + 18, 44, 11.0, atlas, *icon_slot, atlas_ready, 0xFFFFFF, 34);
-                self.text.draw(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 20, name, INK, 252);
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 41, lx + lw_card - 104, desc, MUTED, 228);
+                let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
+                if row_hov {
+                    fill_rounded_rect(fb, lx + 4, ry + 4, lw_card - 8, row_h - 8, 9.0, pal.card_hover, 165);
+                }
+                if ry > card_y + 4 {
+                    fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, pal.divider, pal.divider_alpha);
+                }
+                if *is_exe {
+                    draw_win_exe_icon(fb, lx + 16, ry + 18, 44, acc, false);
+                } else {
+                    blit_squircle_icon(fb, lx + 16, ry + 18, 44, 11.0, atlas, *icon_slot, atlas_ready, pal.card_border, 46);
+                }
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 20, lx + lw_card - 102, name, pal.ink_primary, 255);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 41, lx + lw_card - 102, desc, pal.ink_secondary, 236);
 
                 let bx = lx + lw_card - 90;
                 let by = ry + 26;
-                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, 0x26262F, 240);
-                draw_rounded_border(fb, bx, by, 74, 28, 14.0, 0xFFFFFF, 20);
+                let btn_hov = (bx..=bx + 74).contains(&self.mouse_x) && (by..=by + 28).contains(&self.mouse_y);
+                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, if btn_hov { pal.card_hover } else { pal.pill_bg }, 248);
+                draw_rounded_border(fb, bx, by, 74, 28, 14.0, pal.card_border, pal.card_border_alpha);
                 let tw = self.text.measure(FontKind::SansSemiBold, 12, "Open");
-                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Open", INK, 244);
+                self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Open", pal.ink_primary, 252);
+            }
+            if max_scroll > 0 {
+                let sb_x = lx + lw_card + 6;
+                fill_rounded_rect(fb, sb_x, card_y + 4, 4, card_h - 8, 2.0, pal.control_track, 110);
+                let thumb_h = (((card_h - 8) * card_h) / total_h.max(1)).clamp(24, card_h - 8);
+                let thumb_y = card_y + 4 + ((card_h - 8 - thumb_h) * self.orb_scroll) / max_scroll;
+                fill_rounded_rect(fb, sb_x, thumb_y, 4, thumb_h, 2.0, pal.ink_secondary, 170);
             }
         }
     }
@@ -8838,78 +11236,140 @@ impl Desktop {
         _atlas_ready: bool,
         w: &Window,
     ) {
-        let (acc, acc_hi) = self.accent();
-        // Cinematic Scene-3 Activity Header + 4-tab Segmented Switch
-        self.text.draw(fb, FontKind::SansSemiBold, 14, w.x + 86, w.y + 13, "Activity", INK, 255);
-        let seg_w = 296;
-        let seg_x = w.x + (w.w - seg_w) / 2;
-        draw_glass_panel_specular(fb, seg_x, w.y + 8, seg_w, 26, 9.0, 0x0D1728, 0x112036, 244, 0x38BDF8, 72);
+        let pal = self.design.palette();
+        let (acc, _) = self.accent();
+        let acc_fg = accent_fg(acc);
+        let teal_col = if pal.is_light { pal.status_green } else { 0x2DD4BF };
+        let cyan_col = if pal.is_light { acc } else { 0x00E5FF };
+        let card_rad = pal.card_radius.min(12.0);
+        let card_bg = if pal.is_light { pal.card_bg } else if pal.is_oled { 0x0A0D16 } else { 0x101725 };
+        let card_bdr = if pal.is_light { pal.card_border } else { pal.divider };
+        let card_bdr_a = if pal.is_light { pal.card_border_alpha } else { 118 };
+
+        // Native Tri-Mode Activity Header: Title + Symmetric 4-Tab Switcher + Visible Search Filter Pill!
+        self.text.draw(fb, FontKind::SansSemiBold, 14, w.x + 86, w.y + 13, "Activity", pal.ink_primary, 255);
+        let (seg_rel_x, seg_w, filter_rel_x, filter_w) = Self::activity_header_layout(w.w);
+        let seg_x = w.x + seg_rel_x;
+        fill_rounded_rect(fb, seg_x, w.y + 8, seg_w, 26, 9.0, pal.pill_bg, 245);
+        draw_rounded_border(fb, seg_x, w.y + 8, seg_w, 26, 9.0, pal.card_border, pal.card_border_alpha);
         let tabs = ["CPU", "Memory", "Disk", "Network"];
         for (ti, lbl) in tabs.iter().enumerate() {
-            let tx = seg_x + 2 + (ti as i32) * 73;
+            let tx = seg_x + 2 + (ti as i32) * 68;
             let active = self.activity_tab == ti;
+            let hov = (tx..tx + 68).contains(&self.mouse_x) && (w.y + 9..=w.y + 33).contains(&self.mouse_y);
             if active {
-                fill_rounded_rect(fb, tx, w.y + 10, 72, 22, 7.0, acc, 185);
+                fill_rounded_rect(fb, tx, w.y + 10, 68, 22, 7.0, acc, 248);
+            } else if hov {
+                fill_rounded_rect(fb, tx, w.y + 10, 68, 22, 7.0, pal.card_hover, 185);
             }
             let lw = self.text.measure(FontKind::SansSemiBold, 11, lbl);
             self.text.draw(
                 fb,
                 FontKind::SansSemiBold,
                 11,
-                tx + (72 - lw) / 2,
+                tx + (68 - lw) / 2,
                 w.y + 15,
                 lbl,
-                if active { 0x05101F } else { MUTED },
+                if active { acc_fg } else { pal.ink_secondary },
                 252,
             );
         }
-        fill_rect_alpha(fb, w.x + 1, w.y + 41, w.w - 2, 1, 0x38BDF8, 42);
+
+        // Real Visible Filter Search Input in Header Right (`w.y + 9..33`)
+        let fx = w.x + filter_rel_x;
+        let fy = w.y + 9;
+        fill_rounded_rect(fb, fx, fy, filter_w, 24, 12.0, pal.input_bg, 246);
+        draw_rounded_border(
+            fb,
+            fx,
+            fy,
+            filter_w,
+            24,
+            12.0,
+            if self.activity_filter_focused { acc } else { pal.card_border },
+            if self.activity_filter_focused { 225 } else { pal.card_border_alpha },
+        );
+        draw_sym_search_sm(fb, (fx + 13) as f32, (fy + 12) as f32, pal.ink_secondary, 220);
+        let f_text_clip = if self.activity_filter.is_empty() { fx + filter_w - 8 } else { fx + filter_w - 22 };
+        if self.activity_filter.is_empty() {
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, fx + 24, fy + 6, f_text_clip, "Filter...", pal.ink_tertiary, 215);
+            if self.activity_filter_focused && (self.tick_ms / 500).is_multiple_of(2) {
+                fill_rect_alpha(fb, fx + 24, fy + 5, 1, 14, acc, 250);
+            }
+        } else {
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, fx + 24, fy + 6, f_text_clip, &self.activity_filter, pal.ink_primary, 252);
+            if self.activity_filter_focused && (self.tick_ms / 500).is_multiple_of(2) {
+                let fw = self.text.measure(FontKind::SansRegular, 11, &self.activity_filter);
+                let cx = (fx + 24 + fw + 1).min(f_text_clip - 2);
+                fill_rect_alpha(fb, cx, fy + 5, 1, 14, acc, 250);
+            }
+            // Clear `×` pill button
+            let clr_x = fx + filter_w - 13;
+            let clr_y = fy + 12;
+            fill_aa_circle(fb, clr_x as f32, clr_y as f32, 6.5, pal.control_track, 210);
+            draw_aa_line(fb, (clr_x - 3) as f32, (clr_y - 3) as f32, (clr_x + 3) as f32, (clr_y + 3) as f32, 0.85, pal.ink_primary, 230);
+            draw_aa_line(fb, (clr_x + 3) as f32, (clr_y - 3) as f32, (clr_x - 3) as f32, (clr_y + 3) as f32, 0.85, pal.ink_primary, 230);
+        }
+        fill_rect_alpha(fb, w.x + 1, w.y + 41, w.w - 2, 1, pal.divider, pal.divider_alpha);
 
         let card_x = w.x + 18;
         let full_w = w.w - 36;
 
-        // 1. Top Row: Glowing Bidirectional Turquoise-Sapphire Oscilloscope Wave (left 66%) + 4 Frosted Glass Metric Capsules (right 34%)!
-        let wave_w = ((full_w * 64) / 100).max(260);
+        // 1. Top Row: Tab-Aware Native Oscilloscope (left) + Overflow-Proof 2x2 Metric Capsules (right)
+        let cap_total_w = ((full_w * 36) / 100).clamp(212, 272);
+        let wave_w = (full_w - cap_total_w - 12).max(180);
         let wave_y = w.y + 52;
         let wave_h = 122;
-        let samples: &[f32] = if self.activity_tab == 3 {
-            &self.net_samples
-        } else {
-            &self.cpu_samples
-        };
-        draw_oscilloscope_wave(fb, card_x, wave_y, wave_w, wave_h, samples, self.tick_ms, acc);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + 12, wave_y + 8, "OSCILLOSCOPE · EEVDF 60HZ", 0x7DD3FC, 235);
-        let cpu_now = ((self.cpu_samples[39] * 14.0).round() as u32).max(1);
-        let peak_lbl = format!("{cpu_now}.4% LOAD");
-        let pw = self.text.measure(FontKind::MonoMedium, 10, &peak_lbl);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + wave_w - pw - 12, wave_y + 8, &peak_lbl, 0x00F0FF, 250);
 
-        // 2x2 Frosted Glass Specular Metric Capsules beside the oscilloscope!
-        let cap_x0 = card_x + wave_w + 12;
-        let cap_total_w = full_w - wave_w - 12;
-        let cap_w = ((cap_total_w - 10) / 2).max(96);
-        let cap_h = 56;
+        let (cpu_i, cpu_d) = self.live_cpu_tenths();
+        let ram_mib = self.live_ram_mib();
         let net_kb = ((self.net_samples[39] * 480.0).round() as u32).max(18);
+        let mem_samples: [f32; 40] = core::array::from_fn(|i| {
+            (0.42 + self.cpu_samples[i] * 0.25 + ((i as f32) * 0.18).sin() * 0.04).clamp(0.18, 0.88)
+        });
+        let disk_samples: [f32; 40] = core::array::from_fn(|i| {
+            (0.16 + self.net_samples[39 - i] * 0.55).clamp(0.08, 0.90)
+        });
+        let (wave_samples, wave_title, peak_lbl, wave_col): (&[f32], &str, String, u32) = match self.activity_tab {
+            1 => (&mem_samples, "MEMORY · UNIFIED ZRAM", format!("{ram_mib} MiB USED"), acc),
+            2 => (&disk_samples, "DISK I/O · AQFS CoW NVMe", "2.6 MB/s R/W".into(), teal_col),
+            3 => (&self.net_samples, "NETWORK · TLS 1.3 / XDP", format!("{net_kb} KB/s"), if pal.is_light { 0x0369A1 } else { 0x38BDF8 }),
+            _ => (&self.cpu_samples, "OSCILLOSCOPE · EEVDF 60HZ", format!("{cpu_i}.{cpu_d}% LOAD"), cyan_col),
+        };
+        draw_oscilloscope_wave_themed(fb, card_x, wave_y, wave_w, wave_h, wave_samples, self.tick_ms, &pal, 26, wave_col);
+        let pw = self.text.measure(FontKind::MonoMedium, 10, &peak_lbl);
+        self.text.draw_clipped(fb, FontKind::MonoMedium, 10, card_x + 12, wave_y + 8, card_x + wave_w - pw - 18, wave_title, pal.ink_secondary, 245);
+        self.text.draw_clipped(fb, FontKind::MonoMedium, 10, card_x + wave_w - pw - 12, wave_y + 8, card_x + wave_w - 8, &peak_lbl, wave_col, 255);
+
+        // 2x2 Metric Capsules (strictly derived from `cap_total_w` so right edge aligns 100% with table!)
+        let cap_x0 = card_x + wave_w + 12;
+        let cap_w = (cap_total_w - 10) / 2;
+        let cap_h = 56;
+        let c0 = format!("{ram_mib} MiB");
+        let c2 = format!("{cpu_i}.{cpu_d}%");
+        let c3 = format!("{net_kb} KB/s");
         let capsules = [
-            ("68 MiB", "Idle RAM", 0x38BDF8u32),
-            ("0.7s", "Cold Boot", 0x2DD4BFu32),
-            (&format!("{cpu_now}.4%"), "CPU Load", acc_hi),
-            (&format!("16.6ms · {net_kb}K"), "Frame / Net", 0x60A5FAu32),
+            (c0.as_str(), "Active RAM", acc),
+            ("0.7s", "Cold Boot", teal_col),
+            (c2.as_str(), "CPU Load", cyan_col),
+            (c3.as_str(), "Net · 60Hz", if pal.is_light { 0x2563EB } else { 0x60A5FA }),
         ];
         for (i, (val, lbl, rim)) in capsules.iter().enumerate() {
             let cx = cap_x0 + ((i % 2) as i32) * (cap_w + 10);
             let cy = wave_y + ((i / 2) as i32) * (cap_h + 10);
-            draw_glass_panel_specular(fb, cx, cy, cap_w, cap_h, 16.0, 0x0D1B30, 0x081324, 245, *rim, 165);
-            self.text.draw_clipped(fb, FontKind::SansSemiBold, 15, cx + 12, cy + 10, cx + cap_w - 8, val, INK, 255);
-            self.text.draw_clipped(fb, FontKind::MonoRegular, 9, cx + 12, cy + 33, cx + cap_w - 8, lbl, *rim, 235);
+            fill_rounded_rect(fb, cx, cy, cap_w, cap_h, pal.card_radius, card_bg, 246);
+            draw_rounded_border(fb, cx, cy, cap_w, cap_h, pal.card_radius, *rim, if pal.is_light { 120 } else { 150 });
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, cx + 11, cy + 10, cx + cap_w - 8, val, pal.ink_primary, 255);
+            self.text.draw_clipped(fb, FontKind::MonoRegular, 9, cx + 11, cy + 33, cx + cap_w - 8, lbl, *rim, 240);
         }
 
-        // 2. Middle Engineering Matrix: Core 0..7 Bars (left) + Memory Breakdown & Disk/Net Sparkline (right)
+        // 2. Middle Engineering Matrix: Core 0..7 Bars (left) + Memory Breakdown & Sparkline (right)
         let mid_y = wave_y + wave_h + 12;
         let mid_h = 94;
         let left_m_w = (full_w - 12) / 2;
-        draw_glass_panel_specular(fb, card_x, mid_y, left_m_w, mid_h, 12.0, 0x0A1322, 0x0D192D, 242, 0x38BDF8, 86);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + 12, mid_y + 8, "CORES 0..7 · 3.80 GHz PCID", 0x7DD3FC, 240);
+        fill_rounded_rect(fb, card_x, mid_y, left_m_w, mid_h, card_rad, card_bg, 246);
+        draw_rounded_border(fb, card_x, mid_y, left_m_w, mid_h, card_rad, card_bdr, card_bdr_a);
+        self.text.draw_clipped(fb, FontKind::MonoMedium, 10, card_x + 12, mid_y + 8, card_x + left_m_w - 10, "CORES 0..7 · 3.80 GHz PCID", pal.ink_secondary, 242);
         let col_w = (left_m_w - 28) / 2;
         for c in 0..8usize {
             let col = (c / 4) as i32;
@@ -8918,89 +11378,150 @@ impl Desktop {
             let by = mid_y + 26 + row * 16;
             let load = ((self.cpu_samples[(24 + c * 2).min(39)] * 68.0 + ((c * 7) % 19) as f32) as i32).clamp(4, 94);
             let cl = format!("C{c}");
-            self.text.draw(fb, FontKind::MonoRegular, 9, bx, by, &cl, MUTED, 230);
-            let bar_x = bx + 22;
-            let bar_w = (col_w - 54).max(24);
-            fill_rounded_rect(fb, bar_x, by + 3, bar_w, 5, 2.5, 0x16243A, 250);
-            fill_rounded_rect(fb, bar_x, by + 3, (bar_w * load) / 100, 5, 2.5, if load > 50 { 0x00E5FF } else { acc_hi }, 245);
+            self.text.draw(fb, FontKind::MonoRegular, 9, bx, by, &cl, pal.ink_secondary, 236);
+            let bar_x = bx + 20;
+            let bar_w = (col_w - 50).max(20);
+            fill_rounded_rect(fb, bar_x, by + 3, bar_w, 5, 2.5, pal.control_track, if pal.is_light { 195 } else { 235 });
+            fill_rounded_rect(fb, bar_x, by + 3, ((bar_w * load) / 100).max(3), 5, 2.5, if load > 50 { cyan_col } else { acc }, 245);
             let pl = format!("{load:2}%");
-            self.text.draw(fb, FontKind::MonoRegular, 9, bar_x + bar_w + 5, by, &pl, 0xE2E8F0, 230);
+            self.text.draw_clipped(fb, FontKind::MonoRegular, 9, bar_x + bar_w + 4, by, bx + col_w + 2, &pl, pal.ink_primary, 242);
         }
 
         let right_m_x = card_x + left_m_w + 12;
         let right_m_w = full_w - left_m_w - 12;
-        draw_glass_panel_specular(fb, right_m_x, mid_y, right_m_w, mid_h, 12.0, 0x0A1322, 0x0D192D, 242, 0x2DD4BF, 86);
-        self.text.draw(fb, FontKind::MonoMedium, 10, right_m_x + 12, mid_y + 8, "MEMORY MATRIX & I/O", 0x5EEAD4, 240);
+        fill_rounded_rect(fb, right_m_x, mid_y, right_m_w, mid_h, card_rad, card_bg, 246);
+        draw_rounded_border(fb, right_m_x, mid_y, right_m_w, mid_h, card_rad, card_bdr, card_bdr_a);
+        self.text.draw_clipped(fb, FontKind::MonoMedium, 10, right_m_x + 12, mid_y + 8, right_m_x + right_m_w - 10, "MEMORY MATRIX & I/O", pal.ink_secondary, 242);
+        let app_mem_f = (ram_mib as f32 - 36.6).max(8.4);
+        let app_mem_s = format!("{app_mem_f:.1}M");
         let mem_rows = [
-            ("Kernel Frame", "4.2M", 0x38BDF8u32),
-            ("App Memory", "31.4M", acc),
-            ("Compressed zram", "14.8M", 0x2DD4BF),
-            ("AQFS Cache", "17.6M", 0x60A5FA),
+            ("Kernel Frame", "4.2M", cyan_col),
+            ("App Memory", app_mem_s.as_str(), acc),
+            ("Zram Pool", "14.8M", teal_col),
+            ("AQFS Cache", "17.6M", if pal.is_light { 0x2563EB } else { 0x60A5FA }),
         ];
+        let show_spark = right_m_w >= 265;
+        let val_x = if show_spark { right_m_x + 118 } else { right_m_x + right_m_w - 52 };
         for (i, (k, v, col)) in mem_rows.iter().enumerate() {
             let ry = mid_y + 26 + (i as i32) * 16;
             fill_aa_circle(fb, (right_m_x + 16) as f32, (ry + 5) as f32, 3.0, *col, 250);
-            self.text.draw(fb, FontKind::MonoRegular, 9, right_m_x + 25, ry, k, MUTED, 235);
-            self.text.draw(fb, FontKind::MonoMedium, 9, right_m_x + 130, ry, v, INK, 248);
+            self.text.draw_clipped(fb, FontKind::MonoRegular, 9, right_m_x + 25, ry, val_x - 6, k, pal.ink_secondary, 240);
+            self.text.draw_clipped(fb, FontKind::MonoMedium, 9, val_x, ry, right_m_x + right_m_w - 10, v, pal.ink_primary, 248);
         }
-        if right_m_w > 220 {
-            draw_sparkline(fb, right_m_x + 176, mid_y + 26, right_m_w - 188, 56, &self.net_samples, 0x2DD4BF, 0x0EA5E9);
+        if show_spark {
+            draw_sparkline(fb, right_m_x + 168, mid_y + 26, right_m_w - 180, 56, &self.net_samples, teal_col, acc);
         }
 
-        // 3. Dense Monospace Sortable & Filterable Live Processes Table
+        // 3. Dense Monospace Sortable & Scrollable Live Processes Table (never overflows bottom bar!)
         let tbl_y = w.y + 290;
-        let tbl_h = (w.h - 344).max(116);
-        draw_glass_panel_specular(fb, card_x, tbl_y, full_w, tbl_h, 12.0, 0x09111F, 0x0C1628, 244, 0x38BDF8, 84);
+        let tbl_h = (w.h - 342).max(56);
+        fill_rounded_rect(fb, card_x, tbl_y, full_w, tbl_h, card_rad, card_bg, 248);
+        draw_rounded_border(fb, card_x, tbl_y, full_w, tbl_h, card_rad, card_bdr, card_bdr_a);
 
-        let hdr_col = |ci: usize| if self.activity_sort_col == ci { 0x00F0FF } else { DIM };
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + 14, tbl_y + 8, "PROCESS", 0x94A3B8, 240);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + full_w - 252, tbl_y + 8, "PID", hdr_col(2), 240);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + full_w - 186, tbl_y + 8, "CPU%", hdr_col(0), 240);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + full_w - 122, tbl_y + 8, "RAM", hdr_col(1), 240);
-        self.text.draw(fb, FontKind::MonoMedium, 10, card_x + full_w - 58, tbl_y + 8, "I/O", hdr_col(3), 240);
-        fill_rect_alpha(fb, card_x + 10, tbl_y + 24, full_w - 20, 1, 0x38BDF8, 42);
+        let cols = [
+            (4usize, card_x + 14, "PROCESS"),
+            (2, card_x + full_w - 266, "PID"),
+            (0, card_x + full_w - 202, "CPU%"),
+            (1, card_x + full_w - 138, "RAM"),
+            (3, card_x + full_w - 74, "I/O"),
+        ];
+        for (ci, hx, label) in cols {
+            let active = self.activity_sort_col == ci;
+            let col = if active { acc } else { pal.ink_secondary };
+            self.text.draw(fb, FontKind::MonoMedium, 10, hx, tbl_y + 8, label, col, 248);
+            if active {
+                // Crisp vector `▲` / `▼` sort indicator right beside active column header!
+                let aw = self.text.measure(FontKind::MonoMedium, 10, label);
+                let ax = (hx + aw + 6) as f32;
+                let ay = (tbl_y + 13) as f32;
+                if self.activity_sort_asc {
+                    draw_aa_line(fb, ax - 3.0, ay + 1.5, ax, ay - 2.0, 0.9, acc, 245);
+                    draw_aa_line(fb, ax, ay - 2.0, ax + 3.0, ay + 1.5, 0.9, acc, 245);
+                } else {
+                    draw_aa_line(fb, ax - 3.0, ay - 1.5, ax, ay + 2.0, 0.9, acc, 245);
+                    draw_aa_line(fb, ax, ay + 2.0, ax + 3.0, ay - 1.5, 0.9, acc, 245);
+                }
+            }
+        }
+        fill_rect_alpha(fb, card_x + 10, tbl_y + 24, full_w - 20, 1, pal.divider, pal.divider_alpha);
 
         let procs = self.filtered_sorted_procs();
-        let max_rows = if self.activity_inspect_open { ((tbl_h - 62) / 24).max(1) as usize } else { ((tbl_h - 28) / 24).max(1) as usize };
-        for (ri, (pid, name, cpu, ram, io, _, is_sys)) in procs.iter().take(max_rows).enumerate() {
-            let ry = tbl_y + 28 + (ri as i32) * 24;
-            let sel = self.monitor_selected == ri;
-            if sel {
-                fill_rounded_rect(fb, card_x + 6, ry - 2, full_w - 12, 22, 6.0, acc, 64);
-                draw_rounded_border(fb, card_x + 6, ry - 2, full_w - 12, 22, 6.0, 0x38BDF8, 145);
+        let max_rows = self.monitor_max_rows(w.h);
+        let max_scroll = procs.len().saturating_sub(max_rows);
+        self.monitor_scroll = self.monitor_scroll.min(max_scroll);
+        if !procs.is_empty() {
+            self.monitor_selected = self.monitor_selected.min(procs.len() - 1);
+        }
+
+        if procs.is_empty() {
+            let msg = format!("No processes match \"{}\"", self.activity_filter);
+            let mw = self.text.measure(FontKind::SansRegular, 12, &msg);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 12, card_x + ((full_w - mw) / 2).max(16), tbl_y + 42, card_x + full_w - 16, &msg, pal.ink_secondary, 225);
+        } else {
+            for (vi, (pid, name, cpu, ram, io, _, is_sys)) in procs.iter().skip(self.monitor_scroll).take(max_rows).enumerate() {
+                let real_idx = self.monitor_scroll + vi;
+                let ry = tbl_y + 28 + (vi as i32) * 24;
+                let sel = self.monitor_selected == real_idx;
+                let hov = (card_x + 6..=card_x + full_w - 12).contains(&self.mouse_x)
+                    && (ry - 2..=ry + 20).contains(&self.mouse_y);
+                if sel {
+                    fill_rounded_rect(fb, card_x + 6, ry - 2, full_w - 16, 22, 6.0, pal.pill_active_bg, if pal.is_light { 242 } else { 225 });
+                    draw_rounded_border(fb, card_x + 6, ry - 2, full_w - 16, 22, 6.0, acc, if pal.is_light { 120 } else { 155 });
+                } else if hov {
+                    fill_rounded_rect(fb, card_x + 6, ry - 2, full_w - 16, 22, 6.0, pal.card_hover, 165);
+                }
+                let name_col = if *is_sys {
+                    if pal.is_light { acc } else { 0xBAE6FD }
+                } else {
+                    pal.ink_primary
+                };
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 11, card_x + 14, ry + 3, card_x + full_w - 274, name, name_col, 250);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, card_x + full_w - 266, ry + 4, card_x + full_w - 208, &format!("{pid:03}"), pal.ink_secondary, 236);
+                self.text.draw_clipped(fb, FontKind::MonoMedium, 10, card_x + full_w - 202, ry + 4, card_x + full_w - 144, &format!("{cpu:.1}%"), if *cpu >= 1.0 { cyan_col } else { pal.ink_primary }, 245);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, card_x + full_w - 138, ry + 4, card_x + full_w - 80, &format!("{ram:.1}M"), pal.ink_primary, 240);
+                self.text.draw_clipped(fb, FontKind::MonoRegular, 10, card_x + full_w - 74, ry + 4, card_x + full_w - 14, io, teal_col, 240);
             }
-            self.text.draw_clipped(fb, FontKind::MonoRegular, 11, card_x + 14, ry + 3, card_x + full_w - 262, name, if *is_sys { 0xBAE6FD } else { INK }, 248);
-            self.text.draw(fb, FontKind::MonoRegular, 10, card_x + full_w - 252, ry + 4, &format!("{pid:03}"), MUTED, 230);
-            self.text.draw(fb, FontKind::MonoMedium, 10, card_x + full_w - 186, ry + 4, &format!("{cpu:.1}%"), if *cpu >= 1.0 { 0x00F0FF } else { 0xE2E8F0 }, 242);
-            self.text.draw(fb, FontKind::MonoRegular, 10, card_x + full_w - 122, ry + 4, &format!("{ram:.1}M"), 0xCBD5E1, 235);
-            self.text.draw(fb, FontKind::MonoRegular, 10, card_x + full_w - 58, ry + 4, io, 0x5EEAD4, 225);
+            // Crisp `4px` vertical scrollbar when process list exceeds visible rows
+            if max_scroll > 0 {
+                let sb_x = card_x + full_w - 8;
+                let sb_y = tbl_y + 28;
+                let sb_h = (max_rows as i32 * 24 - 4).max(20);
+                fill_rounded_rect(fb, sb_x, sb_y, 4, sb_h, 2.0, pal.control_track, 115);
+                let thumb_h = ((sb_h * max_rows as i32) / procs.len().max(1) as i32).clamp(16, sb_h);
+                let thumb_y = sb_y + ((sb_h - thumb_h) * self.monitor_scroll as i32) / max_scroll as i32;
+                fill_rounded_rect(fb, sb_x, thumb_y, 4, thumb_h, 2.0, pal.ink_secondary, 175);
+            }
         }
 
         if self.activity_inspect_open
             && let Some((pid, name, cpu, ram, io, meta, _)) = procs.get(self.monitor_selected)
         {
             let iy = tbl_y + tbl_h - 32;
-            fill_rounded_rect(fb, card_x + 8, iy, full_w - 16, 26, 7.0, 0x0F2038, 245);
-            draw_rounded_border(fb, card_x + 8, iy, full_w - 16, 26, 7.0, 0x38BDF8, 110);
+            fill_rounded_rect(fb, card_x + 8, iy, full_w - 16, 26, 7.0, pal.card_elevated, 248);
+            draw_rounded_border(fb, card_x + 8, iy, full_w - 16, 26, 7.0, acc, 120);
             let info = format!("PID {pid} · {name} · {cpu:.1}% CPU · {ram:.1} MiB · {io} · {meta}");
-            self.text.draw_clipped(fb, FontKind::MonoRegular, 10, card_x + 16, iy + 7, card_x + full_w - 18, &info, 0xBAE6FD, 245);
+            self.text.draw_clipped(fb, FontKind::MonoRegular, 10, card_x + 16, iy + 7, card_x + full_w - 18, &info, pal.ink_primary, 248);
         }
 
-        // Bottom Telemetry Bar + Safe `End Process` + `Inspect` buttons
+        // Bottom Telemetry Bar (clipped safely before buttons, proper singular/plural) + `End Process` & `Inspect`
         let total_ram: f32 = self.activity_procs.iter().map(|p| p.3).sum();
-        let foot = format!("{} processes · {:.1} MiB active · Click column to sort", procs.len(), total_ram);
-        self.text.draw(fb, FontKind::MonoRegular, 10, card_x + 4, w.y + w.h - 30, &foot, MUTED, 232);
+        let noun = if procs.len() == 1 { "process" } else { "processes" };
+        let foot = format!("{} {noun} · {:.1} MiB active · Click header to sort", procs.len(), total_ram);
+        self.text.draw_clipped(fb, FontKind::MonoRegular, 10, card_x + 4, w.y + w.h - 30, w.x + w.w - 256, &foot, pal.ink_secondary, 240);
 
-        // `End Process` button
-        draw_glass_panel_specular(fb, w.x + w.w - 246, w.y + w.h - 40, 104, 28, 8.0, 0x26121B, 0x331622, 240, 0xF87171, 145);
+        // High-contrast `End Process` button (`pal.status_red` + crisp white ink!)
+        let end_x = w.x + w.w - 246;
+        let btn_y = w.y + w.h - 40;
+        let end_hov = (end_x..=end_x + 104).contains(&self.mouse_x) && (btn_y..=btn_y + 28).contains(&self.mouse_y);
+        fill_rounded_rect(fb, end_x, btn_y, 104, 28, 8.0, pal.status_red, if end_hov { 255 } else { 236 });
         let ew = self.text.measure(FontKind::SansSemiBold, 10, "End Process");
-        self.text.draw(fb, FontKind::SansSemiBold, 10, w.x + w.w - 246 + (104 - ew) / 2, w.y + w.h - 31, "End Process", 0xFCA5A5, 250);
+        self.text.draw(fb, FontKind::SansSemiBold, 10, end_x + (104 - ew) / 2, btn_y + 8, "End Process", 0xFFFFFF, 255);
 
-        // `Inspect` button
+        // Native Tri-Mode `Inspect` / `Hide Info` button
+        let ins_x = w.x + w.w - 134;
+        let ins_hov = (ins_x..=ins_x + 116).contains(&self.mouse_x) && (btn_y..=btn_y + 28).contains(&self.mouse_y);
         let btn_lbl = if self.activity_inspect_open { "Hide Info" } else { "Inspect" };
-        draw_glass_panel_specular(fb, w.x + w.w - 134, w.y + w.h - 40, 116, 28, 8.0, 0x10223A, 0x152E4F, 245, 0x38BDF8, 165);
-        let iw = self.text.measure(FontKind::SansSemiBold, 10, btn_lbl);
-        self.text.draw(fb, FontKind::SansSemiBold, 10, w.x + w.w - 134 + (116 - iw) / 2, w.y + w.h - 31, btn_lbl, 0xE0F2FE, 252);
+        draw_neutral_btn_themed(fb, &mut self.text, &pal, ins_x, btn_y, 116, 28, btn_lbl, ins_hov);
     }
 
     fn draw_deck_dock(
@@ -9012,43 +11533,103 @@ impl Desktop {
         top: Option<usize>,
     ) {
         let pal = self.design.palette();
-        // Safe auto-hide: render subtle frosted bottom reveal pill so user is NEVER trapped!
-        if self.design.dock_auto_hide && self.mouse_y < 632 && !self.atrium_open {
-            fill_rounded_rect(fb, WIDTH as i32 / 2 - 64, HEIGHT as i32 - 9, 128, 4, 2.0, pal.ink_primary, 130);
+        let dock_a = if self.high_contrast { 248 } else { pal.dock_alpha };
+
+        // Smooth animated auto-hide reveal (crisp frosted handle when hidden so user is NEVER trapped!)
+        if self.dock_reveal < 0.06 {
+            let rx = WIDTH as i32 / 2 - 64;
+            let ry = HEIGHT as i32 - 10;
+            draw_subtle_shadow(fb, rx, ry, 128, 5, 2.5, 6, 2, 55.0);
+            fill_vibrancy_glass(fb, blur, rx, ry, 128, 5, 2.5, pal.dock_bg, 230, pal.dock_rim, pal.dock_rim_alpha);
             return;
         }
 
         let items = self.dock_items();
         let has_sep = items.len() > 7;
-        let (util_rect, (dock_x, dock_y, dock_w, dock_h)) = self.dock_layout_rects();
-        let dock_rad = if self.design.dock_style == DockStyle::Compact { 14.0 } else { 18.0 };
+        let (util_rect, (dock_x, base_dock_y, dock_w, dock_h)) = self.dock_layout_rects();
+        let slide_y = ((1.0 - self.dock_reveal) * ((dock_h + 22) as f32)).round() as i32;
+        let dock_y = base_dock_y + slide_y;
+        let dock_rad = match self.design.dock_style {
+            DockStyle::Compact => (pal.radius - 2.0).clamp(8.0, 18.0),
+            DockStyle::CenteredGlass => pal.radius.clamp(8.0, 22.0),
+            DockStyle::SplitPill => pal.radius.clamp(8.0, 22.0),
+        };
 
-        // 1. Slate Desktop One Left Utility Capsule (`Time + Date | Search | Bento CC`)
-        if let Some((ux, uy, uw, uh)) = util_rect {
-            draw_soft_shadow(fb, ux, uy, uw, uh, dock_rad);
-            fill_vibrancy_glass(fb, blur, ux, uy, uw, uh, dock_rad, pal.dock_bg, pal.dock_alpha, pal.dock_rim, pal.dock_rim_alpha);
+        // 1. Slate Desktop One Left Utility Capsule (`Apps + Clock | Search | Control Center`)
+        if let Some((ux, base_uy, uw, uh)) = util_rect {
+            let uy = base_uy + slide_y;
+            draw_subtle_shadow(fb, ux, uy, uw, uh, dock_rad, 14, 6, 86.0);
+            fill_vibrancy_glass(fb, blur, ux, uy, uw, uh, dock_rad, pal.dock_bg, dock_a, pal.dock_rim, pal.dock_rim_alpha);
+
+            // Optically balanced left Apps/Time zone (`6..uw - 66`) with hover highlight!
+            let apps_hov = self.dock_reveal > 0.85
+                && (ux + 6..=ux + uw - 66).contains(&self.mouse_x)
+                && (uy..=uy + uh).contains(&self.mouse_y);
+            if apps_hov || self.atrium_open {
+                fill_rounded_rect(
+                    fb,
+                    ux + 6,
+                    uy + 7,
+                    uw - 74,
+                    uh - 14,
+                    (dock_rad - 6.0).max(6.0),
+                    if self.atrium_open { pal.accent } else { pal.card_hover },
+                    if self.atrium_open { 235 } else { 200 },
+                );
+            }
             let (hrs, mins, _, wday) = self.live_clock_hm_wday();
             let t_str = format!("{hrs:02}:{mins:02}");
-            self.text.draw(fb, FontKind::SansSemiBold, 14, ux + 14, uy + uh / 2 - 14, &t_str, pal.ink_primary, 255);
-            self.text.draw(fb, FontKind::SansRegular, 10, ux + 14, uy + uh / 2 + 4, wday, pal.ink_secondary, 232);
-            fill_rect_alpha(fb, ux + uw - 66, uy + 14, 1, uh - 28, pal.divider, pal.divider_alpha);
-            // Search (`Pulse`) trigger button
-            let s_hov = (ux + uw - 62..=ux + uw - 36).contains(&self.mouse_x) && (uy..=uy + uh).contains(&self.mouse_y);
-            if s_hov || self.pulse_open {
-                fill_rounded_rect(fb, ux + uw - 60, uy + uh / 2 - 13, 26, 26, 8.0, pal.accent_soft, 80);
+            let t_fg = if self.atrium_open { pal.ink_on_accent } else { pal.ink_primary };
+            let d_fg = if self.atrium_open { pal.ink_on_accent } else { pal.ink_secondary };
+            let mid_y = uy + uh / 2;
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 13, ux + 14, mid_y - 14, ux + uw - 70, &t_str, t_fg, 255);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 10, ux + 14, mid_y + 2, ux + uw - 70, wday, d_fg, 235);
+
+            fill_rect_alpha(fb, ux + uw - 65, uy + 14, 1, uh - 28, pal.divider, pal.divider_alpha);
+
+            // Search (`Pulse`) trigger button (`uw - 60..uw - 34`)
+            let s_hov = self.dock_reveal > 0.85
+                && (ux + uw - 60..=ux + uw - 34).contains(&self.mouse_x)
+                && (uy..=uy + uh).contains(&self.mouse_y);
+            if self.pulse_open {
+                fill_rounded_rect(fb, ux + uw - 60, mid_y - 13, 26, 26, 8.0, pal.accent, 242);
+            } else if s_hov {
+                fill_rounded_rect(fb, ux + uw - 60, mid_y - 13, 26, 26, 8.0, pal.card_hover, 215);
             }
-            draw_icon_search(fb, (ux + uw - 47) as f32, (uy + uh / 2) as f32, 5.2, pal.ink_primary, 240);
-            // Control Center / Bento Dashboard button
-            let c_hov = (ux + uw - 34..=ux + uw - 6).contains(&self.mouse_x) && (uy..=uy + uh).contains(&self.mouse_y);
-            if c_hov || self.control_center_open {
-                fill_rounded_rect(fb, ux + uw - 32, uy + uh / 2 - 13, 26, 26, 8.0, pal.accent_soft, 80);
+            draw_icon_search(
+                fb,
+                (ux + uw - 48) as f32,
+                (mid_y as f32) - 0.5,
+                5.0,
+                if self.pulse_open { pal.ink_on_accent } else { pal.ink_primary },
+                242,
+            );
+
+            // Control Center button (`uw - 32..uw - 6`)
+            let c_hov = self.dock_reveal > 0.85
+                && (ux + uw - 32..=ux + uw - 6).contains(&self.mouse_x)
+                && (uy..=uy + uh).contains(&self.mouse_y);
+            if self.control_center_open {
+                fill_rounded_rect(fb, ux + uw - 32, mid_y - 13, 26, 26, 8.0, pal.accent, 242);
+            } else if c_hov {
+                fill_rounded_rect(fb, ux + uw - 32, mid_y - 13, 26, 26, 8.0, pal.card_hover, 215);
             }
-            draw_sym_sliders(fb, ux + uw - 25, uy + uh / 2 - 7, pal.ink_primary, 240);
+            draw_sym_sliders(
+                fb,
+                ux + uw - 26,
+                mid_y - 7,
+                if self.control_center_open { pal.ink_on_accent } else { pal.ink_primary },
+                242,
+            );
         }
 
-        // 2. Right App Launcher Frosted Capsule
-        draw_soft_shadow(fb, dock_x, dock_y, dock_w, dock_h, dock_rad);
-        fill_vibrancy_glass(fb, blur, dock_x, dock_y, dock_w, dock_h, dock_rad, pal.dock_bg, pal.dock_alpha, pal.dock_rim, pal.dock_rim_alpha);
+        // 2. Main App Launcher Frosted Capsule
+        draw_subtle_shadow(fb, dock_x, dock_y, dock_w, dock_h, dock_rad, 14, 6, 88.0);
+        fill_vibrancy_glass(fb, blur, dock_x, dock_y, dock_w, dock_h, dock_rad, pal.dock_bg, dock_a, pal.dock_rim, pal.dock_rim_alpha);
+        if self.design.dock_style == DockStyle::Compact {
+            // Subtle crisp top hairline highlight distinguishing Compact taskbar-style rail from Centered Glass
+            fill_rect_alpha(fb, dock_x + 14, dock_y + 1, dock_w - 28, 1, pal.accent, 65);
+        }
 
         let stride_f = self.dock_slot_stride();
         let stride = stride_f.round() as i32;
@@ -9057,8 +11638,35 @@ impl Desktop {
             fill_rect_alpha(fb, sep_x, dock_y + 14, 1, (dock_h - 28).max(16), pal.divider, pal.divider_alpha);
         }
 
-        let in_band = self.stage == Stage::Desktop && !self.atrium_open && self.mouse_y >= dock_y - 24 && self.mouse_y <= 718;
+        let overlay_blocks_dock = self.atrium_open
+            || self.mission_control_open
+            || self.pulse_open
+            || self.control_center_open
+            || self.setup_studio.open
+            || self.system_dialog.is_some()
+            || self.ctx_menu.open
+            || self.active_menu_bar.is_some();
+        let centers = self.dock_slot_centers(&items, dock_x, stride_f);
+        let in_band = self.stage == Stage::Desktop
+            && !overlay_blocks_dock
+            && self.dock_reveal > 0.85
+            && self.mouse_y >= dock_y - 6
+            && self.mouse_y <= (dock_y + dock_h + 12).min(HEIGHT as i32 - 1);
         let base_icon = self.design.dock_icon_size.clamp(36, 56) as f32;
+        let icon_bottom_pad = if self.design.dock_style == DockStyle::Compact { 10 } else { 12 };
+
+        // Pick single closest hovered slot (100% consistent with click winner!)
+        let hovered_slot = if in_band {
+            centers
+                .iter()
+                .enumerate()
+                .map(|(slot, &cx)| (slot, (self.mouse_x - cx).abs()))
+                .filter(|&(_, dist)| dist <= (stride / 2).max(20))
+                .min_by_key(|&(_, dist)| dist)
+                .map(|(slot, _)| slot)
+        } else {
+            None
+        };
         let mut hovered_tip: Option<(i32, i32, String)> = None;
 
         for (slot, item) in items.iter().enumerate() {
@@ -9075,40 +11683,77 @@ impl Desktop {
             }
             let sc = self.dock_scales[slot] * hop_sc * close_scale;
             let sz = (base_icon * sc).round().max(10.0) as i32;
-            let raw_cx = Self::dock_slot_center_x_stride(dock_x, slot, stride);
-            let cx = if matches!(*item, DockItem::ClosingApp(_, _, _)) {
-                raw_cx.min(dock_x + dock_w - 20)
-            } else {
-                raw_cx
-            };
+            let cx = centers.get(slot).copied().unwrap_or(dock_x + 36).min(dock_x + dock_w - 18);
             let ix = cx - sz / 2;
             let close_sink = ((1.0 - close_scale) * 14.0) as i32;
-            let iy = (dock_y + dock_h - 11 - sz) + (hop_y.round() as i32) + close_sink;
+            let clamped_hop = hop_y.min(2.5).round() as i32;
+            let iy = (dock_y + dock_h - icon_bottom_pad - sz) + clamped_hop + close_sink;
             let radius = (sz as f32) * 0.24;
 
-            let (icon_slot, is_win_exe, is_trash, focused, open, minimized, label) = match *item {
-                DockItem::Trash => (0usize, false, true, false, false, false, "Trash".to_string()),
+            let (icon_slot, is_win_exe, is_trash, is_atrium, focused, open, minimized, label) = match *item {
+                DockItem::Trash => (
+                    0usize,
+                    false,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    if self.locale == 1 { "Çöp Kutusu".to_string() } else { "Trash".to_string() },
+                ),
+                DockItem::Atrium => (
+                    0usize,
+                    false,
+                    false,
+                    true,
+                    self.atrium_open,
+                    self.atrium_open,
+                    false,
+                    if self.locale == 1 { "Uygulamalar".to_string() } else { "Apps (Atrium)".to_string() },
+                ),
                 DockItem::App(i) => (
                     APP_CATALOG[i].id.icon_idx(),
+                    false,
                     false,
                     false,
                     top == Some(i),
                     self.windows[i].open,
                     self.windows[i].minimized,
-                    APP_CATALOG[i].name.to_string(),
+                    app_display_name(APP_CATALOG[i].id, self.locale == 1).to_string(),
                 ),
                 DockItem::PinnedShortcut(pi) => {
                     if let Some(ps) = self.desktop_ws.pinned_dock.get(pi) {
-                        let app_open = ps.app_idx.is_some_and(|ai| self.windows[ai].open);
-                        let app_foc = ps.app_idx.is_some_and(|ai| top == Some(ai));
+                        let low = ps.name.to_ascii_lowercase();
+                        let (win_open, win_foc) = if ps.is_win_exe {
+                            let is_open = if low.contains("winrar") {
+                                self.wine_ui.rt.winrar.open
+                            } else if low.contains("chrome") {
+                                self.wine_ui.rt.chrome.open
+                            } else {
+                                self.wine_ui
+                                    .rt
+                                    .dynamic_app
+                                    .as_ref()
+                                    .is_some_and(|d| d.open && d.exe_filename.to_ascii_lowercase().contains(&low))
+                            };
+                            let is_foc = is_open
+                                && self.wine_is_topmost()
+                                && self.wine_ui.active_title().is_some_and(|t| t.to_ascii_lowercase().contains(&low));
+                            (is_open, is_foc)
+                        } else {
+                            (false, false)
+                        };
+                        let app_open = ps.app_idx.is_some_and(|ai| self.windows[ai].open) || win_open;
+                        let app_foc = ps.app_idx.is_some_and(|ai| top == Some(ai)) || win_foc;
                         let app_min = ps.app_idx.is_some_and(|ai| self.windows[ai].minimized);
-                        (ps.icon_slot, ps.is_win_exe, false, app_foc, app_open, app_min, ps.name.clone())
+                        (ps.icon_slot, ps.is_win_exe, false, false, app_foc, app_open, app_min, ps.name.clone())
                     } else {
                         continue;
                     }
                 }
                 DockItem::ClosingApp(i, _, _) => (
                     APP_CATALOG[i].id.icon_idx(),
+                    false,
                     false,
                     false,
                     false,
@@ -9127,34 +11772,45 @@ impl Desktop {
 
             if is_win_exe {
                 draw_win_exe_icon(fb, ix, iy, sz, pal.accent, false);
+            } else if is_atrium {
+                let tr = ((sz - 6) as f32 * 0.24).clamp(6.0, 14.0);
+                fill_rounded_rect(fb, ix + 3, iy + 3, sz - 6, sz - 6, tr, if self.atrium_open { pal.accent } else { pal.card_bg }, 244);
+                draw_rounded_border(fb, ix + 3, iy + 3, sz - 6, sz - 6, tr, if self.atrium_open { pal.accent } else { pal.card_border }, pal.card_border_alpha);
+                draw_sym_apps(fb, cx as f32, (iy + sz / 2) as f32, if self.atrium_open { pal.ink_on_accent } else { pal.accent }, 248);
             } else if is_trash {
-                fill_rounded_rect(fb, ix + 3, iy + 3, sz - 6, sz - 6, 11.0, pal.card_bg, 240);
-                draw_rounded_border(fb, ix + 3, iy + 3, sz - 6, sz - 6, 11.0, pal.card_border, pal.card_border_alpha);
-                draw_sym_trash(fb, cx as f32, (iy + sz / 2) as f32, pal.ink_primary, 240);
+                let tr = ((sz - 6) as f32 * 0.24).clamp(6.0, 14.0);
+                let has_items = !self.vault_trash_items.is_empty();
+                fill_rounded_rect(fb, ix + 3, iy + 3, sz - 6, sz - 6, tr, pal.card_bg, 242);
+                draw_rounded_border(fb, ix + 3, iy + 3, sz - 6, sz - 6, tr, pal.card_border, pal.card_border_alpha);
+                draw_sym_trash_scaled(fb, cx as f32, (iy + sz / 2) as f32, (sz as f32) / 38.0, pal.ink_primary, pal.accent, 242, has_items);
             } else {
                 blit_squircle_icon(fb, ix, iy, sz, radius, atlas, icon_slot, atlas_ready, 0xFFFFFF, if focused { 48 } else { 22 });
             }
 
-            // Refined semantic active indicator pill beneath open apps (zero harsh neon!)
+            // Crisp active indicator cleanly INSIDE the bottom of the Dock capsule (never clipped!)
+            let dot_y = dock_y + dock_h - 6;
             if open {
                 let pill_w = if focused { 16 } else { 6 };
-                fill_rounded_rect(fb, cx - pill_w / 2, dock_y + dock_h - 6, pill_w, 3, 1.5, pal.accent, if focused { 255 } else { 185 });
+                fill_rounded_rect(fb, cx - pill_w / 2, dot_y, pill_w, 3, 1.5, pal.accent, if focused { 255 } else { 190 });
             } else if minimized {
-                fill_aa_circle(fb, cx as f32, (dock_y + dock_h - 5) as f32, 2.0, pal.ink_tertiary, 195);
+                fill_aa_circle(fb, cx as f32, (dot_y + 1) as f32, 2.0, pal.ink_tertiary, 195);
             }
 
-            if in_band && (self.mouse_x - cx).abs() <= (stride / 2) && close_scale > 0.7 {
-                hovered_tip = Some((cx, iy - 32, label));
+            if hovered_slot == Some(slot) && close_scale > 0.7 {
+                // Non-bouncing tooltip anchored above steady icon height (independent of launch hop!)
+                let steady_sz = (base_icon * self.dock_scales[slot]).round() as i32;
+                let steady_top = dock_y + dock_h - icon_bottom_pad - steady_sz;
+                hovered_tip = Some((cx, steady_top - 30, label));
             }
         }
 
-        // Clean Semantic Hover Tooltip Pill above Dock icon
+        // Clean Semantic Hover Tooltip Pill above Dock icon (clamped <= 220px, calibrated subtle shadow!)
         if let Some((cx, ty, label)) = hovered_tip {
-            let tw = self.text.measure(FontKind::SansMedium, 11, &label) + 22;
+            let tw = (self.text.measure(FontKind::SansMedium, 11, &label) + 22).clamp(48, 220);
             let tx = (cx - tw / 2).clamp(12, WIDTH as i32 - tw - 12);
-            draw_soft_shadow(fb, tx, ty, tw, 24, 8.0);
-            fill_vibrancy_glass(fb, blur, tx, ty, tw, 24, 8.0, pal.topbar_bg, 238, pal.topbar_rim, pal.topbar_rim_alpha);
-            self.text.draw(fb, FontKind::SansMedium, 11, tx + 11, ty + 6, &label, pal.ink_primary, 252);
+            draw_subtle_shadow(fb, tx, ty, tw, 24, 8.0, 8, 3, 62.0);
+            fill_vibrancy_glass(fb, blur, tx, ty, tw, 24, 8.0, pal.topbar_bg, 240, pal.topbar_rim, pal.topbar_rim_alpha);
+            self.text.draw_clipped(fb, FontKind::SansMedium, 11, tx + 11, ty + 6, tx + tw - 10, &label, pal.ink_primary, 252);
         }
     }
 
@@ -9165,56 +11821,109 @@ impl Desktop {
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
-        let (acc, _) = self.accent();
-        let p_fg = accent_fg(acc);
-        draw_soft_shadow(fb, 62, 44, WIDTH as i32 - 124, 586, 22.0);
-        fill_vibrancy_glass(fb, blur, 62, 44, WIDTH as i32 - 124, 586, 22.0, 0x131319, 236, 0xFFFFFF, 26);
+        let pal = self.design.palette();
+        let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
+        let drawer_x = 62;
+        let drawer_y = 44;
+        let drawer_w = WIDTH as i32 - 124;
+        let drawer_h = (dock_y - 14 - drawer_y).clamp(480, 586);
+        let tr = self.locale == 1;
+        let rad = pal.radius.clamp(8.0, 22.0);
 
-        self.text.draw(fb, FontKind::SansSemiBold, 16, 92, 60, "Applications", INK, 255);
+        // Subtle backdrop scrim behind Atrium (respecting Day/Night/Midnight OLED!)
+        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 46 } else { 96 });
 
-        fill_rounded_rect(fb, 466, 54, 348, 32, 9.0, 0x1A1A22, 235);
-        draw_rounded_border(fb, 466, 54, 348, 32, 9.0, 0xFFFFFF, 22);
-        draw_icon_search(fb, 484.0, 70.0, 5.2, MUTED, 230);
+        let win_a = if self.high_contrast { 252 } else { pal.window_alpha.max(236) };
+        draw_subtle_shadow(fb, drawer_x, drawer_y, drawer_w, drawer_h, rad, 18, 8, 96.0);
+        fill_vibrancy_glass(fb, blur, drawer_x, drawer_y, drawer_w, drawer_h, rad, pal.window_bg, win_a, pal.border, pal.border_alpha);
+
+        self.text.draw(fb, FontKind::SansSemiBold, 16, 92, 60, if tr { "Uygulamalar" } else { "Applications" }, pal.ink_primary, 255);
+
+        // Themed Search Box with blinking caret & clickable `×` clear button
+        fill_rounded_rect(fb, 466, 54, 348, 32, 9.0, pal.input_bg, 245);
+        draw_rounded_border(fb, 466, 54, 348, 32, 9.0, pal.card_border, pal.card_border_alpha);
+        draw_icon_search(fb, 484.0, 70.0, 5.2, pal.ink_secondary, 235);
         let q = self.atrium_query.clone();
         if q.is_empty() {
-            self.text.draw(fb, FontKind::SansRegular, 12, 500, 63, "Search applications...", DIM, 215);
+            if (self.tick_ms / 480).is_multiple_of(2) {
+                fill_rect_alpha(fb, 498, 61, 2, 18, pal.accent, 230);
+            }
+            self.text.draw(fb, FontKind::SansRegular, 12, 504, 63, if tr { "Uygulamalarda ara..." } else { "Search applications..." }, pal.ink_tertiary, 225);
         } else {
-            self.text.draw_clipped(fb, FontKind::SansRegular, 13, 500, 62, 802, &q, INK, 252);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 13, 500, 62, 784, &q, pal.ink_primary, 255);
+            let qx = (500 + self.text.measure(FontKind::SansRegular, 13, &q) + 2).min(784);
+            if (self.tick_ms / 480).is_multiple_of(2) {
+                fill_rect_alpha(fb, qx, 61, 2, 18, pal.accent, 245);
+            }
+            let clr_hov = (788..=812).contains(&self.mouse_x) && (56..=84).contains(&self.mouse_y);
+            fill_aa_circle(fb, 798.0, 70.0, 9.0, if clr_hov { pal.card_hover } else { pal.pill_bg }, 240);
+            draw_aa_line(fb, 795.0, 67.0, 801.0, 73.0, 1.2, pal.ink_secondary, 240);
+            draw_aa_line(fb, 801.0, 67.0, 795.0, 73.0, 1.2, pal.ink_secondary, 240);
         }
 
-        draw_neutral_btn(fb, &mut self.text, 1114, 54, 90, 32, "Close", false);
+        let close_hov = (1114..=1204).contains(&self.mouse_x) && (54..=86).contains(&self.mouse_y);
+        draw_neutral_btn_themed(fb, &mut self.text, &pal, 1114, 54, 90, 32, if tr { "Kapat" } else { "Close" }, close_hov);
 
-        for (ci, lbl) in CATEGORY_LABELS.iter().enumerate() {
+        // WCAG-AA Category Filter Pills with live hover highlight!
+        let tr_cats = ["Tümü", "Temel", "Üretkenlik", "Geliştirici", "Güvenlik", "Medya"];
+        for (ci, en_lbl) in CATEGORY_LABELS.iter().enumerate() {
+            let lbl = if tr { tr_cats.get(ci).copied().unwrap_or(*en_lbl) } else { *en_lbl };
             let cx = 188 + (ci as i32) * 152;
             let active = ci == self.atrium_category;
-            fill_rounded_rect(fb, cx, 106, 142, 30, 8.0, if active { acc } else { BLOCK_BG }, 235);
+            let hov = (cx..=cx + 142).contains(&self.mouse_x) && (106..=136).contains(&self.mouse_y);
+            let bg = if active {
+                pal.accent
+            } else if hov {
+                pal.card_hover
+            } else {
+                pal.pill_bg
+            };
+            fill_rounded_rect(fb, cx, 106, 142, 30, 8.0, bg, 245);
             if !active {
-                draw_rounded_border(fb, cx, 106, 142, 30, 8.0, 0xFFFFFF, 18);
+                draw_rounded_border(fb, cx, 106, 142, 30, 8.0, pal.card_border, pal.card_border_alpha);
             }
             let lw = self.text.measure(FontKind::SansSemiBold, 11, lbl);
-            self.text.draw(fb, FontKind::SansSemiBold, 11, cx + (142 - lw) / 2, 114, lbl, if active { p_fg } else { MUTED }, 252);
+            let fg = if active { pal.ink_on_accent } else { pal.ink_primary };
+            self.text.draw(fb, FontKind::SansSemiBold, 11, cx + (142 - lw) / 2, 114, lbl, fg, 252);
         }
 
         let filtered = self.atrium_filtered_apps();
+        if filtered.is_empty() {
+            let msg = if tr { "Eşleşen uygulama yok" } else { "No matching applications" };
+            let mw = self.text.measure(FontKind::SansMedium, 15, msg);
+            let sub = if tr { "Farklı bir kelime deneyin veya Tümü'ne dönün" } else { "Try a different keyword or switch back to All" };
+            let sw = self.text.measure(FontKind::SansRegular, 12, sub);
+            self.text.draw(fb, FontKind::SansMedium, 15, (WIDTH as i32 - mw) / 2, drawer_y + drawer_h / 2 - 14, msg, pal.ink_primary, 240);
+            self.text.draw(fb, FontKind::SansRegular, 12, (WIDTH as i32 - sw) / 2, drawer_y + drawer_h / 2 + 12, sub, pal.ink_secondary, 225);
+            return;
+        }
+
+        // Centered 7-column grid (`gx = 100`, 38px symmetric side padding inside `62..1218`)
         for (gi, &app_idx) in filtered.iter().take(28).enumerate() {
             let col = (gi % 7) as i32;
             let row = (gi / 7) as i32;
-            let gx = 94 + col * 156;
-            let gy = 158 + row * 114;
+            let gx = 100 + col * 156;
+            let gy = 154 + row * 114;
+            if gy + 104 > drawer_y + drawer_h - 8 {
+                break;
+            }
             let meta = &APP_CATALOG[app_idx];
             let hovered = (gx..=gx + 144).contains(&self.mouse_x) && (gy..=gy + 104).contains(&self.mouse_y);
             if hovered {
-                fill_rounded_rect(fb, gx, gy, 144, 104, 14.0, 0xFFFFFF, 22);
+                fill_rounded_rect(fb, gx, gy, 144, 104, 14.0, pal.card_hover, 235);
+                draw_rounded_border(fb, gx, gy, 144, 104, 14.0, pal.card_border, pal.card_border_alpha);
             }
-            let sz = if hovered { 64 } else { 58 };
+            let sz = if hovered { 62 } else { 58 };
             let ix = gx + (144 - sz) / 2;
-            let iy = gy + 6 + (64 - sz) / 2;
-            fill_rounded_rect(fb, ix + 1, iy + 4, sz, sz, 14.0, 0x050508, 120);
-            blit_squircle_icon(fb, ix, iy, sz, 14.0, atlas, meta.id.icon_idx(), atlas_ready, 0xFFFFFF, 34);
-            let nw = self.text.measure(FontKind::SansSemiBold, 12, meta.name);
-            self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, gx + ((144 - nw) / 2).max(4), gy + 74, gx + 140, meta.name, INK, 250);
-            let sw = self.text.measure(FontKind::SansRegular, 10, meta.subtitle);
-            self.text.draw_clipped(fb, FontKind::SansRegular, 10, gx + ((144 - sw) / 2).max(4), gy + 90, gx + 140, meta.subtitle, MUTED, 218);
+            let iy = if hovered { gy + 3 } else { gy + 6 };
+            fill_rounded_rect(fb, ix + 1, iy + 3, sz, sz, 14.0, 0x050508, if pal.is_light { 38 } else { 105 });
+            blit_squircle_icon(fb, ix, iy, sz, 14.0, atlas, meta.id.icon_idx(), atlas_ready, pal.card_border, 40);
+            let disp_name = app_display_name(meta.id, tr);
+            let disp_sub = app_subtitle_i18n(meta.id, tr);
+            let nw = self.text.measure(FontKind::SansSemiBold, 12, disp_name);
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 12, gx + ((144 - nw) / 2).max(6), gy + 72, gx + 138, disp_name, pal.ink_primary, 252);
+            let sw = self.text.measure(FontKind::SansRegular, 10, disp_sub);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 10, gx + ((144 - sw) / 2).max(6), gy + 88, gx + 138, disp_sub, pal.ink_secondary, 228);
         }
     }
 
@@ -9223,97 +11932,153 @@ impl Desktop {
         let bg_r = (pal.window_bg >> 16) & 0xFF;
         let bg_g = (pal.window_bg >> 8) & 0xFF;
         let bg_b = pal.window_bg & 0xFF;
+        // Stronger Day scrim (174/255) so hero date subtitle & clock stay high-contrast over bright wallpaper!
+        let scrim_w: u32 = if pal.is_light { 174 } else { 142 };
+        let blur_w: u32 = 255 - scrim_w;
         for y in 0..HEIGHT {
             let row = y * WIDTH * 4;
             for x in 0..WIDTH {
                 let off = row + x * 4;
-                fb[off] = ((bg_r * 135 + (blur[off] as u32) * 120) / 255) as u8;
-                fb[off + 1] = ((bg_g * 135 + (blur[off + 1] as u32) * 120) / 255) as u8;
-                fb[off + 2] = ((bg_b * 135 + (blur[off + 2] as u32) * 120) / 255) as u8;
+                fb[off] = ((bg_r * scrim_w + (blur[off] as u32) * blur_w) / 255) as u8;
+                fb[off + 1] = ((bg_g * scrim_w + (blur[off + 1] as u32) * blur_w) / 255) as u8;
+                fb[off + 2] = ((bg_b * scrim_w + (blur[off + 2] as u32) * blur_w) / 255) as u8;
                 fb[off + 3] = 255;
             }
         }
 
-        // REAL Live Synced Clock (Canvas OS hero typography!)
+        // Top-right frosted Lock Screen status capsule (Keyboard Layout · Wi-Fi · Battery)
+        let layout_code = match self.settings_app.store.keyboard_layout_idx % 3 {
+            1 => "TR",
+            2 => "DE",
+            _ => "US",
+        };
+        let cap_w = 136;
+        let cap_x = WIDTH as i32 - cap_w - 16;
+        let cap_y = 12;
+        fill_vibrancy_glass(fb, blur, cap_x, cap_y, cap_w, 28, 14.0, pal.topbar_bg, if self.high_contrast { 248 } else { 224 }, pal.topbar_rim, pal.topbar_rim_alpha);
+        self.text.draw(fb, FontKind::MonoMedium, 11, cap_x + 14, cap_y + 8, layout_code, pal.ink_primary, 245);
+        draw_sym_wifi(fb, (cap_x + 56) as f32, (cap_y + 18) as f32, pal.ink_primary, 235);
+        draw_sym_battery(fb, cap_x + 76, cap_y + 9, 88, pal.ink_primary, 235);
+        self.text.draw(fb, FontKind::SansMedium, 10, cap_x + 104, cap_y + 8, "88%", pal.ink_secondary, 235);
+
+        // Non-jittering Live Synced Hero Clock (fixed centered HH, ':', MM — dims ':' alpha instead of swapping with space!)
         let (hrs, mins, secs, wday) = self.live_clock_hm_wday();
-        let sep = if secs.is_multiple_of(2) { ":" } else { " " };
-        let clk = format!("{hrs:02}{sep}{mins:02}");
-        let cw = self.text.measure(FontKind::SansSemiBold, 54, &clk);
-        self.text.draw(fb, FontKind::SansSemiBold, 54, (WIDTH as i32 - cw) / 2, 46, &clk, pal.ink_primary, 255);
+        let hh_str = format!("{hrs:02}");
+        let mm_str = format!("{mins:02}");
+        let hh_w = self.text.measure(FontKind::SansSemiBold, 54, &hh_str);
+        let sep_w = self.text.measure(FontKind::SansSemiBold, 54, ":");
+        let mm_w = self.text.measure(FontKind::SansSemiBold, 54, &mm_str);
+        let total_w = hh_w + sep_w + mm_w;
+        let start_x = (WIDTH as i32 - total_w) / 2;
+        self.text.draw(fb, FontKind::SansSemiBold, 54, start_x, 46, &hh_str, pal.ink_primary, 255);
+        let sep_a = if secs.is_multiple_of(2) { 255 } else { 88 };
+        self.text.draw(fb, FontKind::SansSemiBold, 54, start_x + hh_w, 46, ":", pal.ink_primary, sep_a);
+        self.text.draw(fb, FontKind::SansSemiBold, 54, start_x + hh_w + sep_w, 46, &mm_str, pal.ink_primary, 255);
 
         let sub = format!("{wday}  ·  Ammqr OS 1.0");
         let sw = self.text.measure(FontKind::SansMedium, 13, &sub);
-        self.text.draw(fb, FontKind::SansMedium, 13, (WIDTH as i32 - sw) / 2, 112, &sub, pal.ink_secondary, 238);
+        self.text.draw(fb, FontKind::SansMedium, 13, (WIDTH as i32 - sw) / 2, 112, &sub, pal.ink_secondary, 245);
 
         let cx = 440;
         let cy = 152;
         let card_w = 400;
-        let card_h = if self.password_mode { 344 } else { 496 };
-        draw_soft_shadow(fb, cx, cy, card_w, card_h, 20.0);
-        fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, 20.0, pal.window_bg, pal.window_alpha.max(228), pal.border, pal.border_alpha);
+        let card_h = if self.password_mode { 316 } else { 496 };
+        let card_rad = pal.radius.clamp(8.0, 22.0);
+        let card_a = if self.high_contrast { 252 } else { pal.window_alpha.max(230) };
+        draw_soft_shadow(fb, cx, cy, card_w, card_h, card_rad);
+        fill_vibrancy_glass(fb, blur, cx, cy, card_w, card_h, card_rad, pal.window_bg, card_a, pal.border, pal.border_alpha);
 
-        fill_aa_circle(fb, 640.0, 214.0, 32.0, pal.accent, 238);
+        fill_aa_circle(fb, 640.0, 214.0, 32.0, pal.accent, 242);
         draw_ammqr_diamond(fb, 640, 214, 11, pal.ink_on_accent);
 
         let uname = "Mohamed";
         let uw = self.text.measure(FontKind::SansSemiBold, 16, uname);
         self.text.draw(fb, FontKind::SansSemiBold, 16, 640 - uw / 2, 260, uname, pal.ink_primary, 255);
 
-        fill_rounded_rect(fb, 504, 304, 130, 30, 8.0, if !self.password_mode { pal.accent } else { pal.pill_bg }, 248);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, 554, 312, "PIN", if !self.password_mode { pal.ink_on_accent } else { pal.ink_primary }, 255);
-        fill_rounded_rect(fb, 646, 304, 130, 30, 8.0, if self.password_mode { pal.accent } else { pal.pill_bg }, 248);
-        self.text.draw(fb, FontKind::SansSemiBold, 12, 680, 312, "Password", if self.password_mode { pal.ink_on_accent } else { pal.ink_primary }, 255);
+        // Mode Pills (`PIN` | `Password`) — exact `304..=334`, measure-centered labels, hover highlight & inactive border!
+        let pin_hov = (504..=634).contains(&self.mouse_x) && (304..=334).contains(&self.mouse_y);
+        let pwd_hov = (646..=776).contains(&self.mouse_x) && (304..=334).contains(&self.mouse_y);
+        let pin_bg = if !self.password_mode { pal.accent } else if pin_hov { pal.card_hover } else { pal.pill_bg };
+        let pwd_bg = if self.password_mode { pal.accent } else if pwd_hov { pal.card_hover } else { pal.pill_bg };
+        fill_rounded_rect(fb, 504, 304, 130, 30, 8.0, pin_bg, 248);
+        if self.password_mode {
+            draw_rounded_border(fb, 504, 304, 130, 30, 8.0, pal.card_border, pal.card_border_alpha);
+        }
+        let pin_w = self.text.measure(FontKind::SansSemiBold, 12, "PIN");
+        self.text.draw(fb, FontKind::SansSemiBold, 12, 504 + (130 - pin_w) / 2, 312, "PIN", if !self.password_mode { pal.ink_on_accent } else { pal.ink_primary }, 255);
 
+        fill_rounded_rect(fb, 646, 304, 130, 30, 8.0, pwd_bg, 248);
+        if !self.password_mode {
+            draw_rounded_border(fb, 646, 304, 130, 30, 8.0, pal.card_border, pal.card_border_alpha);
+        }
+        let pwd_w = self.text.measure(FontKind::SansSemiBold, 12, "Password");
+        self.text.draw(fb, FontKind::SansSemiBold, 12, 646 + (130 - pwd_w) / 2, 312, "Password", if self.password_mode { pal.ink_on_accent } else { pal.ink_primary }, 255);
+
+        // Input Field with blinking caret & compact dots fitting all 24 password characters cleanly!
         let has_err = !self.auth_error.is_empty();
-        fill_rounded_rect(fb, 504, 346, 272, 38, 10.0, pal.input_bg, 245);
-        draw_rounded_border(fb, 504, 346, 272, 38, 10.0, if has_err { pal.status_red } else { pal.card_border }, if has_err { 190 } else { pal.card_border_alpha });
-        let masked = if self.secret_input.is_empty() {
-            if self.password_mode { "Enter Password" } else { "Enter PIN (2026)" }.to_string()
+        fill_rounded_rect(fb, 504, 346, 272, 38, 10.0, pal.input_bg, 248);
+        draw_rounded_border(fb, 504, 346, 272, 38, 10.0, if has_err { pal.status_red } else { pal.card_border }, if has_err { 210 } else { pal.card_border_alpha });
+        let caret_on = (self.tick_ms / 480).is_multiple_of(2);
+        if self.secret_input.is_empty() {
+            if caret_on {
+                fill_rect_alpha(fb, 516, 355, 2, 20, pal.accent, 235);
+            }
+            let ph = if self.password_mode { "Enter Password" } else { "Enter PIN (2026)" };
+            self.text.draw_clipped(fb, FontKind::SansMedium, 13, 522, 358, 764, ph, pal.ink_tertiary, 245);
         } else {
-            "• ".repeat(self.secret_input.len())
-        };
-        self.text.draw_clipped(
-            fb,
-            FontKind::SansMedium,
-            13,
-            518,
-            358,
-            764,
-            &masked,
-            if self.secret_input.is_empty() { pal.ink_tertiary } else { pal.ink_primary },
-            250,
-        );
+            let masked = if self.secret_input.len() <= 14 {
+                "• ".repeat(self.secret_input.len())
+            } else {
+                "•".repeat(self.secret_input.len())
+            };
+            self.text.draw_clipped(fb, FontKind::SansMedium, 13, 518, 358, 760, &masked, pal.ink_primary, 255);
+            let mx = (518 + self.text.measure(FontKind::SansMedium, 13, &masked) + 1).min(762);
+            if caret_on {
+                fill_rect_alpha(fb, mx, 355, 2, 20, pal.accent, 248);
+            }
+        }
 
-        fill_rounded_rect(fb, 520, 398, 240, 36, 10.0, pal.accent, 255);
+        // Unlock Button with live hover highlight
+        let unl_hov = (520..=760).contains(&self.mouse_x) && (398..=434).contains(&self.mouse_y);
+        fill_rounded_rect(fb, 520, 398, 240, 36, 10.0, if unl_hov { pal.accent_hi } else { pal.accent }, 255);
         let btn_lbl = "Unlock";
         let bw = self.text.measure(FontKind::SansSemiBold, 13, btn_lbl);
         self.text.draw(fb, FontKind::SansSemiBold, 13, 640 - bw / 2, 409, btn_lbl, pal.ink_on_accent, 255);
 
         let status = if has_err {
             self.auth_error.clone()
+        } else if self.password_mode {
+            "Press Tab for PIN  ·  Enter to unlock".into()
         } else {
             "PIN: 2026  ·  Press Tab for Password".into()
         };
         let stw = self.text.measure(FontKind::SansRegular, 11, &status);
-        self.text.draw(fb, FontKind::SansRegular, 11, 640 - stw / 2, 444, &status, if has_err { pal.status_red } else { pal.ink_secondary }, 235);
+        let err_col = if pal.is_light { 0xB91C1C } else { pal.status_red };
+        self.text.draw(fb, FontKind::SansRegular, 11, 640 - stw / 2, 444, &status, if has_err { err_col } else { pal.ink_secondary }, 240);
 
         if !self.password_mode {
             let keys = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "OK"];
+            let clr_fg = if pal.is_light { 0xB91C1C } else { pal.status_red };
             for (ki, key) in keys.iter().enumerate() {
                 let col = (ki % 3) as i32;
                 let row = (ki / 3) as i32;
                 let bx = 528 + col * 78;
                 let by = 466 + row * 42;
+                let khov = (bx..=bx + 68).contains(&self.mouse_x) && (by..=by + 34).contains(&self.mouse_y);
                 let (bg, fg) = match *key {
-                    "OK" => (pal.accent, pal.ink_on_accent),
-                    "CLR" => (pal.pill_bg, pal.status_red),
-                    _ => (pal.card_bg, pal.ink_primary),
+                    "OK" => (if khov { pal.accent_hi } else { pal.accent }, pal.ink_on_accent),
+                    "CLR" => (if khov { pal.card_hover } else { pal.pill_bg }, clr_fg),
+                    _ => (if khov { pal.card_hover } else { pal.card_bg }, pal.ink_primary),
                 };
-                fill_rounded_rect(fb, bx, by, 68, 34, 9.0, bg, 242);
-                draw_rounded_border(fb, bx, by, 68, 34, 9.0, pal.card_border, pal.card_border_alpha);
+                fill_rounded_rect(fb, bx, by, 68, 34, 9.0, bg, 246);
+                draw_rounded_border(fb, bx, by, 68, 34, 9.0, if khov { pal.accent } else { pal.card_border }, if khov { 150 } else { pal.card_border_alpha });
                 let kw = self.text.measure(FontKind::SansSemiBold, 13, key);
                 self.text.draw(fb, FontKind::SansSemiBold, 13, bx + (68 - kw) / 2, by + 10, key, fg, 255);
             }
+        }
+        // Allow animated Alt+Shift layout HUD on top of Lock Screen too!
+        if self.alt_shift_hud_ttl_ms > 0 {
+            self.draw_alt_shift_hud(fb, blur);
         }
         apply_display_postprocess(fb, self.design.night_warmth, self.design.brightness_pct);
     }
@@ -9427,6 +12192,11 @@ pub extern "C" fn wasm_key_char(ch: u32) {
 pub extern "C" fn wasm_set_locale(idx: u32) {
     with_desktop(|d| {
         d.locale = (idx as usize) % 10;
+        d.settings_app.store.language_idx = match d.locale {
+            1 => 1,
+            5 => 2,
+            _ => 0,
+        };
     });
 }
 
@@ -10250,6 +13020,10 @@ pub extern "C" fn wasm_atlas_pending_url_len() -> usize {
 pub extern "C" fn wasm_atlas_clear_pending_url() {
     with_desktop(|d| {
         d.atlas_app.engine.pending_fetch_url = None;
+        d.atlas_asset_url.clear();
+        d.atlas_asset_kind = 0;
+        d.atlas_svg_key.clear();
+        d.atlas_svg_xml.clear();
     });
 }
 
@@ -10358,7 +13132,8 @@ pub extern "C" fn wasm_atlas_deliver_search(url_len: usize, json_len: usize) {
             let search_url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let json = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
             let dark = !d.light_mode;
-            let is_tr = d.atlas_app.eco.settings.accept_lang_idx == 2 || d.locale == 1;
+            let is_tr = d.atlas_app.eco.settings.accept_lang_idx == 2
+                || (d.atlas_app.eco.settings.accept_lang_idx == 0 && d.locale == 1);
             d.text.reset_glyph_diagnostics();
             d.atlas_app.engine.deliver_live_search_localized(&search_url, &json, dark, is_tr);
         }
@@ -11891,7 +14666,7 @@ mod visual_qa {
         assert!(d.files_app.closing_preview.is_none());
 
         // 3. "Make It Yours" Setup Studio (Calligraphic Ammqr OS + 5 3D Orbs + Real Ed25519 + Real Toolchain Provisioning!)
-        d.setup_studio.launch();
+        d.setup_studio.launch(d.design.wallpaper_idx, d.design.accent_idx);
         d.on_tick(260);
         assert!(d.setup_studio.ssh_pubkey.as_deref().unwrap_or("").starts_with("ssh-ed25519 "));
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
@@ -12540,5 +15315,610 @@ mod visual_qa {
         assert_eq!(restored.design.mode, ThemeMode::Midnight);
         assert_eq!(restored.design.dock_icon_size, 50);
         assert_eq!(restored.design.glass_opacity, 200);
+    }
+
+    #[test]
+    fn qa_round_snapshots() {
+        let mut d = Desktop::new();
+        d.stage = Stage::Desktop;
+        let mut fb = vec![0u8; FB_LEN];
+        let mut scratch = vec![0u8; FB_LEN];
+        let mut bg = vec![0u8; FB_LEN];
+        let mut blur = vec![0u8; FB_LEN];
+        let atlas = vec![0u8; ICON_ATLAS_LEN];
+        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
+
+        let dir = std::path::PathBuf::from(
+            "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/qa",
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+            let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+            for px in buf.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            ppm.extend_from_slice(&rgb);
+            let ppm_p = dir.join(format!("{name}.ppm"));
+            let png_p = dir.join(format!("{name}.png"));
+            let _ = std::fs::write(&ppm_p, &ppm);
+            let _ = std::process::Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i", &ppm_p.to_string_lossy(), &png_p.to_string_lossy()])
+                .status();
+            let _ = std::fs::remove_file(&ppm_p);
+        };
+
+        let set_theme = |d: &mut Desktop, idx: usize, bg_arr: &mut [u8; FB_LEN], blur_arr: &mut [u8; FB_LEN]| {
+            d.design.apply_theme_preset(idx);
+            d.light_mode = d.design.mode == ThemeMode::Day;
+            synthesize_wallpaper_preset(d.design.wallpaper_idx, bg_arr);
+            compute_blurred_backdrop(bg_arr, blur_arr);
+            for w in &mut d.windows {
+                w.open = false;
+                w.minimized = false;
+            }
+            d.win_anims.clear();
+            d.rect_anims.clear();
+            d.control_center_open = false;
+            d.ctx_menu.open = false;
+            d.files_app.dismiss_transient_popups();
+        };
+        let settle = |d: &mut Desktop| {
+            for _ in 0..16 {
+                d.on_tick(32);
+            }
+            d.win_anims.clear();
+            d.rect_anims.clear();
+        };
+
+        // R4 Verify 1: Terminal + Split btop++ in Night Mode
+        set_theme(&mut d, 1, bg_arr, blur_arr);
+        d.focus_window(AppId::ShellX as usize);
+        d.exec_shell("neofetch");
+        d.exec_shell("ls");
+        d.exec_shell("pwd");
+        d.exec_shell("whoami");
+        assert!(d.shell_tabs[d.active_shell_tab].blocks.len() >= 5, "Terminal scrollback must retain >3 blocks!");
+        d.toggle_terminal_split();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_terminal_btop_night");
+
+        // R4 Verify 2: Terminal + Split btop++ in Day Mode
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::ShellX as usize);
+        d.terminal_split_btop = true;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_terminal_btop_day");
+
+        // R4 Verify 3: Activity Monitor in Day Mode (with Inspect open + Filter visible)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::Monitor as usize);
+        d.activity_inspect_open = true;
+        d.activity_tab = 0;
+        // Verify background Terminal NEVER steals keys while Activity is topmost!
+        let prev_term_in = d.shell_tabs[d.active_shell_tab].input.clone();
+        d.on_key_char('x' as u32);
+        assert_eq!(d.shell_tabs[d.active_shell_tab].input, prev_term_in, "Background Terminal must not steal keys!");
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_activity_day");
+
+        // R4 Verify 4: Activity Monitor in Midnight Mode (Network tab + Filter active)
+        set_theme(&mut d, 2, bg_arr, blur_arr);
+        d.focus_window(AppId::Monitor as usize);
+        d.activity_inspect_open = false;
+        d.activity_tab = 3;
+        d.activity_filter = "Atlas".into();
+        d.activity_filter_focused = true;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_activity_midnight");
+        d.activity_filter.clear();
+        d.activity_filter_focused = false;
+        d.activity_tab = 0;
+
+        // R4 Verify 5: Store (Orb) Discover in Day Mode
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::Orb as usize);
+        d.orb_tab = 0;
+        d.store_detail_idx = None;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_store_discover_day");
+
+        // R4 Verify 6: Store (Orb) App Detail in Night Mode + verify `< Discover` click works!
+        set_theme(&mut d, 1, bg_arr, blur_arr);
+        d.focus_window(AppId::Orb as usize);
+        d.orb_tab = 0;
+        d.store_detail_idx = Some(3);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_store_detail_night");
+        let ow = d.windows[AppId::Orb as usize].clone();
+        let pane_x = ow.x + 169;
+        let pane_w = ow.w - 170;
+        let lw_card = (pane_w - 44).min(520);
+        let lx = pane_x + (pane_w - lw_card) / 2;
+        d.on_mouse_down(lx + 40, ow.y + 30, 0);
+        assert!(d.store_detail_idx.is_none(), "< Discover button must work above y=42!");
+
+        // R4 micro-fix Verify: Activity Monitor I/O column completely unclipped!
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::Monitor as usize);
+        d.activity_inspect_open = true;
+        d.activity_tab = 0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r4_verify_activity_io_day");
+
+        // R5 Verify 1: Notes + Code in Day Mode (+ verify floating-point Calculator & checklist!)
+        d.extra_apps.prod.calc_expr = "1 / 2".into();
+        d.extra_apps.prod.eval_calc();
+        assert_eq!(d.extra_apps.prod.calc_display, "0.5", "Calculator must support floating-point decimals!");
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::CodexNotes as usize);
+        d.windows[AppId::CodexNotes as usize].x = 40;
+        d.windows[AppId::CodexNotes as usize].y = 56;
+        d.focus_window(AppId::ForgeIde as usize);
+        d.windows[AppId::ForgeIde as usize].x = 560;
+        d.windows[AppId::ForgeIde as usize].y = 70;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r5_verify_notes_code_day");
+
+        // R5 Verify 2: Calculator + Clock in Day Mode (live clock matches top bar!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::LedgerCalc as usize);
+        d.windows[AppId::LedgerCalc as usize].x = 64;
+        d.windows[AppId::LedgerCalc as usize].y = 74;
+        d.focus_window(AppId::Chronos as usize);
+        d.windows[AppId::Chronos as usize].x = 510;
+        d.windows[AppId::Chronos as usize].y = 74;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r5_verify_calc_clock_day");
+
+        // R5 Verify 3: Reminders + Tables in Day Mode (active preset pill + priority toggle!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::Agenda as usize);
+        d.windows[AppId::Agenda as usize].x = 40;
+        d.windows[AppId::Agenda as usize].y = 66;
+        d.focus_window(AppId::SqlVault as usize);
+        d.windows[AppId::SqlVault as usize].x = 540;
+        d.windows[AppId::SqlVault as usize].y = 66;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r5_verify_reminders_tables_day");
+
+        // R5 Verify 4: Canvas + Music in Day Mode (smooth connected ribbon + shared 4 tracks + tactile slider!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::CanvasStudio as usize);
+        d.windows[AppId::CanvasStudio as usize].x = 28;
+        d.windows[AppId::CanvasStudio as usize].y = 58;
+        d.focus_window(AppId::SonataAudio as usize);
+        d.windows[AppId::SonataAudio as usize].x = 630;
+        d.windows[AppId::SonataAudio as usize].y = 82;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r5_verify_canvas_music_day");
+
+        // R5 Verify 5: Preview + Photos in Day Mode (zero dark-folder-bar inversion!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::FolioReader as usize);
+        d.windows[AppId::FolioReader as usize].x = 40;
+        d.windows[AppId::FolioReader as usize].y = 62;
+        d.focus_window(AppId::PrismGallery as usize);
+        d.windows[AppId::PrismGallery as usize].x = 560;
+        d.windows[AppId::PrismGallery as usize].y = 74;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r5_verify_preview_photos_day");
+
+        // R6 Atlas Verify: Render 6 REAL live websites + F12 DevTools + Settings Gear + Midnight OLED Start Page!
+        let sites_dir = dir.join("sites");
+        let atlas_sites = [
+            ("r6_verify_google_day", 0usize, "https://www.google.com/?hl=en&gl=US&gbv=1", "google_v2.html", false, false),
+            ("r6_verify_mbaai_day", 0, "https://mbaai.com.tr/", "mbaai.html", false, false),
+            ("r6_verify_hn_day", 0, "https://news.ycombinator.com/", "hn.html", false, false),
+            ("r6_verify_wiki_day", 0, "https://en.wikipedia.org/wiki/Operating_system", "wiki.html", false, false),
+            ("r6_verify_github_midnight", 2, "https://github.com/ammqr2011/Ammqr", "github.html", false, false),
+            ("r6_verify_example_devtools_day", 0, "https://example.com/", "example.html", true, false),
+            ("r6_verify_settings_night", 1, "https://mbaai.com.tr/", "mbaai.html", false, true),
+        ];
+        let mbaai_dir = std::path::PathBuf::from(
+            "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/mbaai_live",
+        );
+        for (out_name, theme_idx, url, fname, open_dt, open_set) in atlas_sites {
+            let html_opt = std::fs::read_to_string(sites_dir.join(fname))
+                .or_else(|_| std::fs::read_to_string(sites_dir.join("google.html")));
+            if let Ok(html) = html_opt {
+                set_theme(&mut d, theme_idx, bg_arr, blur_arr);
+                d.focus_window(AppId::NavisBrowser as usize);
+                d.windows[AppId::NavisBrowser as usize].x = 56;
+                d.windows[AppId::NavisBrowser as usize].y = 42;
+                d.windows[AppId::NavisBrowser as usize].w = 1168;
+                d.windows[AppId::NavisBrowser as usize].h = 588;
+                let aw = d.windows[AppId::NavisBrowser as usize].w;
+                d.atlas_app.engine.devtools_open = open_dt;
+                d.atlas_app.eco.active_drawer = if open_set {
+                    ammqr_core::atlas_browser_state::AtlasDrawerPanel::Settings
+                } else {
+                    ammqr_core::atlas_browser_state::AtlasDrawerPanel::None
+                };
+                d.atlas_app.engine.last_viewport_w = d.atlas_app.viewport_width(aw);
+                d.atlas_app.engine.deliver_live_response(url, &html);
+                if fname == "mbaai.html" {
+                    if let Ok(js_txt) = std::fs::read_to_string(mbaai_dir.join("data.js")) {
+                        d.atlas_app.engine.deliver_live_script("https://mbaai.com.tr/data/data.js", &js_txt);
+                    }
+                    for (iurl, rname, iw, ih) in [
+                        ("https://mbaai.com.tr/assets/logo.png", "logo.rgba", 507u32, 296u32),
+                        ("https://mbaai.com.tr/assets/img/hero-workshop.jpg", "hero.rgba", 960, 640),
+                    ] {
+                        if let Ok(raw) = std::fs::read(mbaai_dir.join(rname)) {
+                            d.atlas_app.engine.deliver_live_image(iurl, iw, ih, raw);
+                        }
+                    }
+                }
+                d.atlas_app.relayout_visible(aw);
+                settle(&mut d);
+                d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+                save_png(fb_arr, out_name);
+            }
+        }
+        // R6 Verify 8: Atlas Start Page in Midnight OLED!
+        set_theme(&mut d, 2, bg_arr, blur_arr);
+        d.atlas_app.engine.devtools_open = false;
+        d.atlas_app.eco.active_drawer = ammqr_core::atlas_browser_state::AtlasDrawerPanel::None;
+        d.atlas_app.navigate_smart("atlas://start", 1168);
+        d.focus_window(AppId::NavisBrowser as usize);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r6_verify_start_midnight");
+
+        // R7 Verify 1: Pulse Search in Day Mode (compact dynamic height, filter pills, clean Calc `= 1458` + footer!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.pulse_open = true;
+        d.pulse_query = "24 * 60 + 18".into();
+        d.pulse_selected = 0;
+        d.pulse_filter = 0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_pulse_day");
+        d.pulse_open = false;
+        d.pulse_query.clear();
+
+        // R7 Verify 2: Atrium App Drawer in Day Mode AND Night Mode (visible apps only, WCAG pills, centered grid!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.atrium_open = true;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_atrium_day");
+        set_theme(&mut d, 1, bg_arr, blur_arr);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_atrium_night");
+        d.atrium_open = false;
+
+        // R7 Verify 3: Mission Control in Day & Midnight OLED (3 open windows, full-bleed scrim, frosted header, close ×!)
+        set_theme(&mut d, 2, bg_arr, blur_arr);
+        d.focus_window(AppId::ShellX as usize);
+        d.focus_window(AppId::Settings as usize);
+        d.focus_window(AppId::Vault as usize);
+        d.mission_control_open = true;
+        d.mc_anim = 1.0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_mission_midnight");
+        d.mission_control_open = false;
+
+        // R7 Verify 4: Alt+Shift Layout HUD + Gaming Mode Toast + Seal Toast + Quiet Toast in Day Mode (zero overlap!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.settings_app.store.keyboard_layout_idx = 1;
+        d.alt_shift_sel_x = 1.0;
+        d.alt_shift_hud_ttl_ms = 1200;
+        d.alt_shift_hud_anim = 1.0;
+        d.trigger_gaming_toast(
+            "Cyberpunk 2077",
+            "DX12 -> Vulkan · VKD3D-Proton",
+            144,
+            ["DX12 VKD3D", "DLSS 3.5", "REFLEX", "ORACLE AI"],
+        );
+        d.gaming_toast.elapsed_ms = 600;
+        d.settings_app.achievements.record_event(ammqr_core::ecosystem::SealId::LeanPurist, "2026-12-09");
+        if let Some(ref mut st) = d.settings_app.achievements.active_toast {
+            st.remaining_ms = 2400;
+        }
+        d.toast("Keyboard layout switched -> Türkçe Q");
+        d.toast_ttl_ms = 2200;
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_altshift_toasts_day");
+        d.alt_shift_hud_ttl_ms = 0;
+        d.gaming_toast.active = false;
+        d.settings_app.achievements.active_toast = None;
+        d.toast_ttl_ms = 0;
+
+        // R7 Verify 5: Setup Studio ("Make It Yours") in Day Mode + Night Mode (Tri-Mode picker, synced Orbs, clean preview!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.setup_studio.launch(d.design.wallpaper_idx, d.design.accent_idx);
+        d.setup_studio.anim_open = 1.0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_setup_studio_day");
+        set_theme(&mut d, 1, bg_arr, blur_arr);
+        d.setup_studio.launch(d.design.wallpaper_idx, d.design.accent_idx);
+        d.setup_studio.anim_open = 1.0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_setup_studio_night");
+        d.setup_studio.open = false;
+
+        // R7 Verify 6: Lock Screen in Day Mode & Night Mode (top status capsule, fixed clock, blinking caret, WCAG CLR!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.stage = Stage::Lock;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_lock_screen_day");
+        set_theme(&mut d, 1, bg_arr, blur_arr);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r7_verify_lock_screen_night");
+        d.stage = Stage::Desktop;
+
+        // R8 Audit 1: WineBridge Bottles Studio in Day Mode (exposes pixel-inversion + missing controls!)
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        for w in &mut d.windows {
+            w.open = false;
+        }
+        d.wine_ui.open_bottles_studio();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_audit_bottles_day");
+
+        // R8 Audit 2: WineBridge WinRAR + Dynamic .exe stacked in Night Mode
+        set_theme(&mut d, 1, bg_arr, blur_arr);
+        d.wine_ui.rt.bottle_studio_open = false;
+        d.wine_ui.open_winrar();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_audit_winrar_night");
+
+        // R8 Audit 3: WineBridge Chrome in Midnight OLED Mode
+        set_theme(&mut d, 2, bg_arr, blur_arr);
+        d.wine_ui.rt.winrar.open = false;
+        d.wine_ui.open_chrome("https://ammqr.org/");
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_audit_chrome_midnight");
+        d.wine_ui.rt.chrome.open = false;
+
+        // R8 Audit 4: Multi-window WM stacking & snap test in Day Mode
+        set_theme(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::Settings as usize);
+        d.snap_window(AppId::Settings as usize, 0);
+        d.focus_window(AppId::Vault as usize);
+        d.snap_window(AppId::Vault as usize, 1);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_audit_wm_snap_day");
+    }
+
+    /// Fast dedicated Round 8 Verification + Round 9 Multi-Theme/Scale/Locale Audit Snapshot Runner!
+    #[test]
+    fn qa_r8_r9_snapshots() {
+        let dir = std::path::PathBuf::from(
+            "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/qa",
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+            let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+            for px in buf.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            ppm.extend_from_slice(&rgb);
+            let ppm_p = dir.join(format!("{name}.ppm"));
+            let png_p = dir.join(format!("{name}.png"));
+            let _ = std::fs::write(&ppm_p, &ppm);
+            let _ = std::process::Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-i", &ppm_p.to_string_lossy(), &png_p.to_string_lossy()])
+                .status();
+            let _ = std::fs::remove_file(&ppm_p);
+        };
+
+        let mut d = Desktop::new();
+        let mut fb = vec![0u8; FB_LEN];
+        let mut scratch = vec![0u8; FB_LEN];
+        let mut bg = vec![0u8; FB_LEN];
+        let mut blur = vec![0u8; FB_LEN];
+        let atlas = vec![0u8; ICON_ATLAS_LEN];
+        let fb_arr: &mut [u8; FB_LEN] = fb.as_mut_slice().try_into().unwrap();
+        let sc_arr: &mut [u8; FB_LEN] = scratch.as_mut_slice().try_into().unwrap();
+        let bg_arr: &mut [u8; FB_LEN] = bg.as_mut_slice().try_into().unwrap();
+        let blur_arr: &mut [u8; FB_LEN] = blur.as_mut_slice().try_into().unwrap();
+        let atlas_arr: &[u8; ICON_ATLAS_LEN] = atlas.as_slice().try_into().unwrap();
+
+        let set_preset = |desk: &mut Desktop, preset_idx: usize, bg_b: &mut [u8; FB_LEN], bl_b: &mut [u8; FB_LEN]| {
+            let p = crate::theme::OS_THEMES[preset_idx];
+            desk.design.active_theme_idx = preset_idx;
+            desk.design.mode = p.mode;
+            desk.design.accent_idx = p.accent_idx;
+            desk.design.wallpaper_idx = p.wallpaper_idx;
+            desk.design.surface_tint_override = p.surface_tint_override;
+            desk.light_mode = p.mode == ThemeMode::Day;
+            synthesize_wallpaper_preset(p.wallpaper_idx, bg_b);
+            compute_blurred_backdrop(bg_b, bl_b);
+        };
+        let settle = |desk: &mut Desktop| {
+            for _ in 0..8 {
+                desk.on_tick(60);
+            }
+        };
+
+        // R8 Verify 1: WineBridge Bottles Studio in Day Mode (Native porcelain, Retina/NTSync toggles, DLL overrides, zero inversion!)
+        set_preset(&mut d, 0, bg_arr, blur_arr);
+        for w in &mut d.windows {
+            w.open = false;
+        }
+        d.wine_ui.open_bottles_studio();
+        d.raise_wine();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_verify_bottles_day");
+
+        // R8 Verify 2: WineBridge WinRAR in Night Mode (Native graphite, rounded bottom bar, Wine Top Bar title!)
+        set_preset(&mut d, 1, bg_arr, blur_arr);
+        d.wine_ui.rt.bottle_studio_open = false;
+        d.wine_ui.open_winrar();
+        d.raise_wine();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_verify_winrar_night");
+
+        // R8 Verify 3: WineBridge Chrome in Midnight OLED (LIVE rendered ammqr.org web page — ZERO blank box!)
+        set_preset(&mut d, 2, bg_arr, blur_arr);
+        d.wine_ui.rt.winrar.open = false;
+        d.wine_ui.open_chrome("https://ammqr.org/");
+        d.raise_wine();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_verify_chrome_midnight");
+
+        // R8 Verify 4: WineBridge Dynamic PE32 .exe in Day Mode (Themed Win32 GDI32 EDIT + latest console lines + WCAG buttons!)
+        set_preset(&mut d, 0, bg_arr, blur_arr);
+        d.wine_ui.rt.chrome.open = false;
+        let _ = d.wine_ui.open_named_exe_or_sample("NotepadPlusPlus-Setup.exe");
+        d.raise_wine();
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_verify_dynamic_exe_day");
+        d.wine_ui.close_all_windows();
+
+        // R8 Verify 5: WM Active vs Inactive Contrast + min_w-Respecting Snap + Drag-to-Snap Preview!
+        set_preset(&mut d, 0, bg_arr, blur_arr);
+        d.focus_window(AppId::Settings as usize);
+        d.snap_window(AppId::Settings as usize, 0);
+        d.focus_window(AppId::Vault as usize);
+        d.snap_window(AppId::Vault as usize, 1);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_verify_wm_snap_day");
+
+        // R8 Verify 6: Live Drag-to-Snap Preview Overlay in Night Mode
+        set_preset(&mut d, 1, bg_arr, blur_arr);
+        d.windows[AppId::Settings as usize].open = false;
+        d.windows[AppId::Vault as usize].x = 240;
+        d.windows[AppId::Vault as usize].y = 110;
+        d.windows[AppId::Vault as usize].w = 780;
+        d.windows[AppId::Vault as usize].h = 460;
+        d.drag_idx = Some(AppId::Vault as usize);
+        d.snap_preview = Some(0);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r8_verify_snap_preview_night");
+        d.drag_idx = None;
+        d.snap_preview = None;
+
+        // R9 Verify 1: Forest OS Theme (`preset 3`) + Snapped Narrow Settings (`624px`) + Widened Control Center (`336px`)!
+        set_preset(&mut d, 3, bg_arr, blur_arr);
+        d.focus_window(AppId::Settings as usize);
+        d.snap_window(AppId::Settings as usize, 0);
+        d.windows[AppId::Vault as usize].open = false;
+        d.control_center_open = true;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r9_verify_forest_cc");
+        d.control_center_open = false;
+
+        // R9 Verify 2: Canvas Warm Theme (`preset 4`) + Large Font Scale (`font_scale_mode = 2`) + Turkish Locale (`locale = 1`) + Stacked Narrow Settings!
+        set_preset(&mut d, 4, bg_arr, blur_arr);
+        d.design.font_scale_mode = 2;
+        d.text.set_scale_mode(2);
+        d.locale = 1;
+        d.focus_window(AppId::Settings as usize);
+        d.snap_window(AppId::Settings as usize, 0);
+        d.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
+        d.settings_app.stage_scroll_y = 290;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r9_verify_canvas_large_tr");
+
+        // R9 Verify 3: HitOS Light (`preset 5`, subtle lavender tint!) + Compact Font (`0`) + Unified Bar + Compact Dock!
+        set_preset(&mut d, 5, bg_arr, blur_arr);
+        d.design.font_scale_mode = 0;
+        d.text.set_scale_mode(0);
+        d.locale = 0;
+        d.settings_app.stage_scroll_y = 0;
+        d.design.topbar_style = TopBarStyle::UnifiedGlass;
+        d.design.dock_style = DockStyle::Compact;
+        d.focus_window(AppId::Monitor as usize);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r9_verify_hitos_compact_unified");
+
+        // R9 Verify 4: Nord Theme (`preset 6`) + Systemic High Contrast (`design.high_contrast = true`) + Centered Glass Dock + Sharp Corners (`8.0`)!
+        set_preset(&mut d, 6, bg_arr, blur_arr);
+        d.design.font_scale_mode = 1;
+        d.text.set_scale_mode(1);
+        d.high_contrast = true;
+        d.design.high_contrast = true;
+        d.design.topbar_style = TopBarStyle::FloatingPills;
+        d.design.dock_style = DockStyle::CenteredGlass;
+        d.design.corner_radius = 8.0;
+        d.windows[AppId::Monitor as usize].open = false;
+        d.focus_window(AppId::ShellX as usize);
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r9_verify_nord_hc_sharp");
+
+        // R9 Verify 5: Blush Day Preset (`preset 10`, warm rose porcelain!) + Full-Width Settings + High Contrast OFF + Fluid Corners (`22.0`)!
+        set_preset(&mut d, 10, bg_arr, blur_arr);
+        d.high_contrast = false;
+        d.design.high_contrast = false;
+        d.design.corner_radius = 22.0;
+        d.design.dock_style = DockStyle::SplitPill;
+        d.windows[AppId::ShellX as usize].open = false;
+        d.focus_window(AppId::Settings as usize);
+        d.windows[AppId::Settings as usize].x = 206;
+        d.windows[AppId::Settings as usize].y = 46;
+        d.windows[AppId::Settings as usize].w = 868;
+        d.windows[AppId::Settings as usize].h = 568;
+        d.settings_app.stage_scroll_y = 0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r9_verify_blush_fluid_day");
+
+        // R9 Verify 6: Turkish Atrium App Drawer in Day Mode (zero clipped subtitles, full TR categories & names!)
+        d.locale = 1;
+        d.design.corner_radius = 16.0;
+        d.atrium_open = true;
+        d.atrium_category = 0;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        save_png(fb_arr, "r9_verify_atrium_tr_day");
+        d.atrium_open = false;
+
+        // Verify state snapshot roundtrip preserves Forest preset + High Contrast + TR Locale!
+        set_preset(&mut d, 3, bg_arr, blur_arr);
+        d.high_contrast = true;
+        d.design.high_contrast = true;
+        d.locale = 1;
+        let snap = d.build_state_snapshot().to_string();
+        let mut fresh = Desktop::new();
+        let _ = fresh.apply_state_snapshot(&snap);
+        assert_eq!(fresh.design.active_theme_idx, 3, "Snapshot must preserve Forest preset!");
+        assert_eq!(fresh.design.surface_tint_override, Some(0x0A2626), "Snapshot must preserve Forest surface tint!");
+        assert!(fresh.high_contrast && fresh.design.high_contrast, "Snapshot must preserve high_contrast!");
+        assert_eq!(fresh.locale, 1, "Snapshot must preserve Turkish locale!");
     }
 }

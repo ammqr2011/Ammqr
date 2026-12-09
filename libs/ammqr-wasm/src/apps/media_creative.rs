@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Media & Creative Applications:
-//! - `Photos`: Clean gallery & desktop accent preview
-//! - `Canvas`: Interactive freehand drawing studio
-//! - `Music`: Calm ambient player with live spectrum visualizer
+//! Media & Creative Applications (Native Tri-Mode `Day` / `Night` / `Midnight` `&ThemePalette`):
+//! - `Photos`: Responsive gallery & real system accent picker
+//! - `Canvas`: Smooth line-interpolated drawing studio with Eraser, Undo, Light/Dark paper & clipped blit
+//! - `Music`: Shared 4-track ambient player with live spectrum, tactile volume slider & track sync
 
 use crate::app_registry::AppId;
 use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, blit_rgba_canvas, blit_squircle_icon, draw_bar_spectrum,
-    draw_rounded_border, fill_aa_circle, fill_rounded_rect,
+    FB_LEN, ICON_ATLAS_LEN, blit_rgba_canvas_clipped, blit_squircle_icon, draw_bar_spectrum_themed,
+    draw_rounded_border, draw_tactile_slider, fill_aa_circle, fill_rounded_rect,
+    slider_pct_for_track,
 };
 use crate::text::{FontKind, TextEngine};
+use crate::theme::ThemePalette;
 use crate::widgets::{
-    AZURE, BLOCK_BG, CRIMSON, DEEP_BG, DIM, INK, MUTED, VERDIGRIS, accent_fg, draw_app_header,
-    draw_neutral_btn, draw_pill_btn,
+    AZURE, CRIMSON, VERDIGRIS, accent_fg, draw_app_header_themed, draw_neutral_btn_themed,
+    draw_pill_btn,
 };
 
 pub const CANVAS_W: usize = 520;
@@ -21,11 +23,22 @@ pub const CANVAS_H: usize = 332;
 pub const CANVAS_X_OFF: i32 = 228;
 pub const CANVAS_Y_OFF: i32 = 96;
 
+/// Single source of truth for Music (`SonataAudio`) & Control Center Now Playing tracks!
+pub const SONATA_TRACKS: [(&str, &str, &str); 4] = [
+    ("Obsidian Nocturne", "Ammqr Sound · Ambient", "04:18"),
+    ("Glacier Drift", "Rain on Glass · Focus", "05:02"),
+    ("Nordic Horizon", "Warm Analog Ambience", "06:40"),
+    ("Midnight Pulse", "Deep Synth · Study", "04:55"),
+];
+
 pub struct MediaCreativeState {
     pub gallery_idx: usize,
     pub canvas_px: Vec<u8>,
+    pub canvas_undo: Vec<Vec<u8>>,
     pub canvas_drawing: bool,
-    pub brush_color_idx: usize,
+    pub last_canvas_pos: Option<(i32, i32)>,
+    pub canvas_light_paper: bool,
+    pub brush_color_idx: usize, // 0=Blue, 1=Green, 2=Red, 3=Gold, 4=Ink/White, 5=Eraser
     pub brush_radius: i32,
     pub audio_playing: bool,
     pub audio_track: usize,
@@ -38,7 +51,10 @@ impl MediaCreativeState {
         let mut st = Self {
             gallery_idx: 0,
             canvas_px: vec![0u8; CANVAS_W * CANVAS_H * 4],
+            canvas_undo: Vec::new(),
             canvas_drawing: false,
+            last_canvas_pos: None,
+            canvas_light_paper: true,
             brush_color_idx: 0,
             brush_radius: 4,
             audio_playing: true,
@@ -47,31 +63,56 @@ impl MediaCreativeState {
             spectrum_bars: [0.22; 24],
         };
         st.clear_canvas();
-        for i in 0..120 {
-            let t = (i as f32) * 0.052;
-            let px = (CANVAS_W as f32 * 0.5 + 130.0 * t.sin()) as i32;
+        // Smooth connected infinity ribbon starter sketch
+        let mut prev: Option<(i32, i32)> = None;
+        for i in 0..=140 {
+            let t = (i as f32) * (std::f32::consts::TAU / 140.0);
+            let px = (CANVAS_W as f32 * 0.5 + 132.0 * t.sin()) as i32;
             let py = (CANVAS_H as f32 * 0.5 + 62.0 * (2.0 * t).sin()) as i32;
-            st.stamp_brush(px, py, 3, if i > 80 { VERDIGRIS } else { AZURE });
+            let col = if i > 92 { VERDIGRIS } else { AZURE };
+            if let Some((lx, ly)) = prev {
+                st.stamp_line(lx, ly, px, py, 3, col);
+            } else {
+                st.stamp_brush(px, py, 3, col);
+            }
+            prev = Some((px, py));
         }
         st
     }
 
     pub fn clear_canvas(&mut self) {
+        let (r, g, b) = if self.canvas_light_paper { (252, 253, 255) } else { (17, 20, 28) };
         let (chunks, _) = self.canvas_px.as_chunks_mut::<4>();
         for chunk in chunks {
-            chunk[0] = 17;
-            chunk[1] = 17;
-            chunk[2] = 21;
+            chunk[0] = r;
+            chunk[1] = g;
+            chunk[2] = b;
             chunk[3] = 255;
         }
+    }
+
+    pub fn push_canvas_undo(&mut self) {
+        self.canvas_undo.push(self.canvas_px.clone());
+        if self.canvas_undo.len() > 12 {
+            self.canvas_undo.remove(0);
+        }
+    }
+
+    pub fn undo_canvas(&mut self) -> bool {
+        if let Some(prev) = self.canvas_undo.pop() {
+            self.canvas_px = prev;
+            return true;
+        }
+        false
     }
 
     fn brush_rgb(&self) -> u32 {
         match self.brush_color_idx {
             1 => VERDIGRIS,
             2 => CRIMSON,
-            3 => 0xC89B54,
-            4 => INK,
+            3 => 0xD97706,
+            4 => if self.canvas_light_paper { 0x0F172A } else { 0xF4F4F6 },
+            5 => if self.canvas_light_paper { 0xFCFDFF } else { 0x11141C },
             _ => AZURE,
         }
     }
@@ -102,6 +143,19 @@ impl MediaCreativeState {
         }
     }
 
+    /// Interpolates continuous strokes between `(x0, y0)` and `(x1, y1)` so fast drawing never breaks into dots!
+    fn stamp_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, r: i32, rgb: u32) {
+        let dx = (x1 - x0) as f32;
+        let dy = (y1 - y0) as f32;
+        let steps = dx.hypot(dy).ceil().max(1.0) as i32;
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let px = (x0 as f32 + dx * t).round() as i32;
+            let py = (y0 as f32 + dy * t).round() as i32;
+            self.stamp_brush(px, py, r, rgb);
+        }
+    }
+
     pub fn tick(&mut self, tick_ms: u64) {
         let t = (tick_ms as f32) * 0.0045;
         let vol = (self.audio_volume as f32) / 100.0;
@@ -126,46 +180,74 @@ impl MediaCreativeState {
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
+        pal: &ThemePalette,
         wx: i32,
         wy: i32,
         ww: i32,
         wh: i32,
-        acc: u32,
-        _acc_hi: u32,
+        mx: i32,
+        my: i32,
     ) {
-        let p_fg = accent_fg(acc);
-        draw_app_header(fb, text, atlas, atlas_ready, wx, wy, ww, AppId::PrismGallery.icon_idx(), "Preview", "", MUTED, acc);
+        let p_fg = accent_fg(pal.accent);
+        draw_app_header_themed(fb, text, atlas, atlas_ready, pal, wx, wy, ww, AppId::PrismGallery.icon_idx(), "Photos");
 
         let items = [
-            ("Blue Accent", "Default desktop accent theme", AppId::Vault.icon_idx(), 0usize),
-            ("Graphite", "Neutral monochrome accent theme", AppId::Settings.icon_idx(), 1),
-            ("Sage", "Calm green desktop accent theme", AppId::Monitor.icon_idx(), 2),
-            ("Gold", "Warm gold desktop accent theme", AppId::CodexNotes.icon_idx(), 3),
-            ("Studio", "Dark glass icon set preview", AppId::CanvasStudio.icon_idx(), 0),
-            ("Audio", "Clean acoustic disc preview", AppId::SonataAudio.icon_idx(), 1),
+            ("Slate Blue", "Crisp flagship sapphire accent", AppId::Vault.icon_idx(), 0usize),
+            ("Graphite", "Calm monochrome slate accent", AppId::Settings.icon_idx(), 7),
+            ("Mint", "Fresh botanical emerald accent", AppId::Monitor.icon_idx(), 4),
+            ("Canvas Coral", "Warm studio amber accent", AppId::CodexNotes.icon_idx(), 5),
+            ("Glacier Sky", "Luminous cyan glass accent", AppId::CanvasStudio.icon_idx(), 1),
+            ("Lavender", "Soft OLED violet accent", AppId::SonataAudio.icon_idx(), 3),
         ];
         let (title, sub, icon_slot, _) = items[self.gallery_idx.min(items.len() - 1)];
 
-        fill_rounded_rect(fb, wx + 24, wy + 56, ww - 48, 280, 14.0, BLOCK_BG, 236);
-        draw_rounded_border(fb, wx + 24, wy + 56, ww - 48, 280, 14.0, 0xFFFFFF, 18);
-        blit_squircle_icon(fb, wx + 66, wy + 102, 184, 34.0, atlas, icon_slot, atlas_ready, 0xFFFFFF, 34);
+        let hero_h = (wh - 204).clamp(180, 276);
+        fill_rounded_rect(fb, wx + 24, wy + 56, ww - 48, hero_h, 14.0, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, wx + 24, wy + 56, ww - 48, hero_h, 14.0, pal.card_border, pal.card_border_alpha);
+        let icon_sz = (hero_h - 84).clamp(112, 180);
+        let icon_y = wy + 56 + (hero_h - icon_sz) / 2;
+        blit_squircle_icon(fb, wx + 56, icon_y, icon_sz, 28.0, atlas, icon_slot, atlas_ready, pal.card_border, 46);
 
-        text.draw(fb, FontKind::SansRegular, 11, wx + 286, wy + 108, "Gallery", MUTED, 230);
-        text.draw(fb, FontKind::SansSemiBold, 22, wx + 286, wy + 130, title, INK, 255);
-        text.draw(fb, FontKind::SansRegular, 12, wx + 286, wy + 164, sub, MUTED, 230);
-        draw_pill_btn(fb, text, wx + 286, wy + 224, 176, 36, "Use Accent Color", acc, p_fg, None);
+        let info_x = wx + 56 + icon_sz + 32;
+        let info_clip = wx + ww - 36;
+        text.draw_clipped(fb, FontKind::SansRegular, 11, info_x, wy + 96, info_clip, "Gallery · Accent Preview", pal.ink_secondary, 236);
+        text.draw_clipped(fb, FontKind::SansSemiBold, 22, info_x, wy + 118, info_clip, title, pal.ink_primary, 255);
+        text.draw_clipped(fb, FontKind::SansRegular, 12, info_x, wy + 152, info_clip, sub, pal.ink_secondary, 236);
+        draw_pill_btn(fb, text, info_x, wy + 196, 176, 36, "Use Accent Color", pal.accent, p_fg, None);
 
-        let tw = 112;
+        let ty = wy + 56 + hero_h + 16;
+        let th = (wy + wh - 18 - ty).clamp(88, 126);
+        let gap = 12;
+        let tw = ((ww - 48 - 5 * gap) / 6).max(64);
         for (i, (t, _, islot, _)) in items.iter().enumerate() {
-            let tx = wx + 24 + (i as i32) * (tw + 14);
-            let ty = wy + 354;
+            let tx = wx + 24 + (i as i32) * (tw + gap);
             let active = i == self.gallery_idx;
-            fill_rounded_rect(fb, tx, ty, tw, wh - 372, 10.0, if active { 0xFFFFFF } else { BLOCK_BG }, if active { 24 } else { 220 });
-            draw_rounded_border(fb, tx, ty, tw, wh - 372, 10.0, 0xFFFFFF, if active { 36 } else { 18 });
-            blit_squircle_icon(fb, tx + 24, ty + 14, 64, 14.0, atlas, *islot, atlas_ready, 0xFFFFFF, 34);
+            let hov = (tx..=tx + tw).contains(&mx) && (ty..=ty + th).contains(&my);
+            fill_rounded_rect(
+                fb,
+                tx,
+                ty,
+                tw,
+                th,
+                10.0,
+                if active { pal.pill_active_bg } else if hov { pal.card_hover } else { pal.card_bg },
+                244,
+            );
+            draw_rounded_border(
+                fb,
+                tx,
+                ty,
+                tw,
+                th,
+                10.0,
+                if active { pal.accent } else { pal.card_border },
+                if active { 165 } else { pal.card_border_alpha },
+            );
+            let thumb_sz = (tw - 28).clamp(40, 60);
+            blit_squircle_icon(fb, tx + (tw - thumb_sz) / 2, ty + 12, thumb_sz, 12.0, atlas, *islot, atlas_ready, pal.card_border, 42);
             let short = t.split_whitespace().next().unwrap_or(t);
-            let sw = text.measure(FontKind::SansRegular, 11, short);
-            text.draw(fb, FontKind::SansRegular, 11, tx + (tw - sw) / 2, ty + 88, short, INK, 245);
+            let sw = text.measure(FontKind::SansMedium, 11, short);
+            text.draw_clipped(fb, FontKind::SansMedium, 11, tx + ((tw - sw) / 2).max(4), ty + th - 24, tx + tw - 4, short, pal.ink_primary, 248);
         }
     }
 
@@ -176,46 +258,85 @@ impl MediaCreativeState {
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
+        pal: &ThemePalette,
         wx: i32,
         wy: i32,
         ww: i32,
         wh: i32,
-        acc: u32,
-        _acc_hi: u32,
+        mx: i32,
+        my: i32,
     ) {
-        let p_fg = accent_fg(acc);
-        draw_app_header(fb, text, atlas, atlas_ready, wx, wy, ww, AppId::CanvasStudio.icon_idx(), "Canvas", "", MUTED, acc);
+        let p_fg = accent_fg(pal.accent);
+        draw_app_header_themed(fb, text, atlas, atlas_ready, pal, wx, wy, ww, AppId::CanvasStudio.icon_idx(), "Canvas");
 
-        fill_rounded_rect(fb, wx + 20, wy + 54, 192, wh - 74, 12.0, BLOCK_BG, 234);
-        draw_rounded_border(fb, wx + 20, wy + 54, 192, wh - 74, 12.0, 0xFFFFFF, 18);
-        text.draw(fb, FontKind::SansSemiBold, 11, wx + 34, wy + 68, "Colors", MUTED, 235);
+        fill_rounded_rect(fb, wx + 18, wy + 54, 194, wh - 70, 12.0, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, wx + 18, wy + 54, 194, wh - 70, 12.0, pal.card_border, pal.card_border_alpha);
+        text.draw(fb, FontKind::SansSemiBold, 11, wx + 32, wy + 66, "Tools & Pigments", pal.ink_secondary, 238);
 
+        let ink_swatch = if self.canvas_light_paper { 0x0F172A } else { 0xF4F4F6 };
+        let eraser_swatch = if self.canvas_light_paper { 0xE2E8F0 } else { 0x334155 };
         let pigments = [
             ("Blue", AZURE),
             ("Green", VERDIGRIS),
             ("Red", CRIMSON),
-            ("Gold", 0xC89B54u32),
-            ("White", INK),
+            ("Amber", 0xD97706u32),
+            (if self.canvas_light_paper { "Ink" } else { "White" }, ink_swatch),
+            ("Eraser", eraser_swatch),
         ];
         for (pi, (name, col)) in pigments.iter().enumerate() {
-            let py = wy + 94 + (pi as i32) * 38;
+            let py = wy + 88 + (pi as i32) * 32;
             let active = pi == self.brush_color_idx;
-            fill_rounded_rect(fb, wx + 30, py, 172, 32, 8.0, if active { 0xFFFFFF } else { DEEP_BG }, if active { 22 } else { 220 });
-            fill_aa_circle(fb, (wx + 48) as f32, (py + 16) as f32, 7.5, *col, 255);
-            text.draw(fb, FontKind::SansRegular, 12, wx + 66, py + 9, name, INK, 245);
+            let hov = (wx + 28..=wx + 202).contains(&mx) && (py..=py + 28).contains(&my);
+            fill_rounded_rect(
+                fb,
+                wx + 28,
+                py,
+                174,
+                28,
+                7.0,
+                if active { pal.pill_active_bg } else if hov { pal.card_hover } else { pal.card_elevated },
+                244,
+            );
+            if active {
+                draw_rounded_border(fb, wx + 28, py, 174, 28, 7.0, pal.accent, 145);
+            }
+            fill_aa_circle(fb, (wx + 44) as f32, (py + 14) as f32, 6.5, *col, 255);
+            draw_rounded_border(fb, wx + 37, py + 7, 14, 14, 7.0, pal.card_border, 120);
+            text.draw(fb, FontKind::SansRegular, 12, wx + 60, py + 7, name, pal.ink_primary, 248);
         }
 
-        text.draw(fb, FontKind::SansSemiBold, 11, wx + 34, wy + 298, "Brush Size", MUTED, 230);
+        text.draw(fb, FontKind::SansSemiBold, 11, wx + 32, wy + 288, "Brush Size", pal.ink_secondary, 236);
         for (bi, (lbl, rad)) in [("Fine", 2), ("Med", 4), ("Bold", 8)].iter().enumerate() {
+            let bx = wx + 28 + (bi as i32) * 59;
             let active = self.brush_radius == *rad;
-            draw_pill_btn(fb, text, wx + 30 + (bi as i32) * 58, wy + 320, 52, 30, lbl, if active { acc } else { DEEP_BG }, if active { p_fg } else { INK }, None);
+            let hov = (bx..=bx + 54).contains(&mx) && (wy + 308..=wy + 336).contains(&my);
+            if active {
+                draw_pill_btn(fb, text, bx, wy + 308, 54, 28, lbl, pal.accent, p_fg, None);
+            } else {
+                draw_neutral_btn_themed(fb, text, pal, bx, wy + 308, 54, 28, lbl, hov);
+            }
         }
-        draw_neutral_btn(fb, text, wx + 30, wy + 372, 172, 34, "Clear Canvas", false);
-        text.draw(fb, FontKind::SansRegular, 11, wx + 34, wy + 422, "Click and drag to sketch", DIM, 220);
 
-        text.draw(fb, FontKind::SansRegular, 11, wx + CANVAS_X_OFF, wy + 68, "Untitled Sketch", MUTED, 225);
-        blit_rgba_canvas(fb, wx + CANVAS_X_OFF, wy + CANVAS_Y_OFF, CANVAS_W, CANVAS_H, &self.canvas_px);
-        draw_rounded_border(fb, wx + CANVAS_X_OFF, wy + CANVAS_Y_OFF, CANVAS_W as i32, CANVAS_H as i32, 6.0, 0xFFFFFF, 22);
+        // Row: `Undo` + `Paper` toggle, then `Clear Canvas`
+        let u_hov = (wx + 28..=wx + 112).contains(&mx) && (wy + 346..=wy + 376).contains(&my);
+        let p_hov = (wx + 118..=wx + 202).contains(&mx) && (wy + 346..=wy + 376).contains(&my);
+        let c_hov = (wx + 28..=wx + 202).contains(&mx) && (wy + 384..=wy + 414).contains(&my);
+        draw_neutral_btn_themed(fb, text, pal, wx + 28, wy + 346, 84, 30, "Undo", u_hov);
+        draw_neutral_btn_themed(fb, text, pal, wx + 118, wy + 346, 84, 30, if self.canvas_light_paper { "Dark" } else { "Light" }, p_hov);
+        draw_neutral_btn_themed(fb, text, pal, wx + 28, wy + 384, 174, 30, "Clear Canvas", c_hov);
+        if wh >= 452 {
+            text.draw_clipped(fb, FontKind::SansRegular, 11, wx + 32, wy + 422, wx + 206, "Drag to draw · Ctrl+Z undo", pal.ink_tertiary, 224);
+        }
+
+        text.draw_clipped(fb, FontKind::SansMedium, 11, wx + CANVAS_X_OFF, wy + 68, wx + ww - 20, "Untitled Sketch", pal.ink_secondary, 236);
+        let max_x = wx + ww - 16;
+        let max_y = wy + wh - 16;
+        let vis_w = (CANVAS_W as i32).min(max_x - (wx + CANVAS_X_OFF)).max(0);
+        let vis_h = (CANVAS_H as i32).min(max_y - (wy + CANVAS_Y_OFF)).max(0);
+        blit_rgba_canvas_clipped(fb, wx + CANVAS_X_OFF, wy + CANVAS_Y_OFF, CANVAS_W, CANVAS_H, &self.canvas_px, max_x, max_y);
+        if vis_w > 4 && vis_h > 4 {
+            draw_rounded_border(fb, wx + CANVAS_X_OFF, wy + CANVAS_Y_OFF, vis_w, vis_h, 6.0, pal.card_border, pal.card_border_alpha);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -225,100 +346,173 @@ impl MediaCreativeState {
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
+        pal: &ThemePalette,
         wx: i32,
         wy: i32,
         ww: i32,
         wh: i32,
-        acc: u32,
-        acc_hi: u32,
+        mx: i32,
+        my: i32,
     ) {
-        let p_fg = accent_fg(acc);
-        draw_app_header(fb, text, atlas, atlas_ready, wx, wy, ww, AppId::SonataAudio.icon_idx(), "Music", "", MUTED, acc);
+        let p_fg = accent_fg(pal.accent);
+        draw_app_header_themed(fb, text, atlas, atlas_ready, pal, wx, wy, ww, AppId::SonataAudio.icon_idx(), "Music");
 
-        fill_rounded_rect(fb, wx + 24, wy + 56, ww - 48, 176, 13.0, BLOCK_BG, 236);
-        draw_rounded_border(fb, wx + 24, wy + 56, ww - 48, 176, 13.0, 0xFFFFFF, 18);
-        let status = if self.audio_playing { "Now Playing" } else { "Paused" };
-        text.draw(fb, FontKind::SansRegular, 11, wx + 40, wy + 68, status, MUTED, 235);
-        draw_bar_spectrum(fb, wx + 40, wy + 94, ww - 80, 122, &self.spectrum_bars, acc_hi, acc);
+        let (cur_name, cur_sub, _) = SONATA_TRACKS[self.audio_track % SONATA_TRACKS.len()];
+        fill_rounded_rect(fb, wx + 24, wy + 56, ww - 48, 168, 13.0, pal.card_bg, pal.card_alpha);
+        draw_rounded_border(fb, wx + 24, wy + 56, ww - 48, 168, 13.0, pal.card_border, pal.card_border_alpha);
+        let status = if self.audio_playing { format!("Now Playing · {cur_name}") } else { format!("Paused · {cur_name}") };
+        text.draw_clipped(fb, FontKind::SansSemiBold, 12, wx + 40, wy + 68, wx + ww - 40, &status, pal.ink_primary, 248);
+        text.draw_clipped(fb, FontKind::SansRegular, 10, wx + 40, wy + 84, wx + ww - 40, cur_sub, pal.ink_secondary, 224);
+        draw_bar_spectrum_themed(fb, wx + 40, wy + 104, ww - 80, 108, &self.spectrum_bars, pal);
 
-        draw_pill_btn(fb, text, wx + 24, wy + 246, 136, 36, if self.audio_playing { "Pause" } else { "Play" }, acc, p_fg, None);
-        draw_neutral_btn(fb, text, wx + 172, wy + 246, 68, 36, "Vol -", false);
-        draw_neutral_btn(fb, text, wx + 248, wy + 246, 68, 36, "Vol +", false);
-        text.draw(fb, FontKind::SansRegular, 11, wx + 336, wy + 248, &format!("Volume {}%", self.audio_volume), MUTED, 235);
-        fill_rounded_rect(fb, wx + 336, wy + 270, ww - 360, 8, 4.0, DEEP_BG, 245);
-        fill_rounded_rect(fb, wx + 336, wy + 270, ((ww - 360) * (self.audio_volume as i32)) / 100, 8, 4.0, acc, 245);
+        // Transport Controls (`Prev`, `Play/Pause`, `Next`) + Tactile Clickable Volume Slider!
+        let pr_hov = (wx + 24..=wx + 66).contains(&mx) && (wy + 236..=wy + 272).contains(&my);
+        let nx_hov = (wx + 190..=wx + 232).contains(&mx) && (wy + 236..=wy + 272).contains(&my);
+        draw_neutral_btn_themed(fb, text, pal, wx + 24, wy + 236, 42, 36, "|<", pr_hov);
+        draw_pill_btn(fb, text, wx + 74, wy + 236, 108, 36, if self.audio_playing { "Pause" } else { "Play" }, pal.accent, p_fg, None);
+        draw_neutral_btn_themed(fb, text, pal, wx + 190, wy + 236, 42, 36, ">|", nx_hov);
 
-        let tracks = [
-            ("Midnight Piano", "Ambient acoustic loop", "04:18"),
-            ("Rain on Glass", "Soft rain for reading and writing", "05:02"),
-            ("Warm Tape Loop", "Minimal analog focus ambience", "06:40"),
-        ];
-        for (ti, (name, sub, dur)) in tracks.iter().enumerate() {
-            let ty = wy + 302 + (ti as i32) * 58;
-            let active = ti == self.audio_track;
-            fill_rounded_rect(fb, wx + 24, ty, ww - 48, 50, 10.0, if active { 0xFFFFFF } else { BLOCK_BG }, if active { 22 } else { 230 });
-            draw_rounded_border(fb, wx + 24, ty, ww - 48, 50, 10.0, 0xFFFFFF, if active { 30 } else { 16 });
-            text.draw(fb, FontKind::SansSemiBold, 13, wx + 40, ty + 8, name, INK, 250);
-            text.draw(fb, FontKind::SansRegular, 11, wx + 40, ty + 28, sub, MUTED, 222);
-            text.draw(fb, FontKind::SansRegular, 11, wx + ww - 76, ty + 18, dur, MUTED, 230);
+        let vol_x = wx + 252;
+        let vol_w = (ww - 280).max(120);
+        text.draw_clipped(fb, FontKind::SansSemiBold, 11, vol_x, wy + 236, wx + ww - 24, &format!("Volume {}%", self.audio_volume), pal.ink_secondary, 240);
+        let track_y = wy + 260;
+        draw_tactile_slider(
+            fb,
+            vol_x,
+            track_y,
+            vol_w,
+            (self.audio_volume as f32 / 100.0).clamp(0.0, 1.0),
+            wy,
+            wy + wh,
+            pal.control_track,
+            pal.card_border,
+            pal.accent,
+            pal.is_light,
+        );
+
+        let mut ty = wy + 290;
+        for (ti, (name, sub, dur)) in SONATA_TRACKS.iter().enumerate() {
+            if ty + 46 > wy + wh - 12 {
+                break;
+            }
+            let active = ti == self.audio_track % SONATA_TRACKS.len();
+            let hov = (wx + 24..=wx + ww - 24).contains(&mx) && (ty..=ty + 46).contains(&my);
+            fill_rounded_rect(
+                fb,
+                wx + 24,
+                ty,
+                ww - 48,
+                46,
+                10.0,
+                if active { pal.pill_active_bg } else if hov { pal.card_hover } else { pal.card_bg },
+                244,
+            );
+            draw_rounded_border(
+                fb,
+                wx + 24,
+                ty,
+                ww - 48,
+                46,
+                10.0,
+                if active { pal.accent } else { pal.card_border },
+                if active { 155 } else { pal.card_border_alpha },
+            );
+            text.draw_clipped(fb, FontKind::SansSemiBold, 13, wx + 40, ty + 7, wx + ww - 84, name, pal.ink_primary, 252);
+            text.draw_clipped(fb, FontKind::SansRegular, 11, wx + 40, ty + 25, wx + ww - 84, sub, pal.ink_secondary, 228);
+            text.draw(fb, FontKind::MonoRegular, 11, wx + ww - 76, ty + 16, dur, if active { pal.accent } else { pal.ink_secondary }, 240);
+            ty += 52;
         }
-        let _ = wh;
     }
 
-    pub fn on_mouse_down(&mut self, app: AppId, rx: i32, ry: i32) -> (Option<String>, Option<usize>) {
+    pub fn on_mouse_down(&mut self, app: AppId, rx: i32, ry: i32, ww: i32, wh: i32) -> (Option<String>, Option<usize>, Option<u8>) {
         match app {
             AppId::PrismGallery => {
-                if (222..=264).contains(&ry) && (286..=462).contains(&rx) {
-                    let accents = [0usize, 1, 2, 3, 0, 1];
+                let hero_h = (wh - 204).clamp(180, 276);
+                let icon_sz = (hero_h - 84).clamp(112, 180);
+                let info_x = 56 + icon_sz + 32;
+                if (194..=234).contains(&ry) && (info_x..=info_x + 176).contains(&rx) {
+                    let accents = [0usize, 7, 4, 5, 1, 3];
                     let a = accents[self.gallery_idx.min(5)];
-                    return (Some("Accent color updated".into()), Some(a));
+                    return (Some("System accent color updated".into()), Some(a), None);
                 }
-                if ry >= 354 {
-                    let idx = ((rx - 24) / 126).clamp(0, 5) as usize;
-                    self.gallery_idx = idx;
+                let ty = 56 + hero_h + 16;
+                let th = (wh - 18 - ty).clamp(88, 126);
+                let gap = 12;
+                let tw = ((ww - 48 - 5 * gap) / 6).max(64);
+                if (ty..=ty + th).contains(&ry) && rx >= 24 {
+                    let stride = tw + gap;
+                    let idx = ((rx - 24) / stride) as usize;
+                    let local_x = (rx - 24) % stride;
+                    if idx < 6 && local_x <= tw {
+                        self.gallery_idx = idx;
+                    }
                 }
             }
             AppId::CanvasStudio => {
-                if (30..=202).contains(&rx) {
-                    if (94..=284).contains(&ry) {
-                        let pi = ((ry - 94) / 38) as usize;
-                        if pi < 5 {
+                if (28..=202).contains(&rx) {
+                    if (88..280).contains(&ry) {
+                        let pi = ((ry - 88) / 32) as usize;
+                        if pi < 6 {
                             self.brush_color_idx = pi;
                         }
-                    } else if (320..=352).contains(&ry) {
-                        let bi = ((rx - 30) / 58) as usize;
+                    } else if (308..=338).contains(&ry) {
+                        let bi = ((rx - 28) / 59) as usize;
                         self.brush_radius = match bi {
                             0 => 2,
                             1 => 4,
                             _ => 8,
                         };
-                    } else if (372..=408).contains(&ry) {
+                    } else if (346..=376).contains(&ry) {
+                        if rx <= 112 {
+                            if self.undo_canvas() {
+                                return (Some("Undid last stroke".into()), None, None);
+                            }
+                        } else if rx >= 118 {
+                            self.push_canvas_undo();
+                            self.canvas_light_paper = !self.canvas_light_paper;
+                            self.clear_canvas();
+                            return (Some(if self.canvas_light_paper { "Light paper enabled".into() } else { "Dark paper enabled".into() }), None, None);
+                        }
+                    } else if (384..=414).contains(&ry) {
+                        self.push_canvas_undo();
                         self.clear_canvas();
-                        return (Some("Canvas cleared".into()), None);
+                        return (Some("Canvas cleared".into()), None, None);
                     }
                 } else if rx >= CANVAS_X_OFF
-                    && rx < CANVAS_X_OFF + CANVAS_W as i32
+                    && rx < (CANVAS_X_OFF + CANVAS_W as i32).min(ww - 16)
                     && ry >= CANVAS_Y_OFF
-                    && ry < CANVAS_Y_OFF + CANVAS_H as i32
+                    && ry < (CANVAS_Y_OFF + CANVAS_H as i32).min(wh - 16)
                 {
+                    self.push_canvas_undo();
                     self.canvas_drawing = true;
+                    let cx = rx - CANVAS_X_OFF;
+                    let cy = ry - CANVAS_Y_OFF;
+                    self.last_canvas_pos = Some((cx, cy));
                     let col = self.brush_rgb();
-                    self.stamp_brush(rx - CANVAS_X_OFF, ry - CANVAS_Y_OFF, self.brush_radius, col);
+                    self.stamp_brush(cx, cy, self.brush_radius, col);
                 }
             }
             AppId::SonataAudio => {
-                if (244..=286).contains(&ry) {
-                    if (24..=160).contains(&rx) {
+                if (234..=276).contains(&ry) {
+                    if (24..=66).contains(&rx) {
+                        self.audio_track = if self.audio_track == 0 { SONATA_TRACKS.len() - 1 } else { self.audio_track - 1 };
+                        self.audio_playing = true;
+                    } else if (74..=182).contains(&rx) {
                         self.audio_playing = !self.audio_playing;
-                        return (None, None);
-                    } else if (172..=240).contains(&rx) {
-                        self.audio_volume = self.audio_volume.saturating_sub(10);
-                    } else if (248..=316).contains(&rx) {
-                        self.audio_volume = (self.audio_volume + 10).min(100);
+                    } else if (190..=232).contains(&rx) {
+                        self.audio_track = (self.audio_track + 1) % SONATA_TRACKS.len();
+                        self.audio_playing = true;
+                    } else if rx >= 244 && rx <= ww - 20 {
+                        let vol_w = (ww - 280).max(120);
+                        let p = slider_pct_for_track(rx, 252, vol_w);
+                        let v = (p * 100.0).round().clamp(0.0, 100.0) as u8;
+                        self.audio_volume = v as u32;
+                        return (None, None, Some(v));
                     }
-                } else if (302..=476).contains(&ry) {
-                    let ti = ((ry - 302) / 58) as usize;
-                    if ti < 3 {
+                } else if ry >= 290 && ry < wh - 12 && (24..=ww - 24).contains(&rx) {
+                    let ti = ((ry - 290) / 52) as usize;
+                    let local_y = (ry - 290) % 52;
+                    if ti < SONATA_TRACKS.len() && local_y <= 46 {
                         self.audio_track = ti;
                         self.audio_playing = true;
                     }
@@ -326,7 +520,7 @@ impl MediaCreativeState {
             }
             _ => {}
         }
-        (None, None)
+        (None, None, None)
     }
 
     pub fn on_mouse_move(&mut self, rx: i32, ry: i32) {
@@ -336,12 +530,22 @@ impl MediaCreativeState {
             && ry >= CANVAS_Y_OFF
             && ry < CANVAS_Y_OFF + CANVAS_H as i32
         {
+            let cx = rx - CANVAS_X_OFF;
+            let cy = ry - CANVAS_Y_OFF;
             let col = self.brush_rgb();
-            self.stamp_brush(rx - CANVAS_X_OFF, ry - CANVAS_Y_OFF, self.brush_radius, col);
+            if let Some((lx, ly)) = self.last_canvas_pos {
+                self.stamp_line(lx, ly, cx, cy, self.brush_radius, col);
+            } else {
+                self.stamp_brush(cx, cy, self.brush_radius, col);
+            }
+            self.last_canvas_pos = Some((cx, cy));
+        } else if self.canvas_drawing {
+            self.last_canvas_pos = None;
         }
     }
 
     pub fn on_mouse_up(&mut self) {
         self.canvas_drawing = false;
+        self.last_canvas_pos = None;
     }
 }

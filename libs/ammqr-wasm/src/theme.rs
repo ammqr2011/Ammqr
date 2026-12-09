@@ -23,10 +23,17 @@ impl ThemeMode {
     pub const ALL: [Self; 3] = [Self::Day, Self::Night, Self::Midnight];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Day => "Day",
-            Self::Night => "Night",
-            Self::Midnight => "Midnight",
+        self.label_i18n(false)
+    }
+
+    pub fn label_i18n(self, tr: bool) -> &'static str {
+        match (self, tr) {
+            (Self::Day, false) => "Day",
+            (Self::Night, false) => "Night",
+            (Self::Midnight, false) => "Midnight",
+            (Self::Day, true) => "Gündüz",
+            (Self::Night, true) => "Gece",
+            (Self::Midnight, true) => "Gece Yarısı",
         }
     }
 
@@ -57,11 +64,14 @@ pub enum DockStyle {
 impl DockStyle {
     pub const ALL: [Self; 3] = [Self::SplitPill, Self::CenteredGlass, Self::Compact];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SplitPill => "Split Pill",
-            Self::CenteredGlass => "Centered",
-            Self::Compact => "Compact",
+    pub fn label_i18n(self, tr: bool) -> &'static str {
+        match (self, tr) {
+            (Self::SplitPill, false) => "Split Pill",
+            (Self::CenteredGlass, false) => "Centered",
+            (Self::Compact, false) => "Compact",
+            (Self::SplitPill, true) => "Ayrık Hap",
+            (Self::CenteredGlass, true) => "Ortalı",
+            (Self::Compact, true) => "Kompakt",
         }
     }
 }
@@ -75,10 +85,12 @@ pub enum TopBarStyle {
 impl TopBarStyle {
     pub const ALL: [Self; 2] = [Self::FloatingPills, Self::UnifiedGlass];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::FloatingPills => "Floating Pills",
-            Self::UnifiedGlass => "Unified Bar",
+    pub fn label_i18n(self, tr: bool) -> &'static str {
+        match (self, tr) {
+            (Self::FloatingPills, false) => "Floating Pills",
+            (Self::UnifiedGlass, false) => "Unified Bar",
+            (Self::FloatingPills, true) => "Yüzen Haplar",
+            (Self::UnifiedGlass, true) => "Bütün Çubuk",
         }
     }
 }
@@ -94,13 +106,13 @@ pub struct AccentSpec {
 }
 
 pub const ACCENTS: [AccentSpec; 8] = [
-    AccentSpec { name: "Slate Blue",  light_rgb: 0x2563EB, dark_rgb: 0x3B82F6, hi_rgb: 0x60A5FA, ink_on_accent: 0xFFFFFF },
-    AccentSpec { name: "Glacier Sky", light_rgb: 0x0284C7, dark_rgb: 0x38BDF8, hi_rgb: 0x7DD3FC, ink_on_accent: 0x071320 },
-    AccentSpec { name: "Forest Lime", light_rgb: 0x4D7C0F, dark_rgb: 0xBBFF00, hi_rgb: 0xD9F99D, ink_on_accent: 0x061C12 },
+    AccentSpec { name: "Slate Blue",  light_rgb: 0x2563EB, dark_rgb: 0x60A5FA, hi_rgb: 0x93C5FD, ink_on_accent: 0x071320 },
+    AccentSpec { name: "Glacier Sky", light_rgb: 0x0369A1, dark_rgb: 0x38BDF8, hi_rgb: 0x7DD3FC, ink_on_accent: 0x071320 },
+    AccentSpec { name: "Forest Lime", light_rgb: 0x3F6212, dark_rgb: 0xBBFF00, hi_rgb: 0xD9F99D, ink_on_accent: 0x061C12 },
     AccentSpec { name: "Lavender",    light_rgb: 0x7C3AED, dark_rgb: 0xB8A5FF, hi_rgb: 0xDDD6FE, ink_on_accent: 0x130E26 },
-    AccentSpec { name: "Mint",        light_rgb: 0x059669, dark_rgb: 0x34D399, hi_rgb: 0x6EE7B7, ink_on_accent: 0x061A14 },
-    AccentSpec { name: "Canvas Coral",light_rgb: 0xEA580C, dark_rgb: 0xFB923C, hi_rgb: 0xFDBA74, ink_on_accent: 0x1E0D05 },
-    AccentSpec { name: "Rose",        light_rgb: 0xE11D48, dark_rgb: 0xFB7185, hi_rgb: 0xFDA4AF, ink_on_accent: 0x1F060D },
+    AccentSpec { name: "Mint",        light_rgb: 0x047857, dark_rgb: 0x34D399, hi_rgb: 0x6EE7B7, ink_on_accent: 0x061A14 },
+    AccentSpec { name: "Canvas Coral",light_rgb: 0xC2410C, dark_rgb: 0xFB923C, hi_rgb: 0xFDBA74, ink_on_accent: 0x1E0D05 },
+    AccentSpec { name: "Rose",        light_rgb: 0xBE123C, dark_rgb: 0xFB7185, hi_rgb: 0xFDA4AF, ink_on_accent: 0x1F060D },
     AccentSpec { name: "Graphite",    light_rgb: 0x475569, dark_rgb: 0xCBD5E1, hi_rgb: 0xF1F5F9, ink_on_accent: 0x0F172A },
 ];
 
@@ -163,9 +175,9 @@ pub const OS_THEMES: [OsThemePreset; 12] = [
         mode: ThemeMode::Night,
         accent_idx: 5,
         wallpaper_idx: 4,
-        swatch_top: 0x2B1914,
-        swatch_bot: 0xD98B72,
-        swatch_orb: 0xF3B99E,
+        swatch_top: 0xE0A890,
+        swatch_bot: 0xC66E56,
+        swatch_orb: 0xF5D2BF,
         surface_tint_override: Some(0x16201E),
     },
     OsThemePreset {
@@ -176,7 +188,7 @@ pub const OS_THEMES: [OsThemePreset; 12] = [
         swatch_top: 0xEAE6FB,
         swatch_bot: 0xC8BCFA,
         swatch_orb: 0xFFFFFF,
-        surface_tint_override: None,
+        surface_tint_override: Some(0xF6F4FC),
     },
     OsThemePreset {
         name: "Nord",
@@ -226,7 +238,7 @@ pub const OS_THEMES: [OsThemePreset; 12] = [
         swatch_top: 0xFCE7F3,
         swatch_bot: 0xF9A8D4,
         swatch_orb: 0xFFF1F2,
-        surface_tint_override: None,
+        surface_tint_override: Some(0xFCF3F7),
     },
     OsThemePreset {
         name: "Studio",
@@ -247,8 +259,8 @@ pub struct UiDesignConfig {
     pub mode: ThemeMode,
     pub accent_idx: usize,
     pub wallpaper_idx: usize,
-    pub glass_opacity: u8,         // 170 (airy frosted) .. 252 (solid matte)
-    pub corner_radius: f32,        // 8.0 (Sharp), 14.0 (Smooth), 20.0 (Fluid)
+    pub glass_opacity: u8,         // 168 (airy frosted) .. 252 (solid matte)
+    pub corner_radius: f32,        // 8.0 (Sharp), 16.0 (Smooth), 22.0 (Fluid)
     pub font_family: FontFamily,   // Plus Jakarta Sans / Inter
     pub font_scale_mode: u8,       // 0 = Compact, 1 = Balanced, 2 = Large
     pub dock_style: DockStyle,     // SplitPill / CenteredGlass / Compact
@@ -260,6 +272,7 @@ pub struct UiDesignConfig {
     pub night_warmth: bool,        // Live warm amber screen filter
     pub brightness_pct: u8,        // 45..=100% live screen luminance filter
     pub surface_tint_override: Option<u32>,
+    pub high_contrast: bool,       // Systemic WCAG high-contrast rims, dividers & secondary ink
 }
 
 impl Default for UiDesignConfig {
@@ -299,6 +312,7 @@ impl UiDesignConfig {
             night_warmth: false,
             brightness_pct: 100,
             surface_tint_override: p.surface_tint_override,
+            high_contrast: false,
         }
     }
 
@@ -386,59 +400,73 @@ impl ThemePalette {
         let is_light = cfg.mode == ThemeMode::Day;
         let accent = if is_light { acc_spec.light_rgb } else { acc_spec.dark_rgb };
         let radius = cfg.corner_radius.clamp(8.0, 22.0);
-        let card_radius = (radius - 4.0).clamp(8.0, 16.0);
+        let card_radius = (radius - 3.0).clamp(5.0, 16.0);
         let glass_a = cfg.glass_opacity.clamp(168, 252);
+        // Linearly remap full 168..=252 slider span for Day & Midnight so there is zero dead zone!
+        let glass_t = (glass_a.saturating_sub(168) as u32 * 255) / 84;
+        let day_win_a = (188 + (glass_t * 64) / 255) as u8;
+        let day_sb_a = (176 + (glass_t * 68) / 255) as u8;
+        let day_bar_a = (184 + (glass_t * 64) / 255) as u8;
+        let night_bar_a = (172 + (glass_t * 72) / 255) as u8;
+        let mid_win_a = (196 + (glass_t * 56) / 255) as u8;
+        let mid_sb_a = (188 + (glass_t * 60) / 255) as u8;
+        let mid_bar_a = (192 + (glass_t * 58) / 255) as u8;
 
-        match cfg.mode {
-            ThemeMode::Day => Self {
-                mode: ThemeMode::Day,
-                is_light: true,
-                is_oled: false,
-                radius,
-                card_radius,
+        let mut pal = match cfg.mode {
+            ThemeMode::Day => {
+                let win_bg = cfg.surface_tint_override.unwrap_or(0xF3F7FB);
+                let sb_bg = darken_rgb(win_bg, 8);
+                Self {
+                    mode: ThemeMode::Day,
+                    is_light: true,
+                    is_oled: false,
+                    radius,
+                    card_radius,
 
-                window_bg: 0xF3F7FB,
-                window_alpha: glass_a.max(216),
-                sidebar_bg: 0xE9F0F7,
-                sidebar_alpha: glass_a.saturating_sub(10).max(204),
-                card_bg: 0xFFFFFF,
-                card_alpha: 242,
-                card_elevated: 0xF1F5F9,
-                card_hover: 0xE6EEF8,
-                input_bg: 0xE8EFF7,
-                control_track: 0xCBD5E1,
-                pill_bg: 0xE6EDF5,
-                pill_active_bg: 0xDCE8F8,
+                    window_bg: win_bg,
+                    window_alpha: day_win_a,
+                    sidebar_bg: sb_bg,
+                    sidebar_alpha: day_sb_a,
+                    card_bg: 0xFFFFFF,
+                    card_alpha: 244,
+                    card_elevated: darken_rgb(win_bg, 3),
+                    card_hover: darken_rgb(win_bg, 12),
+                    input_bg: darken_rgb(win_bg, 9),
+                    control_track: 0xCBD5E1,
+                    pill_bg: darken_rgb(win_bg, 10),
+                    pill_active_bg: 0xEEF2F7,
 
-                border: 0xFFFFFF,
-                border_alpha: 195,
-                card_border: 0xCBD5E1,
-                card_border_alpha: 135,
-                divider: 0xCBD5E1,
-                divider_alpha: 115,
+                    // Crisp slate-tinted specular border so Day windows stay legible on bright wallpapers
+                    border: 0x94A3B8,
+                    border_alpha: 132,
+                    card_border: 0xCBD5E1,
+                    card_border_alpha: 150,
+                    divider: 0xCBD5E1,
+                    divider_alpha: 125,
 
-                ink_primary: 0x0F172A,
-                ink_secondary: 0x475569,
-                ink_tertiary: 0x64748B,
-                ink_on_accent: 0xFFFFFF,
+                    ink_primary: 0x0F172A,
+                    ink_secondary: 0x475569,
+                    ink_tertiary: 0x52627A,
+                    ink_on_accent: 0xFFFFFF,
 
-                accent,
-                accent_hi: acc_spec.hi_rgb,
-                accent_soft: accent,
-                accent_soft_alpha: 30,
-                status_green: 0x059669,
-                status_amber: 0xD97706,
-                status_red: 0xDC2626,
+                    accent,
+                    accent_hi: acc_spec.hi_rgb,
+                    accent_soft: accent,
+                    accent_soft_alpha: 30,
+                    status_green: 0x059669,
+                    status_amber: 0xD97706,
+                    status_red: 0xDC2626,
 
-                topbar_bg: 0xF6F9FD,
-                topbar_alpha: 212,
-                topbar_rim: 0xFFFFFF,
-                topbar_rim_alpha: 180,
-                dock_bg: 0xF4F8FC,
-                dock_alpha: 214,
-                dock_rim: 0xFFFFFF,
-                dock_rim_alpha: 195,
-            },
+                    topbar_bg: lighten_rgb(win_bg, 3),
+                    topbar_alpha: day_bar_a,
+                    topbar_rim: 0x94A3B8,
+                    topbar_rim_alpha: 118,
+                    dock_bg: lighten_rgb(win_bg, 1),
+                    dock_alpha: day_bar_a.saturating_add(4).min(250),
+                    dock_rim: 0x94A3B8,
+                    dock_rim_alpha: 128,
+                }
+            }
             ThemeMode::Night => {
                 let win_bg = cfg.surface_tint_override.unwrap_or(0x161A22);
                 let sb_bg = darken_rgb(win_bg, 6);
@@ -455,7 +483,7 @@ impl ThemePalette {
                     window_bg: win_bg,
                     window_alpha: glass_a,
                     sidebar_bg: sb_bg,
-                    sidebar_alpha: glass_a.saturating_sub(14).max(176),
+                    sidebar_alpha: glass_a.saturating_sub(14).max(160),
                     card_bg,
                     card_alpha: 234,
                     card_elevated: card_el,
@@ -463,18 +491,18 @@ impl ThemePalette {
                     input_bg: lighten_rgb(win_bg, 8),
                     control_track: lighten_rgb(win_bg, 30),
                     pill_bg: card_el,
-                    pill_active_bg: lighten_rgb(win_bg, 32),
+                    pill_active_bg: lighten_rgb(win_bg, 25),
 
                     border: 0xFFFFFF,
-                    border_alpha: 32,
+                    border_alpha: 34,
                     card_border: 0xFFFFFF,
-                    card_border_alpha: 22,
+                    card_border_alpha: 24,
                     divider: 0xFFFFFF,
                     divider_alpha: 20,
 
                     ink_primary: 0xF8FAFC,
-                    ink_secondary: 0x94A3B8,
-                    ink_tertiary: 0x64748B,
+                    ink_secondary: 0x9CA9BE,
+                    ink_tertiary: 0x94A3B8,
                     ink_on_accent: acc_spec.ink_on_accent,
 
                     accent,
@@ -486,13 +514,13 @@ impl ThemePalette {
                     status_red: 0xF87171,
 
                     topbar_bg: win_bg,
-                    topbar_alpha: 202,
+                    topbar_alpha: night_bar_a,
                     topbar_rim: 0xFFFFFF,
-                    topbar_rim_alpha: 34,
+                    topbar_rim_alpha: 36,
                     dock_bg: win_bg,
-                    dock_alpha: 208,
+                    dock_alpha: night_bar_a.saturating_add(6).min(250),
                     dock_rim: 0xFFFFFF,
-                    dock_rim_alpha: 36,
+                    dock_rim_alpha: 38,
                 }
             }
             ThemeMode::Midnight => Self {
@@ -503,9 +531,9 @@ impl ThemePalette {
                 card_radius,
 
                 window_bg: 0x06070B,
-                window_alpha: glass_a.max(232),
+                window_alpha: mid_win_a,
                 sidebar_bg: 0x0A0C11,
-                sidebar_alpha: glass_a.max(224),
+                sidebar_alpha: mid_sb_a,
                 card_bg: 0x0F1118,
                 card_alpha: 246,
                 card_elevated: 0x161923,
@@ -515,17 +543,17 @@ impl ThemePalette {
                 pill_bg: 0x141720,
                 pill_active_bg: 0x1F2433,
 
-                // HitOS 2.0 Black Mode signature: delicate accent-tinted crisp 1px hairline!
-                border: accent,
-                border_alpha: 72,
-                card_border: accent,
-                card_border_alpha: 46,
+                // Neutral specular obsidian hairlines (reserving accent strictly for active controls/selections!)
+                border: 0xFFFFFF,
+                border_alpha: 38,
+                card_border: 0xFFFFFF,
+                card_border_alpha: 24,
                 divider: 0xFFFFFF,
                 divider_alpha: 22,
 
                 ink_primary: 0xFFFFFF,
-                ink_secondary: 0xA1A1AA,
-                ink_tertiary: 0x71717A,
+                ink_secondary: 0xB4B7C5,
+                ink_tertiary: 0x94A3B8,
                 ink_on_accent: acc_spec.ink_on_accent,
 
                 accent,
@@ -537,15 +565,46 @@ impl ThemePalette {
                 status_red: 0xF87171,
 
                 topbar_bg: 0x080A0F,
-                topbar_alpha: 224,
-                topbar_rim: accent,
-                topbar_rim_alpha: 68,
+                topbar_alpha: mid_bar_a,
+                topbar_rim: 0xFFFFFF,
+                topbar_rim_alpha: 38,
                 dock_bg: 0x080A0F,
-                dock_alpha: 228,
-                dock_rim: accent,
-                dock_rim_alpha: 76,
+                dock_alpha: mid_bar_a.saturating_add(4).min(252),
+                dock_rim: 0xFFFFFF,
+                dock_rim_alpha: 42,
             },
+        };
+
+        if cfg.high_contrast {
+            pal.window_alpha = pal.window_alpha.max(248);
+            pal.sidebar_alpha = pal.sidebar_alpha.max(246);
+            pal.card_alpha = 255;
+            pal.topbar_alpha = pal.topbar_alpha.max(248);
+            pal.dock_alpha = pal.dock_alpha.max(248);
+            if pal.is_light {
+                pal.border = 0x475569;
+                pal.border_alpha = 225;
+                pal.card_border = 0x64748B;
+                pal.card_border_alpha = 215;
+                pal.divider = 0x64748B;
+                pal.divider_alpha = 185;
+                pal.topbar_rim = 0x475569;
+                pal.topbar_rim_alpha = 215;
+                pal.dock_rim = 0x475569;
+                pal.dock_rim_alpha = 215;
+                pal.ink_secondary = 0x1E293B;
+                pal.ink_tertiary = 0x334155;
+            } else {
+                pal.border_alpha = 196;
+                pal.card_border_alpha = 142;
+                pal.divider_alpha = 108;
+                pal.topbar_rim_alpha = 172;
+                pal.dock_rim_alpha = 178;
+                pal.ink_secondary = 0xE2E8F0;
+                pal.ink_tertiary = 0xCBD5E1;
+            }
         }
+        pal
     }
 }
 

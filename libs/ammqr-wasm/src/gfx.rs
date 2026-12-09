@@ -217,6 +217,106 @@ pub fn draw_soft_shadow(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, h: i32, r
     }
 }
 
+/// Draws a compact calibrated drop shadow beneath small floating pills, tooltips & widgets.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_subtle_shadow(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    spread: i32,
+    dy: i32,
+    max_alpha: f32,
+) {
+    let sp = spread.max(2);
+    let sy = y + dy;
+    let x0 = (x - sp).max(0) as usize;
+    let y0 = (sy - sp).max(0) as usize;
+    let x1 = (x + w + sp).min(WIDTH as i32).max(0) as usize;
+    let y1 = (sy + h + sp).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = sy as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let sp_f = sp as f32;
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, radius);
+            if d < sp_f {
+                let norm = (1.0 - (d.max(0.0) / sp_f)).powi(2);
+                let a = (norm * max_alpha) as u32;
+                if a > 0 {
+                    let off = row + px * 4;
+                    let inv = 255 - a.min(255);
+                    fb[off] = ((fb[off] as u32 * inv) / 255) as u8;
+                    fb[off + 1] = ((fb[off + 1] as u32 * inv) / 255) as u8;
+                    fb[off + 2] = ((fb[off + 2] as u32 * inv) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Canonical OS tactile slider (`8px` recessed track + inner rim + glossed accent fill + shadowed elevated white thumb with accent pip).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tactile_slider(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    pct: f32,
+    y0: i32,
+    y1: i32,
+    control_track: u32,
+    card_border: u32,
+    accent: u32,
+    is_light: bool,
+) {
+    if y + 20 <= y0 || y >= y1 {
+        return;
+    }
+    let p = pct.clamp(0.0, 1.0);
+    fill_rounded_rect_y_clip(fb, x, y + 5, w, 8, 4.0, control_track, 255, y0, y1);
+    draw_rounded_border_y_clip(
+        fb,
+        x,
+        y + 5,
+        w,
+        8,
+        4.0,
+        if is_light { 0x94A3B8 } else { card_border },
+        if is_light { 165 } else { 48 },
+        y0,
+        y1,
+    );
+    let kx = x + 9 + (((w - 18).max(1) as f32) * p).round() as i32;
+    if p > 0.004 {
+        let fw = (kx - x + 2).clamp(8, w);
+        fill_rounded_rect_y_clip(fb, x, y + 5, fw, 8, 4.0, accent, 255, y0, y1);
+        if fw > 12 && y + 6 >= y0 && y + 6 < y1 {
+            fill_rect_alpha(fb, x + 4, y + 6, (fw - 8).max(1), 1, 0xFFFFFF, 52);
+        }
+    }
+    let kxf = kx as f32;
+    let kyf = (y + 9) as f32;
+    fill_aa_circle_y_clip(fb, kxf, kyf + 1.2, 9.3, 0x000000, if is_light { 46 } else { 96 }, y0, y1);
+    fill_aa_circle_y_clip(fb, kxf, kyf, 8.8, if is_light { 0x94A3B8 } else { 0x090D16 }, 175, y0, y1);
+    fill_aa_circle_y_clip(fb, kxf, kyf, 7.9, 0xFFFFFF, 255, y0, y1);
+    fill_aa_circle_y_clip(fb, kxf, kyf, 2.8, if p > 0.004 { accent } else { 0x94A3B8 }, 238, y0, y1);
+}
+
+#[inline]
+pub fn slider_pct_for_track(lx: i32, track_x: i32, track_w: i32) -> f32 {
+    let eff_w = (track_w - 18).max(1) as f32;
+    (((lx - (track_x + 9)) as f32) / eff_w).clamp(0.0, 1.0)
+}
+
 /// Draws an anti-aliased rounded rectangle filled with `rgb` at `alpha`.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_rounded_rect(
@@ -260,6 +360,152 @@ pub fn fill_rounded_rect(
                 blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
                 continue;
             }
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let a = (cov * base_a) as u32;
+                blend_px(fb, row + px * 4, sr, sg, sb, a);
+            }
+        }
+    }
+}
+
+/// Stack-allocated backdrop snapshot for the bottom-left and bottom-right rounded corner patches
+/// of a window (`24×24` max corner radius). Restoring after drawing full-bleed canvases guarantees
+/// ZERO square 90° pixel bleed outside rounded window frames (e.g. Atlas viewport & DevTools!).
+pub struct BottomCornerBackdrop {
+    wx: i32,
+    wy: i32,
+    ww: i32,
+    wh: i32,
+    rad: f32,
+    patch: usize,
+    bl: [u8; 24 * 24 * 4],
+    br: [u8; 24 * 24 * 4],
+}
+
+impl BottomCornerBackdrop {
+    pub fn capture(fb: &[u8; FB_LEN], wx: i32, wy: i32, ww: i32, wh: i32, radius: f32) -> Self {
+        let patch = ((radius.ceil() as usize) + 2).min(24);
+        let mut bl = [0u8; 24 * 24 * 4];
+        let mut br = [0u8; 24 * 24 * 4];
+        let y0 = wy + wh - (patch as i32);
+        let rx0 = wx + ww - (patch as i32);
+        for row in 0..patch {
+            let py = y0 + (row as i32);
+            if py < 0 || py >= HEIGHT as i32 {
+                continue;
+            }
+            let fb_row = (py as usize) * WIDTH * 4;
+            for col in 0..patch {
+                let lpx = wx + (col as i32);
+                if lpx >= 0 && lpx < WIDTH as i32 {
+                    let s = fb_row + (lpx as usize) * 4;
+                    let d = (row * 24 + col) * 4;
+                    bl[d..d + 4].copy_from_slice(&fb[s..s + 4]);
+                }
+                let rpx = rx0 + (col as i32);
+                if rpx >= 0 && rpx < WIDTH as i32 {
+                    let s = fb_row + (rpx as usize) * 4;
+                    let d = (row * 24 + col) * 4;
+                    br[d..d + 4].copy_from_slice(&fb[s..s + 4]);
+                }
+            }
+        }
+        Self { wx, wy, ww, wh, rad: radius.clamp(0.0, 22.0), patch, bl, br }
+    }
+
+    pub fn restore_mask(&self, fb: &mut [u8; FB_LEN]) {
+        if self.rad < 0.5 {
+            return;
+        }
+        let cx = self.wx as f32 + self.ww as f32 * 0.5;
+        let cy = self.wy as f32 + self.wh as f32 * 0.5;
+        let hx = self.ww as f32 * 0.5;
+        let hy = self.wh as f32 * 0.5;
+        let r = self.rad.min(hx).min(hy);
+        let y0 = self.wy + self.wh - (self.patch as i32);
+        let rx0 = self.wx + self.ww - (self.patch as i32);
+        for row in 0..self.patch {
+            let py = y0 + (row as i32);
+            if py < 0 || py >= HEIGHT as i32 {
+                continue;
+            }
+            let pf_y = py as f32 + 0.5;
+            let fb_row = (py as usize) * WIDTH * 4;
+            for col in 0..self.patch {
+                for &(px, is_left) in &[(self.wx + (col as i32), true), (rx0 + (col as i32), false)] {
+                    if px < 0 || px >= WIDTH as i32 {
+                        continue;
+                    }
+                    let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                    if d > -0.5 {
+                        let cov_in = (0.5 - d).clamp(0.0, 1.0);
+                        let bg_a = ((1.0 - cov_in) * 255.0) as u32;
+                        if bg_a > 0 {
+                            let s = (row * 24 + col) * 4;
+                            let src = if is_left { &self.bl[s..s + 4] } else { &self.br[s..s + 4] };
+                            let off = fb_row + (px as usize) * 4;
+                            if bg_a >= 254 {
+                                fb[off..off + 4].copy_from_slice(src);
+                            } else {
+                                let inv = 255 - bg_a;
+                                fb[off] = ((src[0] as u32 * bg_a + fb[off] as u32 * inv) / 255) as u8;
+                                fb[off + 1] = ((src[1] as u32 * bg_a + fb[off + 1] as u32 * inv) / 255) as u8;
+                                fb[off + 2] = ((src[2] as u32 * bg_a + fb[off + 2] as u32 * inv) / 255) as u8;
+                                fb[off + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws a single-pass rectangle with square top corners and anti-aliased bottom rounded corners.
+/// Prevents double-alpha seam bands when filling full-bleed canvases below a header bar (e.g. Terminal).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_bottom_rounded_rect(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+) {
+    if w <= 0 || h <= 0 || alpha == 0 {
+        return;
+    }
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.max(0.0).min(hx).min(hy);
+    let corner_y_start = ((y + h) as f32 - r - 2.0).max(y as f32) as usize;
+
+    for py in y0..y1 {
+        let row = py * WIDTH * 4;
+        if py < corner_y_start || r < 0.5 {
+            for px in x0..x1 {
+                blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
+            }
+            continue;
+        }
+        let pf_y = py as f32 + 0.5;
+        for px in x0..x1 {
             let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
             if d < 0.75 {
                 let cov = (0.5 - d).clamp(0.0, 1.0);
@@ -383,6 +629,107 @@ pub fn fill_vibrancy_glass(
 
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+            }
+        }
+    }
+}
+
+/// Single-pass left-rounded frosted vibrancy panel (`[r, 0, 0, r]`) — zero double-alpha right seam stripe and zero `22px` Fluid corner notch!
+#[allow(clippy::too_many_arguments)]
+pub fn fill_vibrancy_glass_left_rounded(
+    fb: &mut [u8; FB_LEN],
+    blur_bg: &[u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    tint_rgb: u32,
+    tint_alpha: u8,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let tr = (tint_rgb >> 16) & 0xFF;
+    let tg = (tint_rgb >> 8) & 0xFF;
+    let tb = tint_rgb & 0xFF;
+    let ta = tint_alpha as u32;
+    let inv_t = 255 - ta;
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+
+    // Extend virtual SDF right edge by `+r` so only left corners are rounded and right seam at `x + w` is razor-straight!
+    let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
+    let virt_w = w as f32 + r + 2.0;
+    let cx = x as f32 + virt_w * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = virt_w * 0.5;
+    let hy = h as f32 * 0.5;
+    let pad = (r.ceil() as usize) + 2;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let iy0 = y0.saturating_add(pad).min(y1);
+    let iy1 = y1.saturating_sub(pad).max(iy0);
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let in_y = py >= iy0 && py < iy1;
+        for px in x0..x1 {
+            let off = row + px * 4;
+            let gr = (tr * ta + (blur_bg[off] as u32) * inv_t) / 255;
+            let gg = (tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255;
+            let gb = (tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255;
+            if in_y || px >= ix0 {
+                fb[off] = gr as u8;
+                fb[off + 1] = gg as u8;
+                fb[off + 2] = gb as u8;
+                fb[off + 3] = 255;
+                continue;
+            }
+            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+            }
+        }
+    }
+}
+
+/// Anti-aliased filled circle strictly clipped vertically to `[clip_y0, clip_y1)` (prevents header bleed-through on scroll!).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_aa_circle_y_clip(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    rgb: u32,
+    alpha: u8,
+    clip_y0: i32,
+    clip_y1: i32,
+) {
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+    let x0 = ((cx - r - 1.5).floor() as i32).max(0) as usize;
+    let y0 = ((cy - r - 1.5).floor() as i32).max(clip_y0.max(0)) as usize;
+    let x1 = ((cx + r + 1.5).ceil() as i32).min(WIDTH as i32).max(0) as usize;
+    let y1 = ((cy + r + 1.5).ceil() as i32).min(clip_y1.min(HEIGHT as i32)).max(0) as usize;
+    if y1 <= y0 || x1 <= x0 {
+        return;
+    }
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        let row = py * WIDTH * 4;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
         }
     }
@@ -532,6 +879,33 @@ pub fn draw_folder_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, s
     draw_rounded_border(fb, x, fy + sc(16.0), sz, sc(35.0), r, 0x7DD3FC, 185);
 }
 
+/// Draws a scalable Tri-Mode folded-corner document icon (`Day` crisp porcelain sheet / `Night` obsidian glass).
+pub fn draw_file_icon_scaled_themed(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32, is_light: bool) {
+    let s = (sz as f32) / 64.0;
+    let sc = |v: f32| (v * s).round() as i32;
+    let fw = sc(46.0).max(26);
+    let fh = sc(56.0).max(32);
+    let fx = x + (sz - fw) / 2;
+    let fy = y + (sz - fh) / 2;
+    let r = (8.0 * s).max(4.0);
+    let hdr_col = if accent == 0 { if is_light { 0x2563EB } else { 0x38BDF8 } } else { accent };
+    if is_light {
+        fill_rounded_rect(fb, fx + 1, fy + 3, fw, fh, r, 0x0F172A, 38);
+        fill_rounded_rect(fb, fx, fy, fw, fh, r, 0xFFFFFF, 252);
+        draw_rounded_border(fb, fx, fy, fw, fh, r, 0x94A3B8, 175);
+        let ear = sc(14.0).max(8);
+        fill_rounded_rect(fb, fx + fw - ear - 1, fy + 1, ear, ear, (3.5 * s).max(2.0), 0xE2E8F0, 235);
+        draw_aa_line(fb, (fx + fw - ear) as f32, (fy + ear) as f32, (fx + fw - 1) as f32, (fy + ear) as f32, 0.7, 0x94A3B8, 190);
+        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(16.0), (fw / 2).max(10), 3, 1.5, hdr_col, 245);
+        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(25.0), (fw - sc(16.0)).max(12), 2, 1.0, 0x475569, 210);
+        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(32.0), (fw - sc(22.0)).max(10), 2, 1.0, 0x64748B, 185);
+        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(39.0), (fw - sc(18.0)).max(10), 2, 1.0, 0x94A3B8, 170);
+        fill_rounded_rect(fb, fx + sc(8.0), fy + sc(45.0), (fw - sc(26.0)).max(8), 2, 1.0, 0xCBD5E1, 170);
+    } else {
+        draw_file_icon_scaled(fb, x, y, sz, accent);
+    }
+}
+
 /// Draws a scalable frosted-glass folded-corner document icon (`Design Notes.md`, code files)
 /// with 1px specular refraction rim and soft syntax/prose preview lines!
 pub fn draw_file_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32) {
@@ -609,7 +983,46 @@ pub fn draw_win_exe_icon(
     }
 }
 
+/// Draws a crisp Tri-Mode (`Day` / `Night` / `Midnight`) rounded checkbox (`16x16`) with WCAG checkmark.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_checkbox_themed(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    checked: bool,
+    accent: u32,
+    ink_on_accent: u32,
+    input_bg: u32,
+    card_border: u32,
+    card_border_alpha: u8,
+) {
+    fill_rounded_rect(
+        fb,
+        x,
+        y,
+        16,
+        16,
+        4.5,
+        if checked { accent } else { input_bg },
+        250,
+    );
+    draw_rounded_border(
+        fb,
+        x,
+        y,
+        16,
+        16,
+        4.5,
+        if checked { accent } else { card_border },
+        if checked { 215 } else { card_border_alpha.max(110) },
+    );
+    if checked {
+        draw_icon_check(fb, (x + 3) as f32, (y + 3) as f32, ink_on_accent, 255);
+    }
+}
+
 /// Draws a crisp macOS Sequoia rounded checkbox (`16x16`) with checkmark when `checked`.
+#[allow(dead_code)]
 pub fn draw_checkbox(fb: &mut [u8; FB_LEN], x: i32, y: i32, checked: bool, accent: u32) {
     fill_rounded_rect(
         fb,
@@ -747,10 +1160,9 @@ pub fn blit_squircle_icon(
         .any(|&(px, py)| atlas[((ty0 + py) * ICON_ATLAS_W + (tx0 + px)) * 4 + 3] > 80);
 
         if populated {
-            // Subtle organic colored ambient shadow beneath floating freeform silhouette (zero box!)
+            // Subtle neutral ambient drop shadow beneath floating icon silhouette (zero cyan tint leak in Day/Rose/Lime!)
             if dst_sz >= 28 {
-                fill_aa_circle(fb, cx, cy + szf * 0.10, szf * 0.36, 0x05142B, 56);
-                fill_aa_circle(fb, cx, cy + szf * 0.06, szf * 0.32, 0x0EA5E9, 20);
+                fill_aa_circle(fb, cx, cy + szf * 0.09, szf * 0.35, 0x050A14, 42);
             }
 
             let max_s = (ICON_TILE - 1) as f32;
@@ -1012,21 +1424,28 @@ pub fn blit_squircle_icon(
 // 1.5px Monochrome SF Symbols / Segoe Fluent Line Icon Library (`v3.8.0-fluent`)
 // ============================================================================
 
-/// Clean `1.5px` monochrome Wi-Fi arc symbol.
+/// Clean `1.5px` monochrome Wi-Fi arc symbol (optically centered on `cy`).
 pub fn draw_sym_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
-    fill_aa_circle(fb, cx, cy + 4.2, 1.35, rgb, alpha);
+    let base_y = cy + 3.2;
+    fill_aa_circle(fb, cx, base_y, 1.35, rgb, alpha);
     for (rad, a) in [(4.2f32, alpha), (7.4f32, (alpha as u32 * 85 / 100) as u8)] {
         let mut prev = None;
         for step in 0..=8 {
             let ang = -std::f32::consts::PI * 0.78 + (step as f32 / 8.0) * (std::f32::consts::PI * 0.56);
             let px = cx + ang.cos() * rad;
-            let py = cy + 4.2 + ang.sin() * rad;
+            let py = base_y + ang.sin() * rad;
             if let Some((lx, ly)) = prev {
                 draw_aa_line(fb, lx, ly, px, py, 0.78, rgb, a);
             }
             prev = Some((px, py));
         }
     }
+}
+
+/// Clean `1.5px` monochrome Wi-Fi Off symbol with diagonal slash.
+pub fn draw_sym_wifi_off(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_sym_wifi(fb, cx, cy, rgb, (alpha as u32 * 45 / 100) as u8);
+    draw_aa_line(fb, cx - 6.0, cy - 5.0, cx + 6.0, cy + 5.0, 0.88, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome speaker + sound waves symbol.
@@ -1043,6 +1462,47 @@ pub fn draw_sym_sound(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: 
     draw_aa_line(fb, cx + 4.0, cy, cx + 3.0, cy + 2.5, 0.75, rgb, alpha);
     draw_aa_line(fb, cx + 5.2, cy - 4.4, cx + 6.6, cy, 0.72, rgb, (alpha as u32 * 80 / 100) as u8);
     draw_aa_line(fb, cx + 6.6, cy, cx + 5.2, cy + 4.4, 0.72, rgb, (alpha as u32 * 80 / 100) as u8);
+}
+
+/// Clean `1.5px` monochrome muted speaker symbol with crisp `x` / slash.
+pub fn draw_sym_sound_muted(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    let dim_a = (alpha as u32 * 60 / 100) as u8;
+    draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 3.2, cy - 2.0, 0.78, rgb, dim_a);
+    draw_aa_line(fb, cx - 6.0, cy + 2.0, cx - 3.2, cy + 2.0, 0.78, rgb, dim_a);
+    draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 6.0, cy + 2.0, 0.78, rgb, dim_a);
+    draw_aa_line(fb, cx - 3.2, cy - 2.0, cx + 0.5, cy - 5.2, 0.78, rgb, dim_a);
+    draw_aa_line(fb, cx - 3.2, cy + 2.0, cx + 0.5, cy + 5.2, 0.78, rgb, dim_a);
+    draw_aa_line(fb, cx + 0.5, cy - 5.2, cx + 0.5, cy + 5.2, 0.78, rgb, dim_a);
+    draw_aa_line(fb, cx + 2.6, cy - 2.8, cx + 6.6, cy + 2.8, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 6.6, cy - 2.8, cx + 2.6, cy + 2.8, 0.85, rgb, alpha);
+}
+
+/// Clean compact media playback symbols (`prev`, `next`, `play`, `pause`).
+pub fn draw_sym_media_prev(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 3.5, cy - 4.0, cx - 2.0, cy, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 2.0, cy, cx + 3.5, cy + 4.0, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 3.5, cy - 4.0, cx + 3.5, cy + 4.0, 0.85, rgb, alpha);
+}
+
+pub fn draw_sym_media_next(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx + 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 3.5, cy - 4.0, cx + 2.0, cy, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 2.0, cy, cx - 3.5, cy + 4.0, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 3.5, cy - 4.0, cx - 3.5, cy + 4.0, 0.85, rgb, alpha);
+}
+
+pub fn draw_sym_media_play(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    for dy in -5i32..=5 {
+        let frac = 1.0 - (dy.abs() as f32) / 5.2;
+        let x1 = cx - 3.0 + (frac * 7.5);
+        draw_aa_line(fb, cx - 3.0, cy + dy as f32, x1, cy + dy as f32, 0.75, rgb, alpha);
+    }
+}
+
+pub fn draw_sym_media_pause(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    fill_rounded_rect(fb, (cx - 4.0) as i32, (cy - 5.0) as i32, 3, 10, 1.0, rgb, alpha);
+    fill_rounded_rect(fb, (cx + 1.5) as i32, (cy - 5.0) as i32, 3, 10, 1.0, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome battery outline with proportional monochrome charge fill.
@@ -1121,13 +1581,51 @@ pub fn draw_sym_download(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alph
     draw_aa_line(fb, cx + 2.8, cy + 0.6, cx, cy + 3.4, 0.78, rgb, alpha);
 }
 
+/// Clean scalable monochrome Trash can symbol (with optional full-paper indicator!).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sym_trash_scaled(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    rgb: u32,
+    accent: u32,
+    alpha: u8,
+    has_items: bool,
+) {
+    let s = scale.clamp(0.8, 2.0);
+    let sw = (0.78 * s).clamp(0.75, 1.35);
+    if has_items {
+        fill_rounded_rect(
+            fb,
+            (cx - 3.4 * s) as i32,
+            (cy - 3.0 * s) as i32,
+            (6.8 * s).round().max(4.0) as i32,
+            (8.6 * s).round().max(5.0) as i32,
+            1.6 * s,
+            accent,
+            68,
+        );
+    }
+    draw_aa_line(fb, cx - 6.0 * s, cy - 4.2 * s, cx + 6.0 * s, cy - 4.2 * s, sw, rgb, alpha);
+    draw_aa_line(fb, cx - 2.2 * s, cy - 6.2 * s, cx + 2.2 * s, cy - 6.2 * s, sw, rgb, alpha);
+    draw_rounded_border(
+        fb,
+        (cx - 4.6 * s) as i32,
+        (cy - 4.0 * s) as i32,
+        (9.2 * s).round().max(6.0) as i32,
+        (11.0 * s).round().max(7.0) as i32,
+        1.8 * s,
+        rgb,
+        alpha,
+    );
+    draw_aa_line(fb, cx - 1.6 * s, cy - 1.2 * s, cx - 1.6 * s, cy + 4.2 * s, sw * 0.88, rgb, alpha);
+    draw_aa_line(fb, cx + 1.6 * s, cy - 1.2 * s, cx + 1.6 * s, cy + 4.2 * s, sw * 0.88, rgb, alpha);
+}
+
 /// Clean `1.5px` monochrome Trash can outline symbol.
 pub fn draw_sym_trash(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
-    draw_aa_line(fb, cx - 6.0, cy - 4.2, cx + 6.0, cy - 4.2, 0.78, rgb, alpha);
-    draw_aa_line(fb, cx - 2.2, cy - 6.2, cx + 2.2, cy - 6.2, 0.78, rgb, alpha);
-    draw_rounded_border(fb, (cx - 4.5) as i32, (cy - 4.0) as i32, 9, 11, 1.8, rgb, alpha);
-    draw_aa_line(fb, cx - 1.5, cy - 1.2, cx - 1.5, cy + 4.2, 0.68, rgb, alpha);
-    draw_aa_line(fb, cx + 1.5, cy - 1.2, cx + 1.5, cy + 4.2, 0.68, rgb, alpha);
+    draw_sym_trash_scaled(fb, cx, cy, 1.0, rgb, rgb, alpha, false);
 }
 
 /// Clean `1.5px` monochrome Apple Notes `square.and.pencil` symbol.
@@ -1432,10 +1930,9 @@ pub fn draw_sym_diamond(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u3
     fill_aa_circle(fb, cx, cy, (r * 0.34).max(1.2), rgb, alpha);
 }
 
-/// Ribbon-less Brushed Platinum & Sapphire Blue Precision Engineering Seal (`0..12`).
-/// Renders brushed silver/platinum outer bevel + deep sapphire blue enamel core (`#0E284C` → `#0A84FF`)
-/// with luminous `#F8FAFC` / `#38BDF8` architectural geometry (ZERO coarse yellow medals!).
-pub fn draw_sym_signet_seal(
+/// Ribbon-less Theme-Harmonized Precision Engineering Seal (`0..12`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sym_signet_seal_themed(
     fb: &mut [u8; FB_LEN],
     cx: f32,
     cy: f32,
@@ -1443,26 +1940,31 @@ pub fn draw_sym_signet_seal(
     variant: u8,
     metal_rgb: u32,
     unlocked: bool,
+    accent_rgb: u32,
+    is_light: bool,
 ) {
     let d = (r * 2.0).round() as i32;
     let ox = (cx - r).round() as i32;
     let oy = (cy - r).round() as i32;
     if unlocked {
-        // Brushed platinum outer ring + deep sapphire enamel interior + luminous glacier-blue sheen
-        fill_aa_circle(fb, cx, cy, r, 0xCBD5E1, 250);
-        fill_aa_circle(fb, cx, cy, (r - 2.6).max(4.0), 0x10274A, 255);
-        fill_aa_circle(fb, cx, cy - r * 0.16, (r * 0.72).max(3.0), metal_rgb, 96);
+        // Brushed platinum outer ring + deep theme-harmonious enamel interior + accent sheen
+        fill_aa_circle(fb, cx, cy, r, if is_light { 0xE2E8F0 } else { 0xCBD5E1 }, 250);
+        fill_aa_circle(fb, cx, cy, (r - 2.6).max(4.0), if is_light { 0x1E293B } else { 0x111827 }, 255);
+        fill_aa_circle(fb, cx, cy - r * 0.16, (r * 0.72).max(3.0), metal_rgb, 92);
         draw_rounded_border(fb, ox, oy, d, d, r, 0xF8FAFC, 215);
         let ir = (r - 3.0).max(4.0);
         let id = (ir * 2.0).round() as i32;
-        draw_rounded_border(fb, (cx - ir).round() as i32, (cy - ir).round() as i32, id, id, ir, 0x38BDF8, 165);
+        draw_rounded_border(fb, (cx - ir).round() as i32, (cy - ir).round() as i32, id, id, ir, accent_rgb, 175);
+    } else if is_light {
+        fill_aa_circle(fb, cx, cy, r, 0xE2E8F0, 235);
+        draw_rounded_border(fb, ox, oy, d, d, r, 0x94A3B8, 120);
     } else {
-        fill_aa_circle(fb, cx, cy, r, 0x171B24, 215);
-        draw_rounded_border(fb, ox, oy, d, d, r, 0x94A3B8, 42);
+        fill_aa_circle(fb, cx, cy, r, 0x1A1F2B, 220);
+        draw_rounded_border(fb, ox, oy, d, d, r, 0x94A3B8, 48);
     }
 
-    let ink = if unlocked { 0xF8FAFC } else { 0x64748B };
-    let a: u8 = if unlocked { 250 } else { 125 };
+    let ink = if unlocked { 0xF8FAFC } else if is_light { 0x64748B } else { 0x7C889B };
+    let a: u8 = if unlocked { 250 } else { 165 };
     let s = r * 0.48;
     match variant % 12 {
         0 => {
@@ -1555,23 +2057,25 @@ pub fn draw_sym_signet_seal(
     }
 }
 
-/// Centered Brushed-Platinum + Glacier-Blue Circular Emblem for `Settings -> Software Update`.
-pub fn draw_software_update_emblem(
+/// Centered Theme-Harmonized Circular Emblem for `Settings -> Software Update`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_software_update_emblem_themed(
     fb: &mut [u8; FB_LEN],
     cx: f32,
     cy: f32,
     r: f32,
     tick_ms: u64,
     spinning: bool,
+    accent: u32,
+    is_light: bool,
 ) {
-    // Outer brushed platinum metallic bezel
-    fill_aa_circle(fb, cx, cy, r, 0xCBD5E1, 245);
-    fill_aa_circle(fb, cx, cy - r * 0.14, r * 0.92, 0xF8FAFC, 110);
-    // Deep sapphire-slate machined core
-    fill_aa_circle(fb, cx, cy, r * 0.80, 0x111A2B, 255);
-    // Inner glowing Glacier Blue halo ring
-    draw_ring_glow(fb, cx, cy, r * 0.78, 2.2, 0x38BDF8, 195);
-    // Crisp machined circular refresh arrow inside
+    // Soft ambient elevation shadow
+    fill_aa_circle(fb, cx, cy + 2.0, r + 1.5, 0x000000, if is_light { 28 } else { 85 });
+    // Sleek brushed metallic bezel + mode-harmonious core + active accent halo
+    fill_aa_circle(fb, cx, cy, r, if is_light { 0xFFFFFF } else { 0x1E2430 }, 252);
+    fill_aa_circle(fb, cx, cy, r * 0.84, if is_light { 0xF1F5F9 } else { 0x111620 }, 255);
+    draw_ring_glow(fb, cx, cy, r * 0.86, 1.8, accent, 210);
+    // Crisp high-res 48-segment anti-aliased refresh arc
     let ar = r * 0.44;
     let base_ang = if spinning {
         ((tick_ms % 900) as f32 / 900.0) * std::f32::consts::TAU
@@ -1580,7 +2084,8 @@ pub fn draw_software_update_emblem(
     };
     let start_a = base_ang - 0.55;
     let sweep = 4.95;
-    let segs = 28usize;
+    let segs = 48usize;
+    let arrow_col = if is_light { 0x0F172A } else { 0xF8FAFC };
     for i in 0..segs {
         let t0 = start_a + (i as f32 / segs as f32) * sweep;
         let t1 = start_a + ((i + 1) as f32 / segs as f32) * sweep;
@@ -1590,12 +2095,11 @@ pub fn draw_software_update_emblem(
             cy + t0.sin() * ar,
             cx + t1.cos() * ar,
             cy + t1.sin() * ar,
-            2.2,
-            0xF8FAFC,
-            252,
+            1.8,
+            arrow_col,
+            248,
         );
     }
-    // Tangent-aligned sharp arrowhead at the clockwise tip (`start_a + sweep`)
     let tip_a = start_a + sweep;
     let tx = cx + tip_a.cos() * ar;
     let ty = cy + tip_a.sin() * ar;
@@ -1603,15 +2107,14 @@ pub fn draw_software_update_emblem(
     let tang_y = tip_a.cos();
     let norm_x = tip_a.cos();
     let norm_y = tip_a.sin();
-    let back_x = tx - tang_x * 6.5;
-    let back_y = ty - tang_y * 6.5;
-    let w1x = back_x + norm_x * 4.6;
-    let w1y = back_y + norm_y * 4.6;
-    let w2x = back_x - norm_x * 4.6;
-    let w2y = back_y - norm_y * 4.6;
-    draw_aa_line(fb, tx, ty, w1x, w1y, 2.0, 0xF8FAFC, 255);
-    draw_aa_line(fb, tx, ty, w2x, w2y, 2.0, 0xF8FAFC, 255);
-    draw_aa_line(fb, w1x, w1y, w2x, w2y, 1.5, 0x38BDF8, 220);
+    let back_x = tx - tang_x * 5.8;
+    let back_y = ty - tang_y * 5.8;
+    let w1x = back_x + norm_x * 4.2;
+    let w1y = back_y + norm_y * 4.2;
+    let w2x = back_x - norm_x * 4.2;
+    let w2y = back_y - norm_y * 4.2;
+    draw_aa_line(fb, tx, ty, w1x, w1y, 1.8, accent, 255);
+    draw_aa_line(fb, tx, ty, w2x, w2y, 1.8, accent, 255);
 }
 
 /// Crisp vector magnifying glass search glyph.
@@ -1745,7 +2248,7 @@ pub fn draw_sparkline(
 }
 
 /// Draws a sculpted obsidian-and-gold analog horology watch dial (used by `Chronos`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_analog_clock_face(
     fb: &mut [u8; FB_LEN],
     cx: f32,
@@ -1784,8 +2287,56 @@ pub fn draw_analog_clock_face(
     fill_aa_circle(fb, cx, cy, 3.2, accent, 255);
 }
 
-/// Draws a live animated bar FFT audio spectrum (used by `Sonata Audio`).
+/// Native Tri-Mode analog watch dial for `Clock` (`Chronos`).
 #[allow(clippy::too_many_arguments)]
+pub fn draw_analog_clock_face_themed(
+    fb: &mut [u8; FB_LEN],
+    cx: f32,
+    cy: f32,
+    r: f32,
+    hours: f32,
+    minutes: f32,
+    seconds: f32,
+    pal: &crate::theme::ThemePalette,
+) {
+    let dial_bg = if pal.is_light {
+        0xFFFFFF
+    } else if pal.is_oled {
+        0x07090F
+    } else {
+        0x111520
+    };
+    let rim_col = if pal.is_light { pal.card_border } else { pal.accent };
+    let rim_a = if pal.is_light { 215 } else { 155 };
+    fill_aa_circle(fb, cx, cy, r + 2.5, rim_col, rim_a);
+    fill_aa_circle(fb, cx, cy, r, dial_bg, 252);
+    for k in 0..12 {
+        let ang = (k as f32) * (std::f32::consts::TAU / 12.0) - std::f32::consts::FRAC_PI_2;
+        let inner = if k % 3 == 0 { r * 0.72 } else { r * 0.82 };
+        let outer = r * 0.90;
+        let col = if k % 3 == 0 { pal.accent } else { pal.ink_tertiary };
+        draw_aa_line(
+            fb,
+            cx + ang.cos() * inner,
+            cy + ang.sin() * inner,
+            cx + ang.cos() * outer,
+            cy + ang.sin() * outer,
+            if k % 3 == 0 { 1.5 } else { 0.95 },
+            col,
+            235,
+        );
+    }
+    let h_ang = ((hours % 12.0) / 12.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let m_ang = ((minutes % 60.0) / 60.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let s_ang = ((seconds % 60.0) / 60.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    draw_aa_line(fb, cx, cy, cx + h_ang.cos() * (r * 0.50), cy + h_ang.sin() * (r * 0.50), 2.4, pal.ink_primary, 252);
+    draw_aa_line(fb, cx, cy, cx + m_ang.cos() * (r * 0.72), cy + m_ang.sin() * (r * 0.72), 1.7, pal.accent, 252);
+    draw_aa_line(fb, cx, cy, cx + s_ang.cos() * (r * 0.78), cy + s_ang.sin() * (r * 0.78), 0.95, pal.status_green, 250);
+    fill_aa_circle(fb, cx, cy, 3.4, pal.accent, 255);
+}
+
+/// Draws a live animated bar FFT audio spectrum (used by `Sonata Audio`).
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_bar_spectrum(
     fb: &mut [u8; FB_LEN],
     x: i32,
@@ -1817,7 +2368,80 @@ pub fn draw_bar_spectrum(
     }
 }
 
+/// Native Tri-Mode bar FFT spectrum for `Music` (`SonataAudio`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bar_spectrum_themed(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bars: &[f32],
+    pal: &crate::theme::ThemePalette,
+) {
+    if bars.is_empty() || w <= 8 || h <= 8 {
+        return;
+    }
+    let n = bars.len() as i32;
+    let slot = (w / n).max(4);
+    let bw = (slot - 4).max(2);
+    let low_col = if pal.is_light { 0x94A3B8 } else { pal.ink_tertiary };
+    for (i, &amp) in bars.iter().enumerate() {
+        let bh = ((amp.clamp(0.05, 1.0)) * (h as f32)) as i32;
+        let bx = x + (i as i32) * slot + 2;
+        let by = y + h - bh;
+        let col = if i >= (bars.len() * 2) / 3 {
+            pal.accent
+        } else if i >= bars.len() / 3 {
+            pal.accent_hi
+        } else {
+            low_col
+        };
+        fill_rounded_rect(fb, bx, by, bw, bh, 2.5, col, 240);
+    }
+}
+
+/// Blits an interactive RGBA pixel buffer (used by `Canvas Studio`) clipped strictly inside `(max_x, max_y)`!
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgba_canvas_clipped(
+    fb: &mut [u8; FB_LEN],
+    dst_x: i32,
+    dst_y: i32,
+    cw: usize,
+    ch: usize,
+    pixels: &[u8],
+    max_x: i32,
+    max_y: i32,
+) {
+    if pixels.len() < cw * ch * 4 {
+        return;
+    }
+    let lim_x = max_x.min(WIDTH as i32);
+    let lim_y = max_y.min(HEIGHT as i32);
+    for sy in 0..ch {
+        let py = dst_y + sy as i32;
+        if py < 0 || py >= lim_y {
+            continue;
+        }
+        let dst_row = (py as usize) * WIDTH * 4;
+        let src_row = sy * cw * 4;
+        for sx in 0..cw {
+            let px = dst_x + sx as i32;
+            if px < 0 || px >= lim_x {
+                continue;
+            }
+            let so = src_row + sx * 4;
+            let doff = dst_row + (px as usize) * 4;
+            fb[doff] = pixels[so];
+            fb[doff + 1] = pixels[so + 1];
+            fb[doff + 2] = pixels[so + 2];
+            fb[doff + 3] = 255;
+        }
+    }
+}
+
 /// Blits an interactive RGBA pixel buffer (used by `Canvas Studio`) clipped cleanly inside `(dst_x, dst_y)`.
+#[allow(dead_code)]
 pub fn blit_rgba_canvas(
     fb: &mut [u8; FB_LEN],
     dst_x: i32,
@@ -1916,6 +2540,7 @@ pub fn blit_genie_window(
     progress: f32,
     mode: u8,
     accent_rgb: u32,
+    radius: f32,
 ) {
     if snap_w < 4 || snap_h < 4 || snap.len() < snap_w * snap_h * 4 {
         return;
@@ -2008,7 +2633,6 @@ pub fn blit_genie_window(
         let sy = (sy_f as usize).min(snap_h - 1);
         let src_row = sy * snap_w * 4;
         let dst_row = py * WIDTH * 4;
-        let check_corner = sy < 18 || sy + 18 >= snap_h;
         let inv_span_x = 1.0 / span_x;
 
         for px in x0..x1 {
@@ -2023,9 +2647,12 @@ pub fn blit_genie_window(
             let edge_r = (rx - px_f).clamp(0.0, 1.2) / 1.2;
             cov *= edge_l.min(edge_r);
 
-            // Preserve crisp rounded 16px corners in source window space
-            if check_corner && (sx < 18 || sx + 18 >= snap_w) {
-                let d = rounded_rect_sdf(sx_f, sy_f, hx, hy, hx, hy, 16.0);
+            // Preserve crisp rounded window corners matching current `pal.radius` (`Sharp`/`Smooth`/`Fluid`)!
+            let corner_band = (radius.ceil() as usize).saturating_add(2).max(10);
+            if (sy < corner_band || sy + corner_band >= snap_h)
+                && (sx < corner_band || sx + corner_band >= snap_w)
+            {
+                let d = rounded_rect_sdf(sx_f, sy_f, hx, hy, hx, hy, radius.clamp(6.0, 22.0));
                 if d >= 0.8 {
                     continue;
                 }
@@ -2237,6 +2864,8 @@ pub fn draw_glass_orb_3d(
     core_rgb: u32,
     edge_rgb: u32,
     selected: bool,
+    ring_rgb: u32,
+    light_surface: bool,
 ) {
     let cr = ((core_rgb >> 16) & 0xFF) as f32;
     let cg = ((core_rgb >> 8) & 0xFF) as f32;
@@ -2299,11 +2928,15 @@ pub fn draw_glass_orb_3d(
         }
     }
 
+    if light_surface {
+        // Subtle crisp outline so bright/translucent orbs never blend into porcelain Day glass
+        draw_ring_glow(fb, cx, cy, radius + 0.5, 0.9, 0x0F172A, 42);
+    }
     if selected {
-        draw_ring_glow(fb, cx, cy, radius + 4.5, 1.6, 0xE0F2FE, 235);
-        // Crisp centered checkmark
-        let dark_ink = (cr * 0.3 + cg * 0.59 + cb * 0.11) > 190.0;
-        let chk_col = if dark_ink { 0x0B1220 } else { 0xFFFFFF };
+        draw_ring_glow(fb, cx, cy, radius + 4.2, 1.8, ring_rgb, 240);
+        // Crisp centered checkmark using WCAG relative luminance against orb core
+        let dark_ink = (cr * 0.299 + cg * 0.587 + cb * 0.114) > 165.0;
+        let chk_col = if dark_ink { 0x071320 } else { 0xFFFFFF };
         let s = radius * 0.36;
         draw_aa_line(fb, cx - s * 0.9, cy + s * 0.05, cx - s * 0.15, cy + s * 0.85, 1.4, chk_col, 255);
         draw_aa_line(fb, cx - s * 0.15, cy + s * 0.85, cx + s * 1.0, cy - s * 0.72, 1.4, chk_col, 255);
@@ -2342,7 +2975,7 @@ fn draw_calligraphic_quad(
 
 /// Draws the flowing silver-ice calligraphic Bezier vector **`Ammqr OS`** signature wordmark
 /// (matching the exact top-left handwritten signature in Launch Film Scene 2!).
-pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32, rgb: u32) {
+pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32, rgb: u32, glow_rgb: u32) {
     // Subtle cyan glow underneath signature strokes
     type QuadStroke = ((f32, f32), (f32, f32), (f32, f32), f32, f32);
     let strokes: &[QuadStroke] = &[
@@ -2377,7 +3010,7 @@ pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32
         ((120.0, 15.5), (121.0, 22.5), (110.5, 21.5), 1.0, 0.75),
     ];
     for &(p0, p1, p2, w0, w1) in strokes {
-        draw_calligraphic_quad(fb, x, y, scale, p0, p1, p2, w0 * 1.9, w1 * 1.9, 0x38BDF8, 42);
+        draw_calligraphic_quad(fb, x, y, scale, p0, p1, p2, w0 * 1.9, w1 * 1.9, glow_rgb, 40);
     }
     for &(p0, p1, p2, w0, w1) in strokes {
         draw_calligraphic_quad(fb, x, y, scale, p0, p1, p2, w0, w1, rgb, 245);
@@ -2387,7 +3020,7 @@ pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32
 /// Renders the signature Scene-3 **glowing bidirectional turquoise-sapphire acoustic/oscilloscope
 /// CPU waveform** over a crisp dark navy telemetry grid (`1px rgba(56,189,248,0.08)`):
 /// `#00F0FF` bright center trace + mirrored sapphire/aqua vertical bloom envelope!
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_oscilloscope_wave(
     fb: &mut [u8; FB_LEN],
     x: i32,
@@ -2473,6 +3106,114 @@ pub fn draw_oscilloscope_wave(
     }
 }
 
+/// Native Tri-Mode (`Day` / `Night` / `Midnight`) bidirectional oscilloscope waveform.
+/// Reserves `top_inset` pixels at the top so header badges never collide with waveform peaks,
+/// and adapts background, grid, bloom, and core spine luminance natively without pixel inversion.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_oscilloscope_wave_themed(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    samples: &[f32],
+    phase_ms: u64,
+    pal: &crate::theme::ThemePalette,
+    top_inset: i32,
+    wave_tint: u32,
+) {
+    if samples.len() < 4 || w <= 16 || h <= 24 {
+        return;
+    }
+    let rad = pal.card_radius.min(12.0);
+    if pal.is_light {
+        fill_rounded_rect(fb, x, y, w, h, rad, pal.card_bg, 248);
+        draw_rounded_border(fb, x, y, w, h, rad, pal.card_border, pal.card_border_alpha);
+    } else if pal.is_oled {
+        draw_glass_panel_specular(fb, x, y, w, h, rad, 0x060910, 0x090D18, 250, wave_tint, 78);
+    } else {
+        draw_glass_panel_specular(fb, x, y, w, h, rad, 0x0B1322, 0x0F1A2E, 244, wave_tint, 84);
+    }
+
+    let plot_top = y + top_inset.clamp(6, (h / 3).max(6));
+    let plot_bot = y + h - 8;
+    let plot_h = (plot_bot - plot_top).max(16);
+
+    // Subtle telemetry grid restricted cleanly inside the rounded panel
+    let (grid_col, grid_a) = if pal.is_light {
+        (0x94A3B8, 42u8)
+    } else {
+        (wave_tint, 24u8)
+    };
+    let gx_step = (w / 10).max(24);
+    let mut gx = x + gx_step;
+    while gx < x + w - 6 {
+        fill_rect_alpha(fb, gx, plot_top, 1, plot_h, grid_col, grid_a);
+        gx += gx_step;
+    }
+    let gy_step = (plot_h / 4).max(14);
+    let mut gy = plot_top + gy_step;
+    while gy < plot_bot - 2 {
+        fill_rect_alpha(fb, x + 6, gy, w - 12, 1, grid_col, grid_a);
+        gy += gy_step;
+    }
+
+    let mid_y = plot_top + plot_h / 2;
+    let max_amp = ((plot_h / 2) - 4).max(6) as f32;
+    let n = samples.len();
+    let phase = (phase_ms as f32) * 0.0042;
+    let inner_x = x + 8;
+    let inner_w = (w - 16).max(4);
+
+    // Subtle horizontal zero-axis line
+    fill_rect_alpha(fb, inner_x, mid_y, inner_w, 1, wave_tint, if pal.is_light { 75 } else { 80 });
+
+    let (bloom_a, bar_col, bar_a, core_col, core_a, top_line_col, bot_line_col) = if pal.is_light {
+        (30u8, wave_tint, 130u8, wave_tint, 210u8, wave_tint, pal.accent_hi)
+    } else {
+        (36u8, wave_tint, 160u8, 0xE0F2FE, 215u8, 0x7DD3FC, wave_tint)
+    };
+
+    let mut prev_top: Option<(f32, f32)> = None;
+    let mut prev_bot: Option<(f32, f32)> = None;
+    for col in (0..inner_w).step_by(2) {
+        let u = (col as f32) / (inner_w as f32);
+        let idx_f = u * ((n - 1) as f32);
+        let i0 = (idx_f.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = idx_f - i0 as f32;
+        let base_s = samples[i0] * (1.0 - frac) + samples[i1] * frac;
+
+        let window = (u * std::f32::consts::PI).sin().powf(0.65);
+        let carrier = (u * 38.0 + phase).sin().abs() * 0.62
+            + (u * 82.0 - phase * 1.4).sin().abs() * 0.38;
+        let amp = ((0.14 + base_s * 0.86) * (0.35 + 0.65 * carrier) * window).clamp(0.06, 0.94);
+        let half_h = (amp * max_amp).round() as i32;
+
+        let px = inner_x + col;
+        if half_h > 1 {
+            fill_rect_alpha(fb, px, mid_y - half_h - 2, 2, (half_h + 2) * 2, wave_tint, bloom_a);
+            fill_rect_alpha(fb, px, mid_y - half_h, 1, half_h * 2, bar_col, bar_a);
+            let core_h = (half_h * 44) / 100;
+            if core_h > 0 {
+                fill_rect_alpha(fb, px, mid_y - core_h, 1, core_h * 2, core_col, core_a);
+            }
+        }
+        let top_pt = (px as f32, (mid_y - half_h) as f32);
+        let bot_pt = (px as f32, (mid_y + half_h) as f32);
+        if col % 4 == 0 {
+            if let Some((ptx, pty)) = prev_top {
+                draw_aa_line(fb, ptx, pty, top_pt.0, top_pt.1, 0.9, top_line_col, 225);
+            }
+            if let Some((pbx, pby)) = prev_bot {
+                draw_aa_line(fb, pbx, pby, bot_pt.0, bot_pt.1, 0.9, bot_line_col, 175);
+            }
+            prev_top = Some(top_pt);
+            prev_bot = Some(bot_pt);
+        }
+    }
+}
+
 /// Renders one of the 4 rounded `12px` volumetric sapphire silk-wave wallpaper thumbnail cards (`idx = 0..4`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_wallpaper_thumb(
@@ -2483,15 +3224,17 @@ pub fn draw_wallpaper_thumb(
     h: i32,
     idx: usize,
     selected: bool,
+    ring_rgb: u32,
 ) {
+    // Matches OS_THEMES[0..4] faithfully: 0=Day Glacier Sky, 1=Night Slate Sapphire, 2=Midnight OLED Violet, 3=Forest Emerald
     let (r0, g0, b0, r1, g1, b1, rib_r, rib_g, rib_b) = match idx % 4 {
-        0 => (5.0f32, 12.0, 28.0, 13.0, 34.0, 68.0, 34.0f32, 152.0, 248.0), // Sapphire Silk Waves
-        1 => (5.0, 7.0, 13.0, 15.0, 21.0, 34.0, 48.0, 96.0, 158.0),         // Obsidian Prism Fold
-        2 => (7.0, 15.0, 48.0, 20.0, 46.0, 118.0, 64.0, 168.0, 255.0),      // Royal Cobalt Bloom
-        _ => (12.0, 40.0, 76.0, 36.0, 110.0, 174.0, 170.0, 232.0, 255.0),   // Glacier Horizon Wave
+        0 => (59.0f32, 130.0, 196.0, 102.0, 199.0, 218.0, 217.0f32, 240.0, 250.0), // Day Glacier Sky
+        1 => (22.0, 29.0, 43.0, 42.0, 57.0, 80.0, 78.0, 119.0, 168.0),             // Night Slate Sapphire
+        2 => (6.0, 7.0, 12.0, 22.0, 20.0, 38.0, 139.0, 111.0, 232.0),              // Midnight OLED Violet
+        _ => (0.0, 46.0, 46.0, 10.0, 94.0, 88.0, 103.0, 232.0, 181.0),             // Forest Emerald Teal
     };
     if selected {
-        fill_rounded_rect(fb, x - 3, y - 3, w + 6, h + 6, 13.0, 0x38BDF8, 60);
+        fill_rounded_rect(fb, x - 3, y - 3, w + 6, h + 6, 13.0, ring_rgb, 68);
     }
     let rad = 10.0f32.min((w as f32) * 0.5).min((h as f32) * 0.5);
     let x0 = x.max(0);
@@ -2565,8 +3308,8 @@ pub fn draw_wallpaper_thumb(
         w,
         h,
         10.0,
-        if selected { 0x38BDF8 } else { 0x94A3B8 },
-        if selected { 245 } else { 88 },
+        if selected { ring_rgb } else { 0x94A3B8 },
+        if selected { 248 } else { 96 },
     );
 }
 
@@ -2873,115 +3616,4 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
 #[allow(dead_code)]
 pub fn synthesize_light_wallpaper(dst: &mut [u8; FB_LEN]) {
     synthesize_wallpaper_preset(0, dst);
-}
-
-/// Chromatic-preserving Glacier Light perceptual tone mapper for rendered window/overlay interiors.
-/// Converts dark obsidian/slate neutral UI backgrounds into pure `#FFFFFF`/`#F1F5F9` porcelain
-/// surfaces and white text into `#0F172A` deep slate ink while preserving saturated Fluent icons,
-/// photo thumbnails, sapphire blue buttons, emerald toggles, and status colors untouched!
-pub fn remap_rect_to_glacier_light(
-    fb: &mut [u8; FB_LEN],
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    radius: f32,
-) {
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(WIDTH as i32);
-    let y1 = (y + h).min(HEIGHT as i32);
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let rx = x as f32;
-    let ry = y as f32;
-    let rw = w as f32;
-    let rh = h as f32;
-    let r_clamped = radius.max(0.0).min(rw * 0.5).min(rh * 0.5);
-
-    for py in y0..y1 {
-        let fy = (py as f32 + 0.5) - (ry + rh * 0.5);
-        let row = (py as usize) * WIDTH * 4;
-        for px in x0..x1 {
-            if r_clamped > 0.5 {
-                let fx = (px as f32 + 0.5) - (rx + rw * 0.5);
-                let qx = fx.abs() - (rw * 0.5 - r_clamped);
-                let qy = fy.abs() - (rh * 0.5 - r_clamped);
-                let r_in = (r_clamped - 0.75).max(0.0);
-                if qx > 0.0 && qy > 0.0 && (qx * qx + qy * qy) > (r_in * r_in) {
-                    continue;
-                }
-            }
-            let off = row + (px as usize) * 4;
-            let r = fb[off] as i32;
-            let g = fb[off + 1] as i32;
-            let b = fb[off + 2] as i32;
-            let max_c = r.max(g).max(b);
-            let min_c = r.min(g).min(b);
-            let chroma = max_c - min_c;
-            let lum = (r * 77 + g * 150 + b * 29) >> 8;
-
-            // 1. Deep dark neutral/navy window & card surfaces -> crisp pure `#FFFFFF` / `#F8FAFC` porcelain (NO pale-blue wash!)
-            if lum < 24 && chroma <= 32 {
-                let v = (255 - (24 - lum) / 5).clamp(248, 255) as u8;
-                fb[off] = v;
-                fb[off + 1] = v;
-                fb[off + 2] = 255;
-                continue;
-            }
-            if lum < 42 && chroma <= 36 {
-                let v = (248 - ((lum - 24) * 8) / 18).clamp(238, 249) as u8;
-                fb[off] = v;
-                fb[off + 1] = (v + 2).min(252);
-                fb[off + 2] = v.saturating_add(6);
-                continue;
-            }
-
-            // 2. Genuine dark sapphire selection pills (`#0E284B`, `#112C4E`, `#133460` where b - r >= 34) ->
-            // luminous Glacier Ice selection tint (`#DBEAFE`) with 11:1 dark text contrast!
-            if lum < 92 && b > r + 32 && chroma < 130 {
-                fb[off] = (218 + lum / 8).clamp(216, 236) as u8;
-                fb[off + 1] = (236 + lum / 10).clamp(234, 247) as u8;
-                fb[off + 2] = 254;
-                continue;
-            }
-
-            // 3. Preserve saturated colorful artwork, buttons, icons, toggles, and thumbnails!
-            if chroma >= 48 {
-                // Smoothly deepen bright cyan/sky accents on white so antialiased text stays razor-sharp & readable
-                if b > r + 36 && g > 130 && lum > 120 {
-                    let scale = if lum > 165 { 56 } else { 70 };
-                    fb[off] = ((r * 28) / 100).clamp(0, 255) as u8;
-                    fb[off + 1] = ((g * scale) / 100).clamp(0, 255) as u8;
-                    fb[off + 2] = ((b * 82) / 100).clamp(0, 255) as u8;
-                } else if g > r + 34 && g > 145 && lum > 135 {
-                    fb[off] = ((r * 35) / 100).clamp(0, 255) as u8;
-                    fb[off + 1] = ((g * 62) / 100).clamp(0, 255) as u8;
-                    fb[off + 2] = ((b * 64) / 100).clamp(0, 255) as u8;
-                }
-                continue;
-            }
-
-            // 4. Neutral text & slate dividers -> crisp Apple Light ramp (`#0F172A` ink, `#475569` muted, `#CBD5E1` hairlines)
-            let inv = 255 - lum;
-            let mapped = if lum < 74 {
-                // Subtle borders & dividers -> `#CBD5E1`..`#E2E8F0`
-                234 - ((lum - 40).max(0) * 40) / 34
-            } else if lum > 192 {
-                // Bright white text -> razor-sharp `#0F172A` deep slate ink
-                15 + ((255 - lum) * 34) / 63
-            } else {
-                // Muted secondary text -> crisp readable `#475569`..`#64748B`
-                (inv * 78 / 100).clamp(26, 152)
-            };
-
-            let nr = mapped.clamp(15, 255) as u8;
-            let ng = (mapped + 4).clamp(23, 255) as u8;
-            let nb = (mapped + 14).clamp(42, 255) as u8;
-            fb[off] = nr;
-            fb[off + 1] = ng;
-            fb[off + 2] = nb;
-        }
-    }
 }
