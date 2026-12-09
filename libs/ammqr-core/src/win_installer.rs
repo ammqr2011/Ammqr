@@ -96,6 +96,15 @@ impl DllOverrideMode {
             Self::NativeOnly => "native",
         }
     }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::BuiltinThenNative => Self::NativeThenBuiltin,
+            Self::NativeThenBuiltin => Self::BuiltinOnly,
+            Self::BuiltinOnly => Self::NativeOnly,
+            Self::NativeOnly => Self::BuiltinThenNative,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -222,6 +231,18 @@ impl WineBottle {
         self.dll_overrides.insert(dll.to_ascii_lowercase(), mode);
     }
 
+    pub fn cycle_dll_override(&mut self, dll: &str) -> DllOverrideMode {
+        let key = dll.to_ascii_lowercase();
+        let next = self
+            .dll_overrides
+            .get(&key)
+            .copied()
+            .unwrap_or(DllOverrideMode::BuiltinThenNative)
+            .next();
+        self.dll_overrides.insert(key, next);
+        next
+    }
+
     pub fn take_cow_snapshot(&mut self) -> u64 {
         self.snapshot_epoch += 1;
         self.snapshot_epoch
@@ -258,8 +279,12 @@ impl WineBottleManager {
         let mut prod = WineBottle::new_default("productivity", "Productivity & Utilities");
         prod.disk_used_mib = 112;
         prod.uninstall_registry.insert(
-            String::from("WinRAR"),
+            String::from("winrar"),
             String::from("C:\\Program Files\\WinRAR\\Uninstall.exe"),
+        );
+        prod.uninstall_registry.insert(
+            String::from("chrome"),
+            String::from("C:\\Program Files\\Google\\Chrome\\Application\\Uninstall.exe"),
         );
 
         let mut gaming = WineBottle::new_default("gaming-dx12", "Gaming (DX12 / VKD3D)");
@@ -431,7 +456,8 @@ impl WineBottleManager {
         if let Some(bottle) = self.bottles.iter_mut().find(|b| b.slug == removed.bottle_slug) {
             bottle.virtual_files.remove(&removed.exe_win_path);
             bottle.uninstall_registry.remove(&removed.slug);
-            bottle.disk_used_mib = bottle.disk_used_mib.saturating_sub(2);
+            let reclaim_mib = ((removed.installed_bytes / 1_048_576) as u32).max(2);
+            bottle.disk_used_mib = bottle.disk_used_mib.saturating_sub(reclaim_mib);
         }
         self.total_clean_uninstalls += 1;
         Ok(removed)

@@ -252,8 +252,12 @@ pub struct SealToast {
     pub id: SealId,
     pub title: String,
     pub latin: String,
-    /// Remaining ticks (~180 ticks = 3.0s at 60 FPS)
+    /// Remaining ticks (~180 ticks = 3.0s at 60 FPS, retained for legacy callers)
     pub remaining_ticks: u32,
+    /// FPS-independent remaining wall-clock duration in milliseconds (`3000ms` default)
+    pub remaining_ms: u32,
+    /// Total duration in milliseconds for smooth fade-in / fade-out envelope
+    pub total_ms: u32,
 }
 
 /// Offline-first event-driven `achievementd` daemon.
@@ -328,6 +332,8 @@ impl AchievementDaemon {
                 title: meta.name.to_string(),
                 latin: meta.latin.to_string(),
                 remaining_ticks: 180,
+                remaining_ms: 3000,
+                total_ms: 3000,
             };
             if self.active_toast.is_none() {
                 self.active_toast = Some(toast);
@@ -379,11 +385,14 @@ impl AchievementDaemon {
     }
 
     pub fn tick_toasts(&mut self) {
+        self.tick_toasts_ms(16);
+    }
+
+    pub fn tick_toasts_ms(&mut self, dt_ms: u32) {
         if let Some(ref mut t) = self.active_toast {
-            if t.remaining_ticks > 0 {
-                t.remaining_ticks -= 1;
-            }
-            if t.remaining_ticks == 0 {
+            t.remaining_ms = t.remaining_ms.saturating_sub(dt_ms);
+            t.remaining_ticks = t.remaining_ms / 16;
+            if t.remaining_ms == 0 {
                 self.active_toast = if !self.toast_queue.is_empty() {
                     Some(self.toast_queue.remove(0))
                 } else {

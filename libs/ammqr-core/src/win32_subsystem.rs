@@ -2320,7 +2320,12 @@ impl Win32Subsystem {
     /// Renders a top-level Win32 window and all of its child controls (`EDIT`, `BUTTON`, `STATIC`, `LISTBOX`)
     /// directly onto the window's live pixel `Canvas` using `gdi32` + `vector_font` anti-aliased glyphs!
     pub fn paint_window_tree(&mut self, top_hwnd: u64) -> usize {
-        let Some((w, h, bg)) = self
+        self.paint_window_tree_themed(top_hwnd, false, 0x0284C7)
+    }
+
+    /// Theme-aware variant rendering native Day, Night, and Midnight OLED surfaces with WCAG-AA contrast!
+    pub fn paint_window_tree_themed(&mut self, top_hwnd: u64, dark_mode: bool, accent_rgb: u32) -> usize {
+        let Some((w, h, win_bg)) = self
             .windows
             .get(&top_hwnd)
             .map(|win| (win.rect.w, win.rect.h, win.bg_color))
@@ -2328,9 +2333,16 @@ impl Win32Subsystem {
             return 0;
         };
 
+        let outer_bg = if dark_mode { 0x0B0F18 } else { win_bg };
+        let outer_border = if dark_mode { 0x263042 } else { 0xCBD5E1 };
+        let edit_bg = if dark_mode { 0x111722 } else { 0xFFFFFF };
+        let edit_border_idle = if dark_mode { 0x334155 } else { 0x94A3B8 };
+        let edit_ink = if dark_mode { 0xF1F5F9 } else { 0x0F172A };
+        let sel_bg = if dark_mode { 0x1E3A5F } else { 0xBAE6FD };
+
         let mut canvas = Canvas::new(w, h);
-        GdiEngine::fill_rect_on(&mut canvas, Rect::new(0, 0, w, h), bg);
-        GdiEngine::stroke_rect_on(&mut canvas, Rect::new(0, 0, w, h), 0xCBD5E1);
+        GdiEngine::fill_rect_on(&mut canvas, Rect::new(0, 0, w, h), outer_bg);
+        GdiEngine::stroke_rect_on(&mut canvas, Rect::new(0, 0, w, h), outer_border);
 
         let children: Vec<u64> = self
             .window_order
@@ -2347,8 +2359,8 @@ impl Win32Subsystem {
             let r = child.rect;
             match child.kind {
                 ControlKind::Edit => {
-                    GdiEngine::fill_rect_on(&mut canvas, r, 0xFFFFFF);
-                    let border = if focused == cid { 0x0284C7 } else { 0x94A3B8 };
+                    GdiEngine::fill_rect_on(&mut canvas, r, edit_bg);
+                    let border = if focused == cid { accent_rgb } else { edit_border_idle };
                     GdiEngine::stroke_rect_on(&mut canvas, r, border);
                     if let Some(ref e) = child.edit {
                         let text = e.text();
@@ -2368,14 +2380,14 @@ impl Win32Subsystem {
                                 let sel_part: String = line.chars().skip(hi_s).take(hi_e - hi_s).collect();
                                 let sx = r.x + 8 + vector_font::measure_text(&prefix, 15, false);
                                 let sw = vector_font::measure_text(&sel_part, 15, false).max(6);
-                                GdiEngine::fill_rect_on(&mut canvas, Rect::new(sx, ly - 1, sw, 18), 0xBAE6FD);
+                                GdiEngine::fill_rect_on(&mut canvas, Rect::new(sx, ly - 1, sw, 18), sel_bg);
                             }
-                            GdiEngine::draw_text_on(&mut canvas, r.x + 8, ly, line, 0x0F172A, 15, false);
+                            GdiEngine::draw_text_on(&mut canvas, r.x + 8, ly, line, edit_ink, 15, false);
                             // Caret bar on focused line
                             if focused == cid && e.caret >= char_cursor && e.caret <= char_cursor + line_len {
                                 let before: String = line.chars().take(e.caret - char_cursor).collect();
                                 let cx = r.x + 8 + vector_font::measure_text(&before, 15, false);
-                                GdiEngine::fill_rect_on(&mut canvas, Rect::new(cx, ly, 2, 16), 0x0284C7);
+                                GdiEngine::fill_rect_on(&mut canvas, Rect::new(cx, ly, 2, 16), accent_rgb);
                             }
                             char_cursor += line_len + 1;
                             ly += 20;
