@@ -15,6 +15,8 @@ export class DockerRuntime {
     const c = this.cfg;
     const mem = `${c.memoryMb}m`;
     const isTmpfs = c.prefixMode === 'tmpfs';
+    // Podman rejects uid=/gid= tmpfs options; on podman use a world-writable sticky scratch dir (container is private, single user, no network).
+    const tmpfsOwn = c.tmpfsNoOwner ? 'mode=1777' : 'uid=10001,gid=10001,mode=0700';
     const winePrefix = isTmpfs ? '/home/wineuser/bottle' : '/opt/bottles/default-software';
     const args = [
       'run', '-d', '--rm',
@@ -41,8 +43,8 @@ export class DockerRuntime {
       '--stop-timeout', '1',
       // --- ephemeral RAM-backed scratch mounts ---
       '--tmpfs', '/tmp:rw,nosuid,nodev,size=128m,mode=1777',
-      ...(isTmpfs ? ['--tmpfs', `/home/wineuser:rw,exec,nosuid,nodev,size=${c.tmpfsMb}m,uid=10001,gid=10001,mode=0700`] : []),
-      '--tmpfs', `/session:rw,exec,nosuid,nodev,size=${Math.ceil(c.maxUploadBytes / 1048576) + 32}m,uid=10001,gid=10001,mode=0700`,
+      ...(isTmpfs ? ['--tmpfs', `/home/wineuser:rw,exec,nosuid,nodev,size=${c.tmpfsMb}m,${tmpfsOwn}`] : []),
+      '--tmpfs', `/session:rw,exec,nosuid,nodev,size=${Math.ceil(c.maxUploadBytes / 1048576) + 32}m,${tmpfsOwn}`,
       '-e', `PREFIX_MODE=${c.prefixMode}`,
       '-e', `WINEPREFIX=${winePrefix}`,
       '-e', `SESSION_TTL=${ttlSec}`,

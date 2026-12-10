@@ -60,6 +60,7 @@ export function loadConfig(env = process.env) {
     image: str('BRIDGE_SESSION_IMAGE', 'ammqr-bottle-session:latest'),
     containerPrefix: str('BRIDGE_CONTAINER_PREFIX', 'ammqr-bottle-'),
     prefixMode,
+    tmpfsNoOwner: str('BRIDGE_TMPFS_NO_OWNER', '0') === '1',
     network: str('BRIDGE_CONTAINER_NETWORK', 'none'),
     dockerRuntime: str('BRIDGE_DOCKER_RUNTIME', ''),
     memoryMb: int('BRIDGE_CONTAINER_MEMORY_MB', 1536, { min: 256 }),
