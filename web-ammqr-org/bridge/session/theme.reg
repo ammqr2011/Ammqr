@@ -1,0 +1,91 @@
+Windows Registry Editor Version 5.00
+
+; Report Windows 10 22H2 (build 19045) to modern 32-bit and 64-bit installers
+[HKEY_CURRENT_USER\Software\Wine]
+"Version"="win10"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
+"CurrentVersion"="6.3"
+"CurrentBuild"="19045"
+"CurrentBuildNumber"="19045"
+"ProductName"="Windows 10 Pro"
+
+; Sharp metric-compatible UI font substitutions (Liberation Sans = Arial/Segoe UI metrics)
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
+"MS Shell Dlg"="Liberation Sans"
+"MS Shell Dlg 2"="Liberation Sans"
+"Tahoma"="Liberation Sans"
+"Segoe UI"="Liberation Sans"
+"Segoe UI Semibold"="Liberation Sans"
+"Microsoft Sans Serif"="Liberation Sans"
+"MS Sans Serif"="Liberation Sans"
+"Helvetica"="Liberation Sans"
+"Arial"="Liberation Sans"
+"Times New Roman"="Liberation Serif"
+"Courier"="Liberation Mono"
+"Courier New"="Liberation Mono"
+"Consolas"="DejaVu Sans Mono"
+
+; Register installed Liberation & DejaVu TrueType faces in Win32 Fonts table
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts]
+"Liberation Sans (TrueType)"="LiberationSans-Regular.ttf"
+"Liberation Sans Bold (TrueType)"="LiberationSans-Bold.ttf"
+"Liberation Sans Italic (TrueType)"="LiberationSans-Italic.ttf"
+"Liberation Sans Bold Italic (TrueType)"="LiberationSans-BoldItalic.ttf"
+"Liberation Serif (TrueType)"="LiberationSerif-Regular.ttf"
+"Liberation Serif Bold (TrueType)"="LiberationSerif-Bold.ttf"
+"Liberation Mono (TrueType)"="LiberationMono-Regular.ttf"
+"DejaVu Sans (TrueType)"="DejaVuSans.ttf"
+"DejaVu Sans Bold (TrueType)"="DejaVuSans-Bold.ttf"
+"DejaVu Sans Mono (TrueType)"="DejaVuSansMono.ttf"
+
+; ClearType RGB sub-pixel smoothing + 96 DPI crisp 1:1 scaling
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000002
+"FontSmoothingGamma"=dword:00000578
+"FontSmoothingOrientation"=dword:00000001
+"LogPixels"=dword:00000060
+
+[HKEY_CURRENT_USER\Software\Wine\Fonts]
+"LogPixels"=dword:00000060
+
+; Modern Win10/11 Ice-Porcelain dialog surface + Ammqr Glacier Sapphire (#0EA5E9) accent highlight
+[HKEY_CURRENT_USER\Control Panel\Colors]
+"ActiveBorder"="56 189 248"
+"ActiveTitle"="11 20 38"
+"AppWorkSpace"="226 232 240"
+"Background"="11 20 38"
+"ButtonAlternateFace"="241 245 249"
+"ButtonDkShadow"="148 163 184"
+"ButtonFace"="244 246 249"
+"ButtonHilight"="255 255 255"
+"ButtonLight"="248 250 252"
+"ButtonShadow"="203 213 225"
+"ButtonText"="15 23 42"
+"Control"="244 246 249"
+"GradientActiveTitle"="15 28 51"
+"GradientInactiveTitle"="15 23 42"
+"GrayText"="100 116 139"
+"Hilight"="14 165 233"
+"HilightText"="255 255 255"
+"HotTrackingColor"="2 132 199"
+"InactiveBorder"="30 41 59"
+"InactiveTitle"="15 23 42"
+"InactiveTitleText"="148 163 184"
+"InfoText"="15 23 42"
+"InfoWindow"="248 250 252"
+"Menu"="248 250 252"
+"MenuBar"="244 246 249"
+"MenuHilight"="14 165 233"
+"MenuText"="15 23 42"
+"Scrollbar"="241 245 249"
+"TitleText"="248 250 252"
+"Window"="255 255 255"
+"WindowFrame"="148 163 184"
+"WindowText"="15 23 42"
+
+[HKEY_CURRENT_USER\Software\Wine\X11 Driver]
+"UseXRandR"="N"
+"Decorated"="Y"
+"Managed"="Y"

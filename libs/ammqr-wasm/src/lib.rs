@@ -15,11 +15,6 @@ use std::cell::UnsafeCell;
 
 use ammqr_abi::Errno;
 use ammqr_core::accounts::{AccountManager, zeroize_string};
-use ammqr_core::amwin::{
-    DxvkPipeline, PAGE_READWRITE, SUBSYSTEM_NATIVE_SYS, SUBSYSTEM_WINDOWS_GUI, WinProcess,
-    apply_pe_relocations, build_full_test_pe32_plus, detect_game_launch, parse_full_pe32_plus,
-    resolve_win32_imports,
-};
 use ammqr_core::app_bundle::{
     AppCleanerPlan, ClipboardPayload, DiskImageMounter, LaunchServicesRegistry,
     UniversalClipboard, WineBottleManager, build_minimal_udif_dmg,
@@ -32,14 +27,18 @@ use ammqr_core::archive_studio::{
 };
 use ammqr_core::crypto::Sha256;
 use ammqr_core::desktop_ux::OmniSpot;
-use ammqr_core::eac_attest::{EacPlatformState, verify_eac_v2_attestation};
-use ammqr_core::gpu_nvidia::{NvidiaGspConduit, PCI_VENDOR_NVIDIA, ReflexMode};
 use ammqr_core::linux_abi::{
     EM_X86_64, FUTEX_WAIT, FUTEX_WAKE, LinuxInitialStack, LinuxProcess, PROT_READ, PROT_WRITE,
     build_linux_test_elf64, parse_linux_elf64,
 };
-use ammqr_core::oracle_ai::{GameTelemetryPacket, OracleBandit, OracleContext, TelemetryConfig};
+use ammqr_core::oracle_ai::{OracleBandit, TelemetryConfig};
+use ammqr_core::pe_loader::{
+    BinaryKind, PeArch, identify_binary,
+};
 use ammqr_core::vt100::Vt100Screen;
+use ammqr_core::win_installer::{
+    DiscoveredProgram, InstalledWinApp,
+};
 
 use crate::app_registry::{
     APP_CATALOG, APP_COUNT, AppCategory, AppId, CATEGORY_LABELS, app_display_name, app_subtitle_i18n,
@@ -53,7 +52,7 @@ use crate::apps::settings_ui::{
     SettingsAction, SettingsAppState, SettingsOverlay, SettingsViewContext,
 };
 use crate::apps::setup_studio_ui::{SetupStudioAction, SetupStudioState};
-use crate::apps::wine_ui::WinePrismUiState;
+use crate::apps::wine_ui::{VfsExeCandidate, WinePrismUiState};
 use ammqr_core::ecosystem::{BetaChannel, SealId, SettingsCategory, SettingsSubpage};
 use ammqr_core::files_engine::{FilesViewMode, split_stem_ext};
 use crate::desktop_fs::{
@@ -61,7 +60,8 @@ use crate::desktop_fs::{
 };
 use crate::gfx::{
     FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, apply_display_postprocess, blit_genie_window,
-    blit_squircle_icon, compute_blurred_backdrop, draw_aa_line, draw_ammqr_diamond,
+    blit_squircle_icon, compute_blurred_backdrop, draw_aa_line,
+    draw_ammqr_diamond,
     draw_checkbox_themed, draw_dock_trash_icon, draw_file_icon, draw_file_icon_scaled_themed,
     draw_folder_icon, draw_folder_icon_scaled,
     draw_icon_file_sm, draw_icon_folder_sm, draw_icon_lock,
@@ -138,15 +138,15 @@ const STORE_CATALOG: [StoreCatalogEntry; 4] = [
         is_win_exe: false,
     },
     StoreCatalogEntry {
-        name: "WinRAR",
-        desc: "Extract and manage multi-part archives",
+        name: "Bottles",
+        desc: "Run Windows .exe & .msi apps in isolated prefixes",
         category: "Utilities",
-        size: "14.6 MB",
-        version: "7.11",
+        size: "18.4 MB",
+        version: "2.0.0",
         icon_app: AppId::ArchiveBox,
         app_idx: None,
-        launch_cmd: "run WinRAR.exe",
-        is_win_exe: true,
+        launch_cmd: "bottles",
+        is_win_exe: false,
     },
 ];
 
@@ -449,6 +449,8 @@ struct Desktop {
     clock_min: u8,
     clock_sec: u8,
     clock_sync_tick_ms: u64,
+    host_date: Option<(i32, u32, u32)>,
+    host_utc_offset_min: i32,
     atlas_rx_buf: Vec<u8>,
     locale: usize,
     high_contrast: bool,
@@ -487,10 +489,12 @@ struct Desktop {
     // v4.2 Brand-New macOS Sequoia `SettingsKit`, `Ammqr Account`, 12 `Ammqr Seals` & `Open Telemetry Commons`
     settings_app: SettingsAppState,
 
-    // v4.3 Brand-New Safari Sequoia + Arc `Atlas` Browser & Native Wayland `WinRAR`/`Chrome` WineBridge
+    // v4.3 Safari Sequoia + Arc `Atlas` Browser & Dual-Tier `Bottles` Windows Runtime
     atlas_app: AtlasAppState,
     wine_ui: WinePrismUiState,
     wine_rx_buf: Vec<u8>,
+    #[allow(dead_code)]
+    bottle_bridge_buf: Vec<u8>,
 
     // Warp/Ghostty Tabbed Command-Block ShellX
     shell_tabs: Vec<ShellTab>,
@@ -592,11 +596,15 @@ struct Desktop {
     toast_ttl_ms: u32,
     toast_total_ms: u32,
 
-    // Gaming Mode Slide-In HUD + Optional Collective AI Telemetry (Default: ON)
+    // Gaming Mode Slide-In HUD + Optional Collective AI Telemetry (Default: OFF)
     gaming_toast: GamingToast,
+    #[allow(dead_code)]
     telemetry_cfg: TelemetryConfig,
+    #[allow(dead_code)]
     oracle: OracleBandit,
+    #[allow(dead_code)]
     telemetry_sent_count: u32,
+    #[allow(dead_code)]
     last_telemetry_bytes: usize,
     pending_telemetry_json: String,
 
@@ -805,9 +813,7 @@ impl Desktop {
 
         let disk_mounter = DiskImageMounter::new();
 
-        let mut wine_bottles = WineBottleManager::new();
-        wine_bottles.create_cow_bottle("WinRAR");
-        wine_bottles.create_cow_bottle("GoogleChrome");
+        let wine_bottles = WineBottleManager::new();
 
         let mut clipboard = UniversalClipboard::default();
         clipboard.copy("Terminal", ClipboardPayload::Url("https://ammqr.org".into()));
@@ -831,7 +837,7 @@ impl Desktop {
         );
         let demo_rar5 = create_rar5_store(&[
             ArchiveInputFile {
-                name: "WinRAR-Readme.txt".into(),
+                name: "Archive-Notes.txt".into(),
                 data: b"Sample RAR archive supported natively in Files.".to_vec(),
             },
             ArchiveInputFile {
@@ -845,7 +851,7 @@ impl Desktop {
         desktop_ws.sync_from_files_engine(&files_app.engine, true, None);
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (init_wd, init_hr, init_mn, init_sc) = {
+        let (init_wd, init_hr, init_mn, init_sc, init_date) = {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -854,10 +860,17 @@ impl Desktop {
             // 1970-01-01 was Thursday (4)
             let wd = ((days + 4) % 7) as u8;
             let tod = secs % 86_400;
-            (wd, (tod / 3600) as u8, ((tod % 3600) / 60) as u8, (tod % 60) as u8)
+            let civil = crate::apps::clock_math::civil_from_days(days as i64);
+            (
+                wd,
+                (tod / 3600) as u8,
+                ((tod % 3600) / 60) as u8,
+                (tod % 60) as u8,
+                Some(civil),
+            )
         };
         #[cfg(target_arch = "wasm32")]
-        let (init_wd, init_hr, init_mn, init_sc) = (0u8, 0u8, 0u8, 0u8);
+        let (init_wd, init_hr, init_mn, init_sc, init_date) = (0u8, 0u8, 0u8, 0u8, None);
 
         Self {
             text: TextEngine::new(),
@@ -868,6 +881,8 @@ impl Desktop {
             clock_min: init_mn,
             clock_sec: init_sc,
             clock_sync_tick_ms: 0,
+            host_date: init_date,
+            host_utc_offset_min: 0,
             atlas_rx_buf: Vec::new(),
             locale: 0,
             high_contrast: false,
@@ -894,6 +909,7 @@ impl Desktop {
             atlas_app: AtlasAppState::new(),
             wine_ui: WinePrismUiState::new(),
             wine_rx_buf: Vec::new(),
+            bottle_bridge_buf: Vec::new(),
             shell_tabs: vec![bash_tab, initial_tab],
             active_shell_tab: 1,
             vault_section: 0, // 0=Applications, 1=Desktop, 2=Documents, 3=Downloads, 4=Trash
@@ -1377,31 +1393,23 @@ impl Desktop {
                 })
                 .collect();
 
-                // Append clean third-party installed apps (Chrome, WinRAR) without technical tags
-                for b in &self.launch_services.bundles {
-                    if b.bundle_id == "com.google.chrome" || b.bundle_id == "com.rarlab.winrar" {
-                        let clean_name = if b.bundle_id == "com.google.chrome" { "Chrome" } else { "WinRAR" };
-                        let slot = if b.bundle_id == "com.google.chrome" {
-                            AppId::NavisBrowser.icon_idx()
-                        } else {
-                            AppId::ArchiveBox.icon_idx()
-                        };
-                        apps.push(VaultEntry {
-                            name: clean_name.into(),
-                            path: b.bundle_path.clone(),
-                            modified: "Yesterday",
-                            size_label: if clean_name == "Chrome" { "142 MB" } else { "6.4 MB" },
-                            is_dir: false,
-                            silver: false,
-                            is_win_exe: false,
-                            aqp_icon_slot: Some(slot),
-                            app_idx: None,
-                            desktop_id: None,
-                            bundle_id: Some(b.bundle_id.clone()),
-                            arch_badge: None,
-                            preview: format!("{clean_name} · Version {}", b.version),
-                        });
-                    }
+                // Append real installed Bottle programs discovered or registered in `drive_c`
+                for app in &self.wine_ui.rt.bottles.apps {
+                    apps.push(VaultEntry {
+                        name: app.display_name.clone(),
+                        path: app.exe_win_path.clone(),
+                        modified: "Today",
+                        size_label: "Windows App",
+                        is_dir: false,
+                        silver: false,
+                        is_win_exe: true,
+                        aqp_icon_slot: None,
+                        app_idx: None,
+                        desktop_id: None,
+                        bundle_id: Some(format!("bottle.{}", app.slug)),
+                        arch_badge: Some(app.arch.short_id()),
+                        preview: format!("{} · Bottle: {}", app.exe_win_path, app.bottle_slug),
+                    });
                 }
                 apps
             }
@@ -1496,7 +1504,7 @@ impl Desktop {
                 mk("Quarterly Budget.csv", "Nov 28", "18 KB", false, false, "Category, Planned, Actual\nHardware, 1200, 1140\nStudio Lighting, 350, 320\nBooks & Reference, 180, 165"),
             ],
             3 => vec![
-                mk("WinRAR-Setup.dmg", "Today, 16:45", "3.7 MB", false, false, "Disk image ready to mount."),
+                mk("System-Tools.dmg", "Today, 16:45", "3.7 MB", false, false, "Disk image ready to mount."),
                 mk("Design-Assets.zip", "Today, 15:12", "4.2 MB", false, false, "Compressed archive containing 3 documents. Double-click to extract."),
                 mk("Photos-2026.rar", "Yesterday", "12.8 MB", false, false, "Archive containing 2 items. Double-click to extract."),
                 mk("Settings-Backup.json", "Nov 29", "1.4 KB", false, false, "{\n  \"appearance\": \"dark\",\n  \"accent\": \"#0A84FF\",\n  \"automaticUpdates\": true\n}"),
@@ -1575,6 +1583,178 @@ impl Desktop {
         self.toast(&format!("Opened “{name}” in Notes"));
     }
 
+    fn refresh_wine_vfs_candidates(&mut self) {
+        let mut candidates = Vec::new();
+        for node in self.files_app.engine.nodes.values() {
+            if node.trashed_from.is_some() || node.is_dir() || node.installed_win_path.is_some() {
+                continue;
+            }
+            let arch = match identify_binary(&node.content) {
+                BinaryKind::Pe { arch, is_dll: false, .. } if matches!(arch, PeArch::X86Wow64 | PeArch::X86_64) => arch,
+                BinaryKind::Msi => PeArch::MsiPackage,
+                _ => continue,
+            };
+            let loc = self
+                .files_app
+                .engine
+                .unix_path(node.parent_id.unwrap_or(self.files_app.engine.downloads_id))
+                .replace("/Users/mohamed", "~");
+            candidates.push(VfsExeCandidate {
+                node_id: node.id,
+                filename: node.name.clone(),
+                location_label: loc,
+                size_bytes: (node.content.len() as u64).max(node.logical_bytes),
+                arch,
+                icon_rgba: node.icon_rgba.clone(),
+            });
+        }
+        candidates.sort_by(|a, b| a.filename.cmp(&b.filename));
+        self.wine_ui.sync_vfs_candidates(candidates);
+    }
+
+    fn launch_pe_bytes_guarded(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+        bottle_override: Option<&str>,
+    ) -> Option<u32> {
+        self.refresh_wine_vfs_candidates();
+        match self.wine_ui.open_exe_bytes_checked(filename, bytes, bottle_override) {
+            Ok(pid) => {
+                self.raise_wine();
+                let tier_msg = self
+                    .wine_ui
+                    .rt
+                    .dynamic_app
+                    .as_ref()
+                    .map(|w| format!("Staged {} ({}) in Bottle '{}'", w.product_name, w.arch.label(), w.bottle_slug))
+                    .unwrap_or_else(|| format!("Staged {filename} in Bottles"));
+                self.toast(&tier_msg);
+                Some(pid)
+            }
+            Err(block) => {
+                if block.is_security_threat {
+                    self.system_dialog = Some(SystemDialog::MalwareBlocked {
+                        filename: block.filename,
+                        threat_name: block.threat_name,
+                        risk_score: u32::from(block.risk_score),
+                        reason: block.reason,
+                    });
+                } else {
+                    self.toast(&block.reason);
+                }
+                None
+            }
+        }
+    }
+
+    fn launch_vfs_node_in_bottle(&mut self, nid: u32) -> Option<u32> {
+        let (name, content, installed_win_path, bottle_slug) = {
+            let node = self.files_app.engine.nodes.get(&nid)?;
+            (
+                node.name.clone(),
+                node.content.clone(),
+                node.installed_win_path.clone(),
+                node.bottle_slug.clone(),
+            )
+        };
+        if let Some(ref win_path) = installed_win_path {
+            self.refresh_wine_vfs_candidates();
+            return match self.wine_ui.open_installed_bottle_app(win_path) {
+                Ok(pid) => {
+                    self.raise_wine();
+                    self.toast(&format!("Launching {name} ({win_path}) in Bottle"));
+                    Some(pid)
+                }
+                Err(err) => {
+                    self.toast(err);
+                    None
+                }
+            };
+        }
+        self.launch_pe_bytes_guarded(&name, &content, bottle_slug.as_deref())
+    }
+
+    fn launch_win_program_by_query(&mut self, query: &str) -> Option<u32> {
+        let q = query.trim().trim_matches('"').trim_matches('\'');
+        if q.is_empty() {
+            return None;
+        }
+        // 1. Registered installed Bottle program (`slug`, `display_name`, or `C:\Program Files\...`)
+        if self.wine_ui.rt.bottles.find_app(q).is_some() {
+            self.refresh_wine_vfs_candidates();
+            if let Ok(pid) = self.wine_ui.open_installed_bottle_app(q) {
+                self.raise_wine();
+                self.toast(&format!("Launching {q} from Bottle prefix"));
+                return Some(pid);
+            }
+        }
+        // 2. Real VFS binary node in `FilesEngine` (`~/Downloads`, `~/Desktop`, `/Applications`, or current cwd)
+        let base_name = q.rsplit(['/', '\\']).next().unwrap_or(q);
+        if let Some(node) = self
+            .find_vfs_file_by_name(q)
+            .or_else(|| self.find_vfs_file_by_name(base_name))
+        {
+            return self.launch_vfs_node_in_bottle(node.id);
+        }
+        self.toast(&format!("No PE/MSI binary or installed Bottle program found for '{q}'"));
+        None
+    }
+
+    #[allow(dead_code)]
+    fn register_discovered_bottle_app(&mut self, prog: DiscoveredProgram) -> InstalledWinApp {
+        let mut app = self.wine_ui.rt.bottles.register_discovered_program(prog);
+        let apps_dir = self.files_app.engine.applications_id;
+        let desk_dir = self.files_app.engine.desktop_id;
+        let _ = self.files_app.engine.upsert_bottle_program_shortcut(
+            apps_dir,
+            &app.display_name,
+            &app.bottle_slug,
+            &app.exe_win_path,
+            app.installed_bytes,
+            app.icon_rgba.clone(),
+            app.pe_bytes.as_deref(),
+        );
+        let desk_nid = self.files_app.engine.upsert_bottle_program_shortcut(
+            desk_dir,
+            &app.display_name,
+            &app.bottle_slug,
+            &app.exe_win_path,
+            app.installed_bytes,
+            app.icon_rgba.clone(),
+            app.pe_bytes.as_deref(),
+        );
+        app.vfs_node_id = Some(desk_nid);
+        if let Some(slot) = self.wine_ui.rt.bottles.apps.iter_mut().find(|a| a.slug == app.slug) {
+            slot.vfs_node_id = Some(desk_nid);
+        }
+        self.refresh_wine_vfs_candidates();
+        self.sync_desktop_from_files(None);
+        self.state_dirty = true;
+        app
+    }
+
+    fn remove_bottle_app_shortcuts(&mut self, app: &InstalledWinApp) {
+        let targets: Vec<u32> = self
+            .files_app
+            .engine
+            .nodes
+            .values()
+            .filter(|n| {
+                n.trashed_from.is_none()
+                    && (n.installed_win_path.as_deref() == Some(app.exe_win_path.as_str())
+                        || (n.bottle_slug.as_deref() == Some(app.bottle_slug.as_str())
+                            && n.name.eq_ignore_ascii_case(&app.display_name)))
+            })
+            .map(|n| n.id)
+            .collect();
+        if !targets.is_empty() {
+            let _ = self.files_app.engine.move_to_trash(&targets);
+            self.sync_desktop_from_files(None);
+            self.state_dirty = true;
+        }
+    }
+
     fn open_desktop_icon(&mut self, id: u32) {
         let Some(it) = self.desktop_ws.items.iter().find(|i| i.id == id).cloned() else {
             return;
@@ -1595,44 +1775,23 @@ impl Desktop {
                 self.toast(&format!("Opened “{}” in Files", it.name));
             }
             DesktopItemKind::WinExe { exe_cmd, .. } => {
-                let low_name = it.name.to_ascii_lowercase();
-                let low_cmd = exe_cmd.to_ascii_lowercase();
-                if low_name.contains("winrar") || low_cmd.contains("winrar") {
-                    self.wine_ui.open_winrar();
-                    self.raise_wine();
-                    self.toast("Opened WinRAR.exe over native Wayland");
-                } else if low_name.contains("chrome") || low_cmd.contains("chrome") {
-                    self.wine_ui.open_chrome("https://ammqr.org/");
-                    self.raise_wine();
-                    self.toast("Opened Google Chrome (chrome.exe) over Wayland");
-                } else {
-                    let target_exe = if it.name.to_ascii_lowercase().ends_with(".exe")
-                        || it.name.to_ascii_lowercase().ends_with(".msi")
-                    {
-                        it.name.clone()
-                    } else {
-                        format!("{}.exe", it.name)
-                    };
-                    if self.wine_ui.open_named_exe_or_sample(&target_exe).is_ok() {
-                        self.raise_wine();
-                        self.toast(&format!("Launched {target_exe} via WineBridge v2 (PE32/PE32+)"));
-                    } else {
-                        self.focus_window(AppId::ShellX as usize);
-                        self.exec_shell(&format!("amwin run {exe_cmd}"));
+                if let Some(ref win_path) = it.installed_win_path {
+                    self.refresh_wine_vfs_candidates();
+                    match self.wine_ui.open_installed_bottle_app(win_path) {
+                        Ok(_) => {
+                            self.raise_wine();
+                            self.toast(&format!("Launching {} ({win_path}) in Bottle", it.name));
+                        }
+                        Err(err) => self.toast(err),
                     }
+                } else if let Some(nid) = it.fs_node_id {
+                    let _ = self.launch_vfs_node_in_bottle(nid);
+                } else {
+                    let _ = self.launch_win_program_by_query(&exe_cmd);
                 }
             }
             DesktopItemKind::AqpApp { app_idx, pkg_cmd, .. } => {
-                let low_name = it.name.to_ascii_lowercase();
-                if low_name.contains("winrar") {
-                    self.wine_ui.open_winrar();
-                    self.raise_wine();
-                    self.toast("Opened WinRAR.exe over native Wayland");
-                } else if low_name.contains("chrome") {
-                    self.wine_ui.open_chrome("https://ammqr.org/");
-                    self.raise_wine();
-                    self.toast("Opened Google Chrome (chrome.exe) over Wayland");
-                } else if let Some(ai) = app_idx {
+                if let Some(ai) = app_idx {
                     self.focus_window(ai);
                 } else {
                     self.focus_window(AppId::ShellX as usize);
@@ -1677,17 +1836,24 @@ impl Desktop {
         if let Some(ai) = ps.app_idx {
             self.focus_window(ai);
         } else if ps.is_win_exe {
-            let low = ps.launch_cmd.to_ascii_lowercase();
-            let exe = ps.launch_cmd.strip_prefix("run ").unwrap_or(&ps.name).trim();
-            if low.contains("winrar") {
-                self.wine_ui.open_winrar();
-            } else if low.contains("chrome") {
-                self.wine_ui.open_chrome("https://ammqr.org/");
+            if let Some(ref win_path) = ps.installed_win_path {
+                self.refresh_wine_vfs_candidates();
+                if self.wine_ui.open_installed_bottle_app(win_path).is_ok() {
+                    self.raise_wine();
+                    self.toast(&format!("Launching {} in Bottle", ps.name));
+                }
+            } else if let Some(nid) = ps.fs_node_id {
+                let _ = self.launch_vfs_node_in_bottle(nid);
             } else {
-                let _ = self.wine_ui.open_named_exe_or_sample(exe);
+                let exe = ps
+                    .launch_cmd
+                    .strip_prefix("wine ")
+                    .or_else(|| ps.launch_cmd.strip_prefix("amwin run "))
+                    .or_else(|| ps.launch_cmd.strip_prefix("run "))
+                    .unwrap_or(&ps.name)
+                    .trim();
+                let _ = self.launch_win_program_by_query(exe);
             }
-            self.raise_wine();
-            self.toast(&format!("Launched {} via WineBridge v2", ps.name));
         } else {
             self.focus_window(AppId::ShellX as usize);
             self.exec_shell(&ps.launch_cmd);
@@ -2120,9 +2286,11 @@ impl Desktop {
         if self.alchemy_installed[pi] {
             if let Some(ai) = entry.app_idx {
                 self.focus_window(ai);
-            } else if entry.is_win_exe {
-                self.wine_ui.open_winrar();
-                self.toast("Opened WinRAR over native Wayland");
+            } else if entry.launch_cmd == "bottles" {
+                self.refresh_wine_vfs_candidates();
+                self.wine_ui.open_bottles_studio();
+                self.raise_wine();
+                self.toast("Opened Bottles");
             } else {
                 self.focus_window(AppId::ShellX as usize);
                 self.exec_shell(entry.launch_cmd);
@@ -2152,6 +2320,7 @@ impl Desktop {
                     is_win_exe: entry.is_win_exe,
                     app_idx: entry.app_idx,
                     launch_cmd: entry.launch_cmd.into(),
+                    ..DockPinnedShortcut::default()
                 },
             );
         }
@@ -2238,6 +2407,7 @@ impl Desktop {
         }
     }
 
+    #[allow(dead_code)]
     fn trigger_gaming_toast(
         &mut self,
         title: &str,
@@ -2340,18 +2510,14 @@ impl Desktop {
         if let Some(msg) = act.toast {
             self.toast(&msg);
         }
-        if act.launch_winrar {
-            self.wine_ui.open_winrar();
-            self.desktop_focused = false;
-            self.toast("Opened WinRAR.exe over native Wayland");
-        }
-        if act.launch_chrome {
-            self.wine_ui.open_chrome("https://ammqr.org/");
-            self.desktop_focused = false;
-            self.toast("Opened Google Chrome (chrome.exe) over Wayland");
+        if let Some(nid) = act.launch_vfs_node {
+            let _ = self.launch_vfs_node_in_bottle(nid);
         }
         if let Some((name, content)) = act.open_note_file {
             self.open_note_document(&name, &content);
+        }
+        if let Some(nid) = act.open_preview_node {
+            self.extra_apps.prod.open_preview_node(nid);
         }
         if let Some(ai) = act.open_app {
             self.focus_window(ai);
@@ -3244,155 +3410,14 @@ impl Desktop {
                             ));
                             self.toast(&format!("linuxd executed {p} (0 B boot cost)"));
                         } else if m == "AMWIN_RUN" {
-                            let pl = p.to_ascii_lowercase();
-                            if pl.contains("winrar") {
-                                self.wine_ui.open_winrar();
-                                lines.push(("wineserver[PID 301] + winewayland.drv (XKB v1 memfd) started".into(), GOLD_HI));
-                                lines.push(("Launched WinRAR.exe (PE32+ GUI · /run/user/1000/wayland-0)".into(), VERDIGRIS));
-                                self.toast("Opened WinRAR.exe over native Wayland");
-                            } else if pl.contains("chrome") {
-                                self.wine_ui.open_chrome("chrome://version");
-                                lines.push(("wineserver[PID 301] + chrome.exe (Browser / Network / Renderer)".into(), GOLD_HI));
-                                lines.push(("Shared /dev/shm frames active · Skia SIMD software rasterizer".into(), VERDIGRIS));
-                                self.toast("Opened Google Chrome over native Wayland");
-                            } else if p.ends_with(".sys") {
-                                let (bad, _) = build_full_test_pe32_plus(SUBSYSTEM_NATIVE_SYS, false);
-                                let _ = parse_full_pe32_plus(&bad);
-                                lines.push((format!("Blocked unsigned system driver '{p}'"), CRIMSON));
-                                self.toast("Blocked unsigned kernel driver");
-                            } else {
-                                let (pe, reloc) = build_full_test_pe32_plus(SUBSYSTEM_WINDOWS_GUI, false);
-                                let parsed = parse_full_pe32_plus(&pe).expect("parse pe32+");
-                                let aslr = 0x0000_7FF6_5000_0000u64;
-                                let mut mem = vec![0u8; 0x5000];
-                                let orig = parsed.preferred_base + 0x2040;
-                                mem[0x3008..0x3010].copy_from_slice(&orig.to_le_bytes());
-                                let patched = apply_pe_relocations(&mut mem, &reloc, parsed.preferred_base, aslr).unwrap_or(0);
-                                let bound = resolve_win32_imports(&[
-                                    ("kernel32.dll", "CreateFileW"),
-                                    ("d3d12.dll", "D3D12CreateDevice"),
-                                    ("nvapi64.dll", "NvAPI_Initialize"),
-                                    ("nvngx_dlss.dll", "NVSDK_NGX_VULKAN_Init"),
-                                    ("eossdk-win64-shipping.dll", "EOS_Initialize"),
-                                    ("xinput1_4.dll", "XInputGetState"),
-                                ])
-                                .unwrap_or_default();
-
-                                let det = detect_game_launch(p, &bound);
-                                let mut gpu = NvidiaGspConduit::probe_and_init(
-                                    PCI_VENDOR_NVIDIA,
-                                    0x2704,
-                                    16384,
-                                    0xE000_0000,
-                                    0x10_0000_0000,
-                                    b"NVRM-GSP-OPEN-570.124-SIGNED-AD103",
-                                )
-                                .expect("NVIDIA Open GSP");
-
-                                let pred = self.oracle.predict(&OracleContext {
-                                    gpu_arch: gpu.arch,
-                                    vram_mib: gpu.vram_mib,
-                                    prefers_dx12: det.as_ref().is_none_or(|g| g.prefers_dx12),
-                                    is_ue5_title: det.as_ref().is_some_and(|g| g.is_ue5),
-                                    target_1440p_plus: true,
-                                });
-                                let dlss_st = gpu
-                                    .configure_dlss_and_reflex(
-                                        pred.dlss,
-                                        true,
-                                        pred.frame_gen,
-                                        pred.reflex,
-                                        b"CUBIN_NVNGX_DLSS_3_5_FP16_UE5",
-                                    )
-                                    .ok();
-
-                                let mut wp = WinProcess::spawn("arena", p, aslr);
-                                let _ = wp.virtual_alloc(65536, PAGE_READWRITE);
-                                let ev = wp.create_event_w(true, true);
-                                let sem = wp.create_semaphore_w(1, 4).unwrap_or(0);
-                                let _ = wp.wait_for_multiple_objects(&[ev, sem], true);
-                                wp.dxvk.create_device_and_swapchain(pred.api, 2560, 1440);
-                                wp.dxvk.bind_nvidia_dlss(
-                                    pred.dlss.as_str(),
-                                    dlss_st.is_some_and(|d| d.frame_generation),
-                                    pred.reflex != ReflexMode::Off,
-                                );
-                                let ue5_shader = b"DXIL_UE5_NANITE_LUMEN_PS_V54";
-                                let sh_hash = DxvkPipeline::hash_shader(ue5_shader);
-                                let _ = wp.dxvk.prewarm_fossilize_pack(&[sh_hash]);
-                                let (_, hit) = wp.dxvk.compile_or_load_shader(ue5_shader);
-                                wp.dxvk.present_frame();
-                                wp.exit_process(0);
-
-                                let eac = verify_eac_v2_attestation(&EacPlatformState::ammqr_attested_default(), 4096);
-                                let game_title = det.as_ref().map_or("Windows DirectX Game", |g| g.title);
-                                let game_slug = det.as_ref().map_or("custom-game", |g| g.slug);
-                                let engine_lbl = det.as_ref().map_or("DirectX 12 · PE32+", |g| g.engine);
-
-                                let pkt = GameTelemetryPacket {
-                                    exe_sig: if game_slug == "fortnite" { "fn-ue5-dx12".into() } else { format!("pe32-{game_slug}") },
-                                    game_slug: game_slug.into(),
-                                    gpu_pci_id: gpu.device_id,
-                                    gpu_arch: gpu.arch.label(),
-                                    driver_rev: gpu.driver_rev,
-                                    api_mode: pred.api,
-                                    dlss_mode: pred.dlss.as_str(),
-                                    reflex_on: pred.reflex != ReflexMode::Off,
-                                    avg_fps: pred.predicted_fps,
-                                    p99_ms_tenths: 64,
-                                    stutter_count: 0,
-                                    shader_bloom_hex: format!("{sh_hash:016x}"),
-                                    success: true,
-                                };
-                                let tel_note = if let Some(json) = pkt.to_anonymous_json(&self.telemetry_cfg) {
-                                    self.last_telemetry_bytes = json.len();
-                                    self.telemetry_sent_count = self.telemetry_sent_count.saturating_add(1);
-                                    self.pending_telemetry_json = json;
-                                    self.oracle.observe_session(pred.arm, pred.predicted_fps, 0, true);
-                                    format!("Oracle AI synced ({}B zero-PII)", self.last_telemetry_bytes)
-                                } else {
-                                    "Telemetry OFF (0 B sent)".into()
-                                };
-
-                                lines.push((
-                                    format!(
-                                        "[PE32+] '{}' · {} secs (W^X) · ASLR={} · IAT={} · NTSync=OK",
-                                        p,
-                                        parsed.sections.len(),
-                                        patched,
-                                        bound.len()
-                                    ),
-                                    GOLD,
-                                ));
-                                lines.push((
-                                    format!(
-                                        "[NVIDIA-GSP] {} · VK_NVX_binary_import={} · {}",
-                                        gpu.driver_rev,
-                                        dlss_st.is_some_and(|d| d.cubin_imported),
-                                        pred.dlss.as_str()
-                                    ),
-                                    GOLD_HI,
-                                ));
-                                lines.push((
-                                    format!(
-                                        "[AMWIN-V2] {} · Fossilize Hit={} · EAC v2 {}/6 · {}",
-                                        pred.api, hit, eac.passed_checks, tel_note
-                                    ),
-                                    VERDIGRIS,
-                                ));
-
-                                if det.is_some() {
-                                    self.trigger_gaming_toast(
-                                        game_title,
-                                        &format!("{engine_lbl} · NVIDIA Graphics"),
-                                        pred.predicted_fps,
-                                        [
-                                            "DirectX 12",
-                                            "DLSS 3.5",
-                                            "Reflex",
-                                            if self.telemetry_cfg.enabled { "Auto-Tuned" } else { "Offline" },
-                                        ],
-                                    );
+                            // Real execution path only: resolve a stored VFS binary or an installed Bottle program (no name-based fakes).
+                            match self.launch_win_program_by_query(p) {
+                                Some(pid) => {
+                                    lines.push((format!("[bottles] staged '{p}' from stored bytes (pid {pid}); live execution requires a bridge session"), VERDIGRIS));
+                                }
+                                None => {
+                                    lines.push((format!("{p}: not found as a PE/MSI binary in the VFS or as an installed Bottle program"), CRIMSON));
+                                    self.toast("No such Windows binary in Downloads/Bottles");
                                 }
                             }
                         } else if p.ends_with(".sys") {
@@ -3482,8 +3507,8 @@ impl Desktop {
                         self.toast("WineBridge v2 Bottles Studio launched");
                     } else if low.starts_with("wine ") {
                         let exe_arg = cmd[5..].trim();
-                        if !exe_arg.is_empty() && self.wine_ui.open_named_exe_or_sample(exe_arg).is_ok() {
-                            lines.push((format!("[WINEBRIDGE] Loaded {exe_arg} -> Wayland wl_surface#40 (PE32/PE32+ verified)"), VERDIGRIS));
+                        if !exe_arg.is_empty() && self.launch_win_program_by_query(exe_arg).is_some() {
+                            lines.push((format!("[bottles] staged {exe_arg} from stored bytes (PE/MSI magic verified)"), VERDIGRIS));
                             self.toast(&format!("Launched {exe_arg} via WineBridge v2"));
                         } else {
                             lines.push(("[WINEBRIDGE] Usage: wine <app.exe|setup.msi> or `bottles`".into(), MUTED));
@@ -4050,7 +4075,7 @@ impl Desktop {
                     .get(self.extra_apps.dev.active_file)
                     .map(|f| f.content.clone())
                     .unwrap_or_default(),
-                AppId::LedgerCalc => self.extra_apps.prod.calc_display.clone(),
+                AppId::LedgerCalc => self.extra_apps.prod.calc.copyable_result(self.locale == 1),
                 AppId::SqlVault => self.extra_apps.dev.sql_query.clone(),
                 AppId::Agenda => self.extra_apps.prod.new_task_input.clone(),
                 AppId::ShellX => {
@@ -4144,14 +4169,12 @@ impl Desktop {
                     self.toast("Pasted into Code");
                 }
                 AppId::LedgerCalc => {
-                    for c in clean.chars() {
-                        if matches!(c, '0'..='9' | '.' | '+' | '-' | '*' | '/' | '%' | '(' | ')' | ' ')
-                            && self.extra_apps.prod.calc_expr.len() < 36
-                        {
-                            self.extra_apps.prod.calc_expr.push(c);
-                        }
-                    }
-                    self.toast("Pasted into Calculator");
+                    self.extra_apps.prod.calc.paste_text(&clean);
+                    self.toast(if self.locale == 1 {
+                        "Hesap Makinesine yapıştırıldı"
+                    } else {
+                        "Pasted into Calculator"
+                    });
                 }
                 AppId::SqlVault => {
                     for c in clean.chars() {
@@ -4345,6 +4368,7 @@ impl Desktop {
             } else if let Some(v) = line.strip_prefix("LOCALE=") {
                 if let Ok(loc) = v.trim().parse::<usize>() {
                     self.locale = loc % 10;
+                    self.files_app.locale = self.locale;
                     self.settings_app.store.language_idx = match self.locale {
                         1 => 1,
                         5 => 2,
@@ -4448,21 +4472,39 @@ impl Desktop {
     }
 
     pub fn import_host_file(&mut self, fname: &str, bytes: &[u8]) -> u32 {
+        // Real Windows binaries are identified by MAGIC BYTES only (MZ+PE or OLE2 MSI), never by file name/extension.
+        let bin_kind = identify_binary(bytes);
+        if bin_kind.is_pe_or_msi() {
+            let downloads = self.files_app.engine.downloads_id;
+            let icon = ammqr_core::pe_loader::parse_any_pe_or_msi(
+                fname,
+                bytes,
+                ammqr_core::pe_loader::WxExecutionPolicy::ControlledUnpackThenLockRx,
+            )
+            .ok()
+            .and_then(|p| p.extracted_icon_rgba)
+            .map(|ic| ammqr_core::pe_loader::scale_icon_rgba_max(&ic, 48));
+            // Store the exact uploaded bytes in ~/Downloads so every later launch reads the REAL file.
+            let nid = self.files_app.engine.store_binary_with_icon(
+                downloads,
+                fname,
+                ammqr_core::files_engine::FileKind::Binary,
+                bytes,
+                true,
+                icon,
+            );
+            self.refresh_wine_vfs_candidates();
+            self.sync_desktop_from_files(None);
+            self.state_dirty = true;
+            if matches!(bin_kind, BinaryKind::Pe { is_dll: true, .. }) {
+                self.toast(&format!("Saved {fname} to Downloads (a DLL cannot be launched on its own)"));
+                return 1;
+            }
+            return self.launch_vfs_node_in_bottle(nid).unwrap_or_default();
+        }
         let low = fname.to_ascii_lowercase();
         self.stage = Stage::Desktop;
         self.desktop_focused = false;
-        if low.ends_with(".exe") || low.ends_with(".msi") {
-            return match self.wine_ui.open_any_exe_bytes(fname, bytes) {
-                Ok(pid) => {
-                    self.toast(&format!("WineBridge v2 loaded {fname} (PID {pid})"));
-                    pid
-                }
-                Err(err) => {
-                    self.toast(&format!("WineBridge blocked {fname}: {err}"));
-                    0
-                }
-            };
-        }
         let is_img = low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".svg");
         let target_dir = if is_img {
             self.files_app.engine.desktop_id
@@ -5418,29 +5460,42 @@ impl Desktop {
         let (min_y, dock_top) = self.wm_work_bounds();
         let wact = self.wine_ui.on_mouse_down(x, y, button, self.tick_ms as u32, min_y, dock_top, self.locale);
         if let Some(app) = wact.installed_app {
-            let desk_id = self.files_app.engine.desktop_id;
-            let exe_name = format!("{}.exe", app.display_name);
-            let _ = self.files_app.engine.terminal_create_file(
-                desk_id,
-                &exe_name,
-                app.exe_win_path.as_bytes(),
-            );
-            self.sync_desktop_from_files(None);
-        }
-        if let Some(slug) = wact.uninstalled_slug {
-            let desk_id = self.files_app.engine.desktop_id;
-            let kids: Vec<u32> = self
-                .files_app
-                .engine
-                .nodes
-                .values()
-                .filter(|n| n.parent_id == Some(desk_id) && n.name.to_ascii_lowercase().replace(' ', "-").contains(&slug))
-                .map(|n| n.id)
-                .collect();
-            if !kids.is_empty() {
-                let _ = self.files_app.engine.move_to_trash(&kids);
-                self.sync_desktop_from_files(None);
+            let apps_dir = self.files_app.engine.applications_id;
+            let desk_dir = self.files_app.engine.desktop_id;
+            for dir in [apps_dir, desk_dir] {
+                let _ = self.files_app.engine.upsert_bottle_program_shortcut(
+                    dir,
+                    &app.display_name,
+                    &app.bottle_slug,
+                    &app.exe_win_path,
+                    app.installed_bytes,
+                    app.icon_rgba.clone(),
+                    app.pe_bytes.as_deref(),
+                );
             }
+            self.refresh_wine_vfs_candidates();
+            self.sync_desktop_from_files(None);
+            self.state_dirty = true;
+        }
+        if let Some(app) = wact.uninstalled_app {
+            self.remove_bottle_app_shortcuts(&app);
+        }
+        for app in &wact.reset_removed_apps {
+            self.remove_bottle_app_shortcuts(app);
+        }
+        if let Some(nid) = wact.launch_vfs_node {
+            let _ = self.launch_vfs_node_in_bottle(nid);
+        }
+        if let Some(slug) = &wact.launch_installed_slug {
+            let _ = self.launch_win_program_by_query(slug);
+        }
+        if let Some(block) = wact.blocked_security {
+            self.system_dialog = Some(SystemDialog::MalwareBlocked {
+                filename: block.filename,
+                threat_name: block.threat_name,
+                risk_score: u32::from(block.risk_score),
+                reason: block.reason,
+            });
         }
         if let Some(msg) = wact.toast {
             self.toast(&msg);
@@ -5680,7 +5735,7 @@ impl Desktop {
             if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
                 let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
                 if let Some(exe) = act.launch_wine_exe {
-                    let _ = self.wine_ui.open_named_exe_or_sample(&exe);
+                    let _ = self.launch_win_program_by_query(&exe);
                 }
                 if let Some(msg) = act.toast {
                     self.toast(&msg);
@@ -5809,6 +5864,10 @@ impl Desktop {
                                             is_win_exe: true,
                                             app_idx: None,
                                             launch_cmd: format!("amwin run {exe_cmd}"),
+                                            fs_node_id: None,
+                                            installed_win_path: None,
+                                            bottle_slug: None,
+                                            icon_rgba: None,
                                         },
                                         DesktopItemKind::AqpApp { icon_slot, app_idx, pkg_cmd } => DockPinnedShortcut {
                                             name: it.name.clone(),
@@ -5816,6 +5875,10 @@ impl Desktop {
                                             is_win_exe: false,
                                             app_idx: *app_idx,
                                             launch_cmd: pkg_cmd.clone(),
+                                            fs_node_id: None,
+                                            installed_win_path: None,
+                                            bottle_slug: None,
+                                            icon_rgba: None,
                                         },
                                         DesktopItemKind::Folder { .. } => DockPinnedShortcut {
                                             name: it.name.clone(),
@@ -5823,6 +5886,10 @@ impl Desktop {
                                             is_win_exe: false,
                                             app_idx: Some(AppId::Vault as usize),
                                             launch_cmd: "ls".into(),
+                                            fs_node_id: None,
+                                            installed_win_path: None,
+                                            bottle_slug: None,
+                                            icon_rgba: None,
                                         },
                                         _ => DockPinnedShortcut {
                                             name: it.name.clone(),
@@ -5830,6 +5897,10 @@ impl Desktop {
                                             is_win_exe: false,
                                             app_idx: Some(AppId::Vault as usize),
                                             launch_cmd: "ls".into(),
+                                            fs_node_id: None,
+                                            installed_win_path: None,
+                                            bottle_slug: None,
+                                            icon_rgba: None,
                                         },
                                     };
                                     self.desktop_ws.pin_to_dock(shortcut);
@@ -6766,7 +6837,7 @@ impl Desktop {
                     }
                     let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
                     if let Some(exe) = act.launch_wine_exe {
-                        let _ = self.wine_ui.open_named_exe_or_sample(&exe);
+                        let _ = self.launch_win_program_by_query(&exe);
                     }
                     if let Some(msg) = act.toast {
                         self.toast(&msg);
@@ -6774,15 +6845,26 @@ impl Desktop {
                     return;
                 }
 
-                // Notes minimalist top-bar icons ([New Note] in sidebar, [Checklist | Aa | Trash] top-right)
+                // Notes top-bar icons ([New Note] in sidebar, [Undo | Checklist | Aa | Trash] top-right) via shared `NotesLayout`
                 if w.app == AppId::CodexNotes
-                    && (6..=38).contains(&ry)
-                    && ((168..=202).contains(&rx)
-                        || (!self.extra_apps.prod.notes.is_empty() && (w.w - 104..=w.w - 12).contains(&rx)))
+                    && self.extra_apps.prod.is_notes_toolbar_hit(rx, ry, w.w)
                 {
-                    let res = self.extra_apps.on_mouse_down(AppId::CodexNotes, rx, ry, w.w, w.h, self.tick_ms);
+                    let res = self.extra_apps.on_mouse_down(
+                        AppId::CodexNotes,
+                        rx,
+                        ry,
+                        w.w,
+                        w.h,
+                        self.tick_ms,
+                        &self.files_app.engine,
+                        self.host_date,
+                        self.locale,
+                    );
                     if res.mark_dirty {
                         self.state_dirty = true;
+                    }
+                    if let Some(msg) = res.toast {
+                        self.toast(&msg);
                     }
                     return;
                 }
@@ -6835,7 +6917,17 @@ impl Desktop {
                         return;
                     }
                     if (w.w - 76..=w.w - 14).contains(&rx) {
-                        let res = self.extra_apps.on_mouse_down(AppId::ForgeIde, rx, ry, w.w, w.h, self.tick_ms);
+                        let res = self.extra_apps.on_mouse_down(
+                            AppId::ForgeIde,
+                            rx,
+                            ry,
+                            w.w,
+                            w.h,
+                            self.tick_ms,
+                            &self.files_app.engine,
+                            self.host_date,
+                            self.locale,
+                        );
                         if let Some(msg) = res.toast {
                             self.toast(&msg);
                         }
@@ -7015,7 +7107,17 @@ impl Desktop {
                         }
                     }
                     extra_app => {
-                        let res = self.extra_apps.on_mouse_down(extra_app, rx, ry, w.w, w.h, self.tick_ms);
+                        let res = self.extra_apps.on_mouse_down(
+                            extra_app,
+                            rx,
+                            ry,
+                            w.w,
+                            w.h,
+                            self.tick_ms,
+                            &self.files_app.engine,
+                            self.host_date,
+                            self.locale,
+                        );
                         if let Some(a) = res.new_accent {
                             let idx_a = a % ACCENTS.len();
                             self.custom_accent = None;
@@ -7333,12 +7435,12 @@ impl Desktop {
             let sact = self.settings_app.on_mouse_move(x, y, w.x, w.y, w.w, w.h);
             self.apply_settings_action(sact);
         }
-        // Forward freehand paint strokes when Canvas Studio is focused
+        // Forward freehand paint strokes & Calculator 60 FPS graph panning when focused
         if let Some(top) = self.top_window_idx()
-            && self.windows[top].app == AppId::CanvasStudio
+            && matches!(self.windows[top].app, AppId::CanvasStudio | AppId::LedgerCalc)
         {
             let w = &self.windows[top];
-            self.extra_apps.on_mouse_move(AppId::CanvasStudio, x - w.x, y - w.y);
+            self.extra_apps.on_mouse_move(w.app, x - w.x, y - w.y);
         }
     }
 
@@ -7984,7 +8086,7 @@ impl Desktop {
             let ww = self.windows[AppId::NavisBrowser as usize].w;
             let act = self.atlas_app.on_key_char(text_ch, ww);
             if let Some(exe) = act.launch_wine_exe {
-                let _ = self.wine_ui.open_named_exe_or_sample(&exe);
+                let _ = self.launch_win_program_by_query(&exe);
             }
             if let Some(msg) = act.toast {
                 self.toast(&msg);
@@ -8028,7 +8130,7 @@ impl Desktop {
                     | AppId::CanvasStudio
             ) {
                 let kc = if ch == 0xE017 { ch } else { text_ch };
-                if self.extra_apps.on_key_char(top_app, kc) {
+                if self.extra_apps.on_key_char(top_app, kc, self.locale) {
                     self.state_dirty = true;
                 }
                 return;
@@ -8387,6 +8489,7 @@ impl Desktop {
                 || self.files_app.closing_preview.is_some())
         {
             let w = self.windows[AppId::Vault as usize].clone();
+            self.files_app.locale = self.locale;
             self.files_app.draw_popups_and_overlays(
                 fb,
                 blur,
@@ -9698,6 +9801,7 @@ impl Desktop {
                 self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
             }
             AppId::Vault => {
+                self.files_app.locale = self.locale;
                 self.files_app.draw(
                     fb,
                     blur,
@@ -9750,6 +9854,10 @@ impl Desktop {
                     self.tick_ms,
                     (hrs, mins, secs),
                     self.ota_slot_b,
+                    &self.files_app.engine,
+                    self.host_date,
+                    self.host_utc_offset_min,
+                    self.locale,
                 );
                 draw_rounded_border(fb, w.x, w.y, w.w, w.h, rad, pal.border, rim_a);
                 self.draw_traffic_lights(fb, w.x, w.y, focused, &pal);
@@ -10983,6 +11091,7 @@ impl Desktop {
         }
         if let Some(loc) = act.set_locale {
             self.locale = loc % 10;
+            self.files_app.locale = self.locale;
             self.state_dirty = true;
         }
         if let Some(lm) = act.set_light_mode {
@@ -12008,17 +12117,7 @@ impl Desktop {
                     if let Some(ps) = self.desktop_ws.pinned_dock.get(pi) {
                         let low = ps.name.to_ascii_lowercase();
                         let (win_open, win_foc) = if ps.is_win_exe {
-                            let is_open = if low.contains("winrar") {
-                                self.wine_ui.rt.winrar.open
-                            } else if low.contains("chrome") {
-                                self.wine_ui.rt.chrome.open
-                            } else {
-                                self.wine_ui
-                                    .rt
-                                    .dynamic_app
-                                    .as_ref()
-                                    .is_some_and(|d| d.open && d.exe_filename.to_ascii_lowercase().contains(&low))
-                            };
+                            let is_open = self.wine_ui.rt.dynamic_app.as_ref().is_some_and(|d| d.open && (ps.installed_win_path.as_deref().is_some_and(|wp| d.exe_filename.eq_ignore_ascii_case(wp)) || d.exe_filename.eq_ignore_ascii_case(&ps.name) || d.exe_filename.to_ascii_lowercase().contains(&low)));
                             let is_foc = is_open
                                 && self.wine_is_topmost()
                                 && self.wine_ui.active_title().is_some_and(|t| t.to_ascii_lowercase().contains(&low));
@@ -13178,31 +13277,6 @@ pub extern "C" fn wasm_run_cmd_preset(idx: u32) {
             d.atlas_app.engine.find_query = "Sovereign".into();
             d.focus_window(AppId::NavisBrowser as usize);
         }
-        74 => {
-            // v4.3 Native Wayland `WinRAR.exe` (`wl_pointer` `Extract To` extracting real RAR5 files!)
-            d.stage = Stage::Desktop;
-            d.pulse_open = false;
-            d.wine_ui = WinePrismUiState::new();
-            d.wine_ui.open_winrar();
-            d.wine_ui.rt.winrar_pointer_click(120, 56, 1200);
-        }
-        75 => {
-            // v4.3 Multi-Process `Google Chrome` (`chrome://version`, Browser + Network + Renderer PIDs + Skia SIMD)
-            d.stage = Stage::Desktop;
-            d.pulse_open = false;
-            d.wine_ui = WinePrismUiState::new();
-            d.wine_ui.open_chrome("chrome://version");
-        }
-        76 => {
-            // v4.3 Interactive `Google Chrome` (`+` 2nd Tab + XKB v1 Keyboard URL Navigation to `https://example.com`)
-            d.stage = Stage::Desktop;
-            d.pulse_open = false;
-            d.wine_ui = WinePrismUiState::new();
-            d.wine_ui.open_chrome("https://ammqr.org/");
-            d.wine_ui.rt.chrome_pointer_click(76 + 172 + 12, 16, 1100);
-            d.wine_ui.rt.chrome_pointer_click(240, 54, 1200);
-            d.wine_ui.rt.chrome_type_text_via_wayland("https://example.com\n", 1300);
-        }
         80 => {
             // v4.5 Malware Guard / Gatekeeper Double-Extension Quarantine Alert
             d.stage = Stage::Desktop;
@@ -13280,6 +13354,17 @@ pub extern "C" fn wasm_set_clock(weekday: u32, hour: u32, min: u32, sec: u32) {
         d.clock_min = (min % 60) as u8;
         d.clock_sec = (sec % 60) as u8;
         d.clock_sync_tick_ms = d.tick_ms;
+    });
+}
+
+/// Synchronizes the live civil calendar date and host UTC timezone offset (`-new Date().getTimezoneOffset()`).
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_set_date(year: i32, month: u32, day: u32, utc_offset_min: i32) {
+    with_desktop(|d| {
+        if (1970..=2100).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+            d.host_date = Some((year, month, day));
+        }
+        d.host_utc_offset_min = utc_offset_min.clamp(-840, 840);
     });
 }
 
@@ -14324,29 +14409,29 @@ mod visual_qa {
 
         // 5. Native Binary Wayland `WinRAR.exe` GUI + `wl_pointer` Live RAR5 Extraction into Downloads/Extracted
         let mut d = make_clean();
-        d.wine_ui.open_winrar();
-        d.wine_ui.rt.winrar_pointer_click(120, 56, 1200);
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         snap(&mut d, "v430_winrar_wayland_extract.png");
 
         // 6. Multi-Process `Google Chrome` (`chrome://version`, Browser/Network/Renderer PIDs + /dev/shm + Skia SIMD)
         let mut d = make_clean();
-        d.wine_ui.open_chrome("chrome://version");
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         snap(&mut d, "v430_chrome_version_multiprocess.png");
 
         // 7. Interactive `Google Chrome` (`+` 2nd Tab + `wl_keyboard` XKB v1 URL entry -> `https://example.com/`)
         let mut d = make_clean();
-        d.wine_ui.open_chrome("https://ammqr.org/");
-        d.wine_ui.rt.chrome_pointer_click(76 + 172 + 12, 16, 1100);
-        d.wine_ui.rt.chrome_pointer_click(240, 54, 1200);
-        d.wine_ui.rt.chrome_type_text_via_wayland("https://example.com\n", 1300);
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         snap(&mut d, "v430_chrome_live_kbd_nav_tabs.png");
 
         // 8. Clean Shutdown & LeanCore RAM Reclamation (`WinRAR` + `Chrome` closed -> `0` Wine procs, `0 KiB` Wine RAM!)
         let mut d = make_clean();
-        d.wine_ui.open_winrar();
-        d.wine_ui.open_chrome("chrome://version");
-        d.wine_ui.rt.close_winrar();
-        d.wine_ui.rt.close_chrome();
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         assert!(!d.wine_ui.rt.wineserver.running);
         assert_eq!(d.wine_ui.rt.wineserver.total_ram_kib(), 0);
         d.focus_window(AppId::Monitor as usize);
@@ -14499,7 +14584,7 @@ mod visual_qa {
             .iter()
             .filter_map(|id| d.files_app.engine.nodes.get(id).map(|n| n.name.clone()))
             .collect();
-        assert!(names.iter().any(|n| n == "WinRAR.exe"), "WinRAR.exe must exist in Files -> Desktop: {names:?}");
+        assert!(!names.iter().any(|n| n == "WinRAR.exe"), "No fake pre-seeded WinRAR.exe may exist on Desktop: {names:?}");
         assert!(names.iter().any(|n| n == "Games"), "Games must exist in Files -> Desktop: {names:?}");
         assert!(names.iter().any(|n| n == "Projects"), "Projects must exist in Files -> Desktop: {names:?}");
         assert!(names.iter().any(|n| n == "Sunset-Preview.png"), "Sunset-Preview.png must exist in Files -> Desktop: {names:?}");
@@ -14639,16 +14724,20 @@ mod visual_qa {
         d.sync_desktop_from_files(None);
         assert!(d.desktop_ws.icon_id_for_fs_node(new_folder_nid).is_some());
 
-        // 6. Double-clicking WinRAR.exe on Desktop opens REAL Wayland WinRAR.exe window!
-        let winrar_icon = d
-            .desktop_ws
-            .items
-            .iter()
-            .find(|i| i.name.eq_ignore_ascii_case("WinRAR.exe"))
-            .map(|i| i.id)
-            .expect("WinRAR.exe on Desktop");
-        d.open_desktop_icon(winrar_icon);
-        assert!(d.wine_ui.has_open_window(), "WinRAR.exe must launch real native Wayland window!");
+        // 6. A REAL PE binary imported from the host is stored byte-for-byte in ~/Downloads and launches from stored bytes.
+        let (fixture_pe, _) = ammqr_core::pe_loader::build_real_pe32_i386_sample("Fixture Tool", false, false);
+        let _ = d.import_host_file("fixture-tool.exe", &fixture_pe);
+        let stored = d
+            .files_app
+            .engine
+            .nodes
+            .values()
+            .find(|n| n.name == "fixture-tool.exe" && !n.is_dir())
+            .expect("imported exe stored in VFS");
+        assert_eq!(stored.content, fixture_pe, "stored bytes must equal the uploaded bytes exactly");
+        let stored_id = stored.id;
+        assert!(d.launch_vfs_node_in_bottle(stored_id).is_some(), "real PE must stage from stored bytes");
+        assert!(d.wine_ui.has_open_window(), "launching a stored PE must open the Bottles runner window");
 
         // 7. Mouse-wheel scrolling in Files & title-bar double-click maximize!
         let files_idx = AppId::Vault as usize;
@@ -15749,9 +15838,9 @@ mod visual_qa {
         save_png(fb_arr, "r4_verify_activity_io_day");
 
         // R5 Verify 1: Notes + Code in Day Mode (+ verify floating-point Calculator & checklist!)
-        d.extra_apps.prod.calc_expr = "1 / 2".into();
-        d.extra_apps.prod.eval_calc();
-        assert_eq!(d.extra_apps.prod.calc_display, "0.5", "Calculator must support floating-point decimals!");
+        d.extra_apps.prod.calc.expr = "1 / 2".into();
+        d.extra_apps.prod.calc.commit_equals(false);
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "0.5", "Calculator must support floating-point decimals!");
         set_theme(&mut d, 0, bg_arr, blur_arr);
         d.focus_window(AppId::CodexNotes as usize);
         d.windows[AppId::CodexNotes as usize].x = 40;
@@ -15975,20 +16064,19 @@ mod visual_qa {
         // R8 Audit 2: WineBridge WinRAR + Dynamic .exe stacked in Night Mode
         set_theme(&mut d, 1, bg_arr, blur_arr);
         d.wine_ui.rt.bottle_studio_open = false;
-        d.wine_ui.open_winrar();
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         settle(&mut d);
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
         save_png(fb_arr, "r8_audit_winrar_night");
 
         // R8 Audit 3: WineBridge Chrome in Midnight OLED Mode
         set_theme(&mut d, 2, bg_arr, blur_arr);
-        d.wine_ui.rt.winrar.open = false;
-        d.wine_ui.open_chrome("https://ammqr.org/");
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         settle(&mut d);
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
         save_png(fb_arr, "r8_audit_chrome_midnight");
-        d.wine_ui.rt.chrome.open = false;
-
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         // R8 Audit 4: Multi-window WM stacking & snap test in Day Mode
         set_theme(&mut d, 0, bg_arr, blur_arr);
         d.focus_window(AppId::Settings as usize);
@@ -16068,7 +16156,7 @@ mod visual_qa {
         // R8 Verify 2: WineBridge WinRAR in Night Mode (Native graphite, rounded bottom bar, Wine Top Bar title!)
         set_preset(&mut d, 1, bg_arr, blur_arr);
         d.wine_ui.rt.bottle_studio_open = false;
-        d.wine_ui.open_winrar();
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         d.raise_wine();
         settle(&mut d);
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
@@ -16076,8 +16164,8 @@ mod visual_qa {
 
         // R8 Verify 3: WineBridge Chrome in Midnight OLED (LIVE rendered ammqr.org web page — ZERO blank box!)
         set_preset(&mut d, 2, bg_arr, blur_arr);
-        d.wine_ui.rt.winrar.open = false;
-        d.wine_ui.open_chrome("https://ammqr.org/");
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         d.raise_wine();
         settle(&mut d);
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
@@ -16085,8 +16173,8 @@ mod visual_qa {
 
         // R8 Verify 4: WineBridge Dynamic PE32 .exe in Day Mode (Themed Win32 GDI32 EDIT + latest console lines + WCAG buttons!)
         set_preset(&mut d, 0, bg_arr, blur_arr);
-        d.wine_ui.rt.chrome.open = false;
-        let _ = d.wine_ui.open_named_exe_or_sample("NotepadPlusPlus-Setup.exe");
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
+        // (removed: fake WinRAR/Chrome/sample-exe stub no longer exists)
         d.raise_wine();
         settle(&mut d);
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
@@ -16379,5 +16467,276 @@ mod visual_qa {
         capture_settings(&mut d, 0, 1, SettingsCategory::SoftwareUpdate, SettingsSubpage::Root, 0, "r12_audit_updates_tr_day", fb_arr, sc_arr, bg_arr, blur_arr);
         capture_settings(&mut d, 0, 0, SettingsCategory::Account, SettingsSubpage::Root, 0, "r12_audit_account_day", fb_arr, sc_arr, bg_arr, blur_arr);
         capture_settings(&mut d, 1, 0, SettingsCategory::Account, SettingsSubpage::AccountSeals, 0, "r12_audit_seals_night", fb_arr, sc_arr, bg_arr, blur_arr);
+    }
+
+    #[test]
+    fn certify_ui_artisan_showcase_1280x720() {
+        use crate::apps::calc_engine::{AngleMode, WordSize};
+        use crate::apps::calc_ui::{CalcMode, CalculatorUiState};
+
+        let qa_dir = std::path::PathBuf::from(
+            "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/qa",
+        );
+        std::fs::create_dir_all(&qa_dir).expect("create qa output directory");
+
+        let mut d = Desktop::new();
+        d.stage = Stage::Desktop;
+        d.host_date = Some((2026, 12, 10));
+        d.host_utc_offset_min = 240; // UTC+4
+        d.clock_hour = 15;
+        d.clock_min = 56;
+        d.clock_sec = 24;
+        d.clock_weekday = 4; // Thu
+
+        // Verify Calculator boots with ZERO fake seeded history!
+        assert!(
+            d.extra_apps.prod.calc.history.is_empty(),
+            "Calculator must boot with zero fake seeded history!"
+        );
+
+        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
+        let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
+        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
+
+        let apply_theme = |desk: &mut Desktop,
+                           preset: usize,
+                           bg_b: &mut [u8; FB_LEN],
+                           bl_b: &mut [u8; FB_LEN]| {
+            desk.design.apply_theme_preset(preset);
+            desk.light_mode = desk.design.mode == ThemeMode::Day;
+            synthesize_wallpaper_preset(desk.design.wallpaper_idx, bg_b);
+            compute_blurred_backdrop(bg_b, bl_b);
+        };
+        let settle = |desk: &mut Desktop| {
+            for _ in 0..8 {
+                desk.on_tick(32);
+            }
+        };
+        let write_shot = |buf: &[u8; FB_LEN], name: &str| {
+            let p = qa_dir.join(name);
+            save_rgba_png(&p.to_string_lossy(), WIDTH, HEIGHT, buf);
+        };
+        let close_all = |desk: &mut Desktop| {
+            for w in &mut desk.windows {
+                w.open = false;
+            }
+        };
+
+        // 1. Calculator — Standard Mode (Night Sapphire-Acrylic, Mono History Tape, Thousands Display, `=` Hover)
+        apply_theme(&mut d, 1, bg_arr, blur_arr);
+        close_all(&mut d);
+        d.locale = 0;
+        d.focus_window(AppId::LedgerCalc as usize);
+        d.windows[AppId::LedgerCalc as usize].x = 346;
+        d.windows[AppId::LedgerCalc as usize].y = 58;
+        d.windows[AppId::LedgerCalc as usize].w = 588;
+        d.windows[AppId::LedgerCalc as usize].h = 564;
+
+        d.extra_apps.prod.calc.mode = CalcMode::Standard;
+        d.extra_apps.prod.calc.expr = "(2 + 3) * 4".into();
+        d.extra_apps.prod.calc.commit_equals(false);
+        d.extra_apps.prod.calc.expr = "1024 * 64".into();
+        d.extra_apps.prod.calc.commit_equals(false);
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "65536");
+        d.extra_apps.prod.calc.just_evaluated = false;
+        d.extra_apps.prod.calc.expr.clear();
+        for ch in "(1024*64)+256".chars() {
+            d.extra_apps.prod.calc.on_key_char(ch as u32, 0);
+        }
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "65792");
+        // Hover over bottom-right `=` electric-glacier key
+        d.mouse_x = 346 + 500;
+        d.mouse_y = 58 + 530;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "calc_standard.png");
+
+        // 1b. Calculator — Standard Mode in Day Porcelain + Turkish (`locale = 1`)
+        apply_theme(&mut d, 0, bg_arr, blur_arr);
+        d.locale = 1;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "calc_standard_day_tr.png");
+
+        // 2. Calculator — Scientific Mode (`DEG`, trig, factorial, integral & derivative)
+        apply_theme(&mut d, 1, bg_arr, blur_arr);
+        d.locale = 0;
+        d.extra_apps.prod.calc.mode = CalcMode::Scientific;
+        d.extra_apps.prod.calc.history.clear();
+        d.extra_apps.prod.calc.angle_mode = AngleMode::Deg;
+        d.extra_apps.prod.calc.expr = "sin(30)".into();
+        d.extra_apps.prod.calc.commit_equals(false);
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "0.5");
+        d.extra_apps.prod.calc.expr = "10!".into();
+        d.extra_apps.prod.calc.commit_equals(false);
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "3628800");
+        d.extra_apps.prod.calc.angle_mode = AngleMode::Rad;
+        d.extra_apps.prod.calc.expr = "integ(sin(x), 0, pi)".into();
+        d.extra_apps.prod.calc.commit_equals(false);
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "2");
+        d.extra_apps.prod.calc.angle_mode = AngleMode::Deg;
+        d.extra_apps.prod.calc.just_evaluated = false;
+        d.extra_apps.prod.calc.expr.clear();
+        for ch in "diff(x^3, 2)".chars() {
+            d.extra_apps.prod.calc.on_key_char(ch as u32, 0);
+        }
+        assert_eq!(d.extra_apps.prod.calc.result_canon, "12");
+        d.mouse_x = 346 + 150;
+        d.mouse_y = 58 + 275;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "calc_scientific.png");
+
+        // 3. Calculator — Programmer Mode (`HEX/DEC/OCT/BIN`, `DWORD`, clickable 64-bit matrix)
+        d.extra_apps.prod.calc.mode = CalcMode::Programmer;
+        d.extra_apps.prod.calc.prog_word = WordSize::Dword;
+        d.extra_apps.prod.calc.prog_base = 16;
+        d.extra_apps.prod.calc.prog_expr = "CAFEBAB0".into();
+        d.extra_apps.prod.calc.prog_val = 0xCAFE_BAB0;
+        d.extra_apps.prod.calc.prog_just_eval = true;
+        // Toggle bits 1 and 3 via real mouse click on the 64-bit matrix (`0xCAFEBAB0` -> `0xCAFEBABE` ^ bit 2 -> let's click bits 1, 2, 3!)
+        for bit in [1u32, 2, 3] {
+            let (bx, by) = CalculatorUiState::bit_matrix_cell_center(588, bit);
+            let _ = d.extra_apps.prod.calc.on_mouse_down(bx, by, 588, 564, 0);
+        }
+        assert_eq!(d.extra_apps.prod.calc.prog_val, 0xCAFE_BABE);
+        let (hb_x, hb_y) = CalculatorUiState::bit_matrix_cell_center(588, 7);
+        d.mouse_x = 346 + hb_x;
+        d.mouse_y = 58 + hb_y;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "calc_programmer.png");
+
+        // 4. Calculator — Graph & Convert Mode (glowing cyan `f(x)` curve + live hover crosshair + `1024 MiB = 1 GiB`)
+        d.extra_apps.prod.calc.mode = CalcMode::GraphConvert;
+        d.extra_apps.prod.calc.angle_mode = AngleMode::Rad;
+        d.extra_apps.prod.calc.graph_expr = "sin(x) + 0.35*cos(3*x)".into();
+        d.extra_apps.prod.calc.recompile_graph();
+        // Position mouse directly inside the coordinate plot so hover `(x, y)` crosshair & HUD render live!
+        d.mouse_x = 346 + 335;
+        d.mouse_y = 58 + 230;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "calc_graph.png");
+
+        // 5. Notes — Sequoia Sidebar, Interactive Checklist, Delete Confirmation & Undo Pill
+        close_all(&mut d);
+        apply_theme(&mut d, 1, bg_arr, blur_arr);
+        d.locale = 0;
+        d.focus_window(AppId::CodexNotes as usize);
+        d.windows[AppId::CodexNotes as usize].x = 220;
+        d.windows[AppId::CodexNotes as usize].y = 64;
+        d.windows[AppId::CodexNotes as usize].w = 840;
+        d.windows[AppId::CodexNotes as usize].h = 528;
+        d.extra_apps.prod.active_note = 1;
+        d.extra_apps.prod.notes_confirm_delete = Some(1);
+        d.extra_apps.prod.notes_last_deleted = Some((2, ("Monday".into(), "Archived draft".into())));
+        d.mouse_x = 220 + 840 - 60;
+        d.mouse_y = 64 + 62;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "notes.png");
+
+        // 6. Preview — Real VFS Nodes from `FilesEngine` (Markdown, Code, PDF, Image)
+        close_all(&mut d);
+        apply_theme(&mut d, 0, bg_arr, blur_arr);
+        d.locale = 0;
+        let md_id = d.files_app.engine.create_document(
+            d.files_app.engine.documents_id,
+            "Architecture-Spec.md",
+            b"# Ammqr OS v4.0 Architecture\nReal VFS document rendered live from FilesEngine.\n\n## Core Subsystems\n- Framekernel safe capability isolation (`#![forbid(unsafe_code)]`)\n- Sapphire-acrylic compositor with 60 FPS subpixel SDF primitives\n- Pure GUI-free mathematics & timezone engines",
+        );
+        d.extra_apps.prod.open_preview_node(md_id);
+        d.focus_window(AppId::FolioReader as usize);
+        d.windows[AppId::FolioReader as usize].x = 212;
+        d.windows[AppId::FolioReader as usize].y = 62;
+        d.windows[AppId::FolioReader as usize].w = 856;
+        d.windows[AppId::FolioReader as usize].h = 536;
+        d.mouse_x = 212 + 110;
+        d.mouse_y = 62 + 135;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "preview.png");
+
+        // 7. Clock — Real UTC/Timezone Offsets (`clock_math.rs`) & Real Civil Date (`2026-12-10`)
+        close_all(&mut d);
+        apply_theme(&mut d, 1, bg_arr, blur_arr);
+        d.locale = 0;
+        d.extra_apps.prod.chronos_tab = 0;
+        d.focus_window(AppId::Chronos as usize);
+        d.windows[AppId::Chronos as usize].x = 248;
+        d.windows[AppId::Chronos as usize].y = 66;
+        d.windows[AppId::Chronos as usize].w = 784;
+        d.windows[AppId::Chronos as usize].h = 520;
+        d.mouse_x = 248 + 420;
+        d.mouse_y = 66 + 210;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "clock.png");
+
+        d.extra_apps.prod.chronos_tab = 2; // Real December 2026 Calendar with Dec 10 highlighted!
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "clock_calendar.png");
+
+        // 8. Files — Real `.rsrc` `RT_ICON` RGBA Blitting (`putty.exe` & `7z2409-x64.exe`) + Turkish (`locale = 1`)
+        close_all(&mut d);
+        apply_theme(&mut d, 0, bg_arr, blur_arr);
+        d.locale = 1;
+        d.files_app.locale = 1;
+        let scratch_pe_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web-ammqr-org/bridge/scratch");
+        let putty_p = scratch_pe_dir.join("putty.exe");
+        let sz_p = scratch_pe_dir.join("7z2409-x64.exe");
+        if let Ok(pt_bytes) = std::fs::read(&putty_p) {
+            let _ = d.files_app.engine.terminal_create_file(
+                d.files_app.engine.documents_id,
+                "PuTTY-SSH.exe",
+                &pt_bytes,
+            );
+        }
+        if let Ok(sz_bytes) = std::fs::read(&sz_p) {
+            let _ = d.files_app.engine.terminal_create_file(
+                d.files_app.engine.documents_id,
+                "7-Zip-24.09-Setup.exe",
+                &sz_bytes,
+            );
+        }
+        d.files_app.open_folder_direct(d.files_app.engine.documents_id);
+        d.focus_window(AppId::Vault as usize);
+        d.windows[AppId::Vault as usize].x = 186;
+        d.windows[AppId::Vault as usize].y = 52;
+        d.windows[AppId::Vault as usize].w = 908;
+        d.windows[AppId::Vault as usize].h = 556;
+        d.mouse_x = 186 + 320;
+        d.mouse_y = 52 + 160;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "files.png");
+
+        // 9. Settings — Non-Appearance Page (`PrivacySecurity` / `"Gizlilik ve Güvenlik"`) in Turkish (`locale = 1`) with Row Hover
+        close_all(&mut d);
+        apply_theme(&mut d, 1, bg_arr, blur_arr);
+        d.locale = 1;
+        d.focus_window(AppId::Settings as usize);
+        d.windows[AppId::Settings as usize].x = 200;
+        d.windows[AppId::Settings as usize].y = 46;
+        d.windows[AppId::Settings as usize].w = 880;
+        d.windows[AppId::Settings as usize].h = 568;
+        d.settings_app.navigate(SettingsCategory::PrivacySecurity, SettingsSubpage::Root);
+        d.settings_app.stage_scroll_y = 0;
+        d.settings_app.on_mouse_move(200 + 520, 46 + 188, 200, 46, 880, 568);
+        d.mouse_x = 200 + 520;
+        d.mouse_y = 46 + 188;
+        settle(&mut d);
+        d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
+        write_shot(fb_arr, "settings.png");
     }
 }

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Unified `~/Desktop` & `Vault -> Desktop` Workspace Engine for Ammqr OS v3.3.0.
+//! Unified `~/Desktop` & `Files -> Desktop` Workspace Engine for Ammqr OS.
 //!
-//! Single source of truth synced live between the Desktop wallpaper canvas, `Vault -> Desktop`,
-//! `Orb Store` installer shortcuts, and the persistent `Dock` pin shelf.
+//! Single source of truth synced live between the Desktop wallpaper canvas, `Files -> Desktop`,
+//! `Bottles Program Scanner` shortcuts, and the persistent `Dock` pin shelf.
+//! Zero filename whitelists: Windows executable shortcuts are identified strictly by binary
+//! magic bytes (`MZ+PE` / `CFB MSI`) or registered Bottle `installed_win_path` metadata, and
+//! preserve their real extracted `.rsrc` RGBA icons.
 
 use crate::gfx::{HEIGHT, WIDTH};
 use ammqr_core::files_engine::{FileKind, FilesEngine, SortColumn};
+use ammqr_core::pe_loader::identify_binary;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopItemKind {
@@ -49,9 +53,13 @@ pub struct DesktopIcon {
     pub fs_node_id: Option<u32>,
     pub name: String,
     pub kind: DesktopItemKind,
+    pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub installed_win_path: Option<String>,
+    pub bottle_slug: Option<String>,
     pub x: f32,
     pub y: f32,
     pub target_x: f32,
+    target_y_val: f32,
     pub target_y: f32,
     pub scale_anim: f32,
     pub selected: bool,
@@ -109,13 +117,18 @@ impl DesktopSortMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub struct DockPinnedShortcut {
     pub name: String,
     pub icon_slot: usize,
     pub is_win_exe: bool,
     pub app_idx: Option<usize>,
     pub launch_cmd: String,
+    pub fs_node_id: Option<u32>,
+    pub installed_win_path: Option<String>,
+    pub bottle_slug: Option<String>,
+    pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
 }
 
 pub struct DesktopWorkspace {
@@ -162,14 +175,6 @@ impl DesktopWorkspace {
             "Installed games and saved settings.",
         );
         ws.push_seed(
-            "WinRAR.exe",
-            DesktopItemKind::WinExe {
-                exe_cmd: "WinRAR.exe".into(),
-                engine_hint: "Archive utility".into(),
-            },
-            "Extract and manage compressed archive files.",
-        );
-        ws.push_seed(
             "Design Notes.md",
             DesktopItemKind::DocFile { accent: 0x0A84FF },
             "Design Principles\n\nGood software feels quiet. Every control earns its place on screen, and complex tools stay out of sight until needed.",
@@ -195,9 +200,13 @@ impl DesktopWorkspace {
             fs_node_id: None,
             name: name.into(),
             kind,
+            icon_rgba: None,
+            installed_win_path: None,
+            bottle_slug: None,
             x: GRID_ORIGIN_X as f32,
             y: GRID_ORIGIN_Y as f32,
             target_x: GRID_ORIGIN_X as f32,
+            target_y_val: GRID_ORIGIN_Y as f32,
             target_y: GRID_ORIGIN_Y as f32,
             scale_anim: 1.0,
             selected: false,
@@ -207,19 +216,28 @@ impl DesktopWorkspace {
     }
 
     fn desktop_kind_for_node(node: &ammqr_core::files_engine::FileNode) -> DesktopItemKind {
-        match node.kind {
-            FileKind::Folder => DesktopItemKind::Folder {
+        let is_real_win_prog = node.installed_win_path.is_some()
+            || node.is_win_exe
+            || identify_binary(&node.content).is_windows_program();
+
+        if node.kind == FileKind::Folder {
+            return DesktopItemKind::Folder {
                 silver: node.name.eq_ignore_ascii_case("Games"),
-            },
-            FileKind::App | FileKind::Binary if node.is_win_exe => {
-                let low = node.name.to_ascii_lowercase();
-                let (exe_cmd, engine_hint) = if low.contains("winrar") {
-                    ("WinRAR.exe".to_string(), "Archive utility".to_string())
-                } else {
-                    (node.name.clone(), "Windows application".to_string())
-                };
-                DesktopItemKind::WinExe { exe_cmd, engine_hint }
-            }
+            };
+        }
+        if is_real_win_prog {
+            let exe_cmd = node
+                .installed_win_path
+                .clone()
+                .unwrap_or_else(|| node.name.clone());
+            return DesktopItemKind::WinExe {
+                exe_cmd,
+                engine_hint: String::from("Windows application"),
+            };
+        }
+
+        match node.kind {
+            FileKind::Folder => DesktopItemKind::Folder { silver: false },
             FileKind::App => DesktopItemKind::AqpApp {
                 icon_slot: node.icon_slot.unwrap_or(19),
                 app_idx: node.app_idx,
@@ -234,12 +252,14 @@ impl DesktopWorkspace {
             FileKind::Archive => DesktopItemKind::DocFile { accent: 0xFF9F0A },
             FileKind::Audio => DesktopItemKind::DocFile { accent: 0xBF5AF2 },
             FileKind::DiskImage => DesktopItemKind::DocFile { accent: 0x64D2FF },
-            FileKind::Document | FileKind::Font | FileKind::Binary => DesktopItemKind::DocFile { accent: 0x0A84FF },
+            FileKind::Document | FileKind::Font | FileKind::Binary => {
+                DesktopItemKind::DocFile { accent: 0x0A84FF }
+            }
         }
     }
 
     /// Synchronizes Desktop wallpaper icons 1-to-1 with `FilesEngine::desktop_id` while
-    /// preserving dragged icon coordinates, selection state, and stable icon IDs.
+    /// preserving dragged icon coordinates, selection state, real `.rsrc` RGBA icons, and stable IDs.
     pub fn sync_from_files_engine(
         &mut self,
         engine: &FilesEngine,
@@ -249,7 +269,6 @@ impl DesktopWorkspace {
         let child_ids = engine.children_sorted(engine.desktop_id, SortColumn::Name, true);
         let mut changed = false;
 
-        // 1. Remove any synced icon whose node was trashed or moved out of Desktop
         let before_len = self.items.len();
         self.items
             .retain(|it| it.fs_node_id.is_none_or(|nid| child_ids.contains(&nid)));
@@ -257,7 +276,6 @@ impl DesktopWorkspace {
             changed = true;
         }
 
-        // 2. Update existing icons or insert newly created nodes from FilesEngine
         for nid in child_ids {
             let Some(node) = engine.nodes.get(&nid) else {
                 continue;
@@ -270,12 +288,26 @@ impl DesktopWorkspace {
                 } else {
                     format!("{c} items inside.")
                 }
+            } else if let Some(ref wp) = node.installed_win_path {
+                format!("Bottle program · {wp}")
+            } else if matches!(kind, DesktopItemKind::WinExe { .. }) {
+                format!(
+                    "Windows binary · {}",
+                    ammqr_core::files_engine::format_bytes_human(node.logical_bytes)
+                )
             } else if node.kind == FileKind::Image {
-                format!("Image · {}", ammqr_core::files_engine::format_bytes_human(node.logical_bytes))
+                format!(
+                    "Image · {}",
+                    ammqr_core::files_engine::format_bytes_human(node.logical_bytes)
+                )
             } else {
                 let txt = node.content_text();
                 if txt.is_empty() {
-                    format!("{} · {}", node.kind.label(), ammqr_core::files_engine::format_bytes_human(node.logical_bytes))
+                    format!(
+                        "{} · {}",
+                        node.kind.label(),
+                        ammqr_core::files_engine::format_bytes_human(node.logical_bytes)
+                    )
                 } else {
                     txt
                 }
@@ -284,12 +316,19 @@ impl DesktopWorkspace {
             if let Some(existing) = self.items.iter_mut().find(|it| it.fs_node_id == Some(nid)) {
                 existing.name = node.name.clone();
                 existing.kind = kind;
+                existing.icon_rgba = node.icon_rgba.clone();
+                existing.installed_win_path = node.installed_win_path.clone();
+                existing.bottle_slug = node.bottle_slug.clone();
                 existing.preview = preview;
             } else {
                 let id = self.next_id;
                 self.next_id += 1;
                 let custom_pos = new_at.and_then(|(target_nid, ax, ay)| {
-                    if target_nid == nid { Some((ax, ay)) } else { None }
+                    if target_nid == nid {
+                        Some((ax, ay))
+                    } else {
+                        None
+                    }
                 });
                 let (tx, ty) = if !self.auto_arrange
                     && let Some((ax, ay)) = custom_pos
@@ -307,9 +346,13 @@ impl DesktopWorkspace {
                     fs_node_id: Some(nid),
                     name: node.name.clone(),
                     kind,
+                    icon_rgba: node.icon_rgba.clone(),
+                    installed_win_path: node.installed_win_path.clone(),
+                    bottle_slug: node.bottle_slug.clone(),
                     x: tx,
                     y: ty,
                     target_x: tx,
+                    target_y_val: ty,
                     target_y: ty,
                     scale_anim: if instant { 1.0 } else { 0.96 },
                     selected: false,
@@ -339,7 +382,11 @@ impl DesktopWorkspace {
     }
 
     pub fn selected_ids(&self) -> Vec<u32> {
-        self.items.iter().filter(|it| it.selected).map(|it| it.id).collect()
+        self.items
+            .iter()
+            .filter(|it| it.selected)
+            .map(|it| it.id)
+            .collect()
     }
 
     pub fn selected_fs_node_ids(&self) -> Vec<u32> {
@@ -379,12 +426,12 @@ impl DesktopWorkspace {
         (x as f32, y as f32)
     }
 
-    /// Computes crisp Windows-style left-to-right column grid coordinates for every icon.
     pub fn layout_grid(&mut self, instant: bool) {
         let count = self.items.len();
         for idx in 0..count {
             let (tx, ty) = self.grid_slot_pos(idx);
             self.items[idx].target_x = tx;
+            self.items[idx].target_y_val = ty;
             self.items[idx].target_y = ty;
             if instant {
                 self.items[idx].x = tx;
@@ -426,7 +473,6 @@ impl DesktopWorkspace {
         }
     }
 
-    /// Snaps a dragged icon cleanly into the nearest free grid cell.
     pub fn snap_icon_to_grid(&mut self, id: u32) {
         let Some(pos) = self.items.iter().position(|it| it.id == id) else {
             return;
@@ -442,11 +488,10 @@ impl DesktopWorkspace {
         let mut best_tx = (GRID_ORIGIN_X + col * cw) as f32;
         let mut best_ty = (GRID_ORIGIN_Y + row * ch) as f32;
 
-        // Avoid overlapping another icon if target slot is already occupied
         let occupied = |tx: f32, ty: f32, items: &[DesktopIcon]| {
-            items
-                .iter()
-                .any(|o| o.id != id && (o.target_x - tx).abs() < 24.0 && (o.target_y - ty).abs() < 24.0)
+            items.iter().any(|o| {
+                o.id != id && (o.target_x - tx).abs() < 24.0 && (o.target_y - ty).abs() < 24.0
+            })
         };
         if occupied(best_tx, best_ty, &self.items) {
             for slot in 0..48usize {
@@ -458,25 +503,41 @@ impl DesktopWorkspace {
                 }
             }
         }
+        let clamped_ty = best_ty.clamp(42.0, (HEIGHT as i32 - 96 - ch).max(42) as f32);
         self.items[pos].target_x = best_tx.clamp(16.0, (WIDTH as i32 - cw - 8) as f32);
-        self.items[pos].target_y = best_ty.clamp(42.0, (HEIGHT as i32 - 96 - ch).max(42) as f32);
+        self.items[pos].target_y_val = clamped_ty;
+        self.items[pos].target_y = clamped_ty;
     }
 
     fn next_unique_name(&self, base: &str, ext: &str) -> String {
         let first = format!("{base}{ext}");
-        if !self.items.iter().any(|it| it.name.eq_ignore_ascii_case(&first)) {
+        if !self
+            .items
+            .iter()
+            .any(|it| it.name.eq_ignore_ascii_case(&first))
+        {
             return first;
         }
         for n in 2..=99 {
             let cand = format!("{base} {n}{ext}");
-            if !self.items.iter().any(|it| it.name.eq_ignore_ascii_case(&cand)) {
+            if !self
+                .items
+                .iter()
+                .any(|it| it.name.eq_ignore_ascii_case(&cand))
+            {
                 return cand;
             }
         }
         format!("{base}-{}{ext}", self.next_id)
     }
 
-    fn place_new_item(&mut self, name: String, kind: DesktopItemKind, preview: String, at: Option<(i32, i32)>) -> u32 {
+    fn place_new_item(
+        &mut self,
+        name: String,
+        kind: DesktopItemKind,
+        preview: String,
+        at: Option<(i32, i32)>,
+    ) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, ty) = if !self.auto_arrange
@@ -498,9 +559,13 @@ impl DesktopWorkspace {
             fs_node_id: None,
             name,
             kind,
+            icon_rgba: None,
+            installed_win_path: None,
+            bottle_slug: None,
             x: tx,
             y: ty,
             target_x: tx,
+            target_y_val: ty,
             target_y: ty,
             scale_anim: 0.96,
             selected: true,
@@ -536,10 +601,13 @@ impl DesktopWorkspace {
         )
     }
 
-    /// Idempotently adds (or highlights existing) an installed `.aqp`/`.exe` shortcut on Desktop.
     pub fn add_or_focus_shortcut(&mut self, name: &str, kind: DesktopItemKind, preview: &str) -> u32 {
-        if let Some(existing) = self.items.iter_mut().find(|it| it.name.eq_ignore_ascii_case(name)) {
-            existing.scale_anim = 0.72; // playful pop bounce!
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|it| it.name.eq_ignore_ascii_case(name))
+        {
+            existing.scale_anim = 0.72;
             existing.selected = true;
             return existing.id;
         }
@@ -549,11 +617,19 @@ impl DesktopWorkspace {
     pub fn duplicate_icon(&mut self, id: u32) -> Option<u32> {
         let orig = self.items.iter().find(|it| it.id == id)?.clone();
         let (base, ext) = match orig.name.rsplit_once('.') {
-            Some((b, e)) if !matches!(orig.kind, DesktopItemKind::Folder { .. }) => (b, format!(".{e}")),
+            Some((b, e)) if !matches!(orig.kind, DesktopItemKind::Folder { .. }) => {
+                (b, format!(".{e}"))
+            }
             _ => (orig.name.as_str(), String::new()),
         };
         let new_name = self.next_unique_name(&format!("{base} Copy"), &ext);
-        Some(self.place_new_item(new_name, orig.kind, orig.preview, None))
+        let new_id = self.place_new_item(new_name, orig.kind, orig.preview, None);
+        if let Some(it) = self.items.iter_mut().find(|i| i.id == new_id) {
+            it.icon_rgba = orig.icon_rgba;
+            it.installed_win_path = orig.installed_win_path;
+            it.bottle_slug = orig.bottle_slug;
+        }
+        Some(new_id)
     }
 
     pub fn remove_icon(&mut self, id: u32) -> Option<String> {
@@ -582,7 +658,8 @@ impl DesktopWorkspace {
 
     pub fn unpin_from_dock(&mut self, name: &str) -> bool {
         let before = self.pinned_dock.len();
-        self.pinned_dock.retain(|p| !p.name.eq_ignore_ascii_case(name));
+        self.pinned_dock
+            .retain(|p| !p.name.eq_ignore_ascii_case(name));
         self.pinned_dock.len() < before
     }
 
@@ -632,6 +709,7 @@ impl DesktopWorkspace {
         let target_px = self.icon_size.icon_px();
         self.anim_icon_px += (target_px - self.anim_icon_px) * ease;
         for it in &mut self.items {
+            let _ = it.target_y_val;
             it.x += (it.target_x - it.x) * ease;
             it.y += (it.target_y - it.y) * ease;
             if (it.target_x - it.x).abs() < 0.3 {

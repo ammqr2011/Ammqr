@@ -1,62 +1,174 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Ammqr OS — Interactive Native Tri-Mode Wayland **`WineBridge v2`** UI:
-//! - **`WinRAR.exe`** (PE32+ x64 Wayland `wl_shm` surface, full toolbar & exact row hitboxes)
-//! - Multi-Process **`Google Chrome`** (`Browser` + `Network` + `Renderer`, native `atlas_web::PaintList` renderer)
-//! - **Universal Dynamic `.exe`/`.msi` Runner & Installer** (real PE32 WoW64 / PE32+ parser,
-//!   extracted `.rsrc` RGBA icon, DLL import badges, scrollable console, themed live Win32 GDI32 EDIT)
-//! - **`WineBridge Bottles Studio`** (Windows 11/10/7 profile, DXVK/VKD3D/WineD3D backend,
-//!   Retina HiDPI, NTSync/ESync, AQFS Snapshots, DLL Overrides, Winetricks, scrollable Installed Apps)
+//! Ammqr OS — Sleek Frosted-Glass **`Bottles`** Management Studio & Dual-Tier Live Runner Window.
+//!
+//! Reference architecture: `github.com/bottlesdevs/Bottles` (`Software`, `Gaming`, `Sandbox`
+//! templates, `Run Executable...`, `Installed Programs`, `DLL Overrides & Dependencies`,
+//! `Snapshot / Reset Bottle`, `Task Manager / Kill Processes`).
+//!
+//! - Zero filename/URL whitelists, zero synthetic sample PEs, zero fake WinRAR/Chrome windows,
+//!   and zero fake Win32 EDIT demo boxes.
+//! - Uses **one shared layout struct** (`StudioLayout` / `RunnerLayout`) between `draw_*` and
+//!   `on_mouse_down` so hit-testing and rendering can never drift (fixes audit D12).
+//! - Exposes exact inner `client_rect` coordinates (`client_rect()`) so `TryLive.tsx` overlays the
+//!   live interactive **Tier A WASM x86 (`v86`)** or **Tier B Server Wine64 WebSocket** canvas
+//!   pixel-for-pixel inside the movable/resizable Prism window.
 
-use ammqr_core::pe_loader::build_real_pe32_i386_sample;
-use ammqr_core::win_installer::{BottleRuntimeComponent, InstalledWinApp};
-use ammqr_core::win32_subsystem::{
-    EM_CANREDO, EM_CANUNDO, VK_BACK, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
-    Win32Subsystem, default_editor_accelerators,
+use ammqr_core::pe_loader::{IconRgba, PeArch, PeGuardBlock};
+use ammqr_core::win_installer::{
+    BottleEnvironment, BottleRuntimeComponent, InstalledWinApp, WineBottle, json_escape_str,
 };
-use ammqr_core::wine_wayland::WineWaylandRuntime;
-use ammqr_core::atlas_web::{PaintOp, TextAlign};
+use ammqr_core::wine_wayland::{RunnerBridgeStatus, WineProcRole, WineWaylandRuntime};
 
 use crate::gfx::{
-    BottomCornerBackdrop, FB_LEN, HEIGHT, WIDTH, draw_aa_line, draw_icon_lock,
-    draw_rounded_border, draw_soft_shadow, draw_subtle_shadow, draw_sym_chevron_left,
-    draw_sym_chevron_right, draw_sym_doc, draw_sym_download, draw_sym_refresh, draw_sym_shield,
-    fill_aa_circle, fill_bottom_rounded_rect, fill_rect_alpha, fill_rounded_rect,
-    fill_vibrancy_glass,
+    FB_LEN, WIDTH, blit_rgba_squircle_icon, draw_aa_line, draw_rounded_border, draw_soft_shadow,
+    draw_subtle_shadow, draw_sym_doc, draw_sym_refresh, draw_sym_shield, fill_aa_circle,
+    fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
 };
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{draw_neutral_btn_themed, draw_toggle_themed};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl UiRect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(self, px: i32, py: i32) -> bool {
+        self.w > 0
+            && self.h > 0
+            && px >= self.x
+            && px <= self.x + self.w
+            && py >= self.y
+            && py <= self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioTab {
+    Overview = 0,
+    InstalledPrograms = 1,
+    DllsAndDeps = 2,
+    TaskManager = 3,
+}
+
+impl StudioTab {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::InstalledPrograms,
+        Self::DllsAndDeps,
+        Self::TaskManager,
+    ];
+
+    pub fn label(self, tr: bool) -> &'static str {
+        match (self, tr) {
+            (Self::Overview, false) => "Overview",
+            (Self::Overview, true) => "Genel Bakış",
+            (Self::InstalledPrograms, false) => "Programs",
+            (Self::InstalledPrograms, true) => "Programlar",
+            (Self::DllsAndDeps, false) => "DLLs & Deps",
+            (Self::DllsAndDeps, true) => "DLL & Bileşen",
+            (Self::TaskManager, false) => "Processes",
+            (Self::TaskManager, true) => "İşlemler",
+        }
+    }
+}
+
+/// Real magic-byte verified PE/MSI candidate discovered in `FilesEngine` (e.g. `~/Downloads`).
+#[derive(Clone, Debug)]
+pub struct VfsExeCandidate {
+    pub node_id: u32,
+    pub filename: String,
+    #[allow(dead_code)]
+    pub location_label: String,
+    pub size_bytes: u64,
+    pub arch: PeArch,
+    pub icon_rgba: Option<IconRgba>,
+}
+
 #[derive(Default)]
 pub struct WineUiAction {
     pub consumed: bool,
     pub toast: Option<String>,
+    pub launch_vfs_node: Option<u32>,
+    pub launch_installed_slug: Option<String>,
     pub installed_app: Option<InstalledWinApp>,
-    pub uninstalled_slug: Option<String>,
+    pub uninstalled_app: Option<InstalledWinApp>,
+    pub reset_removed_apps: Vec<InstalledWinApp>,
+    pub blocked_security: Option<PeGuardBlock>,
 }
+
+/// Single source of truth for EVERY interactive element inside `Bottles` Management Studio!
+struct StudioLayout {
+    close_btn: UiRect,
+    min_btn: UiRect,
+    max_btn: UiRect,
+    title_drag: UiRect,
+    sidebar_w: i32,
+    bottle_rows: Vec<(usize, UiRect)>,
+    template_pills: [(BottleEnvironment, UiRect); 3],
+    sidebar_run_btn: UiRect,
+    tabs: [(StudioTab, UiRect); 4],
+    // Overview tab controls
+    hero_run_btn: UiRect,
+    vfs_rows: Vec<(u32, UiRect)>,
+    win_ver_card: UiRect,
+    gfx_card: UiRect,
+    retina_card: UiRect,
+    ntsync_card: UiRect,
+    snap_btn: UiRect,
+    reset_btn: UiRect,
+    // Installed Programs tab controls
+    app_rows: Vec<(String, UiRect, UiRect, UiRect)>, // (slug, card, launch_btn, uninstall_btn)
+    // DLLs & Deps tab controls
+    dll_chips: Vec<(&'static str, UiRect)>,
+    comp_chips: Vec<(BottleRuntimeComponent, UiRect)>,
+    // Task Manager tab controls
+    kill_all_btn: UiRect,
+    proc_rows: Vec<(u32, UiRect, Option<UiRect>)>, // (pid, row_rect, kill_btn)
+}
+
+/// Single source of truth for EVERY interactive element inside the `Bottles` Live Runner window!
+struct RunnerLayout {
+    close_btn: UiRect,
+    min_btn: UiRect,
+    max_btn: UiRect,
+    title_drag: UiRect,
+    bottles_btn: UiRect,
+    register_btn: Option<UiRect>,
+    kill_btn: UiRect,
+    info_strip: UiRect,
+    /// Exact client canvas rectangle exported via `wasm_bottle_client_rect_x/y/w/h()`.
+    client_rect: UiRect,
+}
+
+const WIN_RUNNER: u8 = 2;
+const WIN_STUDIO: u8 = 3;
 
 pub struct WinePrismUiState {
     pub rt: WineWaylandRuntime,
-    pub win32_sub: Win32Subsystem,
-    pub win32_top_hwnd: u64,
-    pub win32_edit_hwnd: u64,
-    pub win32_haccel: u64,
-    pub win32_edit_focused: bool,
-    pub win32_last_dark: bool,
-    pub win32_last_accent: u32,
-    pub winrar_rect: (i32, i32, i32, i32),
-    pub chrome_rect: (i32, i32, i32, i32),
     pub dynamic_rect: (i32, i32, i32, i32),
     pub studio_rect: (i32, i32, i32, i32),
-    pub prev_rects: [Option<(i32, i32, i32, i32)>; 4],
-    pub focused_app: Option<u8>, // 0=WinRAR, 1=Chrome, 2=DynamicExe, 3=BottlesStudio
+    pub prev_runner_rect: Option<(i32, i32, i32, i32)>,
+    pub prev_studio_rect: Option<(i32, i32, i32, i32)>,
+    pub focused_app: Option<u8>,
     pub drag_state: Option<(u8, i32, i32)>,
     pub last_title_click_ms: u32,
     pub last_title_click_which: Option<u8>,
+    pub studio_tab: StudioTab,
+    pub vfs_candidates: Vec<VfsExeCandidate>,
+    pub show_exe_picker: bool,
     pub apps_scroll: usize,
     pub console_scroll: usize,
-    pub chrome_scroll: i32,
 }
 
 impl Default for WinePrismUiState {
@@ -67,149 +179,115 @@ impl Default for WinePrismUiState {
 
 impl WinePrismUiState {
     pub fn new() -> Self {
-        let mut win32_sub = Win32Subsystem::new();
-        let win32_top_hwnd = win32_sub.create_window_ex(
-            "AmmqrWin32App",
-            "AmWin-NT 11 Surface",
-            0,
-            0,
-            0,
-            736,
-            98,
-            0,
-            0,
-        );
-        let win32_edit_hwnd = win32_sub.create_window_ex(
-            "EDIT",
-            "",
-            0x5000_0000, // WS_CHILD | WS_VISIBLE so paint_window_tree renders the live EDIT control!
-            8,
-            8,
-            720,
-            82,
-            win32_top_hwnd,
-            101,
-        );
-        let win32_haccel = win32_sub.create_accelerator_table(default_editor_accelerators());
-        win32_sub.set_focus(win32_edit_hwnd);
-        win32_sub.inject_text("AmWin-NT 11 Live Win32 EDIT (type here, Ctrl+Z Undo / Ctrl+Y Redo)");
-        let _ = win32_sub.paint_window_tree_themed(win32_top_hwnd, true, 0x38BDF8);
-
         Self {
             rt: WineWaylandRuntime::new(),
-            win32_sub,
-            win32_top_hwnd,
-            win32_edit_hwnd,
-            win32_haccel,
-            win32_edit_focused: false,
-            win32_last_dark: true,
-            win32_last_accent: 0x38BDF8,
-            winrar_rect: (295, 82, 690, 480),
-            chrome_rect: (204, 46, 872, 566),
-            dynamic_rect: (252, 62, 776, 524),
-            studio_rect: (182, 50, 916, 564),
-            prev_rects: [None; 4],
+            dynamic_rect: (212, 54, 856, 548),
+            studio_rect: (172, 48, 936, 568),
+            prev_runner_rect: None,
+            prev_studio_rect: None,
             focused_app: None,
             drag_state: None,
             last_title_click_ms: 0,
             last_title_click_which: None,
+            studio_tab: StudioTab::Overview,
+            vfs_candidates: Vec::new(),
+            show_exe_picker: false,
             apps_scroll: 0,
             console_scroll: 0,
-            chrome_scroll: 0,
         }
     }
 
+    pub fn sync_vfs_candidates(&mut self, list: Vec<VfsExeCandidate>) {
+        self.vfs_candidates = list;
+    }
+
+    pub fn runner_is_open(&self) -> bool {
+        self.rt.dynamic_app.as_ref().is_some_and(|d| d.open)
+    }
+
     pub fn has_open_window(&self) -> bool {
-        self.rt.winrar.open
-            || self.rt.chrome.open
-            || self.rt.dynamic_app.as_ref().is_some_and(|d| d.open)
-            || self.rt.bottle_studio_open
+        self.runner_is_open() || self.rt.bottle_studio_open
+    }
+
+    /// Exact client viewport `(x, y, w, h)` of the frosted `Bottles` Runner window for
+    /// `TryLive.tsx` to overlay Tier A (`v86` WASM x86) or Tier B (`Wine64` WebSocket) canvas.
+    #[allow(dead_code)]
+    pub fn runner_client_rect(&self) -> UiRect {
+        if !self.runner_is_open() {
+            return UiRect::default();
+        }
+        self.compute_runner_layout().client_rect
+    }
+
+    #[allow(dead_code)]
+    pub fn runner_is_topmost_within_wine(&self) -> bool {
+        self.runner_is_open()
+            && (!self.rt.bottle_studio_open || self.focused_app == Some(WIN_RUNNER))
     }
 
     pub fn blur_focus(&mut self) {
-        self.win32_edit_focused = false;
-        self.rt.chrome.url_bar_focused = false;
         self.drag_state = None;
     }
 
     pub fn close_all_windows(&mut self) {
-        self.rt.close_winrar();
-        self.rt.close_chrome();
         self.rt.close_dynamic_app();
         self.rt.bottle_studio_open = false;
+        self.show_exe_picker = false;
         self.focused_app = None;
         self.blur_focus();
     }
 
     pub fn close_focused_window(&mut self) -> Option<&'static str> {
         let target = self.focused_app.or_else(|| {
-            if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open) {
-                Some(2)
+            if self.runner_is_open() {
+                Some(WIN_RUNNER)
             } else if self.rt.bottle_studio_open {
-                Some(3)
-            } else if self.rt.chrome.open {
-                Some(1)
-            } else if self.rt.winrar.open {
-                Some(0)
+                Some(WIN_STUDIO)
             } else {
                 None
             }
         })?;
         match target {
-            0 => {
-                self.rt.close_winrar();
-                self.recompute_focus();
-                Some("WinRAR closed")
-            }
-            1 => {
-                self.rt.close_chrome();
-                self.recompute_focus();
-                Some("Google Chrome closed")
-            }
-            2 => {
+            WIN_RUNNER => {
                 self.rt.close_dynamic_app();
-                self.win32_edit_focused = false;
                 self.recompute_focus();
-                Some("Win32 app closed")
+                Some("Bottle runner closed")
             }
             _ => {
                 self.rt.bottle_studio_open = false;
+                self.show_exe_picker = false;
                 self.recompute_focus();
-                Some("WineBridge Studio closed")
+                Some("Bottles closed")
             }
         }
     }
 
     fn recompute_focus(&mut self) {
-        self.focused_app = if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open) {
-            Some(2)
+        self.focused_app = if self.runner_is_open() {
+            Some(WIN_RUNNER)
         } else if self.rt.bottle_studio_open {
-            Some(3)
-        } else if self.rt.chrome.open {
-            Some(1)
-        } else if self.rt.winrar.open {
-            Some(0)
+            Some(WIN_STUDIO)
         } else {
             None
         };
     }
 
     pub fn active_title(&self) -> Option<&str> {
-        let which = self.focused_app?;
-        match which {
-            0 if self.rt.winrar.open => Some("WinRAR"),
-            1 if self.rt.chrome.open => Some("Chrome"),
-            2 => self.rt.dynamic_app.as_ref().filter(|d| d.open).map(|d| d.product_name.as_str()),
-            3 if self.rt.bottle_studio_open => Some("WineBridge"),
+        match self.focused_app? {
+            WIN_RUNNER => self
+                .rt
+                .dynamic_app
+                .as_ref()
+                .filter(|d| d.open)
+                .map(|d| d.product_name.as_str()),
+            WIN_STUDIO if self.rt.bottle_studio_open => Some("Bottles"),
             _ => None,
         }
     }
 
     pub fn hit_test_any(&self, x: i32, y: i32) -> bool {
         let checks = [
-            (self.rt.winrar.open, self.winrar_rect),
-            (self.rt.chrome.open, self.chrome_rect),
-            (self.rt.dynamic_app.as_ref().is_some_and(|d| d.open), self.dynamic_rect),
+            (self.runner_is_open(), self.dynamic_rect),
             (self.rt.bottle_studio_open, self.studio_rect),
         ];
         checks.iter().any(|&(open, (wx, wy, ww, wh))| {
@@ -217,80 +295,85 @@ impl WinePrismUiState {
         })
     }
 
-    pub fn open_winrar(&mut self) {
-        let _ = self.rt.launch_winrar();
-        self.focused_app = Some(0);
-    }
-
-    pub fn open_chrome(&mut self, url: &str) {
-        let _ = self.rt.launch_chrome(url);
-        self.chrome_scroll = 0;
-        self.focused_app = Some(1);
-    }
-
     pub fn open_bottles_studio(&mut self) {
         self.rt.bottle_studio_open = true;
-        self.focused_app = Some(3);
+        self.focused_app = Some(WIN_STUDIO);
     }
 
-    /// Opens ANY raw `.exe` or `.msi` binary (from Desktop, Files, Atlas Downloads, or drag-and-drop!).
-    pub fn open_any_exe_bytes(&mut self, filename: &str, bytes: &[u8]) -> Result<u32, &'static str> {
-        let pid = self.rt.launch_any_pe_bytes(filename, bytes)?;
-        self.focused_app = Some(2);
-        self.win32_edit_focused = true;
+    pub fn selected_bottle_slug(&self) -> String {
+        let idx = self
+            .rt
+            .selected_bottle_idx
+            .min(self.rt.bottles.bottles.len().saturating_sub(1));
+        self.rt
+            .bottles
+            .bottles
+            .get(idx)
+            .map(|b| b.slug.clone())
+            .unwrap_or_else(|| String::from("software"))
+    }
+
+    /// Validates, parses, and stages a real PE32/PE32+/MSI binary buffer inside the Runner window.
+    pub fn open_exe_bytes_checked(
+        &mut self,
+        filename: &str,
+        bytes: &[u8],
+        bottle_override: Option<&str>,
+    ) -> Result<u32, PeGuardBlock> {
+        let pid = self
+            .rt
+            .launch_pe_bytes_in_bottle(filename, bytes, bottle_override)?;
+        self.focused_app = Some(WIN_RUNNER);
         self.console_scroll = 0;
-        self.win32_sub.set_focus(self.win32_edit_hwnd);
-        let _ = self
-            .win32_sub
-            .paint_window_tree_themed(self.win32_top_hwnd, self.win32_last_dark, self.win32_last_accent);
         Ok(pid)
     }
 
-    /// Launches a real PE32 (`i386` WoW64) sample installer/app when clicking an installed or custom `.exe` name.
-    pub fn open_named_exe_or_sample(&mut self, filename: &str) -> Result<u32, &'static str> {
-        let low = filename.to_ascii_lowercase();
-        if low.contains("winrar") {
-            self.open_winrar();
-            return Ok(self.rt.winrar.pid);
-        }
-        if low.contains("chrome") {
-            self.open_chrome("https://ammqr.org/");
-            return Ok(self.rt.chrome.browser_pid);
-        }
-        let product = filename
-            .trim_end_matches(".exe")
-            .trim_end_matches(".EXE")
-            .trim_end_matches(".msi")
-            .trim_end_matches(".MSI");
-        let is_inst = low.contains("setup") || low.contains("install");
-        let (pe_bytes, _) = build_real_pe32_i386_sample(product, is_inst, false);
-        self.open_any_exe_bytes(filename, &pe_bytes)
+    /// Backwards-compatible helper returning `Result<u32, &'static str>`.
+    pub fn open_any_exe_bytes(&mut self, filename: &str, bytes: &[u8]) -> Result<u32, &'static str> {
+        self.open_exe_bytes_checked(filename, bytes, None)
+            .map_err(|_| "Blocked or invalid PE/MSI binary")
     }
 
-    fn rect_mut(&mut self, which: u8) -> &mut (i32, i32, i32, i32) {
-        match which {
-            0 => &mut self.winrar_rect,
-            1 => &mut self.chrome_rect,
-            2 => &mut self.dynamic_rect,
-            _ => &mut self.studio_rect,
+    /// Opens an already-registered Bottle program by `slug` / `display_name` / `exe_win_path`.
+    pub fn open_installed_bottle_app(&mut self, query: &str) -> Result<u32, &'static str> {
+        let pid = self.rt.launch_installed_app(query)?;
+        self.focused_app = Some(WIN_RUNNER);
+        self.console_scroll = 0;
+        Ok(pid)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_bridge_status(&mut self, code: u32, fps: u32) {
+        if let Some(ref mut win) = self.rt.dynamic_app {
+            win.bridge_status = RunnerBridgeStatus::from_host_code(code, fps);
         }
     }
 
     fn toggle_maximize_wine(&mut self, which: u8, min_y: i32, dock_top: i32) {
-        let idx = (which as usize).min(3);
-        if let Some(prev) = self.prev_rects[idx].take() {
-            *self.rect_mut(which) = prev;
+        let max_h = (dock_top - min_y - 10).clamp(440, 624);
+        let full = (24, min_y, WIDTH as i32 - 48, max_h);
+        if which == WIN_RUNNER {
+            if let Some(prev) = self.prev_runner_rect.take() {
+                self.dynamic_rect = prev;
+            } else {
+                self.prev_runner_rect = Some(self.dynamic_rect);
+                self.dynamic_rect = full;
+            }
+        } else if let Some(prev) = self.prev_studio_rect.take() {
+            self.studio_rect = prev;
         } else {
-            let cur = *self.rect_mut(which);
-            self.prev_rects[idx] = Some(cur);
-            let max_h = (dock_top - min_y - 10).clamp(440, 620);
-            *self.rect_mut(which) = (26, min_y, WIDTH as i32 - 52, max_h);
+            self.prev_studio_rect = Some(self.studio_rect);
+            self.studio_rect = full;
         }
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32, min_y: i32, dock_top: i32) -> bool {
         if let Some((which, ox, oy)) = self.drag_state {
-            let r = self.rect_mut(which);
+            let r = if which == WIN_RUNNER {
+                &mut self.dynamic_rect
+            } else {
+                &mut self.studio_rect
+            };
             let max_x = (WIDTH as i32 - r.2 - 12).max(12);
             let max_y = (dock_top - 48).max(min_y);
             r.0 = (x - ox).clamp(12, max_x);
@@ -305,17 +388,17 @@ impl WinePrismUiState {
     }
 
     pub fn on_mouse_wheel(&mut self, x: i32, y: i32, delta_y: i32) -> bool {
-        let mut order: Vec<u8> = vec![2, 3, 1, 0];
+        let mut order: Vec<u8> = vec![WIN_RUNNER, WIN_STUDIO];
         if let Some(f) = self.focused_app {
             order.retain(|&v| v != f);
             order.insert(0, f);
         }
         for which in order {
             match which {
-                3 if self.rt.bottle_studio_open => {
+                WIN_STUDIO if self.rt.bottle_studio_open => {
                     let (wx, wy, ww, wh) = self.studio_rect;
                     if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        let max_s = self.rt.bottles.apps.len().saturating_sub(3);
+                        let max_s = self.rt.bottles.apps.len().saturating_sub(5);
                         if delta_y > 0 {
                             self.apps_scroll = (self.apps_scroll + 1).min(max_s);
                         } else {
@@ -324,11 +407,16 @@ impl WinePrismUiState {
                         return true;
                     }
                 }
-                2 if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open) => {
+                WIN_RUNNER if self.runner_is_open() => {
                     let (wx, wy, ww, wh) = self.dynamic_rect;
                     if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        let total = self.rt.dynamic_app.as_ref().map(|d| d.console_lines.len()).unwrap_or(0);
-                        let max_s = total.saturating_sub(3);
+                        let total = self
+                            .rt
+                            .dynamic_app
+                            .as_ref()
+                            .map(|d| d.console_lines.len())
+                            .unwrap_or(0);
+                        let max_s = total.saturating_sub(4);
                         if delta_y < 0 {
                             self.console_scroll = (self.console_scroll + 1).min(max_s);
                         } else {
@@ -337,26 +425,221 @@ impl WinePrismUiState {
                         return true;
                     }
                 }
-                1 if self.rt.chrome.open => {
-                    let (wx, wy, ww, wh) = self.chrome_rect;
-                    if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        let doc_h = self
-                            .rt
-                            .chrome_active_tab()
-                            .map(|t| t.engine.current().content_height)
-                            .unwrap_or(600);
-                        let vis_h = (wh - 80).max(200);
-                        let max_s = (doc_h - vis_h).max(0);
-                        let step = if delta_y > 0 { 48 } else { -48 };
-                        self.chrome_scroll = (self.chrome_scroll + step).clamp(0, max_s);
-                        return true;
-                    }
-                }
                 _ => {}
             }
         }
         false
     }
+
+    pub fn on_key_char(&mut self, ch: u32) -> bool {
+        if ch == 27 && self.show_exe_picker {
+            self.show_exe_picker = false;
+            return true;
+        }
+        false
+    }
+
+    // =========================================================================
+    // SHARED GEOMETRY LAYOUT BUILDERS (ZERO DRAW/HIT-TEST MISMATCH)
+    // =========================================================================
+
+    fn compute_runner_layout(&self) -> RunnerLayout {
+        let (wx, wy, ww, wh) = self.dynamic_rect;
+        let has_register = self
+            .rt
+            .dynamic_app
+            .as_ref()
+            .is_some_and(|d| d.pending_install.is_some() && !d.installed_done);
+
+        let kill_btn = UiRect::new(wx + ww - 80, wy + 8, 66, 26);
+        let bottles_btn = UiRect::new(kill_btn.x - 86, wy + 8, 78, 26);
+        let register_btn = has_register.then(|| UiRect::new(bottles_btn.x - 132, wy + 8, 124, 26));
+        let drag_right = register_btn
+            .map(|r| r.x - 8)
+            .unwrap_or(bottles_btn.x - 8);
+
+        let info_strip = UiRect::new(wx + 10, wy + 46, ww - 20, 42);
+        let client_y = wy + 94;
+        let client_h = (wh - 104).max(160);
+        let client_rect = UiRect::new(wx + 10, client_y, ww - 20, client_h);
+
+        RunnerLayout {
+            close_btn: UiRect::new(wx + 12, wy + 10, 20, 22),
+            min_btn: UiRect::new(wx + 33, wy + 10, 19, 22),
+            max_btn: UiRect::new(wx + 53, wy + 10, 19, 22),
+            title_drag: UiRect::new(wx + 76, wy, (drag_right - (wx + 76)).max(40), 41),
+            bottles_btn,
+            register_btn,
+            kill_btn,
+            info_strip,
+            client_rect,
+        }
+    }
+
+    fn compute_studio_layout(&self) -> StudioLayout {
+        let (wx, wy, ww, wh) = self.studio_rect;
+        let sidebar_w = 236;
+
+        // Sidebar bottles list
+        let mut bottle_rows = Vec::new();
+        let max_bottle_y = wy + wh - 134;
+        for i in 0..self.rt.bottles.bottles.len() {
+            let ry = wy + 72 + (i as i32) * 58;
+            if ry + 52 > max_bottle_y {
+                break;
+            }
+            bottle_rows.push((i, UiRect::new(wx + 12, ry, sidebar_w - 24, 52)));
+        }
+
+        // Sidebar "+ New Bottle" template pills (`Software` | `Gaming` | `Sandbox`)
+        let tpl_y = wy + wh - 94;
+        let tpl_w = (sidebar_w - 24 - 12) / 3;
+        let template_pills = [
+            (
+                BottleEnvironment::Software,
+                UiRect::new(wx + 12, tpl_y, tpl_w, 26),
+            ),
+            (
+                BottleEnvironment::Gaming,
+                UiRect::new(wx + 12 + tpl_w + 6, tpl_y, tpl_w, 26),
+            ),
+            (
+                BottleEnvironment::Sandbox,
+                UiRect::new(wx + 12 + (tpl_w + 6) * 2, tpl_y, tpl_w, 26),
+            ),
+        ];
+
+        let sidebar_run_btn = UiRect::new(wx + 12, wy + wh - 50, sidebar_w - 24, 36);
+
+        // Right Stage Coordinates
+        let rx = wx + sidebar_w + 20;
+        let rw = ww - sidebar_w - 40;
+
+        // Top Stage Segmented Tabs (`wy + 92`)
+        let tab_y = wy + 92;
+        let tab_w = (rw - 18) / 4;
+        let tabs = [
+            (StudioTab::Overview, UiRect::new(rx, tab_y, tab_w, 30)),
+            (
+                StudioTab::InstalledPrograms,
+                UiRect::new(rx + tab_w + 6, tab_y, tab_w, 30),
+            ),
+            (
+                StudioTab::DllsAndDeps,
+                UiRect::new(rx + (tab_w + 6) * 2, tab_y, tab_w, 30),
+            ),
+            (
+                StudioTab::TaskManager,
+                UiRect::new(rx + (tab_w + 6) * 3, tab_y, tab_w, 30),
+            ),
+        ];
+
+        // 1. Overview Tab Controls
+        let body_y = tab_y + 42;
+        let hero_run_btn = UiRect::new(rx + rw - 178, wy + 50, 178, 32);
+
+        let mut vfs_rows = Vec::new();
+        let vfs_list_y = body_y + 22;
+        let max_vfs = if self.show_exe_picker { 5 } else { 2 };
+        for (vi, cand) in self.vfs_candidates.iter().take(max_vfs).enumerate() {
+            let cy = vfs_list_y + (vi as i32) * 40;
+            vfs_rows.push((cand.node_id, UiRect::new(rx, cy, rw, 36)));
+        }
+        let after_vfs_y = if self.vfs_candidates.is_empty() {
+            body_y + 66
+        } else {
+            vfs_list_y + (self.vfs_candidates.len().min(max_vfs) as i32) * 40 + 10
+        };
+
+        let half_w = (rw - 12) / 2;
+        let win_ver_card = UiRect::new(rx, after_vfs_y, half_w, 50);
+        let gfx_card = UiRect::new(rx + half_w + 12, after_vfs_y, half_w, 50);
+
+        let opt_y = after_vfs_y + 58;
+        let retina_card = UiRect::new(rx, opt_y, half_w, 36);
+        let ntsync_card = UiRect::new(rx + half_w + 12, opt_y, half_w, 36);
+
+        let life_y = (wy + wh - 54).max(opt_y + 46);
+        let snap_btn = UiRect::new(rx, life_y, half_w, 34);
+        let reset_btn = UiRect::new(rx + half_w + 12, life_y, half_w, 34);
+
+        // 2. Installed Programs Tab Controls
+        let mut app_rows = Vec::new();
+        let total_apps = self.rt.bottles.apps.len();
+        let scroll = self.apps_scroll.min(total_apps.saturating_sub(6));
+        let list_w = if total_apps > 6 { rw - 10 } else { rw };
+        for (vi, app) in self.rt.bottles.apps.iter().skip(scroll).take(6).enumerate() {
+            let ry = body_y + 22 + (vi as i32) * 54;
+            if ry + 48 > wy + wh - 20 {
+                break;
+            }
+            let card = UiRect::new(rx, ry, list_w, 48);
+            let launch_btn = UiRect::new(rx + list_w - 172, ry + 10, 76, 28);
+            let uninst_btn = UiRect::new(rx + list_w - 88, ry + 10, 78, 28);
+            app_rows.push((app.slug.clone(), card, launch_btn, uninst_btn));
+        }
+
+        // 3. DLL Overrides & Runtime Dependencies Tab Controls
+        let mut dll_chips = Vec::new();
+        let d_col_w = (rw - 12) / 2;
+        for (di, &dll) in WineBottle::MANAGED_DLL_KEYS.iter().enumerate() {
+            let dx = rx + ((di % 2) as i32) * (d_col_w + 12);
+            let dy = body_y + 22 + ((di / 2) as i32) * 36;
+            dll_chips.push((dll, UiRect::new(dx, dy, d_col_w, 30)));
+        }
+
+        let deps_hdr_y = body_y + 22 + 3 * 36 + 16;
+        let mut comp_chips = Vec::new();
+        let c_col_w = (rw - 16) / 3;
+        for (ci, &comp) in BottleRuntimeComponent::ALL.iter().enumerate() {
+            let cx = rx + ((ci % 3) as i32) * (c_col_w + 8);
+            let cy = deps_hdr_y + 22 + ((ci / 3) as i32) * 40;
+            comp_chips.push((comp, UiRect::new(cx, cy, c_col_w, 34)));
+        }
+
+        // 4. Task Manager / Kill Wine Processes Tab Controls
+        let kill_all_btn = UiRect::new(rx + rw - 196, body_y, 196, 32);
+        let mut proc_rows = Vec::new();
+        for (pi, proc_entry) in self.rt.wineserver.processes.iter().take(7).enumerate() {
+            let py = body_y + 44 + (pi as i32) * 44;
+            if py + 38 > wy + wh - 20 {
+                break;
+            }
+            let row = UiRect::new(rx, py, rw, 38);
+            let kbtn = (proc_entry.role != WineProcRole::WineServer)
+                .then(|| UiRect::new(rx + rw - 82, py + 6, 72, 26));
+            proc_rows.push((proc_entry.pid, row, kbtn));
+        }
+
+        StudioLayout {
+            close_btn: UiRect::new(wx + 12, wy + 10, 20, 22),
+            min_btn: UiRect::new(wx + 33, wy + 10, 19, 22),
+            max_btn: UiRect::new(wx + 53, wy + 10, 19, 22),
+            title_drag: UiRect::new(wx + 76, wy, ww - 84, 41),
+            sidebar_w,
+            bottle_rows,
+            template_pills,
+            sidebar_run_btn,
+            tabs,
+            hero_run_btn,
+            vfs_rows,
+            win_ver_card,
+            gfx_card,
+            retina_card,
+            ntsync_card,
+            snap_btn,
+            reset_btn,
+            app_rows,
+            dll_chips,
+            comp_chips,
+            kill_all_btn,
+            proc_rows,
+        }
+    }
+
+    // =========================================================================
+    // DRAWING
+    // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -371,53 +654,51 @@ impl WinePrismUiState {
         high_contrast: bool,
         wine_is_topmost: bool,
     ) {
-        // Keep Win32 GDI32 EDIT backing surface synchronized with live Day/Night/Midnight palette!
-        let want_dark = !pal.is_light;
-        if self.win32_last_dark != want_dark || self.win32_last_accent != pal.accent {
-            self.win32_last_dark = want_dark;
-            self.win32_last_accent = pal.accent;
-            let _ = self.win32_sub.paint_window_tree_themed(self.win32_top_hwnd, want_dark, pal.accent);
-        }
-
-        let mut order: Vec<u8> = vec![0, 1, 3, 2];
+        let mut order: Vec<u8> = vec![WIN_STUDIO, WIN_RUNNER];
         if let Some(f) = self.focused_app {
             order.retain(|&x| x != f);
             order.push(f);
         }
-        let top_open = order
-            .iter()
-            .rev()
-            .copied()
-            .find(|&w| match w {
-                0 => self.rt.winrar.open,
-                1 => self.rt.chrome.open,
-                2 => self.rt.dynamic_app.as_ref().is_some_and(|d| d.open),
-                3 => self.rt.bottle_studio_open,
-                _ => false,
-            });
+        let top_open = order.iter().rev().copied().find(|&w| match w {
+            WIN_RUNNER => self.runner_is_open(),
+            WIN_STUDIO => self.rt.bottle_studio_open,
+            _ => false,
+        });
 
         for which in order {
             let focused = wine_is_topmost && top_open == Some(which);
             match which {
-                0 if self.rt.winrar.open => {
-                    self.draw_winrar_window(fb, blur, text, pal, mouse_x, mouse_y, locale, high_contrast, focused);
+                WIN_RUNNER if self.runner_is_open() => {
+                    self.draw_runner_window(
+                        fb,
+                        blur,
+                        text,
+                        pal,
+                        mouse_x,
+                        mouse_y,
+                        locale,
+                        high_contrast,
+                        focused,
+                    );
                 }
-                1 if self.rt.chrome.open => {
-                    self.draw_chrome_window(fb, blur, text, pal, mouse_x, mouse_y, locale, high_contrast, focused);
-                }
-                2 if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open) => {
-                    self.draw_dynamic_exe_window(fb, blur, text, pal, mouse_x, mouse_y, locale, high_contrast, focused);
-                }
-                3 if self.rt.bottle_studio_open => {
-                    self.draw_bottles_studio_window(fb, blur, text, pal, mouse_x, mouse_y, locale, high_contrast, focused);
+                WIN_STUDIO if self.rt.bottle_studio_open => {
+                    self.draw_bottles_studio_window(
+                        fb,
+                        blur,
+                        text,
+                        pal,
+                        mouse_x,
+                        mouse_y,
+                        locale,
+                        high_contrast,
+                        focused,
+                    );
                 }
                 _ => {}
             }
         }
     }
 
-    /// OS-uniform traffic lights `(22, 42, 62, wy+21, r=6.0)` with hover glyphs and muted unfocused state!
-    #[allow(clippy::too_many_arguments)]
     fn draw_traffic_lights_themed(
         fb: &mut [u8; FB_LEN],
         wx: i32,
@@ -430,15 +711,81 @@ impl WinePrismUiState {
         let hover = (wx + 12..=wx + 72).contains(&mouse_x) && (wy + 10..=wy + 32).contains(&mouse_y);
         let lit = focused || hover;
         let muted = pal.control_track;
-        fill_aa_circle(fb, (wx + 22) as f32, (wy + 21) as f32, 6.0, if lit { 0xFF5F56 } else { muted }, 255);
-        fill_aa_circle(fb, (wx + 42) as f32, (wy + 21) as f32, 6.0, if lit { 0xFFBD2E } else { muted }, 255);
-        fill_aa_circle(fb, (wx + 62) as f32, (wy + 21) as f32, 6.0, if lit { 0x27C93F } else { muted }, 255);
+        fill_aa_circle(
+            fb,
+            (wx + 22) as f32,
+            (wy + 21) as f32,
+            6.0,
+            if lit { 0xFF5F56 } else { muted },
+            255,
+        );
+        fill_aa_circle(
+            fb,
+            (wx + 42) as f32,
+            (wy + 21) as f32,
+            6.0,
+            if lit { 0xFFBD2E } else { muted },
+            255,
+        );
+        fill_aa_circle(
+            fb,
+            (wx + 62) as f32,
+            (wy + 21) as f32,
+            6.0,
+            if lit { 0x27C93F } else { muted },
+            255,
+        );
         if hover {
-            draw_aa_line(fb, (wx + 19) as f32, (wy + 18) as f32, (wx + 25) as f32, (wy + 24) as f32, 0.85, 0x4A0F0C, 225);
-            draw_aa_line(fb, (wx + 25) as f32, (wy + 18) as f32, (wx + 19) as f32, (wy + 24) as f32, 0.85, 0x4A0F0C, 225);
-            draw_aa_line(fb, (wx + 39) as f32, (wy + 21) as f32, (wx + 45) as f32, (wy + 21) as f32, 0.85, 0x4F3606, 225);
-            draw_aa_line(fb, (wx + 59) as f32, (wy + 21) as f32, (wx + 65) as f32, (wy + 21) as f32, 0.85, 0x0A3D13, 225);
-            draw_aa_line(fb, (wx + 62) as f32, (wy + 18) as f32, (wx + 62) as f32, (wy + 24) as f32, 0.85, 0x0A3D13, 225);
+            draw_aa_line(
+                fb,
+                (wx + 19) as f32,
+                (wy + 18) as f32,
+                (wx + 25) as f32,
+                (wy + 24) as f32,
+                0.85,
+                0x4A0F0C,
+                225,
+            );
+            draw_aa_line(
+                fb,
+                (wx + 25) as f32,
+                (wy + 18) as f32,
+                (wx + 19) as f32,
+                (wy + 24) as f32,
+                0.85,
+                0x4A0F0C,
+                225,
+            );
+            draw_aa_line(
+                fb,
+                (wx + 39) as f32,
+                (wy + 21) as f32,
+                (wx + 45) as f32,
+                (wy + 21) as f32,
+                0.85,
+                0x4F3606,
+                225,
+            );
+            draw_aa_line(
+                fb,
+                (wx + 59) as f32,
+                (wy + 21) as f32,
+                (wx + 65) as f32,
+                (wy + 21) as f32,
+                0.85,
+                0x0A3D13,
+                225,
+            );
+            draw_aa_line(
+                fb,
+                (wx + 62) as f32,
+                (wy + 18) as f32,
+                (wx + 62) as f32,
+                (wy + 24) as f32,
+                0.85,
+                0x0A3D13,
+                225,
+            );
         }
     }
 
@@ -455,9 +802,14 @@ impl WinePrismUiState {
         focused: bool,
     ) -> (f32, u8) {
         let rad = pal.radius.clamp(10.0, 20.0);
-        let alpha = if high_contrast { 252 } else { pal.window_alpha.max(236) };
+        let alpha = if high_contrast {
+            252
+        } else {
+            pal.window_alpha.max(236)
+        };
         let rim_a = if focused {
-            pal.border_alpha.saturating_add(if pal.is_oled { 44 } else { 24 })
+            pal.border_alpha
+                .saturating_add(if pal.is_oled { 44 } else { 24 })
         } else if pal.is_oled {
             pal.border_alpha.max(42)
         } else {
@@ -468,78 +820,48 @@ impl WinePrismUiState {
         } else {
             draw_subtle_shadow(fb, wx, wy, ww, wh, rad, 14, 6, 72.0);
         }
-        fill_vibrancy_glass(fb, blur, wx, wy, ww, wh, rad, pal.window_bg, alpha, pal.border, rim_a);
+        fill_vibrancy_glass(
+            fb,
+            blur,
+            wx,
+            wy,
+            ww,
+            wh,
+            rad,
+            pal.window_bg,
+            alpha,
+            pal.border,
+            rim_a,
+        );
         (rad, rim_a)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn blit_rgba_scaled(
+    fn draw_exe_glyph_or_icon(
         fb: &mut [u8; FB_LEN],
-        dst_x: i32,
-        dst_y: i32,
-        dst_w: i32,
-        dst_h: i32,
-        src_w: u32,
-        src_h: u32,
-        rgba: &[u8],
+        x: i32,
+        y: i32,
+        sz: i32,
+        icon: &Option<IconRgba>,
+        pal: &ThemePalette,
     ) {
-        if src_w == 0 || src_h == 0 || dst_w <= 0 || dst_h <= 0 || rgba.len() < (src_w * src_h * 4) as usize {
-            return;
-        }
-        for dy in 0..dst_h {
-            let py = dst_y + dy;
-            if py < 0 || py >= HEIGHT as i32 {
-                continue;
-            }
-            let sy = ((dy as u32) * src_h / (dst_h as u32)).min(src_h - 1) as usize;
-            for dx in 0..dst_w {
-                let px = dst_x + dx;
-                if px < 0 || px >= WIDTH as i32 {
-                    continue;
-                }
-                let sx = ((dx as u32) * src_w / (dst_w as u32)).min(src_w - 1) as usize;
-                let si = (sy * (src_w as usize) + sx) * 4;
-                let a = rgba[si + 3] as u32;
-                if a == 0 {
-                    continue;
-                }
-                let di = ((py as usize) * WIDTH + (px as usize)) * 4;
-                let inv = 255 - a;
-                fb[di] = ((rgba[si] as u32 * a + fb[di] as u32 * inv) / 255) as u8;
-                fb[di + 1] = ((rgba[si + 1] as u32 * a + fb[di + 1] as u32 * inv) / 255) as u8;
-                fb[di + 2] = ((rgba[si + 2] as u32 * a + fb[di + 2] as u32 * inv) / 255) as u8;
-                fb[di + 3] = 255;
-            }
-        }
-    }
-
-    fn blit_rgb_canvas(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, src_w: i32, src_h: i32, px: &[u32]) {
-        if src_w <= 0 || src_h <= 0 || px.len() < (src_w as usize * src_h as usize) {
-            return;
-        }
-        for dy in 0..src_h {
-            let py = dst_y + dy;
-            if py < 0 || py >= HEIGHT as i32 {
-                continue;
-            }
-            let row = (dy as usize) * (src_w as usize);
-            for dx in 0..src_w {
-                let pxx = dst_x + dx;
-                if pxx < 0 || pxx >= WIDTH as i32 {
-                    continue;
-                }
-                let rgb = px[row + dx as usize];
-                let di = ((py as usize) * WIDTH + (pxx as usize)) * 4;
-                fb[di] = ((rgb >> 16) & 0xFF) as u8;
-                fb[di + 1] = ((rgb >> 8) & 0xFF) as u8;
-                fb[di + 2] = (rgb & 0xFF) as u8;
-                fb[di + 3] = 255;
-            }
+        if let Some((iw, ih, rgba)) = icon {
+            blit_rgba_squircle_icon(fb, rgba, *iw, *ih, x, y, sz, pal.card_border, 90);
+        } else {
+            let r = (sz as f32 * 0.22).clamp(4.0, 12.0);
+            fill_rounded_rect(fb, x, y, sz, sz, r, pal.pill_active_bg, 245);
+            draw_rounded_border(fb, x, y, sz, sz, r, pal.accent, 150);
+            let q = (sz / 4).max(4);
+            let cx = x + sz / 2;
+            let cy = y + sz / 2;
+            fill_rounded_rect(fb, cx - q - 1, cy - q - 1, q, q, 2.0, pal.accent, 245);
+            fill_rounded_rect(fb, cx + 1, cy - q - 1, q, q, 2.0, pal.accent_hi, 245);
+            fill_rounded_rect(fb, cx - q - 1, cy + 1, q, q, 2.0, pal.accent_hi, 215);
+            fill_rounded_rect(fb, cx + 1, cy + 1, q, q, 2.0, pal.accent, 230);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_dynamic_exe_window(
+    fn draw_runner_window(
         &self,
         fb: &mut [u8; FB_LEN],
         blur: &[u8; FB_LEN],
@@ -556,180 +878,315 @@ impl WinePrismUiState {
         };
         let tr = locale == 1;
         let (wx, wy, ww, wh) = self.dynamic_rect;
-        let (rad, rim_a) = Self::draw_window_frame(fb, blur, wx, wy, ww, wh, pal, high_contrast, focused);
+        let lay = self.compute_runner_layout();
+        let (rad, rim_a) =
+            Self::draw_window_frame(fb, blur, wx, wy, ww, wh, pal, high_contrast, focused);
         Self::draw_traffic_lights_themed(fb, wx, wy, mouse_x, mouse_y, focused, pal);
 
-        let pid_lbl = format!("PID {} · wl_shm", win.pid);
-        let pid_w = text.measure(FontKind::MonoRegular, 10, &pid_lbl);
-        text.draw_clipped(fb, FontKind::SansSemiBold, 13, wx + 82, wy + 13, wx + ww - pid_w - 28, &win.title, pal.ink_primary, 255);
-        text.draw(fb, FontKind::MonoRegular, 10, wx + ww - pid_w - 16, wy + 15, &pid_lbl, pal.accent, 238);
+        // Titlebar: Real extracted icon + title + Register / Bottles / Kill action pills
+        Self::draw_exe_glyph_or_icon(fb, wx + 82, wy + 10, 22, &win.icon_rgba, pal);
+        let max_title_x = lay
+            .register_btn
+            .map(|r| r.x - 10)
+            .unwrap_or(lay.bottles_btn.x - 10);
+        text.draw_clipped(
+            fb,
+            FontKind::SansSemiBold,
+            13,
+            wx + 110,
+            wy + 13,
+            max_title_x,
+            &win.title,
+            pal.ink_primary,
+            255,
+        );
+
+        if let Some(reg) = lay.register_btn {
+            let hov = reg.contains(mouse_x, mouse_y);
+            fill_rounded_rect(
+                fb,
+                reg.x,
+                reg.y,
+                reg.w,
+                reg.h,
+                7.0,
+                if hov { pal.accent_hi } else { pal.accent },
+                252,
+            );
+            let lbl = if tr {
+                "Şişeye Kaydet"
+            } else {
+                "Pin to Bottle"
+            };
+            let lw = text.measure(FontKind::SansSemiBold, 11, lbl);
+            text.draw(
+                fb,
+                FontKind::SansSemiBold,
+                11,
+                reg.x + (reg.w - lw) / 2,
+                reg.y + 7,
+                lbl,
+                pal.ink_on_accent,
+                255,
+            );
+        }
+
+        let hov_b = lay.bottles_btn.contains(mouse_x, mouse_y);
+        draw_neutral_btn_themed(
+            fb,
+            text,
+            pal,
+            lay.bottles_btn.x,
+            lay.bottles_btn.y,
+            lay.bottles_btn.w,
+            lay.bottles_btn.h,
+            "Bottles",
+            hov_b,
+        );
+
+        let hov_k = lay.kill_btn.contains(mouse_x, mouse_y);
+        fill_rounded_rect(
+            fb,
+            lay.kill_btn.x,
+            lay.kill_btn.y,
+            lay.kill_btn.w,
+            lay.kill_btn.h,
+            7.0,
+            if hov_k { 0xB91C1C } else { 0xDC2626 },
+            248,
+        );
+        let klbl = if tr { "Sonlandır" } else { "Kill" };
+        let klw = text.measure(FontKind::SansSemiBold, 11, klbl);
+        text.draw(
+            fb,
+            FontKind::SansSemiBold,
+            11,
+            lay.kill_btn.x + (lay.kill_btn.w - klw) / 2,
+            lay.kill_btn.y + 7,
+            klbl,
+            0xFFFFFF,
+            255,
+        );
+
         fill_rect_alpha(fb, wx + 1, wy + 41, ww - 2, 1, pal.divider, pal.divider_alpha);
 
-        // Top App Hero Card
-        let hx = wx + 20;
-        let hy = wy + 52;
-        let hw = ww - 40;
-        fill_rounded_rect(fb, hx, hy, hw, 90, 12.0, pal.card_bg, 248);
-        draw_rounded_border(fb, hx, hy, hw, 90, 12.0, pal.card_border, pal.card_border_alpha);
+        // Compact Magic-Byte Verified Binary Inspector Strip (`lay.info_strip`)
+        let ins = lay.info_strip;
+        fill_rounded_rect(fb, ins.x, ins.y, ins.w, ins.h, 9.0, pal.card_bg, 246);
+        draw_rounded_border(
+            fb,
+            ins.x,
+            ins.y,
+            ins.w,
+            ins.h,
+            9.0,
+            pal.card_border,
+            pal.card_border_alpha,
+        );
+        let tier_badge = match win.arch {
+            PeArch::X86Wow64 => "Tier A · WASM x86 (v86) / WoW64",
+            PeArch::X86_64 => "Tier B · Server Wine64 Bottle",
+            PeArch::MsiPackage => "Tier B · Wine64 msiexec",
+            PeArch::Arm64 => "PE32+ ARM64",
+        };
+        let bw = text.measure(FontKind::MonoRegular, 10, tier_badge) + 16;
+        fill_rounded_rect(
+            fb,
+            ins.x + ins.w - bw - 10,
+            ins.y + 10,
+            bw,
+            22,
+            7.0,
+            pal.pill_active_bg,
+            248,
+        );
+        draw_rounded_border(
+            fb,
+            ins.x + ins.w - bw - 10,
+            ins.y + 10,
+            bw,
+            22,
+            7.0,
+            pal.accent,
+            150,
+        );
+        text.draw(
+            fb,
+            FontKind::MonoRegular,
+            10,
+            ins.x + ins.w - bw - 2,
+            ins.y + 16,
+            tier_badge,
+            pal.accent,
+            252,
+        );
 
-        fill_rounded_rect(fb, hx + 14, hy + 13, 64, 64, 13.0, pal.card_elevated, 248);
-        draw_rounded_border(fb, hx + 14, hy + 13, 64, 64, 13.0, pal.card_border, pal.card_border_alpha);
-        if let Some((iw, ih, ref rgba)) = win.icon_rgba {
-            Self::blit_rgba_scaled(fb, hx + 24, hy + 23, 44, 44, iw, ih, rgba);
+        let line1 = if let Some(ref wp) = win.installed_win_path {
+            format!(
+                "{}  ·  Bottle: {}  ·  {}",
+                wp,
+                win.bottle_slug,
+                win.arch.label()
+            )
         } else {
-            fill_rounded_rect(fb, hx + 26, hy + 25, 18, 18, 4.0, pal.accent, 245);
-            fill_rounded_rect(fb, hx + 48, hy + 25, 18, 18, 4.0, pal.accent_hi, 245);
-            fill_rounded_rect(fb, hx + 26, hy + 47, 18, 18, 4.0, pal.accent_hi, 215);
-            fill_rounded_rect(fb, hx + 48, hy + 47, 18, 18, 4.0, pal.accent, 230);
-        }
-
-        let arch_lbl = win.arch.label();
-        let aw = text.measure(FontKind::MonoRegular, 10, arch_lbl) + 18;
-        fill_rounded_rect(fb, hx + hw - aw - 14, hy + 14, aw, 22, 11.0, pal.pill_bg, 245);
-        draw_rounded_border(fb, hx + hw - aw - 14, hy + 14, aw, 22, 11.0, pal.card_border, pal.card_border_alpha);
-        text.draw(fb, FontKind::MonoRegular, 10, hx + hw - aw - 5, hy + 20, arch_lbl, pal.accent, 250);
-
-        text.draw_clipped(fb, FontKind::SansSemiBold, 16, hx + 92, hy + 15, hx + hw - aw - 24, &win.product_name, pal.ink_primary, 255);
-        let meta = format!("{}  ·  v{}  ·  {}", win.publisher, win.version, win.flavor.label());
-        text.draw_clipped(fb, FontKind::SansRegular, 12, hx + 92, hy + 40, hx + hw - 18, &meta, pal.ink_secondary, 238);
-        let hash_line = format!("SHA-256: {}…  ·  Bottle: ~/.amwin/bottles/{}", win.sha256_prefix, win.bottle_slug);
-        text.draw_clipped(fb, FontKind::MonoRegular, 10, hx + 92, hy + 62, hx + hw - 18, &hash_line, pal.ink_tertiary, 235);
-
-        // Aegis Security & W^X Verdict Strip
-        let sy = hy + 100;
-        let green = if pal.is_light { 0x047857 } else { pal.status_green };
-        fill_rounded_rect(fb, hx, sy, hw, 36, 10.0, green, if pal.is_light { 20 } else { 32 });
-        draw_rounded_border(fb, hx, sy, hw, 36, 10.0, green, 125);
-        draw_sym_shield(fb, (hx + 18) as f32, (sy + 18) as f32, green, 250);
-        text.draw_clipped(fb, FontKind::SansSemiBold, 12, hx + 36, sy + 11, hx + hw - 16, &win.security_summary, green, 252);
-
-        // Bound Win32 DLL Pills
-        let dy = sy + 46;
-        let dll_hdr = if tr { "ÇÖZÜMLENEN WIN32 IAT / DELAY-LOAD DLL'LERİ" } else { "RESOLVED WIN32 IAT / DELAY-LOAD DLLS" };
-        text.draw(fb, FontKind::SansSemiBold, 10, hx + 2, dy, dll_hdr, pal.ink_tertiary, 235);
-        let mut px = hx;
-        let py = dy + 18;
-        for dll in win.dll_imports.iter().take(7) {
-            let dw = text.measure(FontKind::MonoRegular, 10, dll) + 16;
-            if px + dw > hx + hw {
-                break;
-            }
-            fill_rounded_rect(fb, px, py, dw, 22, 7.0, pal.pill_bg, 245);
-            draw_rounded_border(fb, px, py, dw, 22, 7.0, pal.card_border, pal.card_border_alpha);
-            text.draw(fb, FontKind::MonoRegular, 10, px + 8, py + 6, dll, pal.ink_primary, 242);
-            px += dw + 8;
-        }
-
-        // Scrollable Latest WineBridge Console Output (defaults to latest 3 lines so [amwin-nt11] & [installer] are visible!)
-        let cy = py + 30;
-        let console_h = 74;
-        fill_rounded_rect(fb, hx, cy, hw, console_h, 10.0, pal.input_bg, 248);
-        draw_rounded_border(fb, hx, cy, hw, console_h, 10.0, pal.card_border, pal.card_border_alpha);
-        let total_lines = win.console_lines.len();
-        let max_start = total_lines.saturating_sub(3);
-        let start = max_start.saturating_sub(self.console_scroll.min(max_start));
-        for (i, line) in win.console_lines.iter().skip(start).take(3).enumerate() {
-            let col = if line.starts_with("[installer]") {
-                green
-            } else if line.starts_with("[win32]") || line.starts_with("[amwin-nt11]") {
-                pal.accent
-            } else {
-                pal.ink_secondary
-            };
-            text.draw_clipped(fb, FontKind::MonoRegular, 10, hx + 12, cy + 9 + (i as i32) * 20, hx + hw - 18, line, col, 246);
-        }
-        if total_lines > 3 {
-            let thumb_h = ((console_h - 12) * 3 / total_lines as i32).max(16);
-            let track_h = console_h - 12 - thumb_h;
-            let ratio = if max_start == 0 { 1.0 } else { start as f32 / max_start as f32 };
-            let thumb_y = cy + 6 + (track_h as f32 * ratio).round() as i32;
-            fill_rounded_rect(fb, hx + hw - 7, thumb_y, 3, thumb_h, 1.5, pal.ink_tertiary, 165);
-        }
-
-        // Interactive Win32 GDI32 + EDIT Control Surface (Real Ctrl+Z Undo / Ctrl+Y Redo!)
-        let gy = cy + console_h + 12;
-        let can_undo = self
-            .win32_sub
-            .windows
-            .get(&self.win32_edit_hwnd)
-            .and_then(|w| w.edit.as_ref())
-            .is_some_and(|e| e.can_undo());
-        let can_redo = self
-            .win32_sub
-            .windows
-            .get(&self.win32_edit_hwnd)
-            .and_then(|w| w.edit.as_ref())
-            .is_some_and(|e| e.can_redo());
-        let ux = hx + hw - 146;
-        let rx_btn = hx + hw - 72;
-        let edit_hdr = if tr {
-            "CANLI WIN32 GDI32 + EDIT (YAZMAK İÇİN TIKLA · CTRL+Z / CTRL+Y)"
-        } else {
-            "LIVE WIN32 GDI32 + EDIT CONTROL (CLICK TO TYPE · CTRL+Z / CTRL+Y)"
+            format!(
+                "{}  ·  {}  ·  v{}  ·  Bottle: {}",
+                win.exe_filename, win.publisher, win.version, win.bottle_slug
+            )
         };
         text.draw_clipped(
             fb,
             FontKind::SansSemiBold,
+            11,
+            ins.x + 12,
+            ins.y + 6,
+            ins.x + ins.w - bw - 20,
+            &line1,
+            pal.ink_primary,
+            250,
+        );
+        let line2 = format!(
+            "PID {}  ·  Entry {:#x}  ·  {} secs  ·  {} DLLs  ·  SHA-256 {}…",
+            win.pid,
+            win.entry_rva,
+            win.section_count,
+            win.dll_imports.len(),
+            win.sha256_prefix
+        );
+        text.draw_clipped(
+            fb,
+            FontKind::MonoRegular,
             10,
-            hx + 2,
-            gy + 2,
-            ux - 10,
-            edit_hdr,
-            if self.win32_edit_focused { pal.accent } else { pal.ink_secondary },
-            242,
+            ins.x + 12,
+            ins.y + 24,
+            ins.x + ins.w - bw - 20,
+            &line2,
+            pal.ink_secondary,
+            238,
         );
 
-        let hov_u = (ux..=ux + 68).contains(&mouse_x) && (gy - 2..=gy + 20).contains(&mouse_y);
-        let hov_r = (rx_btn..=rx_btn + 72).contains(&mouse_x) && (gy - 2..=gy + 20).contains(&mouse_y);
-        fill_rounded_rect(fb, ux, gy - 2, 68, 22, 6.0, if hov_u { pal.card_hover } else { pal.pill_bg }, 245);
-        draw_rounded_border(fb, ux, gy - 2, 68, 22, 6.0, if can_undo { pal.accent } else { pal.card_border }, if can_undo { 155 } else { pal.card_border_alpha });
-        let ulw = text.measure(FontKind::MonoRegular, 10, "Undo ^Z");
-        text.draw(fb, FontKind::MonoRegular, 10, ux + (68 - ulw) / 2, gy + 4, "Undo ^Z", if can_undo { pal.ink_primary } else { pal.ink_tertiary }, 245);
+        // Live Client Viewport (`lay.client_rect` — exact overlay target for `TryLive.tsx`!)
+        let cr = lay.client_rect;
+        let canvas_bg = if pal.is_light { 0x0F172A } else { 0x090D16 };
+        fill_rounded_rect(fb, cr.x, cr.y, cr.w, cr.h, 10.0, canvas_bg, 252);
+        draw_rounded_border(fb, cr.x, cr.y, cr.w, cr.h, 10.0, pal.accent, 115);
 
-        fill_rounded_rect(fb, rx_btn, gy - 2, 72, 22, 6.0, if hov_r { pal.card_hover } else { pal.pill_bg }, 245);
-        draw_rounded_border(fb, rx_btn, gy - 2, 72, 22, 6.0, if can_redo { pal.accent } else { pal.card_border }, if can_redo { 155 } else { pal.card_border_alpha });
-        let rlw = text.measure(FontKind::MonoRegular, 10, "Redo ^Y");
-        text.draw(fb, FontKind::MonoRegular, 10, rx_btn + (72 - rlw) / 2, gy + 4, "Redo ^Y", if can_redo { pal.ink_primary } else { pal.ink_tertiary }, 245);
+        // Honest static-analysis / pre-overlay backdrop rendered beneath any host HTML5 canvas overlay:
+        let card_w = (cr.w - 48).min(580);
+        let card_x = cr.x + (cr.w - card_w) / 2;
+        let card_y = cr.y + 22;
+        fill_rounded_rect(fb, card_x, card_y, card_w, 92, 12.0, 0x111827, 245);
+        draw_rounded_border(fb, card_x, card_y, card_w, 92, 12.0, 0x334155, 180);
+        Self::draw_exe_glyph_or_icon(fb, card_x + 16, card_y + 18, 56, &win.icon_rgba, pal);
 
-        if let Some(top_win) = self.win32_sub.windows.get(&self.win32_top_hwnd) {
-            let cw = top_win.surface.w.min(hw);
-            Self::blit_rgb_canvas(fb, hx, gy + 24, cw, top_win.surface.h, &top_win.surface.px);
-            draw_rounded_border(
-                fb,
-                hx,
-                gy + 24,
-                cw,
-                top_win.surface.h,
-                6.0,
-                if self.win32_edit_focused { pal.accent } else { pal.card_border },
-                if self.win32_edit_focused { 185 } else { pal.card_border_alpha },
-            );
+        text.draw_clipped(
+            fb,
+            FontKind::SansSemiBold,
+            15,
+            card_x + 86,
+            card_y + 16,
+            card_x + card_w - 16,
+            &win.product_name,
+            0xF8FAFC,
+            255,
+        );
+        let status_line = match win.bridge_status {
+            RunnerBridgeStatus::LiveWine64Stream { fps } => format!(
+                "LIVE · Tier B Wine64 Bottle Stream Active ({fps} FPS)"
+            ),
+            RunnerBridgeStatus::LiveWasmX86 { fps } => format!(
+                "LIVE · Tier A In-Browser WASM x86 (v86) Active ({fps} FPS)"
+            ),
+            RunnerBridgeStatus::Connecting => String::from(
+                "Connecting to execution bridge (attaching live viewport overlay)…",
+            ),
+            RunnerBridgeStatus::Disconnected { .. } => String::from(
+                "Bridge session ended · Static PE/MSI inspection remains available below",
+            ),
+            RunnerBridgeStatus::StaticAnalysisOnly => {
+                if tr {
+                    String::from(
+                        "Statik PE/MSI analizi tamamlandı · Canlı yürütme Tier A (v86) veya Tier B (Wine64) katmanında açılır",
+                    )
+                } else {
+                    String::from(
+                        "Static PE/MSI analysis ready · Live execution attaches via Tier A (v86 WASM) or Tier B (Wine64)",
+                    )
+                }
+            }
+        };
+        let status_col = if win.bridge_status.is_live_surface_attached() {
+            0x34D399
+        } else {
+            0x38BDF8
+        };
+        text.draw_clipped(
+            fb,
+            FontKind::SansRegular,
+            11,
+            card_x + 86,
+            card_y + 42,
+            card_x + card_w - 16,
+            &status_line,
+            status_col,
+            248,
+        );
+        draw_sym_shield(fb, (card_x + 93) as f32, (card_y + 70) as f32, 0x34D399, 240);
+        text.draw_clipped(
+            fb,
+            FontKind::MonoRegular,
+            10,
+            card_x + 106,
+            card_y + 64,
+            card_x + card_w - 16,
+            &win.security_summary,
+            0x94A3B8,
+            240,
+        );
+
+        // Resolved IAT DLL pills
+        let mut px = card_x;
+        let py = card_y + 106;
+        for dll in win.dll_imports.iter().take(7) {
+            let dw = text.measure(FontKind::MonoRegular, 10, dll) + 14;
+            if px + dw > card_x + card_w {
+                break;
+            }
+            fill_rounded_rect(fb, px, py, dw, 22, 6.0, 0x1E293B, 245);
+            draw_rounded_border(fb, px, py, dw, 22, 6.0, 0x334155, 180);
+            text.draw(fb, FontKind::MonoRegular, 10, px + 7, py + 6, dll, 0xE2E8F0, 242);
+            px += dw + 6;
         }
 
-        // Bottom Action Bar
-        let by = wy + wh - 50;
-        let studio_lbl = if tr { "Bottles Studio'yu Aç" } else { "Open Bottles Studio" };
-        let hov_st = (hx..=hx + 184).contains(&mouse_x) && (by..=by + 34).contains(&mouse_y);
-        draw_neutral_btn_themed(fb, text, pal, hx, by, 184, 34, studio_lbl, hov_st);
-
-        let btn_lbl = if win.installed_done {
-            if tr { "Kuruldu · Kısayol Oluşturuldu" } else { "Installed · Shortcut Created" }
-        } else if tr {
-            "Şişeye Kur ve Sabitle"
-        } else {
-            "Install into Bottle & Pin"
-        };
-        let bw = 232;
-        let bx = hx + hw - bw;
-        let hov_inst = (bx..=bx + bw).contains(&mouse_x) && (by..=by + 34).contains(&mouse_y);
-        let (bcol, bfg) = if win.installed_done {
-            (green, if pal.is_light { 0xFFFFFF } else { 0x061A14 })
-        } else {
-            (if hov_inst { pal.accent_hi } else { pal.accent }, pal.ink_on_accent)
-        };
-        fill_rounded_rect(fb, bx, by, bw, 34, 10.0, bcol, 255);
-        let lw = text.measure(FontKind::SansSemiBold, 12, btn_lbl);
-        text.draw_clipped(fb, FontKind::SansSemiBold, 12, bx + ((bw - lw) / 2).max(10), by + 10, bx + bw - 10, btn_lbl, bfg, 255);
+        // Honest PE/MSI Diagnostic Log
+        let log_y = py + 32;
+        let log_h = (cr.y + cr.h - log_y - 14).max(76);
+        fill_rounded_rect(fb, card_x, log_y, card_w, log_h, 9.0, 0x0B1120, 248);
+        draw_rounded_border(fb, card_x, log_y, card_w, log_h, 9.0, 0x1E293B, 200);
+        let vis_lines = ((log_h - 14) / 18).max(2) as usize;
+        let total = win.console_lines.len();
+        let max_start = total.saturating_sub(vis_lines);
+        let start = max_start.saturating_sub(self.console_scroll.min(max_start));
+        for (i, line) in win.console_lines.iter().skip(start).take(vis_lines).enumerate() {
+            let col = if line.starts_with("[honesty]") {
+                0xFBBF24
+            } else if line.starts_with("[bottles]") || line.starts_with("[bridge]") {
+                0x38BDF8
+            } else {
+                0xCBD5E1
+            };
+            text.draw_clipped(
+                fb,
+                FontKind::MonoRegular,
+                10,
+                card_x + 12,
+                log_y + 8 + (i as i32) * 18,
+                card_x + card_w - 14,
+                line,
+                col,
+                245,
+            );
+        }
 
         draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, rim_a);
     }
@@ -749,1173 +1206,1626 @@ impl WinePrismUiState {
     ) {
         let tr = locale == 1;
         let (wx, wy, ww, wh) = self.studio_rect;
-        let (rad, rim_a) = Self::draw_window_frame(fb, blur, wx, wy, ww, wh, pal, high_contrast, focused);
+        let lay = self.compute_studio_layout();
+        let (rad, rim_a) =
+            Self::draw_window_frame(fb, blur, wx, wy, ww, wh, pal, high_contrast, focused);
         Self::draw_traffic_lights_themed(fb, wx, wy, mouse_x, mouse_y, focused, pal);
 
+        let proc_cnt = self
+            .rt
+            .wineserver
+            .processes
+            .iter()
+            .filter(|p| p.role != WineProcRole::WineServer)
+            .count();
         let pill = if tr {
-            format!("{} Şişe · {} Uygulama", self.rt.bottles.bottles.len(), self.rt.bottles.apps.len())
+            format!(
+                "{} Şişe · {} Program · {} İşlem",
+                self.rt.bottles.bottles.len(),
+                self.rt.bottles.apps.len(),
+                proc_cnt
+            )
         } else {
-            format!("{} Bottles · {} Apps", self.rt.bottles.bottles.len(), self.rt.bottles.apps.len())
+            format!(
+                "{} Bottles · {} Programs · {} Active",
+                self.rt.bottles.bottles.len(),
+                self.rt.bottles.apps.len(),
+                proc_cnt
+            )
         };
         let pw = text.measure(FontKind::MonoRegular, 10, &pill) + 18;
         let title_str = if tr {
-            "WineBridge v2 — Şişeler & PE32/PE32+ Stüdyosu"
+            "Bottles — Windows Önek & Uygulama Yöneticisi"
         } else {
-            "WineBridge v2 — Bottles & PE32/PE32+ Studio"
+            "Bottles — Windows Prefix & Program Manager"
         };
-        text.draw_clipped(fb, FontKind::SansSemiBold, 14, wx + 82, wy + 12, wx + ww - pw - 26, title_str, pal.ink_primary, 255);
+        text.draw_clipped(
+            fb,
+            FontKind::SansSemiBold,
+            14,
+            wx + 82,
+            wy + 12,
+            wx + ww - pw - 24,
+            title_str,
+            pal.ink_primary,
+            255,
+        );
         fill_rounded_rect(fb, wx + ww - pw - 14, wy + 10, pw, 22, 11.0, pal.pill_bg, 245);
-        draw_rounded_border(fb, wx + ww - pw - 14, wy + 10, pw, 22, 11.0, pal.card_border, pal.card_border_alpha);
-        text.draw(fb, FontKind::MonoRegular, 10, wx + ww - pw - 5, wy + 16, &pill, pal.accent, 250);
+        draw_rounded_border(
+            fb,
+            wx + ww - pw - 14,
+            wy + 10,
+            pw,
+            22,
+            11.0,
+            pal.card_border,
+            pal.card_border_alpha,
+        );
+        text.draw(
+            fb,
+            FontKind::MonoRegular,
+            10,
+            wx + ww - pw - 5,
+            wy + 16,
+            &pill,
+            pal.accent,
+            250,
+        );
         fill_rect_alpha(fb, wx + 1, wy + 41, ww - 2, 1, pal.divider, pal.divider_alpha);
 
-        // Left Sidebar: Isolated AQFS Bottles (`238px`)
-        let sb_w = 238;
-        fill_rect_alpha(fb, wx + sb_w, wy + 42, 1, wh - 43, pal.divider, pal.divider_alpha);
+        // Left Sidebar: Bottles & Environment Templates (`Software`, `Gaming`, `Sandbox`)
+        fill_rect_alpha(
+            fb,
+            wx + lay.sidebar_w,
+            wy + 42,
+            1,
+            wh - 43,
+            pal.divider,
+            pal.divider_alpha,
+        );
         text.draw(
             fb,
             FontKind::SansSemiBold,
             10,
             wx + 16,
             wy + 54,
-            if tr { "İZOLASYONLU AQFS ŞİŞELERİ" } else { "ISOLATED AQFS BOTTLES" },
+            if tr { "ŞİŞELER (ÖNEKLER)" } else { "BOTTLES" },
             pal.ink_tertiary,
             235,
         );
-        let max_sb_y = wy + wh - 112;
-        for (i, b) in self.rt.bottles.bottles.iter().enumerate() {
-            let by = wy + 74 + (i as i32) * 64;
-            if by + 56 > max_sb_y {
-                break;
+
+        let b_idx = self
+            .rt
+            .selected_bottle_idx
+            .min(self.rt.bottles.bottles.len().saturating_sub(1));
+        for &(i, r) in &lay.bottle_rows {
+            if let Some(b) = self.rt.bottles.bottles.get(i) {
+                let sel = i == b_idx;
+                let hov = r.contains(mouse_x, mouse_y);
+                let bg = if sel {
+                    pal.pill_active_bg
+                } else if hov {
+                    pal.card_hover
+                } else {
+                    pal.card_bg
+                };
+                fill_rounded_rect(fb, r.x, r.y, r.w, r.h, 10.0, bg, 246);
+                draw_rounded_border(
+                    fb,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    10.0,
+                    if sel { pal.accent } else { pal.card_border },
+                    if sel { 185 } else { pal.card_border_alpha },
+                );
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    12,
+                    r.x + 12,
+                    r.y + 8,
+                    r.x + r.w - 10,
+                    &b.title,
+                    pal.ink_primary,
+                    252,
+                );
+                let sub = format!(
+                    "{} · {} MiB · Snap #{}",
+                    b.environment.label(),
+                    b.disk_used_mib,
+                    b.snapshot_epoch
+                );
+                text.draw_clipped(
+                    fb,
+                    FontKind::MonoRegular,
+                    9,
+                    r.x + 12,
+                    r.y + 28,
+                    r.x + r.w - 10,
+                    &sub,
+                    if sel { pal.accent } else { pal.ink_secondary },
+                    238,
+                );
             }
-            let sel = i == self.rt.selected_bottle_idx;
-            let hov = (wx + 12..=wx + sb_w - 12).contains(&mouse_x) && (by..=by + 56).contains(&mouse_y);
-            let bg = if sel {
-                pal.pill_active_bg
-            } else if hov {
-                pal.card_hover
-            } else {
-                pal.card_bg
-            };
-            fill_rounded_rect(fb, wx + 12, by, sb_w - 24, 56, 11.0, bg, 246);
-            draw_rounded_border(
-                fb,
-                wx + 12,
-                by,
-                sb_w - 24,
-                56,
-                11.0,
-                if sel { pal.accent } else { pal.card_border },
-                if sel { 185 } else { pal.card_border_alpha },
-            );
-            text.draw_clipped(fb, FontKind::SansSemiBold, 12, wx + 22, by + 10, wx + sb_w - 22, &b.title, pal.ink_primary, 252);
-            let sub = format!("{} MiB · Snap #{} · {}", b.disk_used_mib, b.snapshot_epoch, if b.ntsync_enabled { "NTSync" } else { "ESync" });
-            text.draw_clipped(fb, FontKind::MonoRegular, 10, wx + 22, by + 31, wx + sb_w - 22, &sub, if sel { pal.accent } else { pal.ink_secondary }, 238);
         }
 
-        // Sidebar Bottom Buttons: `+ AQFS Snapshot` & `+ Test PE32 WoW64 .exe`
-        let snap_y = wy + wh - 98;
-        let hov_snap = (wx + 14..=wx + sb_w - 14).contains(&mouse_x) && (snap_y..=snap_y + 32).contains(&mouse_y);
-        draw_neutral_btn_themed(
-            fb,
-            text,
-            pal,
-            wx + 14,
-            snap_y,
-            sb_w - 28,
-            32,
-            if tr { "+ AQFS Anlık Görüntü Al" } else { "+ Take AQFS Snapshot" },
-            hov_snap,
-        );
-
-        let dy_btn = wy + wh - 54;
-        let hov_test = (wx + 14..=wx + sb_w - 14).contains(&mouse_x) && (dy_btn..=dy_btn + 36).contains(&mouse_y);
-        let test_lbl = if tr { "+ PE32 WoW64 .exe Dene" } else { "+ Test PE32 WoW64 .exe" };
-        fill_rounded_rect(fb, wx + 14, dy_btn, sb_w - 28, 36, 10.0, if hov_test { pal.accent_hi } else { pal.accent }, 255);
-        let tlw = text.measure(FontKind::SansSemiBold, 11, test_lbl);
-        text.draw_clipped(
+        text.draw(
             fb,
             FontKind::SansSemiBold,
-            11,
-            wx + 14 + ((sb_w - 28 - tlw) / 2).max(8),
-            dy_btn + 11,
-            wx + sb_w - 20,
-            test_lbl,
+            9,
+            wx + 14,
+            lay.template_pills[0].1.y - 15,
+            if tr {
+                "+ YENİ ŞİŞE ŞABLONU"
+            } else {
+                "+ NEW BOTTLE TEMPLATE"
+            },
+            pal.ink_tertiary,
+            228,
+        );
+        for &(env, r) in &lay.template_pills {
+            let hov = r.contains(mouse_x, mouse_y);
+            fill_rounded_rect(
+                fb,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                7.0,
+                if hov { pal.card_hover } else { pal.pill_bg },
+                246,
+            );
+            draw_rounded_border(
+                fb,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                7.0,
+                if hov { pal.accent } else { pal.card_border },
+                if hov { 165 } else { pal.card_border_alpha },
+            );
+            let lbl = env.label();
+            let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
+            text.draw_clipped(
+                fb,
+                FontKind::SansSemiBold,
+                10,
+                r.x + ((r.w - lw) / 2).max(4),
+                r.y + 7,
+                r.x + r.w - 3,
+                lbl,
+                pal.ink_primary,
+                248,
+            );
+        }
+
+        let srun = lay.sidebar_run_btn;
+        let hov_srun = srun.contains(mouse_x, mouse_y);
+        fill_rounded_rect(
+            fb,
+            srun.x,
+            srun.y,
+            srun.w,
+            srun.h,
+            9.0,
+            if hov_srun { pal.accent_hi } else { pal.accent },
+            255,
+        );
+        let run_lbl = if tr {
+            "Çalıştırılabilir Aç…"
+        } else {
+            "Run Executable…"
+        };
+        let rlw = text.measure(FontKind::SansSemiBold, 12, run_lbl);
+        text.draw(
+            fb,
+            FontKind::SansSemiBold,
+            12,
+            srun.x + ((srun.w - rlw) / 2).max(8),
+            srun.y + 11,
+            run_lbl,
             pal.ink_on_accent,
             255,
         );
 
-        // Right Stage: Selected Bottle Settings + Retina/NTSync + DLL Overrides + Runtime Components + Scrollable Installed Apps
-        let rx = wx + sb_w + 20;
-        let rw = ww - sb_w - 38;
-        let b_idx = self.rt.selected_bottle_idx.min(self.rt.bottles.bottles.len().saturating_sub(1));
-        if let Some(bottle) = self.rt.bottles.bottles.get(b_idx) {
-            text.draw_clipped(fb, FontKind::SansSemiBold, 16, rx, wy + 50, rx + rw, &bottle.title, pal.ink_primary, 255);
-            text.draw_clipped(fb, FontKind::MonoRegular, 10, rx, wy + 72, rx + rw, &bottle.root_aqfs_path, pal.accent, 238);
-
-            // Row 1: Windows Version & Graphics Backend interactive cards
-            let cy = wy + 94;
-            let cw = (rw - 12) / 2;
-            let hov_win = (rx..=rx + cw).contains(&mouse_x) && (cy..=cy + 52).contains(&mouse_y);
-            let hov_gfx = (rx + cw + 12..=rx + rw).contains(&mouse_x) && (cy..=cy + 52).contains(&mouse_y);
-            fill_rounded_rect(fb, rx, cy, cw, 52, 10.0, if hov_win { pal.card_hover } else { pal.card_bg }, 248);
-            draw_rounded_border(fb, rx, cy, cw, 52, 10.0, if hov_win { pal.accent } else { pal.card_border }, if hov_win { 170 } else { pal.card_border_alpha });
-            text.draw(fb, FontKind::SansRegular, 10, rx + 12, cy + 8, if tr { "WINDOWS PROFİLİ (DEĞİŞTİR)" } else { "WINDOWS VERSION (CLICK TO CYCLE)" }, pal.ink_tertiary, 235);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 13, rx + 12, cy + 26, rx + cw - 10, bottle.win_version.label(), pal.ink_primary, 252);
-
-            let gx = rx + cw + 12;
-            fill_rounded_rect(fb, gx, cy, cw, 52, 10.0, if hov_gfx { pal.card_hover } else { pal.card_bg }, 248);
-            draw_rounded_border(fb, gx, cy, cw, 52, 10.0, if hov_gfx { pal.accent } else { pal.card_border }, if hov_gfx { 170 } else { pal.card_border_alpha });
-            text.draw(fb, FontKind::SansRegular, 10, gx + 12, cy + 8, if tr { "GRAFİK MOTORU (DEĞİŞTİR)" } else { "GRAPHICS API (CLICK TO CYCLE)" }, pal.ink_tertiary, 235);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 13, gx + 12, cy + 26, rx + rw - 10, bottle.graphics.label(), pal.accent, 252);
-
-            // Row 1b: Interactive Retina HiDPI & NTSync Toggles + DLL Override Cycle Chips (`cy + 60`)
-            let opt_y = cy + 60;
-            let opt_w = (rw - 12) / 2;
-            let hov_ret = (rx..=rx + opt_w).contains(&mouse_x) && (opt_y..=opt_y + 34).contains(&mouse_y);
-            fill_rounded_rect(fb, rx, opt_y, opt_w, 34, 9.0, if hov_ret { pal.card_hover } else { pal.card_bg }, 246);
-            draw_rounded_border(fb, rx, opt_y, opt_w, 34, 9.0, pal.card_border, pal.card_border_alpha);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 11, rx + 12, opt_y + 10, rx + opt_w - 50, if tr { "Retina HiDPI Ölçekleme" } else { "Retina HiDPI Scaling" }, pal.ink_primary, 248);
-            draw_toggle_themed(fb, pal, rx + opt_w - 44, opt_y + 7, bottle.retina_dpi, pal.accent);
-
-            let hov_nt = (gx..=gx + opt_w).contains(&mouse_x) && (opt_y..=opt_y + 34).contains(&mouse_y);
-            fill_rounded_rect(fb, gx, opt_y, opt_w, 34, 9.0, if hov_nt { pal.card_hover } else { pal.card_bg }, 246);
-            draw_rounded_border(fb, gx, opt_y, opt_w, 34, 9.0, pal.card_border, pal.card_border_alpha);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 11, gx + 12, opt_y + 10, gx + opt_w - 50, "NTSync / ESync Kernel", pal.ink_primary, 248);
-            draw_toggle_themed(fb, pal, gx + opt_w - 44, opt_y + 7, bottle.ntsync_enabled, pal.accent);
-
-            // Row 2: DLL Overrides (`d3d11.dll`, `dxgi.dll`, `vcruntime140.dll`) clickable cycle chips (`opt_y + 44`)
-            let dll_y = opt_y + 44;
-            let dll_keys = ["d3d11.dll", "dxgi.dll", "vcruntime140.dll"];
-            let dchip_w = (rw - 16) / 3;
-            for (di, dll) in dll_keys.iter().enumerate() {
-                let dx0 = rx + (di as i32) * (dchip_w + 8);
-                let hov = (dx0..=dx0 + dchip_w).contains(&mouse_x) && (dll_y..=dll_y + 26).contains(&mouse_y);
-                let mode = bottle
-                    .dll_overrides
-                    .get(*dll)
-                    .map(|m| m.label())
-                    .unwrap_or("builtin,native");
-                fill_rounded_rect(fb, dx0, dll_y, dchip_w, 26, 7.0, if hov { pal.card_hover } else { pal.pill_bg }, 245);
-                draw_rounded_border(fb, dx0, dll_y, dchip_w, 26, 7.0, if hov { pal.accent } else { pal.card_border }, if hov { 155 } else { pal.card_border_alpha });
-                let lbl = format!("{dll}: {mode}");
-                text.draw_clipped(fb, FontKind::MonoRegular, 9, dx0 + 8, dll_y + 8, dx0 + dchip_w - 8, &lbl, pal.ink_secondary, 242);
-            }
-
-            // Row 3: Winetricks / Runtime Components 3x2 toggle chips (`dll_y + 36`)
-            let ty = dll_y + 36;
-            text.draw(
-                fb,
-                FontKind::SansSemiBold,
-                10,
-                rx,
-                ty,
-                if tr { "ÇALIŞMA ZAMANI BİLEŞENLERİ (KUR / KALDIR)" } else { "RUNTIME COMPONENTS (CLICK TO INSTALL / REMOVE)" },
-                pal.ink_tertiary,
-                235,
-            );
-            let green = if pal.is_light { 0x047857 } else { pal.status_green };
-            let chip_w = (rw - 16) / 3;
-            for (ci, comp) in BottleRuntimeComponent::ALL.iter().enumerate() {
-                let cx0 = rx + ((ci % 3) as i32) * (chip_w + 8);
-                let cy0 = ty + 18 + ((ci / 3) as i32) * 34;
-                let on = bottle.has_component(*comp);
-                let hov = (cx0..=cx0 + chip_w).contains(&mouse_x) && (cy0..=cy0 + 28).contains(&mouse_y);
-                let bg = if on { pal.pill_active_bg } else if hov { pal.card_hover } else { pal.card_bg };
-                fill_rounded_rect(fb, cx0, cy0, chip_w, 28, 8.0, bg, 246);
-                draw_rounded_border(
-                    fb,
-                    cx0,
-                    cy0,
-                    chip_w,
-                    28,
-                    8.0,
-                    if on { pal.accent } else { pal.card_border },
-                    if on { 165 } else { pal.card_border_alpha },
-                );
-                fill_aa_circle(fb, (cx0 + 13) as f32, (cy0 + 14) as f32, 3.8, if on { green } else { pal.ink_tertiary }, 248);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 10, cx0 + 23, cy0 + 8, cx0 + chip_w - 8, comp.label(), if on { pal.ink_primary } else { pal.ink_secondary }, 248);
-            }
-
-            // Row 4: Scrollable Installed Windows Apps (`ay = ty + 94`, up to 3 visible rows + scrollbar!)
-            let ay = ty + 94;
-            text.draw(
-                fb,
-                FontKind::SansSemiBold,
-                10,
-                rx,
-                ay,
-                if tr { "KURULU WINDOWS UYGULAMALARI (SIFIR ARTIK AQFS)" } else { "INSTALLED WINDOWS APPS (ZERO-LEFTOVER AQFS SNAPSHOTS)" },
-                pal.ink_tertiary,
-                235,
-            );
-            let total_apps = self.rt.bottles.apps.len();
-            let max_scroll = total_apps.saturating_sub(3);
-            let scroll = self.apps_scroll.min(max_scroll);
-            let list_w = if total_apps > 3 { rw - 10 } else { rw };
-            for (vi, app) in self.rt.bottles.apps.iter().skip(scroll).take(3).enumerate() {
-                let ry = ay + 18 + (vi as i32) * 46;
-                fill_rounded_rect(fb, rx, ry, list_w, 40, 10.0, pal.card_bg, 248);
-                draw_rounded_border(fb, rx, ry, list_w, 40, 10.0, pal.card_border, pal.card_border_alpha);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 12, rx + 12, ry + 6, rx + list_w - 178, &app.display_name, pal.ink_primary, 252);
-                let sub = format!("{} · v{} · {} · Snap #{}", app.arch.label(), app.version, app.bottle_slug, app.pre_install_snapshot_id);
-                text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, ry + 23, rx + list_w - 178, &sub, pal.ink_secondary, 235);
-
-                // Launch button (WCAG-AA `pal.accent` + `pal.ink_on_accent`, centered!)
-                let lx_btn = rx + list_w - 166;
-                let hov_l = (lx_btn..=lx_btn + 72).contains(&mouse_x) && (ry + 7..=ry + 33).contains(&mouse_y);
-                let l_lbl = if tr { "Başlat" } else { "Launch" };
-                fill_rounded_rect(fb, lx_btn, ry + 7, 72, 26, 8.0, if hov_l { pal.accent_hi } else { pal.accent }, 255);
-                let llw = text.measure(FontKind::SansSemiBold, 11, l_lbl);
-                text.draw(fb, FontKind::SansSemiBold, 11, lx_btn + (72 - llw) / 2, ry + 14, l_lbl, pal.ink_on_accent, 255);
-
-                // Clean Uninstall button (WCAG-AA crimson `#DC2626` + `#FFFFFF`, centered!)
-                let ux_btn = rx + list_w - 86;
-                let hov_u = (ux_btn..=ux_btn + 78).contains(&mouse_x) && (ry + 7..=ry + 33).contains(&mouse_y);
-                let u_lbl = if tr { "Kaldır" } else { "Uninstall" };
-                fill_rounded_rect(fb, ux_btn, ry + 7, 78, 26, 8.0, if hov_u { 0xB91C1C } else { 0xDC2626 }, 252);
-                let ulw = text.measure(FontKind::SansSemiBold, 11, u_lbl);
-                text.draw(fb, FontKind::SansSemiBold, 11, ux_btn + (78 - ulw) / 2, ry + 14, u_lbl, 0xFFFFFF, 255);
-            }
-            if total_apps > 3 {
-                let sb_x = rx + rw - 5;
-                let sb_y = ay + 18;
-                let sb_h = 3 * 46 - 6;
-                fill_rounded_rect(fb, sb_x, sb_y, 4, sb_h, 2.0, pal.control_track, 160);
-                let th = (sb_h * 3 / total_apps as i32).max(24);
-                let ty_off = ((sb_h - th) as f32 * (scroll as f32 / max_scroll as f32)).round() as i32;
-                fill_rounded_rect(fb, sb_x, sb_y + ty_off, 4, th, 2.0, pal.accent, 220);
-            }
-
-            // Bottom Hint Bar
-            let fy = wy + wh - 28;
-            let tip = if tr {
-                "İpucu: Gerçek .exe/.msi dosyasını /try üzerine sürükleyip bırakarak PE32/PE32+ çalıştırabilirsiniz!"
-            } else {
-                "Tip: Drop any real .exe/.msi onto /try to parse PE32/PE32+ headers, .rsrc icon & run!"
-            };
-            text.draw_clipped(fb, FontKind::MonoRegular, 10, rx, fy, rx + rw, tip, pal.ink_tertiary, 232);
-        }
-
-        draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, rim_a);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_winrar_window(
-        &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
-        text: &mut TextEngine,
-        pal: &ThemePalette,
-        mouse_x: i32,
-        mouse_y: i32,
-        locale: usize,
-        high_contrast: bool,
-        focused: bool,
-    ) {
-        let tr = locale == 1;
-        let (wx, wy, ww, wh) = self.winrar_rect;
-        let wr = &self.rt.winrar;
-
-        let (rad, rim_a) = Self::draw_window_frame(fb, blur, wx, wy, ww, wh, pal, high_contrast, focused);
-        Self::draw_traffic_lights_themed(fb, wx, wy, mouse_x, mouse_y, focused, pal);
-
-        let pid_lbl = format!("PID {} · XKB v1", wr.pid);
-        let pid_w = text.measure(FontKind::MonoRegular, 10, &pid_lbl);
-        let ttl = format!("{} — WinRAR 7.10 x64 (Wayland wl_shm)", wr.archive_name);
-        text.draw_clipped(fb, FontKind::SansSemiBold, 12, wx + 82, wy + 13, wx + ww - pid_w - 24, &ttl, pal.ink_primary, 252);
-        text.draw(fb, FontKind::MonoRegular, 10, wx + ww - pid_w - 14, wy + 14, &pid_lbl, pal.accent, 238);
-
-        // Menu Strip (`wy + 38..62`)
-        fill_rect_alpha(fb, wx + 1, wy + 38, ww - 2, 24, pal.card_bg, 235);
-        let menu_txt = if tr {
-            "Dosya    Komutlar    Araçlar    Sık Kullanılanlar    Seçenekler    Yardım"
-        } else {
-            "File    Commands    Tools    Favorites    Options    Help"
+        // Right Stage
+        let rx = wx + lay.sidebar_w + 20;
+        let rw = ww - lay.sidebar_w - 40;
+        let Some(bottle) = self.rt.bottles.bottles.get(b_idx) else {
+            draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, rim_a);
+            return;
         };
-        text.draw_clipped(fb, FontKind::SansRegular, 11, wx + 16, wy + 44, wx + ww - 16, menu_txt, pal.ink_secondary, 240);
-        fill_rect_alpha(fb, wx + 1, wy + 62, ww - 2, 1, pal.divider, pal.divider_alpha);
 
-        // Toolbar Strip (`wy + 63..115`, buttons at `wy + 67`, height `42`)
-        fill_rect_alpha(fb, wx + 1, wy + 63, ww - 2, 52, pal.card_elevated, 225);
-        let green = if pal.is_light { 0x047857 } else { pal.status_green };
-        let tools = [
-            (if tr { "Ekle" } else { "Add" }, pal.accent, false),
-            (if tr { "Çıkart" } else { "Extract To" }, if !wr.extracted_files.is_empty() { green } else { pal.accent }, true),
-            (if tr { "Sına" } else { "Test" }, pal.ink_secondary, false),
-            (if tr { "Görüntüle" } else { "View" }, pal.ink_secondary, false),
-            (if tr { "Sil" } else { "Delete" }, pal.status_red, false),
-            ("Bottles", pal.accent, false),
-        ];
-        for (i, (lbl, col, highlight)) in tools.iter().enumerate() {
-            let bx = wx + 14 + (i as i32) * 86;
-            let by = wy + 67;
-            let hov = (bx..=bx + 78).contains(&mouse_x) && (by..=by + 42).contains(&mouse_y);
-            let bg = if *highlight {
-                pal.pill_active_bg
+        // Stage Header + `Upload / Run Host .exe…` button
+        text.draw_clipped(
+            fb,
+            FontKind::SansSemiBold,
+            16,
+            rx,
+            wy + 50,
+            lay.hero_run_btn.x - 12,
+            &bottle.title,
+            pal.ink_primary,
+            255,
+        );
+        let env_meta = format!(
+            "{}  ·  {}",
+            bottle.environment.subtitle(),
+            bottle.root_aqfs_path
+        );
+        text.draw_clipped(
+            fb,
+            FontKind::MonoRegular,
+            10,
+            rx,
+            wy + 71,
+            lay.hero_run_btn.x - 12,
+            &env_meta,
+            pal.accent,
+            238,
+        );
+
+        let hbtn = lay.hero_run_btn;
+        let hov_hbtn = hbtn.contains(mouse_x, mouse_y);
+        draw_neutral_btn_themed(
+            fb,
+            text,
+            pal,
+            hbtn.x,
+            hbtn.y,
+            hbtn.w,
+            hbtn.h,
+            if tr {
+                "Bilgisayardan .exe Yükle…"
+            } else {
+                "Browse Host .exe/.msi…"
+            },
+            hov_hbtn,
+        );
+
+        // 4 Segmented Tabs (`Overview` | `Programs` | `DLLs & Deps` | `Processes`)
+        for &(tab, r) in &lay.tabs {
+            let active = self.studio_tab == tab;
+            let hov = r.contains(mouse_x, mouse_y);
+            let bg = if active {
+                pal.accent
             } else if hov {
                 pal.card_hover
             } else {
-                pal.card_bg
+                pal.pill_bg
             };
-            fill_rounded_rect(fb, bx, by, 78, 42, 9.0, bg, 248);
-            draw_rounded_border(
-                fb,
-                bx,
-                by,
-                78,
-                42,
-                9.0,
-                if *highlight || hov { *col } else { pal.card_border },
-                if *highlight { 185 } else if hov { 160 } else { pal.card_border_alpha },
-            );
-            if i == 1 {
-                draw_sym_download(fb, (bx + 39) as f32, (by + 15) as f32, *col, 248);
-            } else {
-                draw_sym_doc(fb, (bx + 39) as f32, (by + 15) as f32, *col, 238);
+            fill_rounded_rect(fb, r.x, r.y, r.w, r.h, 8.0, bg, 248);
+            if !active {
+                draw_rounded_border(
+                    fb,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    8.0,
+                    pal.card_border,
+                    pal.card_border_alpha,
+                );
             }
-            let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
-            text.draw_clipped(fb, FontKind::SansSemiBold, 10, bx + ((78 - lw) / 2).max(4), by + 26, bx + 74, lbl, pal.ink_primary, 250);
-        }
-
-        // Archive Path Bar (`wy + 120..146`)
-        let py = wy + 120;
-        fill_rounded_rect(fb, wx + 14, py, ww - 28, 26, 7.0, pal.input_bg, 248);
-        draw_rounded_border(fb, wx + 14, py, ww - 28, 26, 7.0, pal.card_border, pal.card_border_alpha);
-        let path_str = format!("C:\\Users\\mohamed\\Downloads\\{}", wr.archive_name);
-        text.draw_clipped(fb, FontKind::MonoRegular, 11, wx + 24, py + 7, wx + ww - 22, &path_str, pal.ink_primary, 242);
-
-        // Column Headers (`wy + 154..178`)
-        let ty = py + 34;
-        fill_rounded_rect(fb, wx + 14, ty, ww - 28, 24, 6.0, pal.pill_bg, 240);
-        text.draw(fb, FontKind::SansSemiBold, 11, wx + 24, ty + 6, if tr { "Ad" } else { "Name" }, pal.accent, 245);
-        text.draw(fb, FontKind::SansSemiBold, 11, wx + 320, ty + 6, if tr { "Boyut" } else { "Size" }, pal.accent, 245);
-        text.draw(fb, FontKind::SansSemiBold, 11, wx + 410, ty + 6, if tr { "Biçim" } else { "Format" }, pal.accent, 245);
-        text.draw(fb, FontKind::SansSemiBold, 11, wx + 510, ty + 6, if tr { "Durum" } else { "Status" }, pal.accent, 245);
-
-        // File Rows (`wy + 182 + i * 32`, height `28` — 1:1 with winrar_pointer_click!)
-        let max_rows_y = if !wr.extracted_files.is_empty() { wy + wh - 102 } else { wy + wh - 40 };
-        for (i, (name, size, _crc)) in wr.entries.iter().enumerate() {
-            let ry = ty + 28 + (i as i32) * 32;
-            if ry + 28 > max_rows_y {
-                break;
-            }
-            let sel = wr.selected_idx == i;
-            let hov = (wx + 14..=wx + ww - 14).contains(&mouse_x) && (ry..=ry + 28).contains(&mouse_y);
-            if sel {
-                fill_rounded_rect(fb, wx + 14, ry, ww - 28, 28, 6.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
-                draw_rounded_border(fb, wx + 14, ry, ww - 28, 28, 6.0, pal.accent, 128);
-            } else if hov {
-                fill_rounded_rect(fb, wx + 14, ry, ww - 28, 28, 6.0, pal.card_hover, 225);
-            }
-            draw_sym_doc(fb, (wx + 28) as f32, (ry + 14) as f32, pal.ink_primary, 230);
-            text.draw_clipped(fb, FontKind::SansRegular, 12, wx + 42, ry + 7, wx + 312, name, pal.ink_primary, 250);
-            let sz_s = format!("{size} B");
-            text.draw(fb, FontKind::MonoRegular, 11, wx + 320, ry + 8, &sz_s, pal.ink_secondary, 238);
-            text.draw(fb, FontKind::SansRegular, 11, wx + 410, ry + 8, "RAR5", pal.ink_secondary, 238);
-            let extracted = wr.extracted_files.iter().any(|(en, _, _)| en == name);
-            let st_lbl = if extracted {
-                if tr { "Çıkartıldı" } else { "Extracted OK" }
-            } else if tr {
-                "Arşivli"
-            } else {
-                "Archived"
-            };
-            text.draw_clipped(
+            let lbl = tab.label(tr);
+            let lw = text.measure(FontKind::SansSemiBold, 11, lbl);
+            text.draw(
                 fb,
                 FontKind::SansSemiBold,
                 11,
-                wx + 510,
-                ry + 8,
-                wx + ww - 20,
-                st_lbl,
-                if extracted { green } else { pal.ink_secondary },
-                245,
+                r.x + ((r.w - lw) / 2).max(6),
+                r.y + 9,
+                lbl,
+                if active {
+                    pal.ink_on_accent
+                } else {
+                    pal.ink_primary
+                },
+                255,
             );
         }
 
-        if !wr.extracted_files.is_empty() {
-            let ey = wy + wh - 90;
-            fill_rounded_rect(fb, wx + 14, ey, ww - 28, 48, 10.0, green, if pal.is_light { 22 } else { 36 });
-            draw_rounded_border(fb, wx + 14, ey, ww - 28, 48, 10.0, green, 145);
-            text.draw_clipped(
-                fb,
-                FontKind::SansSemiBold,
-                12,
-                wx + 26,
-                ey + 8,
-                wx + ww - 22,
-                if tr { "GUI Çıkartma Tamamlandı — SHA-256 Doğrulandı" } else { "GUI Extraction Complete — Verified via SHA-256" },
-                green,
-                252,
-            );
-            let sub = format!("Output: {} ({} files)", wr.extracted_dir, wr.extracted_files.len());
-            text.draw_clipped(fb, FontKind::MonoRegular, 11, wx + 26, ey + 26, wx + ww - 22, &sub, pal.ink_primary, 240);
-        }
-
-        // Bottom Rounded Status Bar (zero square bottom corner poke-through!)
-        fill_bottom_rounded_rect(fb, wx + 1, wy + wh - 30, ww - 2, 29, rad.min(18.0), pal.card_bg, 245);
-        fill_rect_alpha(fb, wx + 1, wy + wh - 31, ww - 2, 1, pal.divider, pal.divider_alpha);
-        text.draw_clipped(fb, FontKind::SansRegular, 11, wx + 16, wy + wh - 21, wx + ww - 16, &wr.status_text, pal.ink_secondary, 240);
-        draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, rim_a);
-    }
-
-    fn chrome_tab_width(&self) -> i32 {
-        let ww = self.chrome_rect.2;
-        let count = self.rt.chrome.tabs.len().max(1) as i32;
-        ((ww - 316) / count).clamp(110, 168)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_chrome_window(
-        &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
-        text: &mut TextEngine,
-        pal: &ThemePalette,
-        mouse_x: i32,
-        mouse_y: i32,
-        _locale: usize,
-        high_contrast: bool,
-        focused: bool,
-    ) {
-        let (wx, wy, ww, wh) = self.chrome_rect;
-        let ch = &self.rt.chrome;
-
-        let (rad, rim_a) = Self::draw_window_frame(fb, blur, wx, wy, ww, wh, pal, high_contrast, focused);
-        let corner_bg = BottomCornerBackdrop::capture(fb, wx, wy, ww, wh, rad);
-        Self::draw_traffic_lights_themed(fb, wx, wy, mouse_x, mouse_y, focused, pal);
-
-        // Dynamic Tab Width so 4 tabs + `+` NEVER collide with the right-aligned process badge!
-        let tab_w = self.chrome_tab_width();
-        let mut tx = wx + 80;
-        for (i, tab) in ch.tabs.iter().enumerate() {
-            let active = i == ch.active_tab;
-            let hov = (tx..=tx + tab_w - 6).contains(&mouse_x) && (wy + 6..=wy + 37).contains(&mouse_y);
-            let bg = if active { pal.card_bg } else if hov { pal.card_hover } else { pal.pill_bg };
-            fill_rounded_rect(fb, tx, wy + 6, tab_w - 6, 31, 8.0, bg, 248);
-            if active {
-                draw_rounded_border(fb, tx, wy + 6, tab_w - 6, 31, 8.0, pal.card_border, pal.card_border_alpha);
-            }
-            fill_aa_circle(fb, (tx + 14) as f32, (wy + 21) as f32, 3.8, if active { pal.accent } else { pal.ink_tertiary }, 245);
-            text.draw_clipped(fb, FontKind::SansRegular, 11, tx + 24, wy + 14, tx + tab_w - 28, &tab.title, pal.ink_primary, 250);
-            if ch.tabs.len() > 1 {
-                let close_hov = (tx + tab_w - 24..=tx + tab_w - 8).contains(&mouse_x) && (wy + 10..=wy + 32).contains(&mouse_y);
-                if close_hov {
-                    fill_aa_circle(fb, (tx + tab_w - 16) as f32, (wy + 21) as f32, 7.5, pal.pill_bg, 235);
+        let body_y = lay.tabs[0].1.y + 42;
+        match self.studio_tab {
+            StudioTab::Overview => {
+                let hdr = if tr {
+                    "VFS İÇİNDEKİ GERÇEK PE/MSI İKİLİLERİ (~/Downloads)"
+                } else {
+                    "REAL PE/MSI BINARIES IN VFS (~/Downloads & ~/Desktop)"
+                };
+                text.draw(
+                    fb,
+                    FontKind::SansSemiBold,
+                    10,
+                    rx,
+                    body_y,
+                    hdr,
+                    pal.ink_tertiary,
+                    235,
+                );
+                if self.vfs_candidates.is_empty() {
+                    let empty_r = UiRect::new(rx, body_y + 18, rw, 38);
+                    fill_rounded_rect(
+                        fb,
+                        empty_r.x,
+                        empty_r.y,
+                        empty_r.w,
+                        empty_r.h,
+                        9.0,
+                        pal.card_bg,
+                        244,
+                    );
+                    draw_rounded_border(
+                        fb,
+                        empty_r.x,
+                        empty_r.y,
+                        empty_r.w,
+                        empty_r.h,
+                        9.0,
+                        pal.card_border,
+                        pal.card_border_alpha,
+                    );
+                    let msg = if tr {
+                        "Henüz ~/Downloads içinde PE/MSI ikilisi yok. Yukarıdan gerçek bir .exe veya .msi yükleyin."
+                    } else {
+                        "No PE/MSI binaries in ~/Downloads yet — drop a real .exe/.msi or click 'Browse Host .exe/.msi…'."
+                    };
+                    text.draw_clipped(
+                        fb,
+                        FontKind::SansRegular,
+                        11,
+                        empty_r.x + 12,
+                        empty_r.y + 12,
+                        empty_r.x + empty_r.w - 12,
+                        msg,
+                        pal.ink_secondary,
+                        238,
+                    );
+                } else {
+                    for &(nid, r) in &lay.vfs_rows {
+                        if let Some(cand) = self.vfs_candidates.iter().find(|c| c.node_id == nid) {
+                            let hov = r.contains(mouse_x, mouse_y);
+                            fill_rounded_rect(
+                                fb,
+                                r.x,
+                                r.y,
+                                r.w,
+                                r.h,
+                                8.0,
+                                if hov { pal.card_hover } else { pal.card_bg },
+                                248,
+                            );
+                            draw_rounded_border(
+                                fb,
+                                r.x,
+                                r.y,
+                                r.w,
+                                r.h,
+                                8.0,
+                                if hov { pal.accent } else { pal.card_border },
+                                if hov { 170 } else { pal.card_border_alpha },
+                            );
+                            Self::draw_exe_glyph_or_icon(
+                                fb,
+                                r.x + 10,
+                                r.y + 6,
+                                24,
+                                &cand.icon_rgba,
+                                pal,
+                            );
+                            text.draw_clipped(
+                                fb,
+                                FontKind::SansSemiBold,
+                                12,
+                                r.x + 42,
+                                r.y + 10,
+                                r.x + r.w - 230,
+                                &cand.filename,
+                                pal.ink_primary,
+                                252,
+                            );
+                            let meta = format!(
+                                "{} · {} KB",
+                                cand.arch.label(),
+                                (cand.size_bytes / 1024).max(1)
+                            );
+                            text.draw_clipped(
+                                fb,
+                                FontKind::MonoRegular,
+                                10,
+                                r.x + r.w - 222,
+                                r.y + 12,
+                                r.x + r.w - 72,
+                                &meta,
+                                pal.ink_secondary,
+                                238,
+                            );
+                            let run_pill = if tr { "Çalıştır" } else { "Run" };
+                            fill_rounded_rect(
+                                fb,
+                                r.x + r.w - 64,
+                                r.y + 6,
+                                54,
+                                24,
+                                6.0,
+                                pal.accent,
+                                250,
+                            );
+                            let rw_t = text.measure(FontKind::SansSemiBold, 10, run_pill);
+                            text.draw(
+                                fb,
+                                FontKind::SansSemiBold,
+                                10,
+                                r.x + r.w - 64 + (54 - rw_t) / 2,
+                                r.y + 12,
+                                run_pill,
+                                pal.ink_on_accent,
+                                255,
+                            );
+                        }
+                    }
                 }
-                text.draw(fb, FontKind::SansRegular, 10, tx + tab_w - 19, wy + 14, "x", if close_hov { pal.ink_primary } else { pal.ink_tertiary }, 235);
+
+                // Bottle Configuration Cards
+                let wc = lay.win_ver_card;
+                let hov_win = wc.contains(mouse_x, mouse_y);
+                fill_rounded_rect(
+                    fb,
+                    wc.x,
+                    wc.y,
+                    wc.w,
+                    wc.h,
+                    10.0,
+                    if hov_win { pal.card_hover } else { pal.card_bg },
+                    248,
+                );
+                draw_rounded_border(
+                    fb,
+                    wc.x,
+                    wc.y,
+                    wc.w,
+                    wc.h,
+                    10.0,
+                    if hov_win { pal.accent } else { pal.card_border },
+                    if hov_win { 170 } else { pal.card_border_alpha },
+                );
+                text.draw(
+                    fb,
+                    FontKind::SansRegular,
+                    10,
+                    wc.x + 12,
+                    wc.y + 8,
+                    if tr {
+                        "WINDOWS SÜRÜMÜ (DEĞİŞTİR)"
+                    } else {
+                        "WINDOWS VERSION (CLICK TO CYCLE)"
+                    },
+                    pal.ink_tertiary,
+                    235,
+                );
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    12,
+                    wc.x + 12,
+                    wc.y + 26,
+                    wc.x + wc.w - 10,
+                    bottle.win_version.label(),
+                    pal.ink_primary,
+                    252,
+                );
+
+                let gc = lay.gfx_card;
+                let hov_gfx = gc.contains(mouse_x, mouse_y);
+                fill_rounded_rect(
+                    fb,
+                    gc.x,
+                    gc.y,
+                    gc.w,
+                    gc.h,
+                    10.0,
+                    if hov_gfx { pal.card_hover } else { pal.card_bg },
+                    248,
+                );
+                draw_rounded_border(
+                    fb,
+                    gc.x,
+                    gc.y,
+                    gc.w,
+                    gc.h,
+                    10.0,
+                    if hov_gfx { pal.accent } else { pal.card_border },
+                    if hov_gfx { 170 } else { pal.card_border_alpha },
+                );
+                text.draw(
+                    fb,
+                    FontKind::SansRegular,
+                    10,
+                    gc.x + 12,
+                    gc.y + 8,
+                    if tr {
+                        "GRAFİK ÇEVİRİCİ (DEĞİŞTİR)"
+                    } else {
+                        "GRAPHICS TRANSLATOR (CLICK TO CYCLE)"
+                    },
+                    pal.ink_tertiary,
+                    235,
+                );
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    12,
+                    gc.x + 12,
+                    gc.y + 26,
+                    gc.x + gc.w - 10,
+                    bottle.graphics.label(),
+                    pal.accent,
+                    252,
+                );
+
+                let rc = lay.retina_card;
+                fill_rounded_rect(
+                    fb,
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    9.0,
+                    if rc.contains(mouse_x, mouse_y) {
+                        pal.card_hover
+                    } else {
+                        pal.card_bg
+                    },
+                    246,
+                );
+                draw_rounded_border(
+                    fb,
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    9.0,
+                    pal.card_border,
+                    pal.card_border_alpha,
+                );
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    11,
+                    rc.x + 12,
+                    rc.y + 11,
+                    rc.x + rc.w - 52,
+                    if tr {
+                        "Retina HiDPI Ölçekleme"
+                    } else {
+                        "Retina HiDPI Scaling"
+                    },
+                    pal.ink_primary,
+                    248,
+                );
+                draw_toggle_themed(
+                    fb,
+                    pal,
+                    rc.x + rc.w - 44,
+                    rc.y + 8,
+                    bottle.retina_dpi,
+                    pal.accent,
+                );
+
+                let nc = lay.ntsync_card;
+                fill_rounded_rect(
+                    fb,
+                    nc.x,
+                    nc.y,
+                    nc.w,
+                    nc.h,
+                    9.0,
+                    if nc.contains(mouse_x, mouse_y) {
+                        pal.card_hover
+                    } else {
+                        pal.card_bg
+                    },
+                    246,
+                );
+                draw_rounded_border(
+                    fb,
+                    nc.x,
+                    nc.y,
+                    nc.w,
+                    nc.h,
+                    9.0,
+                    pal.card_border,
+                    pal.card_border_alpha,
+                );
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    11,
+                    nc.x + 12,
+                    nc.y + 11,
+                    nc.x + nc.w - 52,
+                    "NTSync / ESync Primitives",
+                    pal.ink_primary,
+                    248,
+                );
+                draw_toggle_themed(
+                    fb,
+                    pal,
+                    nc.x + nc.w - 44,
+                    nc.y + 8,
+                    bottle.ntsync_enabled,
+                    pal.accent,
+                );
+
+                // Snapshot & Reset Bottle lifecycle buttons
+                let sb = lay.snap_btn;
+                draw_neutral_btn_themed(
+                    fb,
+                    text,
+                    pal,
+                    sb.x,
+                    sb.y,
+                    sb.w,
+                    sb.h,
+                    if tr {
+                        "+ CoW Anlık Görüntü Al"
+                    } else {
+                        "+ Snapshot Bottle Prefix"
+                    },
+                    sb.contains(mouse_x, mouse_y),
+                );
+
+                let rb = lay.reset_btn;
+                let hov_rb = rb.contains(mouse_x, mouse_y);
+                fill_rounded_rect(
+                    fb,
+                    rb.x,
+                    rb.y,
+                    rb.w,
+                    rb.h,
+                    9.0,
+                    if hov_rb { 0xB91C1C } else { 0xDC2626 },
+                    if hov_rb { 248 } else { 225 },
+                );
+                let rlbl = if tr {
+                    "Şişeyi Sıfırla (Temiz Önek)"
+                } else {
+                    "Reset Bottle to Clean Prefix"
+                };
+                let rlw = text.measure(FontKind::SansSemiBold, 11, rlbl);
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    11,
+                    rb.x + ((rb.w - rlw) / 2).max(10),
+                    rb.y + 10,
+                    rb.x + rb.w - 10,
+                    rlbl,
+                    0xFFFFFF,
+                    255,
+                );
             }
-            tx += tab_w;
-        }
-        if ch.tabs.len() < 4 {
-            let plus_hov = (tx + 2..=tx + 26).contains(&mouse_x) && (wy + 9..=wy + 31).contains(&mouse_y);
-            fill_rounded_rect(fb, tx + 2, wy + 9, 24, 22, 6.0, if plus_hov { pal.card_hover } else { pal.pill_bg }, 245);
-            draw_aa_line(fb, (tx + 14) as f32, (wy + 15) as f32, (tx + 14) as f32, (wy + 25) as f32, 1.1, pal.ink_primary, 240);
-            draw_aa_line(fb, (tx + 9) as f32, (wy + 20) as f32, (tx + 19) as f32, (wy + 20) as f32, 1.1, pal.ink_primary, 240);
-        }
+            StudioTab::InstalledPrograms => {
+                let hdr = if tr {
+                    "KURULU PROGRAMLAR (drive_c/Program Files & Start Menu Tarayıcısı)"
+                } else {
+                    "INSTALLED PROGRAMS (drive_c/Program Files & Start Menu Scanner)"
+                };
+                text.draw(
+                    fb,
+                    FontKind::SansSemiBold,
+                    10,
+                    rx,
+                    body_y,
+                    hdr,
+                    pal.ink_tertiary,
+                    235,
+                );
+                if lay.app_rows.is_empty() {
+                    let card = UiRect::new(rx, body_y + 24, rw, 94);
+                    fill_rounded_rect(
+                        fb,
+                        card.x,
+                        card.y,
+                        card.w,
+                        card.h,
+                        11.0,
+                        pal.card_bg,
+                        246,
+                    );
+                    draw_rounded_border(
+                        fb,
+                        card.x,
+                        card.y,
+                        card.w,
+                        card.h,
+                        11.0,
+                        pal.card_border,
+                        pal.card_border_alpha,
+                    );
+                    draw_sym_doc(
+                        fb,
+                        (card.x + 28) as f32,
+                        (card.y + 47) as f32,
+                        pal.accent,
+                        240,
+                    );
+                    let t1 = if tr {
+                        "Henüz kurulu Windows programı yok."
+                    } else {
+                        "No installed Windows programs registered yet."
+                    };
+                    let t2 = if tr {
+                        "Bir kurucu (.exe / .msi) çalıştırdığınızda Program Tarayıcısı drive_c/Program Files dizinini otomatik izler."
+                    } else {
+                        "Run a real installer (.exe / .msi) — the Bottles Program Scanner watches drive_c/Program Files & Start Menu live."
+                    };
+                    text.draw_clipped(
+                        fb,
+                        FontKind::SansSemiBold,
+                        13,
+                        card.x + 54,
+                        card.y + 24,
+                        card.x + card.w - 16,
+                        t1,
+                        pal.ink_primary,
+                        250,
+                    );
+                    text.draw_clipped(
+                        fb,
+                        FontKind::SansRegular,
+                        11,
+                        card.x + 54,
+                        card.y + 50,
+                        card.x + card.w - 16,
+                        t2,
+                        pal.ink_secondary,
+                        236,
+                    );
+                } else {
+                    for (slug, card, lbtn, ubtn) in &lay.app_rows {
+                        if let Some(app) = self.rt.bottles.apps.iter().find(|a| &a.slug == slug) {
+                            fill_rounded_rect(
+                                fb,
+                                card.x,
+                                card.y,
+                                card.w,
+                                card.h,
+                                10.0,
+                                pal.card_bg,
+                                248,
+                            );
+                            draw_rounded_border(
+                                fb,
+                                card.x,
+                                card.y,
+                                card.w,
+                                card.h,
+                                10.0,
+                                pal.card_border,
+                                pal.card_border_alpha,
+                            );
+                            Self::draw_exe_glyph_or_icon(
+                                fb,
+                                card.x + 12,
+                                card.y + 8,
+                                32,
+                                &app.icon_rgba,
+                                pal,
+                            );
+                            text.draw_clipped(
+                                fb,
+                                FontKind::SansSemiBold,
+                                12,
+                                card.x + 54,
+                                card.y + 8,
+                                lbtn.x - 10,
+                                &app.display_name,
+                                pal.ink_primary,
+                                252,
+                            );
+                            let sub = format!(
+                                "{}  ·  {}  ·  {}",
+                                app.exe_win_path,
+                                app.arch.short_id(),
+                                app.bottle_slug
+                            );
+                            text.draw_clipped(
+                                fb,
+                                FontKind::MonoRegular,
+                                10,
+                                card.x + 54,
+                                card.y + 26,
+                                lbtn.x - 10,
+                                &sub,
+                                pal.ink_secondary,
+                                235,
+                            );
 
-        let green = if pal.is_light { 0x047857 } else { pal.status_green };
-        let mp = format!("3 Procs ({}/{}/{}) · wl_shm", ch.browser_pid, ch.network_pid, ch.renderer_pid);
-        let mw = text.measure(FontKind::MonoRegular, 10, &mp);
-        text.draw(fb, FontKind::MonoRegular, 10, wx + ww - mw - 14, wy + 15, &mp, green, 242);
+                            let hov_l = lbtn.contains(mouse_x, mouse_y);
+                            let l_lbl = if tr { "Başlat" } else { "Launch" };
+                            fill_rounded_rect(
+                                fb,
+                                lbtn.x,
+                                lbtn.y,
+                                lbtn.w,
+                                lbtn.h,
+                                8.0,
+                                if hov_l { pal.accent_hi } else { pal.accent },
+                                255,
+                            );
+                            let llw = text.measure(FontKind::SansSemiBold, 11, l_lbl);
+                            text.draw(
+                                fb,
+                                FontKind::SansSemiBold,
+                                11,
+                                lbtn.x + (lbtn.w - llw) / 2,
+                                lbtn.y + 8,
+                                l_lbl,
+                                pal.ink_on_accent,
+                                255,
+                            );
 
-        // Navigation + Omnibox Toolbar (`wy + 40..80`)
-        fill_rect_alpha(fb, wx + 1, wy + 40, ww - 2, 40, pal.card_bg, 248);
-        fill_rect_alpha(fb, wx + 1, wy + 80, ww - 2, 1, pal.divider, pal.divider_alpha);
-
-        let nav_y = wy + 60;
-        for (ni, nx) in [(0, wx + 22), (1, wx + 46), (2, wx + 70)] {
-            let hov = (nx - 10..=nx + 10).contains(&mouse_x) && (nav_y - 11..=nav_y + 11).contains(&mouse_y);
-            if hov {
-                fill_aa_circle(fb, nx as f32, nav_y as f32, 11.0, pal.card_hover, 235);
+                            let hov_u = ubtn.contains(mouse_x, mouse_y);
+                            let u_lbl = if tr { "Kaldır" } else { "Uninstall" };
+                            fill_rounded_rect(
+                                fb,
+                                ubtn.x,
+                                ubtn.y,
+                                ubtn.w,
+                                ubtn.h,
+                                8.0,
+                                if hov_u { 0xB91C1C } else { 0xDC2626 },
+                                252,
+                            );
+                            let ulw = text.measure(FontKind::SansSemiBold, 11, u_lbl);
+                            text.draw(
+                                fb,
+                                FontKind::SansSemiBold,
+                                11,
+                                ubtn.x + (ubtn.w - ulw) / 2,
+                                ubtn.y + 8,
+                                u_lbl,
+                                0xFFFFFF,
+                                255,
+                            );
+                        }
+                    }
+                }
             }
-            match ni {
-                0 => draw_sym_chevron_left(fb, nx as f32, nav_y as f32, pal.ink_primary, 235),
-                1 => draw_sym_chevron_right(fb, nx as f32, nav_y as f32, pal.ink_secondary, 220),
-                _ => draw_sym_refresh(fb, nx as f32, nav_y as f32, pal.ink_primary, 235),
-            }
-        }
+            StudioTab::DllsAndDeps => {
+                text.draw(
+                    fb,
+                    FontKind::SansSemiBold,
+                    10,
+                    rx,
+                    body_y,
+                    if tr {
+                        "WINEDLLOVERRIDES TABLOSU (MOD DEĞİŞTİRMEK İÇİN TIKLAYIN)"
+                    } else {
+                        "WINEDLLOVERRIDES TABLE (CLICK TO CYCLE NATIVE / BUILTIN)"
+                    },
+                    pal.ink_tertiary,
+                    235,
+                );
+                for &(dll, r) in &lay.dll_chips {
+                    let hov = r.contains(mouse_x, mouse_y);
+                    let mode = bottle
+                        .dll_overrides
+                        .get(dll)
+                        .map(|m| m.label())
+                        .unwrap_or("builtin,native");
+                    fill_rounded_rect(
+                        fb,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        8.0,
+                        if hov { pal.card_hover } else { pal.card_bg },
+                        246,
+                    );
+                    draw_rounded_border(
+                        fb,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        8.0,
+                        if hov { pal.accent } else { pal.card_border },
+                        if hov { 165 } else { pal.card_border_alpha },
+                    );
+                    text.draw(
+                        fb,
+                        FontKind::MonoRegular,
+                        11,
+                        r.x + 10,
+                        r.y + 9,
+                        dll,
+                        pal.ink_primary,
+                        250,
+                    );
+                    let mw = text.measure(FontKind::MonoRegular, 10, mode);
+                    text.draw(
+                        fb,
+                        FontKind::MonoRegular,
+                        10,
+                        r.x + r.w - mw - 10,
+                        r.y + 10,
+                        mode,
+                        pal.accent,
+                        248,
+                    );
+                }
 
-        let ob_x = wx + 96;
-        let ob_w = ww - 224;
-        fill_rounded_rect(fb, ob_x, wy + 47, ob_w, 26, 13.0, pal.input_bg, 250);
-        draw_rounded_border(
-            fb,
-            ob_x,
-            wy + 47,
-            ob_w,
-            26,
-            13.0,
-            if ch.url_bar_focused { pal.accent } else { pal.card_border },
-            if ch.url_bar_focused { 225 } else { pal.card_border_alpha },
-        );
-        draw_icon_lock(fb, (ob_x + 14) as f32, (wy + 60) as f32, green, 240);
-        let ob_txt = if ch.url_bar_focused {
-            format!("{}|", ch.url_input)
-        } else {
-            ch.url_input.clone()
-        };
-        text.draw_clipped(fb, FontKind::SansRegular, 12, ob_x + 28, wy + 53, ob_x + ob_w - 14, &ob_txt, pal.ink_primary, 252);
-
-        fill_rounded_rect(fb, wx + ww - 116, wy + 48, 102, 24, 12.0, pal.pill_bg, 248);
-        draw_rounded_border(fb, wx + ww - 116, wy + 48, 102, 24, 12.0, pal.card_border, pal.card_border_alpha);
-        draw_sym_shield(fb, (wx + ww - 102) as f32, (wy + 60) as f32, pal.accent, 240);
-        text.draw(fb, FontKind::SansSemiBold, 10, wx + ww - 90, wy + 54, "Skia SIMD", pal.accent, 245);
-
-        // Live Web Viewport (`atlas_web::PaintList` native renderer — ZERO blank box!)
-        let vx = wx + 1;
-        let vy = wy + 81;
-        let vw = ww - 2;
-        let vh = wh - 82;
-        if let Some(tab) = self.rt.chrome_active_tab() {
-            let cur = tab.engine.current();
-            let bg_rgb = cur.web_render.page_bg.to_u32();
-            fill_rect_alpha(fb, vx, vy, vw, vh, bg_rgb, 255);
-
-            let mut clip_stack: Vec<(i32, i32, i32, i32)> = vec![(vx, vy, vx + vw, vy + vh)];
-            let scroll_y = self.chrome_scroll;
-            for op in &cur.web_render.paint_ops {
-                let (cx0, cy0, cx1, cy1) = *clip_stack.last().unwrap_or(&(vx, vy, vx + vw, vy + vh));
-                match op {
-                    PaintOp::PushClip { x, y, w, h } => {
-                        let nx0 = (vx + *x).max(cx0);
-                        let ny0 = (vy + *y - scroll_y).max(cy0);
-                        let nx1 = (vx + *x + *w).min(cx1);
-                        let ny1 = (vy + *y - scroll_y + *h).min(cy1);
-                        clip_stack.push((nx0, ny0, nx1, ny1));
-                    }
-                    PaintOp::PopClip => {
-                        if clip_stack.len() > 1 {
-                            clip_stack.pop();
-                        }
-                    }
-                    PaintOp::FillRect { x, y, w, h, color } => {
-                        let rx0 = (vx + *x).max(cx0);
-                        let ry0 = (vy + *y - scroll_y).max(cy0);
-                        let rx1 = (vx + *x + *w).min(cx1);
-                        let ry1 = (vy + *y - scroll_y + *h).min(cy1);
-                        if rx1 > rx0 && ry1 > ry0 && color.a > 0 {
-                            fill_rect_alpha(fb, rx0, ry0, rx1 - rx0, ry1 - ry0, color.to_u32(), color.a);
-                        }
-                    }
-                    PaintOp::FillRoundedRect { x, y, w, h, radius, color } => {
-                        let dy = vy + *y - scroll_y;
-                        if dy + *h > cy0 && dy < cy1 && color.a > 0 {
-                            let ry0 = dy.max(cy0);
-                            let ry1 = (dy + *h).min(cy1);
-                            let rx0 = (vx + *x).max(cx0);
-                            let rx1 = (vx + *x + *w).min(cx1);
-                            if rx1 > rx0 && ry1 > ry0 {
-                                fill_rounded_rect(fb, rx0, ry0, rx1 - rx0, ry1 - ry0, *radius as f32, color.to_u32(), color.a);
-                            }
-                        }
-                    }
-                    PaintOp::FillLinearGradient { x, y, w, h, radius, from, to, .. } => {
-                        let dy = vy + *y - scroll_y;
-                        if dy + *h > cy0 && dy < cy1 {
-                            let mid_r = ((from.r as u32 + to.r as u32) / 2) << 16;
-                            let mid_g = ((from.g as u32 + to.g as u32) / 2) << 8;
-                            let mid_b = (from.b as u32 + to.b as u32) / 2;
-                            let mid_a = ((from.a as u16 + to.a as u16) / 2) as u8;
-                            let ry0 = dy.max(cy0);
-                            let ry1 = (dy + *h).min(cy1);
-                            let rx0 = (vx + *x).max(cx0);
-                            let rx1 = (vx + *x + *w).min(cx1);
-                            if rx1 > rx0 && ry1 > ry0 && mid_a > 0 {
-                                fill_rounded_rect(fb, rx0, ry0, rx1 - rx0, ry1 - ry0, *radius as f32, mid_r | mid_g | mid_b, mid_a);
-                            }
-                        }
-                    }
-                    PaintOp::StrokeRoundedBorder { x, y, w, h, radius, color, .. } => {
-                        let dy = vy + *y - scroll_y;
-                        if dy >= cy0 && dy + *h <= cy1 && color.a > 0 {
-                            draw_rounded_border(fb, vx + *x, dy, *w, *h, *radius as f32, color.to_u32(), color.a);
-                        }
-                    }
-                    PaintOp::BorderSide { x, y, w, h, color } => {
-                        let rx0 = (vx + *x).max(cx0);
-                        let ry0 = (vy + *y - scroll_y).max(cy0);
-                        let rx1 = (vx + *x + *w).min(cx1);
-                        let ry1 = (vy + *y - scroll_y + *h).min(cy1);
-                        if rx1 > rx0 && ry1 > ry0 && color.a > 0 {
-                            fill_rect_alpha(fb, rx0, ry0, rx1 - rx0, ry1 - ry0, color.to_u32(), color.a);
-                        }
-                    }
-                    PaintOp::DrawInput { x, y, w, h, radius, placeholder, bg, border, color, .. } => {
-                        let dy = vy + *y - scroll_y;
-                        if dy >= cy0 && dy + *h <= cy1 {
-                            fill_rounded_rect(fb, vx + *x, dy, *w, *h, *radius as f32, bg.to_u32(), bg.a.max(220));
-                            if border.a > 0 {
-                                draw_rounded_border(fb, vx + *x, dy, *w, *h, *radius as f32, border.to_u32(), border.a);
-                            }
-                            text.draw_clipped(fb, FontKind::SansRegular, 12, vx + *x + 10, dy + (*h - 14) / 2, (vx + *x + *w - 8).min(cx1), placeholder, color.to_u32(), 210);
-                        }
-                    }
-                    PaintOp::DrawText { x, y, max_w, text: txt, color, font_size, bold, monospace, underline, align } => {
-                        let dy = vy + *y - scroll_y;
-                        let fsz = (*font_size as i32).clamp(10, 34);
-                        if dy + fsz < cy0 || dy > cy1 - 6 {
-                            continue;
-                        }
-                        let fk = if *monospace {
-                            FontKind::MonoRegular
-                        } else if *bold {
-                            FontKind::SansSemiBold
+                let deps_hdr_y = body_y + 22 + 3 * 36 + 16;
+                text.draw(
+                    fb,
+                    FontKind::SansSemiBold,
+                    10,
+                    rx,
+                    deps_hdr_y,
+                    if tr {
+                        "BAĞIMLILIKLAR & ÇALIŞMA ZAMANI BİLEŞENLERİ"
+                    } else {
+                        "DEPENDENCIES & RUNTIME COMPONENTS"
+                    },
+                    pal.ink_tertiary,
+                    235,
+                );
+                let green = if pal.is_light {
+                    0x047857
+                } else {
+                    pal.status_green
+                };
+                for &(comp, r) in &lay.comp_chips {
+                    let on = bottle.has_component(comp);
+                    let hov = r.contains(mouse_x, mouse_y);
+                    let bg = if on {
+                        pal.pill_active_bg
+                    } else if hov {
+                        pal.card_hover
+                    } else {
+                        pal.card_bg
+                    };
+                    fill_rounded_rect(fb, r.x, r.y, r.w, r.h, 8.0, bg, 246);
+                    draw_rounded_border(
+                        fb,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        8.0,
+                        if on { pal.accent } else { pal.card_border },
+                        if on { 165 } else { pal.card_border_alpha },
+                    );
+                    fill_aa_circle(
+                        fb,
+                        (r.x + 13) as f32,
+                        (r.y + 17) as f32,
+                        4.0,
+                        if on { green } else { pal.ink_tertiary },
+                        248,
+                    );
+                    text.draw_clipped(
+                        fb,
+                        FontKind::SansSemiBold,
+                        10,
+                        r.x + 24,
+                        r.y + 11,
+                        r.x + r.w - 8,
+                        comp.label(),
+                        if on {
+                            pal.ink_primary
                         } else {
-                            FontKind::SansRegular
-                        };
-                        let tw = text.measure(fk, fsz as u16, txt);
-                        let draw_x = match align {
-                            TextAlign::Center => vx + *x + ((*max_w - tw) / 2).max(0),
-                            TextAlign::Right => vx + *x + (*max_w - tw).max(0),
-                            TextAlign::Left => vx + *x,
-                        };
-                        let clip_r = (vx + *x + *max_w).min(cx1);
-                        if draw_x < clip_r {
-                            text.draw_clipped(fb, fk, fsz as u16, draw_x.max(cx0), dy, clip_r, txt, color.to_u32(), color.a);
-                            if *underline {
-                                fill_rect_alpha(fb, draw_x.max(cx0), dy + fsz + 1, tw.min(clip_r - draw_x.max(cx0)), 1, color.to_u32(), 170);
+                            pal.ink_secondary
+                        },
+                        248,
+                    );
+                }
+            }
+            StudioTab::TaskManager => {
+                text.draw(
+                    fb,
+                    FontKind::SansSemiBold,
+                    10,
+                    rx,
+                    body_y + 10,
+                    if tr {
+                        "AKTİF WINE İŞLEMLERİ (wineserver & PE İstemcileri)"
+                    } else {
+                        "ACTIVE WINE PROCESSES (wineserver & PE Clients)"
+                    },
+                    pal.ink_tertiary,
+                    235,
+                );
+                let kab = lay.kill_all_btn;
+                let hov_ka = kab.contains(mouse_x, mouse_y);
+                fill_rounded_rect(
+                    fb,
+                    kab.x,
+                    kab.y,
+                    kab.w,
+                    kab.h,
+                    8.0,
+                    if hov_ka { 0xB91C1C } else { 0xDC2626 },
+                    248,
+                );
+                let kalbl = if tr {
+                    "Tüm Wine İşlemlerini Sonlandır"
+                } else {
+                    "Kill All Wine Processes (-k)"
+                };
+                let kalw = text.measure(FontKind::SansSemiBold, 11, kalbl);
+                text.draw(
+                    fb,
+                    FontKind::SansSemiBold,
+                    11,
+                    kab.x + ((kab.w - kalw) / 2).max(6),
+                    kab.y + 10,
+                    kalbl,
+                    0xFFFFFF,
+                    255,
+                );
+
+                if lay.proc_rows.is_empty() {
+                    let card = UiRect::new(rx, body_y + 46, rw, 64);
+                    fill_rounded_rect(
+                        fb,
+                        card.x,
+                        card.y,
+                        card.w,
+                        card.h,
+                        10.0,
+                        pal.card_bg,
+                        245,
+                    );
+                    draw_rounded_border(
+                        fb,
+                        card.x,
+                        card.y,
+                        card.w,
+                        card.h,
+                        10.0,
+                        pal.card_border,
+                        pal.card_border_alpha,
+                    );
+                    draw_sym_refresh(
+                        fb,
+                        (card.x + 24) as f32,
+                        (card.y + 32) as f32,
+                        pal.ink_tertiary,
+                        220,
+                    );
+                    text.draw_clipped(
+                        fb,
+                        FontKind::SansRegular,
+                        12,
+                        card.x + 44,
+                        card.y + 24,
+                        card.x + card.w - 14,
+                        if tr {
+                            "0 aktif Wine işlemi · wineserver kapalı (0 KiB arka plan RAM)."
+                        } else {
+                            "0 active Wine processes · wineserver stopped (0 KiB idle RAM)."
+                        },
+                        pal.ink_secondary,
+                        240,
+                    );
+                } else {
+                    for &(pid, row, kbtn) in &lay.proc_rows {
+                        if let Some(p) =
+                            self.rt.wineserver.processes.iter().find(|pr| pr.pid == pid)
+                        {
+                            fill_rounded_rect(
+                                fb,
+                                row.x,
+                                row.y,
+                                row.w,
+                                row.h,
+                                9.0,
+                                pal.card_bg,
+                                246,
+                            );
+                            draw_rounded_border(
+                                fb,
+                                row.x,
+                                row.y,
+                                row.w,
+                                row.h,
+                                9.0,
+                                pal.card_border,
+                                pal.card_border_alpha,
+                            );
+                            let info = format!(
+                                "PID {}  ·  {}  ·  bottle: {}  ·  {}",
+                                p.pid, p.image_name, p.bottle_slug, p.arch_label
+                            );
+                            let clip_x = kbtn.map(|b| b.x - 10).unwrap_or(row.x + row.w - 12);
+                            text.draw_clipped(
+                                fb,
+                                FontKind::MonoRegular,
+                                11,
+                                row.x + 12,
+                                row.y + 13,
+                                clip_x,
+                                &info,
+                                pal.ink_primary,
+                                248,
+                            );
+                            if let Some(kb) = kbtn {
+                                let hov = kb.contains(mouse_x, mouse_y);
+                                fill_rounded_rect(
+                                    fb,
+                                    kb.x,
+                                    kb.y,
+                                    kb.w,
+                                    kb.h,
+                                    7.0,
+                                    if hov { 0xB91C1C } else { 0xDC2626 },
+                                    245,
+                                );
+                                let kl = if tr { "Sonlandır" } else { "Kill" };
+                                let klw = text.measure(FontKind::SansSemiBold, 10, kl);
+                                text.draw(
+                                    fb,
+                                    FontKind::SansSemiBold,
+                                    10,
+                                    kb.x + (kb.w - klw) / 2,
+                                    kb.y + 8,
+                                    kl,
+                                    0xFFFFFF,
+                                    255,
+                                );
                             }
                         }
                     }
-                    PaintOp::DrawSvgShape { x, y, w, h, kind, color } => {
-                        let dy = vy + *y - scroll_y;
-                        if dy >= cy0 && dy + *h <= cy1 && color.a > 0 {
-                            if *kind == 1 {
-                                let r = (*w.min(h) as f32) * 0.5;
-                                fill_aa_circle(fb, (vx + *x) as f32 + r, dy as f32 + r, r, color.to_u32(), color.a);
-                            } else {
-                                fill_rect_alpha(fb, vx + *x, dy, *w, *h, color.to_u32(), color.a);
-                            }
-                        }
-                    }
-                    PaintOp::BoxShadow { .. } | PaintOp::DrawImage { .. } | PaintOp::DrawLucideIcon { .. } => {}
                 }
             }
         }
-        // Restore clean rounded bottom corners over Web viewport so ZERO square pixels poke through!
-        corner_bg.restore_mask(fb);
+
         draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, rim_a);
     }
 
+    // =========================================================================
+    // MOUSE HIT-TESTING (USES THE EXACT SAME `RunnerLayout` & `StudioLayout`!)
+    // =========================================================================
+
     #[allow(clippy::too_many_arguments)]
-    pub fn on_mouse_down(&mut self, x: i32, y: i32, button: u32, tick_ms: u32, min_y: i32, dock_top: i32, locale: usize) -> WineUiAction {
+    pub fn on_mouse_down(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: u32,
+        tick_ms: u32,
+        min_y: i32,
+        dock_top: i32,
+        locale: usize,
+    ) -> WineUiAction {
         let tr = locale == 1;
-        let mut order: Vec<u8> = vec![2, 3, 1, 0];
+        let mut order: Vec<u8> = vec![WIN_RUNNER, WIN_STUDIO];
         if let Some(f) = self.focused_app {
             order.retain(|&v| v != f);
             order.insert(0, f);
         }
+
         for which in order {
             match which {
-                2 if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open) => {
+                WIN_RUNNER if self.runner_is_open() => {
                     let (wx, wy, ww, wh) = self.dynamic_rect;
                     if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        self.focused_app = Some(2);
-                        let lx = x - wx;
-                        let ly = y - wy;
-                        if button == 0 && (10..=32).contains(&ly) {
-                            if (12..=32).contains(&lx) {
+                        self.focused_app = Some(WIN_RUNNER);
+                        let lay = self.compute_runner_layout();
+                        if button == 0 {
+                            if lay.close_btn.contains(x, y) || lay.min_btn.contains(x, y) {
                                 self.rt.close_dynamic_app();
-                                self.win32_edit_focused = false;
                                 self.recompute_focus();
                                 return WineUiAction {
                                     consumed: true,
                                     toast: Some(String::from(if tr {
-                                        "Win32 uygulaması kapatıldı · Wayland yüzeyi temizlendi"
+                                        "Şişe çalıştırıcısı kapatıldı"
                                     } else {
-                                        "Win32 app closed · Wayland surface & wineserver reaped"
+                                        "Bottle runner closed · process terminated"
                                     })),
                                     ..Default::default()
                                 };
                             }
-                            if (33..=52).contains(&lx) {
+                            if lay.max_btn.contains(x, y) {
+                                self.toggle_maximize_wine(WIN_RUNNER, min_y, dock_top);
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
+                            }
+                            if let Some(reg) = lay.register_btn
+                                && reg.contains(x, y)
+                            {
+                                if let Some(app) = self.rt.execute_dynamic_install() {
+                                    return WineUiAction {
+                                        consumed: true,
+                                        toast: Some(format!(
+                                            "Registered '{}' in {} bottle",
+                                            app.display_name, app.bottle_slug
+                                        )),
+                                        installed_app: Some(app),
+                                        ..Default::default()
+                                    };
+                                }
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
+                            }
+                            if lay.bottles_btn.contains(x, y) {
+                                self.open_bottles_studio();
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
+                            }
+                            if lay.kill_btn.contains(x, y) {
                                 self.rt.close_dynamic_app();
-                                self.win32_edit_focused = false;
-                                self.recompute_focus();
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            if (53..=72).contains(&lx) {
-                                self.toggle_maximize_wine(2, min_y, dock_top);
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                        }
-                        // Titlebar drag / double-click maximize
-                        if button == 0 && ly <= 41 && lx > 74 {
-                            if self.last_title_click_which == Some(2) && tick_ms.saturating_sub(self.last_title_click_ms) < 380 {
-                                self.toggle_maximize_wine(2, min_y, dock_top);
-                                self.last_title_click_which = None;
-                            } else {
-                                self.drag_state = Some((2, lx, ly));
-                                self.last_title_click_which = Some(2);
-                                self.last_title_click_ms = tick_ms;
-                            }
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        // Toolbar Undo (`Ctrl+Z`) / Redo (`Ctrl+Y`) buttons (`gy = 332`)
-                        let gy = 332;
-                        if (gy - 4..=gy + 22).contains(&ly) {
-                            let ux = ww - 20 - 146;
-                            let rx_btn = ww - 20 - 72;
-                            if (ux..=ux + 68).contains(&lx) {
-                                let can = self.win32_sub.send_message(self.win32_edit_hwnd, EM_CANUNDO, 0, 0) != 0;
-                                self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Z' as u16, true, false, false);
-                                let _ = self.win32_sub.paint_window_tree_themed(self.win32_top_hwnd, self.win32_last_dark, self.win32_last_accent);
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(String::from(if can { "Win32 EDIT Undo (Ctrl+Z)" } else { "Win32 Undo stack empty" })),
-                                    ..Default::default()
-                                };
-                            }
-                            if (rx_btn..=rx_btn + 72).contains(&lx) {
-                                let can = self.win32_sub.send_message(self.win32_edit_hwnd, EM_CANREDO, 0, 0) != 0;
-                                self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Y' as u16, true, false, false);
-                                let _ = self.win32_sub.paint_window_tree_themed(self.win32_top_hwnd, self.win32_last_dark, self.win32_last_accent);
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(String::from(if can { "Win32 EDIT Redo (Ctrl+Y)" } else { "Win32 Redo stack empty" })),
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                        if (gy + 22..=gy + 124).contains(&ly) && (20..=ww - 20).contains(&lx) {
-                            self.win32_edit_focused = true;
-                            self.win32_sub.set_focus(self.win32_edit_hwnd);
-                            let _ = self.win32_sub.paint_window_tree_themed(self.win32_top_hwnd, self.win32_last_dark, self.win32_last_accent);
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        // Bottom-left `Open Bottles Studio`
-                        if (20..=204).contains(&lx) && (wh - 52..=wh - 14).contains(&ly) {
-                            self.open_bottles_studio();
-                            return WineUiAction {
-                                consumed: true,
-                                toast: Some(String::from(if tr { "WineBridge Bottles Studio açıldı" } else { "WineBridge Bottles Studio opened" })),
-                                ..Default::default()
-                            };
-                        }
-                        // Bottom-right `Install into Bottle & Pin`
-                        if (ww - 252..=ww - 20).contains(&lx) && (wh - 52..=wh - 14).contains(&ly) {
-                            if let Some(app) = self.rt.execute_dynamic_install() {
-                                self.console_scroll = 0;
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("Installed '{}' into {} bottle!", app.display_name, app.bottle_slug)),
-                                    installed_app: Some(app),
-                                    ..Default::default()
-                                };
-                            }
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        return WineUiAction { consumed: true, ..Default::default() };
-                    }
-                }
-                3 if self.rt.bottle_studio_open => {
-                    let (wx, wy, ww, wh) = self.studio_rect;
-                    if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        self.focused_app = Some(3);
-                        let lx = x - wx;
-                        let ly = y - wy;
-                        if button == 0 && (10..=32).contains(&ly) {
-                            if (12..=32).contains(&lx) || (33..=52).contains(&lx) {
-                                self.rt.bottle_studio_open = false;
-                                self.recompute_focus();
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            if (53..=72).contains(&lx) {
-                                self.toggle_maximize_wine(3, min_y, dock_top);
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                        }
-                        if button == 0 && ly <= 41 && lx > 74 {
-                            if self.last_title_click_which == Some(3) && tick_ms.saturating_sub(self.last_title_click_ms) < 380 {
-                                self.toggle_maximize_wine(3, min_y, dock_top);
-                                self.last_title_click_which = None;
-                            } else {
-                                self.drag_state = Some((3, lx, ly));
-                                self.last_title_click_which = Some(3);
-                                self.last_title_click_ms = tick_ms;
-                            }
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        let sb_w = 238;
-                        let b_idx = self.rt.selected_bottle_idx.min(self.rt.bottles.bottles.len().saturating_sub(1));
-                        // Sidebar
-                        if lx < sb_w {
-                            if (wh - 98..=wh - 66).contains(&ly)
-                                && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
-                            {
-                                let snap = b.take_cow_snapshot();
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("AQFS CoW Snapshot #{snap} created for {}", b.title)),
-                                    ..Default::default()
-                                };
-                            }
-                            if (wh - 54..=wh - 18).contains(&ly) {
-                                let _ = self.open_named_exe_or_sample("NotepadPlusPlus-Setup.exe");
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(String::from("Parsed PE32 WoW64 NSIS Installer + extracted .rsrc icon!")),
-                                    ..Default::default()
-                                };
-                            }
-                            for i in 0..self.rt.bottles.bottles.len() {
-                                let by = 74 + (i as i32) * 64;
-                                if (by..=by + 56).contains(&ly) {
-                                    self.rt.selected_bottle_idx = i;
-                                    return WineUiAction { consumed: true, ..Default::default() };
-                                }
-                            }
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        // Right stage interactions
-                        let rx = sb_w + 20;
-                        let rw = ww - sb_w - 38;
-                        let cw = (rw - 12) / 2;
-                        if (94..=146).contains(&ly)
-                            && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
-                        {
-                            if (rx..=rx + cw).contains(&lx) {
-                                b.win_version = b.win_version.next();
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("Bottle profile -> {}", b.win_version.label())),
-                                    ..Default::default()
-                                };
-                            } else if (rx + cw + 12..=rx + rw).contains(&lx) {
-                                b.graphics = b.graphics.next();
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("Graphics backend -> {}", b.graphics.label())),
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                        // Retina HiDPI & NTSync toggles (`ly = 154..=188`)
-                        if (154..=188).contains(&ly)
-                            && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
-                        {
-                            if (rx..=rx + cw).contains(&lx) {
-                                b.retina_dpi = !b.retina_dpi;
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("Retina HiDPI {}", if b.retina_dpi { "enabled" } else { "disabled" })),
-                                    ..Default::default()
-                                };
-                            } else if (rx + cw + 12..=rx + rw).contains(&lx) {
-                                b.ntsync_enabled = !b.ntsync_enabled;
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("Kernel sync -> {}", if b.ntsync_enabled { "NTSync" } else { "ESync" })),
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                        // DLL Override cycle chips (`ly = 198..=224`)
-                        if (198..=224).contains(&ly)
-                            && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
-                        {
-                            let dll_keys = ["d3d11.dll", "dxgi.dll", "vcruntime140.dll"];
-                            let dchip_w = (rw - 16) / 3;
-                            for (di, dll) in dll_keys.iter().enumerate() {
-                                let dx0 = rx + (di as i32) * (dchip_w + 8);
-                                if (dx0..=dx0 + dchip_w).contains(&lx) {
-                                    let m = b.cycle_dll_override(dll);
-                                    return WineUiAction {
-                                        consumed: true,
-                                        toast: Some(format!("{dll} override -> {}", m.label())),
-                                        ..Default::default()
-                                    };
-                                }
-                            }
-                        }
-                        // Runtime Components 3x2 grid (`ty = 234`, rows at `252 + row*34`, h=28)
-                        let chip_w = (rw - 16) / 3;
-                        for (ci, comp) in BottleRuntimeComponent::ALL.iter().enumerate() {
-                            let cx0 = rx + ((ci % 3) as i32) * (chip_w + 8);
-                            let cy0 = 252 + ((ci / 3) as i32) * 34;
-                            if (cx0..=cx0 + chip_w).contains(&lx)
-                                && (cy0..=cy0 + 28).contains(&ly)
-                                && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
-                            {
-                                let on = b.toggle_component(*comp);
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(format!("{} {}", comp.label(), if on { "installed" } else { "removed" })),
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                        // Scrollable Installed Apps rows (`ay = 328`, rows at `346 + vi*46`, h=40)
-                        let total_apps = self.rt.bottles.apps.len();
-                        let max_scroll = total_apps.saturating_sub(3);
-                        let scroll = self.apps_scroll.min(max_scroll);
-                        let list_w = if total_apps > 3 { rw - 10 } else { rw };
-                        let apps_snap: Vec<InstalledWinApp> = self.rt.bottles.apps.iter().skip(scroll).take(3).cloned().collect();
-                        for (vi, app) in apps_snap.iter().enumerate() {
-                            let ry = 346 + (vi as i32) * 46;
-                            if (ry..=ry + 40).contains(&ly) {
-                                let lx_btn = rx + list_w - 166;
-                                let ux_btn = rx + list_w - 86;
-                                if (lx_btn..=lx_btn + 72).contains(&lx) {
-                                    let _ = self.open_named_exe_or_sample(app.exe_win_path.rsplit('\\').next().unwrap_or(&app.display_name));
-                                    return WineUiAction {
-                                        consumed: true,
-                                        toast: Some(format!("Launched {} via WineBridge", app.display_name)),
-                                        ..Default::default()
-                                    };
-                                } else if (ux_btn..=ux_btn + 78).contains(&lx)
-                                    && let Ok(rem) = self.rt.bottles.clean_uninstall(&app.slug)
-                                {
-                                    self.apps_scroll = self.apps_scroll.min(self.rt.bottles.apps.len().saturating_sub(3));
-                                    return WineUiAction {
-                                        consumed: true,
-                                        toast: Some(format!("Cleanly uninstalled '{}' (0 leftovers)", rem.display_name)),
-                                        uninstalled_slug: Some(rem.slug),
-                                        ..Default::default()
-                                    };
-                                }
-                            }
-                        }
-                        return WineUiAction { consumed: true, ..Default::default() };
-                    }
-                }
-                0 if self.rt.winrar.open => {
-                    let (wx, wy, ww, wh) = self.winrar_rect;
-                    if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        self.focused_app = Some(0);
-                        let lx = x - wx;
-                        let ly = y - wy;
-                        if button == 0 && (10..=32).contains(&ly) {
-                            if (12..=32).contains(&lx) || (33..=52).contains(&lx) {
-                                self.rt.close_winrar();
                                 self.recompute_focus();
                                 return WineUiAction {
                                     consumed: true,
-                                    toast: Some(String::from("WinRAR.exe closed · processes reaped cleanly")),
-                                    ..Default::default()
-                                };
-                            }
-                            if (53..=72).contains(&lx) {
-                                self.toggle_maximize_wine(0, min_y, dock_top);
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                        }
-                        if button == 0 && ly <= 38 && lx > 74 {
-                            if self.last_title_click_which == Some(0) && tick_ms.saturating_sub(self.last_title_click_ms) < 380 {
-                                self.toggle_maximize_wine(0, min_y, dock_top);
-                                self.last_title_click_which = None;
-                            } else {
-                                self.drag_state = Some((0, lx, ly));
-                                self.last_title_click_which = Some(0);
-                                self.last_title_click_ms = tick_ms;
-                            }
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        // Toolbar slot 5 (`Bottles` button)
-                        if (444..=522).contains(&lx) && (67..=109).contains(&ly) {
-                            self.open_bottles_studio();
-                            return WineUiAction {
-                                consumed: true,
-                                toast: Some(String::from("WineBridge Bottles Studio opened")),
-                                ..Default::default()
-                            };
-                        }
-                        let before_ext = self.rt.winrar.extracted_files.len();
-                        let hit = self.rt.winrar_pointer_click(lx, ly, tick_ms);
-                        let toast = if self.rt.winrar.extracted_files.len() > before_ext {
-                            Some(format!("WinRAR extracted {} files cleanly", self.rt.winrar.extracted_files.len()))
-                        } else if hit && (67..=109).contains(&ly) {
-                            Some(self.rt.winrar.status_text.clone())
-                        } else {
-                            None
-                        };
-                        return WineUiAction { consumed: true, toast, ..Default::default() };
-                    }
-                }
-                1 if self.rt.chrome.open => {
-                    let (wx, wy, ww, wh) = self.chrome_rect;
-                    if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
-                        self.focused_app = Some(1);
-                        let lx = x - wx;
-                        let ly = y - wy;
-                        if button == 0 && (10..=32).contains(&ly) {
-                            if (12..=32).contains(&lx) || (33..=52).contains(&lx) {
-                                self.rt.close_chrome();
-                                self.recompute_focus();
-                                return WineUiAction {
-                                    consumed: true,
-                                    toast: Some(String::from("Google Chrome closed · Browser/Network/Renderer exited")),
-                                    ..Default::default()
-                                };
-                            }
-                            if (53..=72).contains(&lx) {
-                                self.toggle_maximize_wine(1, min_y, dock_top);
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                        }
-                        // Tab Strip (`ly <= 40`)
-                        if ly <= 40 && lx >= 80 {
-                            let tab_w = self.chrome_tab_width();
-                            let count = self.rt.chrome.tabs.len() as i32;
-                            let tabs_end = 80 + count * tab_w;
-                            if self.rt.chrome.tabs.len() < 4 && (tabs_end + 2..=tabs_end + 26).contains(&lx) {
-                                self.rt.chrome_new_tab("https://ammqr.org/lab");
-                                self.chrome_scroll = 0;
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            if lx < tabs_end {
-                                let idx = ((lx - 80) / tab_w) as usize;
-                                if idx < self.rt.chrome.tabs.len() {
-                                    let rel = (lx - 80) % tab_w;
-                                    if self.rt.chrome.tabs.len() > 1 && rel >= tab_w - 24 {
-                                        self.rt.chrome_close_tab(idx);
+                                    toast: Some(String::from(if tr {
+                                        "Wine işlemi sonlandırıldı"
                                     } else {
-                                        self.rt.chrome.active_tab = idx;
-                                        self.rt.chrome.url_input = self.rt.chrome.tabs[idx].url.clone();
-                                    }
-                                    self.chrome_scroll = 0;
-                                    return WineUiAction { consumed: true, ..Default::default() };
-                                }
+                                        "Terminated Wine process"
+                                    })),
+                                    ..Default::default()
+                                };
                             }
-                            // Empty titlebar space drags or double-click maximizes Chrome!
-                            if button == 0 {
-                                if self.last_title_click_which == Some(1) && tick_ms.saturating_sub(self.last_title_click_ms) < 380 {
-                                    self.toggle_maximize_wine(1, min_y, dock_top);
+                            if lay.title_drag.contains(x, y) {
+                                if self.last_title_click_which == Some(WIN_RUNNER)
+                                    && tick_ms.saturating_sub(self.last_title_click_ms) < 380
+                                {
+                                    self.toggle_maximize_wine(WIN_RUNNER, min_y, dock_top);
                                     self.last_title_click_which = None;
                                 } else {
-                                    self.drag_state = Some((1, lx, ly));
-                                    self.last_title_click_which = Some(1);
+                                    self.drag_state = Some((WIN_RUNNER, x - wx, y - wy));
+                                    self.last_title_click_which = Some(WIN_RUNNER);
                                     self.last_title_click_ms = tick_ms;
                                 }
-                            }
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        // Nav Buttons & Bounded Omnibox (`ly = 41..=80`)
-                        if (41..=80).contains(&ly) {
-                            if (10..=34).contains(&lx) {
-                                self.rt.chrome_go_back();
-                                self.chrome_scroll = 0;
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            if (35..=58).contains(&lx) {
-                                self.rt.chrome_go_forward();
-                                self.chrome_scroll = 0;
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            if (59..=84).contains(&lx) {
-                                self.rt.chrome_reload();
-                                self.chrome_scroll = 0;
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            let ob_w = ww - 224;
-                            if (96..=96 + ob_w).contains(&lx) {
-                                self.rt.chrome.url_bar_focused = true;
-                                return WineUiAction { consumed: true, ..Default::default() };
-                            }
-                            self.rt.chrome.url_bar_focused = false;
-                            return WineUiAction { consumed: true, ..Default::default() };
-                        }
-                        // Webpage Link / Button Hit-Testing (`ly >= 81`)
-                        self.rt.chrome.url_bar_focused = false;
-                        if ly >= 81 {
-                            let doc_x = lx - 1;
-                            let doc_y = ly - 81 + self.chrome_scroll;
-                            let hit_href: Option<String> = self.rt.chrome_active_tab().and_then(|t| {
-                                t.engine
-                                    .current()
-                                    .web_render
-                                    .hit_targets
-                                    .iter()
-                                    .rev()
-                                    .find(|h| {
-                                        (h.x..=h.x + h.w).contains(&doc_x)
-                                            && (h.y..=h.y + h.h).contains(&doc_y)
-                                    })
-                                    .and_then(|h| h.href.clone())
-                            });
-                            if let Some(href) = hit_href {
-                                self.rt.chrome_navigate(&href, None);
-                                self.chrome_scroll = 0;
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
                             }
                         }
-                        return WineUiAction { consumed: true, ..Default::default() };
+                        return WineUiAction {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                }
+                WIN_STUDIO if self.rt.bottle_studio_open => {
+                    let (wx, wy, ww, wh) = self.studio_rect;
+                    if (wx..=wx + ww).contains(&x) && (wy..=wy + wh).contains(&y) {
+                        self.focused_app = Some(WIN_STUDIO);
+                        let lay = self.compute_studio_layout();
+                        let b_idx = self
+                            .rt
+                            .selected_bottle_idx
+                            .min(self.rt.bottles.bottles.len().saturating_sub(1));
+
+                        if button == 0 {
+                            if lay.close_btn.contains(x, y) || lay.min_btn.contains(x, y) {
+                                self.rt.bottle_studio_open = false;
+                                self.show_exe_picker = false;
+                                self.recompute_focus();
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
+                            }
+                            if lay.max_btn.contains(x, y) {
+                                self.toggle_maximize_wine(WIN_STUDIO, min_y, dock_top);
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
+                            }
+                            if lay.title_drag.contains(x, y) {
+                                if self.last_title_click_which == Some(WIN_STUDIO)
+                                    && tick_ms.saturating_sub(self.last_title_click_ms) < 380
+                                {
+                                    self.toggle_maximize_wine(WIN_STUDIO, min_y, dock_top);
+                                    self.last_title_click_which = None;
+                                } else {
+                                    self.drag_state = Some((WIN_STUDIO, x - wx, y - wy));
+                                    self.last_title_click_which = Some(WIN_STUDIO);
+                                    self.last_title_click_ms = tick_ms;
+                                }
+                                return WineUiAction {
+                                    consumed: true,
+                                    ..Default::default()
+                                };
+                            }
+
+                            // Sidebar bottle selection
+                            for &(idx, r) in &lay.bottle_rows {
+                                if r.contains(x, y) {
+                                    self.rt.selected_bottle_idx = idx;
+                                    return WineUiAction {
+                                        consumed: true,
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                            // Sidebar "+ New Bottle Template" pills
+                            for &(env, r) in &lay.template_pills {
+                                if r.contains(x, y) {
+                                    let new_idx =
+                                        self.rt.bottles.create_bottle_from_template(env, None);
+                                    self.rt.selected_bottle_idx = new_idx;
+                                    let title = self.rt.bottles.bottles[new_idx].title.clone();
+                                    return WineUiAction {
+                                        consumed: true,
+                                        toast: Some(format!(
+                                            "Created '{}' bottle ({})",
+                                            title,
+                                            env.label()
+                                        )),
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+                            // Sidebar `Run Executable...` OR Stage `Browse Host .exe/.msi...`
+                            if lay.sidebar_run_btn.contains(x, y) || lay.hero_run_btn.contains(x, y)
+                            {
+                                self.studio_tab = StudioTab::Overview;
+                                self.show_exe_picker = true;
+                                let b_slug = self.selected_bottle_slug();
+                                self.rt.emit_host_action_json(format!(
+                                    "{{\"action\":\"pick_host_exe\",\"bottleId\":\"{}\"}}",
+                                    json_escape_str(&b_slug)
+                                ));
+                                let msg = if self.vfs_candidates.is_empty() {
+                                    if tr {
+                                        "Gerçek bir .exe veya .msi dosyası seçin"
+                                    } else {
+                                        "Select or drop a real Windows .exe / .msi binary"
+                                    }
+                                } else if tr {
+                                    "Aşağıdan bir VFS ikilisi seçin veya bilgisayardan yükleyin"
+                                } else {
+                                    "Click a VFS binary below or pick a file from host"
+                                };
+                                return WineUiAction {
+                                    consumed: true,
+                                    toast: Some(String::from(msg)),
+                                    ..Default::default()
+                                };
+                            }
+
+                            // Stage Tabs
+                            for &(tab, r) in &lay.tabs {
+                                if r.contains(x, y) {
+                                    self.studio_tab = tab;
+                                    return WineUiAction {
+                                        consumed: true,
+                                        ..Default::default()
+                                    };
+                                }
+                            }
+
+                            // Active Tab Controls
+                            match self.studio_tab {
+                                StudioTab::Overview => {
+                                    for &(nid, r) in &lay.vfs_rows {
+                                        if r.contains(x, y) {
+                                            return WineUiAction {
+                                                consumed: true,
+                                                launch_vfs_node: Some(nid),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    }
+                                    if lay.win_ver_card.contains(x, y)
+                                        && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                    {
+                                        b.win_version = b.win_version.next();
+                                        return WineUiAction {
+                                            consumed: true,
+                                            toast: Some(format!(
+                                                "{} -> {}",
+                                                b.title,
+                                                b.win_version.label()
+                                            )),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    if lay.gfx_card.contains(x, y)
+                                        && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                    {
+                                        b.graphics = b.graphics.next();
+                                        return WineUiAction {
+                                            consumed: true,
+                                            toast: Some(format!(
+                                                "{} -> {}",
+                                                b.title,
+                                                b.graphics.label()
+                                            )),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    if lay.retina_card.contains(x, y)
+                                        && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                    {
+                                        b.retina_dpi = !b.retina_dpi;
+                                        return WineUiAction {
+                                            consumed: true,
+                                            toast: Some(format!(
+                                                "Retina HiDPI {}",
+                                                if b.retina_dpi { "ON" } else { "OFF" }
+                                            )),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    if lay.ntsync_card.contains(x, y)
+                                        && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                    {
+                                        b.ntsync_enabled = !b.ntsync_enabled;
+                                        return WineUiAction {
+                                            consumed: true,
+                                            toast: Some(format!(
+                                                "Sync -> {}",
+                                                if b.ntsync_enabled { "NTSync" } else { "ESync" }
+                                            )),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    if lay.snap_btn.contains(x, y)
+                                        && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                    {
+                                        let ep = b.take_cow_snapshot();
+                                        return WineUiAction {
+                                            consumed: true,
+                                            toast: Some(format!(
+                                                "Snapshot #{} saved for '{}'",
+                                                ep, b.title
+                                            )),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    if lay.reset_btn.contains(x, y) {
+                                        let slug = self.selected_bottle_slug();
+                                        self.rt.wineserver.kill_bottle_processes(&slug);
+                                        if self
+                                            .rt
+                                            .dynamic_app
+                                            .as_ref()
+                                            .is_some_and(|d| d.bottle_slug == slug)
+                                        {
+                                            self.rt.dynamic_app = None;
+                                        }
+                                        if let Ok((epoch, removed)) =
+                                            self.rt.bottles.reset_bottle(&slug)
+                                        {
+                                            self.rt.emit_host_action_json(format!(
+                                                "{{\"action\":\"reset_bottle\",\"bottleId\":\"{}\"}}",
+                                                json_escape_str(&slug)
+                                            ));
+                                            return WineUiAction {
+                                                consumed: true,
+                                                toast: Some(format!(
+                                                    "Reset '{}' to clean template (Snap #{})",
+                                                    slug, epoch
+                                                )),
+                                                reset_removed_apps: removed,
+                                                ..Default::default()
+                                            };
+                                        }
+                                    }
+                                }
+                                StudioTab::InstalledPrograms => {
+                                    for (slug, _card, lbtn, ubtn) in &lay.app_rows {
+                                        if lbtn.contains(x, y) {
+                                            return WineUiAction {
+                                                consumed: true,
+                                                launch_installed_slug: Some(slug.clone()),
+                                                ..Default::default()
+                                            };
+                                        }
+                                        if ubtn.contains(x, y)
+                                            && let Ok(rem) = self.rt.bottles.clean_uninstall(slug)
+                                        {
+                                            self.apps_scroll = self.apps_scroll.min(
+                                                self.rt.bottles.apps.len().saturating_sub(6),
+                                            );
+                                            return WineUiAction {
+                                                consumed: true,
+                                                toast: Some(format!(
+                                                    "Uninstalled '{}'",
+                                                    rem.display_name
+                                                )),
+                                                uninstalled_app: Some(rem),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    }
+                                }
+                                StudioTab::DllsAndDeps => {
+                                    for &(dll, r) in &lay.dll_chips {
+                                        if r.contains(x, y)
+                                            && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                        {
+                                            let m = b.cycle_dll_override(dll);
+                                            return WineUiAction {
+                                                consumed: true,
+                                                toast: Some(format!(
+                                                    "{dll} -> {}",
+                                                    m.label()
+                                                )),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    }
+                                    for &(comp, r) in &lay.comp_chips {
+                                        if r.contains(x, y)
+                                            && let Some(b) = self.rt.bottles.bottles.get_mut(b_idx)
+                                        {
+                                            let on = b.toggle_component(comp);
+                                            return WineUiAction {
+                                                consumed: true,
+                                                toast: Some(format!(
+                                                    "{} {}",
+                                                    comp.label(),
+                                                    if on { "enabled" } else { "removed" }
+                                                )),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    }
+                                }
+                                StudioTab::TaskManager => {
+                                    if lay.kill_all_btn.contains(x, y) {
+                                        let killed = self.rt.kill_all_wine_processes();
+                                        return WineUiAction {
+                                            consumed: true,
+                                            toast: Some(format!(
+                                                "wineserver -k: terminated {killed} process(es)"
+                                            )),
+                                            ..Default::default()
+                                        };
+                                    }
+                                    for &(pid, _row, kbtn) in &lay.proc_rows {
+                                        if let Some(kb) = kbtn
+                                            && kb.contains(x, y)
+                                        {
+                                            if self
+                                                .rt
+                                                .dynamic_app
+                                                .as_ref()
+                                                .is_some_and(|d| d.pid == pid)
+                                            {
+                                                self.rt.close_dynamic_app();
+                                            } else {
+                                                self.rt.wineserver.terminate_pid(pid);
+                                            }
+                                            return WineUiAction {
+                                                consumed: true,
+                                                toast: Some(format!("Killed PID {pid}")),
+                                                ..Default::default()
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return WineUiAction {
+                            consumed: true,
+                            ..Default::default()
+                        };
                     }
                 }
                 _ => {}
             }
         }
         WineUiAction::default()
-    }
-
-    pub fn on_key_char(&mut self, ch: u32) -> bool {
-        if self.rt.dynamic_app.as_ref().is_some_and(|d| d.open)
-            && self.focused_app == Some(2)
-            && self.win32_edit_focused
-        {
-            match ch {
-                27 => self.win32_edit_focused = false,
-                0xE017 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Z' as u16, true, false, false);
-                }
-                0xE018 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'Y' as u16, true, false, false);
-                }
-                0xE02B => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, Some(self.win32_haccel), b'A' as u16, true, false, false);
-                }
-                8 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_BACK, false, false, false);
-                }
-                0xE01C => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_DELETE, false, false, false);
-                }
-                13 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_RETURN, false, false, false);
-                }
-                18 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_LEFT, false, false, false);
-                }
-                19 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_RIGHT, false, false, false);
-                }
-                0xE02F => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_HOME, false, false, false);
-                }
-                0xE030 => {
-                    self.win32_sub.inject_key(self.win32_top_hwnd, None, VK_END, false, false, false);
-                }
-                c if (0x20..=0x7E).contains(&c) || (c >= 0xA0 && !(0xE000..=0xF8FF).contains(&c)) => {
-                    if let Some(ch_u) = char::from_u32(c) {
-                        let mut buf = [0u8; 4];
-                        self.win32_sub.inject_text(ch_u.encode_utf8(&mut buf));
-                    }
-                }
-                _ => return false,
-            }
-            let _ = self
-                .win32_sub
-                .paint_window_tree_themed(self.win32_top_hwnd, self.win32_last_dark, self.win32_last_accent);
-            return true;
-        }
-        if self.rt.chrome.open && self.focused_app == Some(1) && self.rt.chrome.url_bar_focused {
-            if ch == 27 {
-                self.rt.chrome.url_bar_focused = false;
-            } else if ch == 13 {
-                let target = self.rt.chrome.url_input.clone();
-                self.rt.chrome_navigate(&target, None);
-                self.chrome_scroll = 0;
-            } else if ch == 8 {
-                self.rt.chrome.url_input.pop();
-            } else if ((0x20..=0x7E).contains(&ch) || (ch >= 0xA0 && !(0xE000..=0xF8FF).contains(&ch)))
-                && self.rt.chrome.url_input.chars().count() < 256
-                && let Some(c) = char::from_u32(ch)
-            {
-                self.rt.chrome.url_input.push(c);
-            }
-            return true;
-        }
-        false
     }
 }

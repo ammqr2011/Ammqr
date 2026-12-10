@@ -25,14 +25,15 @@ use ammqr_core::ssh_netfs::{
 };
 
 use crate::gfx::{
-    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, blit_squircle_icon, draw_aa_line, draw_checkbox_themed,
-    draw_file_icon_scaled_themed, draw_folder_icon_scaled, draw_icon_file_sm, draw_icon_folder_sm,
-    draw_icon_search, draw_progress_pie, draw_rounded_border, draw_soft_shadow, draw_subtle_shadow,
-    draw_sym_apps, draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right,
-    draw_sym_clock_sm, draw_sym_columns, draw_sym_desktop, draw_sym_doc, draw_sym_download,
-    draw_sym_drive, draw_sym_eject, draw_sym_gallery, draw_sym_grid, draw_sym_list,
-    draw_sym_server, draw_sym_shield, draw_sym_smart_folder, draw_sym_spinner, draw_sym_trash,
-    draw_win_exe_icon, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
+    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, blit_rgba_squircle_icon, blit_squircle_icon,
+    draw_aa_line, draw_checkbox_themed, draw_file_icon_scaled_themed, draw_folder_icon_scaled,
+    draw_icon_file_sm, draw_icon_folder_sm, draw_icon_search, draw_progress_pie,
+    draw_rounded_border, draw_soft_shadow, draw_subtle_shadow, draw_sym_apps,
+    draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_clock_sm,
+    draw_sym_columns, draw_sym_desktop, draw_sym_doc, draw_sym_download, draw_sym_drive,
+    draw_sym_eject, draw_sym_gallery, draw_sym_grid, draw_sym_list, draw_sym_server,
+    draw_sym_shield, draw_sym_smart_folder, draw_sym_spinner, draw_sym_trash, draw_win_exe_icon,
+    fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
     fill_vibrancy_glass_left_rounded,
 };
 use crate::text::{FontKind, TextEngine};
@@ -240,8 +241,8 @@ pub struct FilesAction {
     pub open_code_file: Option<(String, String)>,
     pub open_code_remote: Option<(u32, String, String, String)>, // (mount_id, remote_path, filename, content)
     pub open_note_file: Option<(String, String)>,
-    pub launch_winrar: bool,
-    pub launch_chrome: bool,
+    pub open_preview_node: Option<NodeId>,
+    pub launch_vfs_node: Option<NodeId>,
     pub install_exe: Option<(String, usize)>,
     pub set_wallpaper_accent: Option<usize>,
     pub copy_clipboard: Option<String>,
@@ -293,6 +294,9 @@ pub struct FilesAppState {
     // Hover coordinates inside screen space
     pub mouse_x: i32,
     pub mouse_y: i32,
+    pub locale: usize,
+    #[allow(clippy::type_complexity)]
+    pub pe_icon_cache: std::cell::RefCell<BTreeMap<(NodeId, usize), Option<(u32, u32, Vec<u8>)>>>,
 }
 
 impl FilesAppState {
@@ -344,6 +348,118 @@ impl FilesAppState {
             last_click_ms: 0,
             mouse_x: 0,
             mouse_y: 0,
+            locale: 0,
+            pe_icon_cache: std::cell::RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    #[inline]
+    fn tr(&self) -> bool {
+        self.locale == 1
+    }
+
+    fn tag_name_i18n(ti: usize, tr: bool) -> &'static str {
+        const TR_TAGS: [&str; 7] = ["Kırmızı", "Turuncu", "Sarı", "Yeşil", "Mavi", "Mor", "Gri"];
+        if tr { TR_TAGS[ti.min(6)] } else { TAG_NAMES[ti.min(6)] }
+    }
+
+    fn kind_str_i18n(raw: &'static str, tr: bool) -> &'static str {
+        if !tr {
+            return raw;
+        }
+        match raw {
+            "Folder" => "Klasör",
+            "Application" => "Uygulama",
+            "Image" => "Görsel",
+            "Document" => "Belge",
+            "Source Code" => "Kaynak Kod",
+            "PDF Document" => "PDF Belgesi",
+            "Audio" => "Ses",
+            "Font" => "Yazı Tipi",
+            "Archive" => "Arşiv",
+            "Disk Image" => "Disk Kalıbı",
+            "Executable" => "Çalıştırılabilir",
+            other => other,
+        }
+    }
+
+    fn folder_name_i18n<'a>(&self, id: NodeId, raw: &'a str, tr: bool) -> &'a str {
+        if !tr {
+            return raw;
+        }
+        if id == self.engine.applications_id {
+            "Uygulamalar"
+        } else if id == self.engine.desktop_id {
+            "Masaüstü"
+        } else if id == self.engine.documents_id {
+            "Belgeler"
+        } else if id == self.engine.downloads_id {
+            "İndirilenler"
+        } else if id == self.engine.pictures_id {
+            "Resimler"
+        } else if id == self.engine.trash_id {
+            "Çöp Kutusu"
+        } else {
+            raw
+        }
+    }
+
+    /// Parses and caches real `.rsrc` `RT_ICON` RGBA bitmaps from PE/MSI binaries via `ammqr_core::pe_loader`
+    /// and blits them into an anti-aliased squircle at `(x, y, sz, sz)`. Returns `true` when an embedded
+    /// RGBA resource icon was blitted.
+    pub fn blit_pe_rsrc_icon(
+        &self,
+        fb: &mut [u8; FB_LEN],
+        node: &FileNode,
+        x: i32,
+        y: i32,
+        sz: i32,
+        pal: &ThemePalette,
+    ) -> bool {
+        if let Some((iw, ih, ref rgba)) = node.icon_rgba {
+            blit_rgba_squircle_icon(
+                fb,
+                rgba,
+                iw,
+                ih,
+                x,
+                y,
+                sz,
+                pal.card_border,
+                if pal.is_light { 155 } else { 76 },
+            );
+            return true;
+        }
+        if !ammqr_core::pe_loader::identify_binary(&node.content).is_pe_or_msi() {
+            return false;
+        }
+        let key = (node.id, node.content.len());
+        let mut cache = self.pe_icon_cache.borrow_mut();
+        let entry = cache.entry(key).or_insert_with(|| {
+            ammqr_core::pe_loader::parse_any_pe_or_msi(
+                &node.name,
+                &node.content,
+                ammqr_core::pe_loader::WxExecutionPolicy::ControlledUnpackThenLockRx,
+            )
+            .ok()
+            .and_then(|p| p.extracted_icon_rgba)
+            .map(|ic| ammqr_core::pe_loader::scale_icon_rgba_max(&ic, 48))
+        });
+        if let Some((iw, ih, rgba)) = entry {
+            blit_rgba_squircle_icon(
+                fb,
+                rgba,
+                *iw,
+                *ih,
+                x,
+                y,
+                sz,
+                pal.card_border,
+                if pal.is_light { 155 } else { 76 },
+            );
+            true
+        } else {
+            false
         }
     }
 
@@ -891,24 +1007,25 @@ impl FilesAppState {
         }
     }
 
-    /// Title displayed for any `PaneSource` (clean human-readable English).
+    /// Title displayed for any `PaneSource` (localized EN / TR).
     pub fn source_title(&self, src: &PaneSource) -> String {
+        let tr = self.tr();
         match src {
             PaneSource::Folder(id) => self
                 .engine
                 .nodes
                 .get(id)
-                .map(|n| n.name.clone())
-                .unwrap_or_else(|| "Files".into()),
-            PaneSource::Recents => "Recents".into(),
-            PaneSource::Tag(ti) => TAG_NAMES[(*ti).min(6)].into(),
+                .map(|n| self.folder_name_i18n(*id, &n.name, tr).to_string())
+                .unwrap_or_else(|| if tr { "Dosyalar".into() } else { "Files".into() }),
+            PaneSource::Recents => if tr { "Son Kullanılanlar".into() } else { "Recents".into() },
+            PaneSource::Tag(ti) => Self::tag_name_i18n(*ti, tr).into(),
             PaneSource::SmartFolder(sid) => self
                 .engine
                 .smart_folders
                 .iter()
                 .find(|s| s.id == *sid)
                 .map(|s| s.name.clone())
-                .unwrap_or_else(|| "Smart Folder".into()),
+                .unwrap_or_else(|| if tr { "Akıllı Klasör".into() } else { "Smart Folder".into() }),
         }
     }
 
@@ -1098,7 +1215,16 @@ impl FilesAppState {
         fill_rect_alpha(fb, wx + SIDEBAR_W, wy + 1, 1, wh - 2, pal.divider, pal.divider_alpha);
 
         // Subtle app brand title right of interactive traffic lights (matching Settings chrome 1:1!)
-        text.draw(fb, FontKind::SansSemiBold, 13, wx + 82, wy + 15, "Files", pal.ink_primary, 248);
+        text.draw(
+            fb,
+            FontKind::SansSemiBold,
+            13,
+            wx + 82,
+            wy + 15,
+            if self.tr() { "Dosyalar" } else { "Files" },
+            pal.ink_primary,
+            248,
+        );
 
         self.draw_sidebar(fb, text, wx, wy, wh, pal);
 
@@ -1199,12 +1325,15 @@ impl FilesAppState {
             && dg.moved
         {
             let count = dg.node_ids.len();
+            let tr = self.tr();
             let label = if count == 1 {
                 self.engine
                     .nodes
                     .get(&dg.node_ids[0])
-                    .map(|n| format!("Move “{}”", n.name))
-                    .unwrap_or_else(|| "Moving 1 item".into())
+                    .map(|n| if tr { format!("“{}” Taşı", n.name) } else { format!("Move “{}”", n.name) })
+                    .unwrap_or_else(|| if tr { "1 öğe taşınıyor".into() } else { "Moving 1 item".into() })
+            } else if tr {
+                format!("{count} öğe taşınıyor")
             } else {
                 format!("Moving {count} items")
             };
@@ -1271,16 +1400,17 @@ impl FilesAppState {
         };
 
         // Group 1: Favorites (pure navigation; Trash moved cleanly below Locations!)
-        draw_sec_hdr(fb, text, sy, "Favorites", self.fav_open, None);
+        let tr = self.tr();
+        draw_sec_hdr(fb, text, sy, if tr { "Favoriler" } else { "Favorites" }, self.fav_open, None);
         sy += 18;
         if self.fav_open {
             let favs: [(&str, PaneSource, u8); 6] = [
-                ("Recents", PaneSource::Recents, 0),
-                ("Applications", PaneSource::Folder(self.engine.applications_id), 1),
-                ("Desktop", PaneSource::Folder(self.engine.desktop_id), 2),
-                ("Documents", PaneSource::Folder(self.engine.documents_id), 3),
-                ("Downloads", PaneSource::Folder(self.engine.downloads_id), 4),
-                ("Pictures", PaneSource::Folder(self.engine.pictures_id), 5),
+                (if tr { "Son Kullanılanlar" } else { "Recents" }, PaneSource::Recents, 0),
+                (if tr { "Uygulamalar" } else { "Applications" }, PaneSource::Folder(self.engine.applications_id), 1),
+                (if tr { "Masaüstü" } else { "Desktop" }, PaneSource::Folder(self.engine.desktop_id), 2),
+                (if tr { "Belgeler" } else { "Documents" }, PaneSource::Folder(self.engine.documents_id), 3),
+                (if tr { "İndirilenler" } else { "Downloads" }, PaneSource::Folder(self.engine.downloads_id), 4),
+                (if tr { "Resimler" } else { "Pictures" }, PaneSource::Folder(self.engine.pictures_id), 5),
             ];
             for (lbl, src, sym) in favs {
                 if sy >= min_y && sy + 26 <= max_y {
@@ -1346,7 +1476,7 @@ impl FilesAppState {
 
         // Group 2: Locations (System disk + hover bar, USB, Disk Images, Remote SFTP/SMB with `⏏`)
         sy += 8;
-        draw_sec_hdr(fb, text, sy, "Locations", self.loc_open, None);
+        draw_sec_hdr(fb, text, sy, if tr { "Konumlar" } else { "Locations" }, self.loc_open, None);
         sy += 18;
         if self.loc_open {
             for loc in &self.engine.locations {
@@ -1410,7 +1540,7 @@ impl FilesAppState {
             }
             let trash_count = self.engine.children_sorted(self.engine.trash_id, SortColumn::Name, true).len();
             draw_sym_trash(fb, (wx + 26) as f32, (sy + 13) as f32, if active { pal.accent } else { pal.ink_secondary }, 245);
-            text.draw(fb, if active { FontKind::SansSemiBold } else { FontKind::SansMedium }, 12, wx + 42, sy + 6, "Trash", if active { pal.ink_primary } else { pal.ink_secondary }, 250);
+            text.draw(fb, if active { FontKind::SansSemiBold } else { FontKind::SansMedium }, 12, wx + 42, sy + 6, if tr { "Çöp Kutusu" } else { "Trash" }, if active { pal.ink_primary } else { pal.ink_secondary }, 250);
             if trash_count > 0 {
                 let cnt_s = format!("{trash_count}");
                 let cw = text.measure(FontKind::SansSemiBold, 10, &cnt_s);
@@ -1426,16 +1556,16 @@ impl FilesAppState {
         if self.tags_open {
             let dot_y = sy + 20;
             if (dot_y - 10..=dot_y + 10).contains(&self.mouse_y) {
-                for (ti, name) in TAG_NAMES.iter().enumerate() {
+                for ti in 0..TAG_NAMES.len() {
                     let tx = wx + 22 + (ti as i32) * 23;
                     if (tx - 9..=tx + 9).contains(&self.mouse_x) {
-                        hovered_tag_lbl = Some(*name);
+                        hovered_tag_lbl = Some(Self::tag_name_i18n(ti, tr));
                         break;
                     }
                 }
             }
         }
-        draw_sec_hdr(fb, text, sy, "Tags", self.tags_open, hovered_tag_lbl);
+        draw_sec_hdr(fb, text, sy, if tr { "Etiketler" } else { "Tags" }, self.tags_open, hovered_tag_lbl);
         sy += 20;
         if self.tags_open && sy - 7 >= min_y && sy + 9 <= max_y {
             for (ti, &col) in TAG_COLORS.iter().enumerate() {
@@ -1500,7 +1630,7 @@ impl FilesAppState {
         if in_trash {
             let ex = mx + self.trash_empty_btn_x(mw);
             let hov = (ex..=ex + 64).contains(&self.mouse_x) && (wy + 11..=wy + 37).contains(&self.mouse_y);
-            draw_neutral_btn_themed(fb, text, pal, ex, wy + 11, 64, 26, "Empty", hov);
+            draw_neutral_btn_themed(fb, text, pal, ex, wy + 11, 64, 26, if self.tr() { "Boşalt" } else { "Empty" }, hov);
         }
 
         // Minimal `18px` Circular Progress Pie ONLY when background jobs are active!
@@ -1566,7 +1696,7 @@ impl FilesAppState {
         );
         draw_icon_search(fb, (search_x + 13) as f32, (wy + 23) as f32, 3.8, pal.ink_secondary, 230);
         if self.search_query.is_empty() {
-            text.draw(fb, FontKind::SansRegular, 11, search_x + 25, wy + 17, "Search", pal.ink_tertiary, 225);
+            text.draw(fb, FontKind::SansRegular, 11, search_x + 25, wy + 17, if self.tr() { "Ara" } else { "Search" }, pal.ink_tertiary, 225);
             if self.search_focused && (self.ui_tick_ms / 480).is_multiple_of(2) {
                 fill_rect_alpha(fb, search_x + 25, wy + 17, 1, 13, pal.accent, 245);
             }
@@ -1673,12 +1803,13 @@ impl FilesAppState {
     ) {
         fill_rect_alpha(fb, mx, sy, mw, 30, pal.sidebar_bg, if pal.is_light { 215 } else { 232 });
         fill_rect_alpha(fb, mx, sy + 29, mw, 1, pal.divider, pal.divider_alpha);
-        text.draw(fb, FontKind::SansMedium, 11, mx + 14, sy + 8, "Search:", pal.ink_secondary, 235);
+        let tr = self.tr();
+        text.draw(fb, FontKind::SansMedium, 11, mx + 14, sy + 8, if tr { "Arama:" } else { "Search:" }, pal.ink_secondary, 235);
 
         let cur_name = self.source_title(&self.cur_tab().active().source);
         let pills = [
-            ("Everywhere", self.search_scope == SearchScope::Everywhere, 78),
-            (cur_name.as_str(), self.search_scope == SearchScope::CurrentFolder, 104),
+            (if tr { "Her Yerde" } else { "Everywhere" }, self.search_scope == SearchScope::Everywhere, 82),
+            (cur_name.as_str(), self.search_scope == SearchScope::CurrentFolder, 108),
         ];
         let mut px = mx + 64;
         for (lbl, act, pw) in pills {
@@ -1706,8 +1837,8 @@ impl FilesAppState {
 
         // Right clean `Save` button -> pins live Smart Folder to Sidebar!
         if !self.search_query.trim().is_empty() {
-            let hov = (mx + mw - 66..=mx + mw - 12).contains(&self.mouse_x) && (sy + 4..=sy + 26).contains(&self.mouse_y);
-            draw_neutral_btn_themed(fb, text, pal, mx + mw - 66, sy + 4, 54, 22, "Save", hov);
+            let hov = (mx + mw - 72..=mx + mw - 12).contains(&self.mouse_x) && (sy + 4..=sy + 26).contains(&self.mouse_y);
+            draw_neutral_btn_themed(fb, text, pal, mx + mw - 72, sy + 4, 60, 22, if tr { "Kaydet" } else { "Save" }, hov);
         }
     }
 
@@ -1859,10 +1990,13 @@ impl FilesAppState {
         let items = self.pane_items(pane_idx);
         let pane = &self.cur_tab().panes[pane_idx];
         if items.is_empty() {
+            let tr = self.tr();
             let msg = if pane.source == PaneSource::Folder(self.engine.trash_id) {
-                "Trash is Empty"
+                if tr { "Çöp Kutusu Boş" } else { "Trash is Empty" }
             } else if !self.search_query.is_empty() {
-                "No Results"
+                if tr { "Sonuç Yok" } else { "No Results" }
+            } else if tr {
+                "Dosya Yok"
             } else {
                 "No Files"
             };
@@ -2018,10 +2152,13 @@ impl FilesAppState {
         };
 
         if rows.is_empty() {
+            let tr = self.tr();
             let msg = if pane.source == PaneSource::Folder(self.engine.trash_id) {
-                "Trash is Empty"
+                if tr { "Çöp Kutusu Boş" } else { "Trash is Empty" }
             } else if !self.search_query.is_empty() {
-                "No Results"
+                if tr { "Sonuç Yok" } else { "No Results" }
+            } else if tr {
+                "Dosya Yok"
             } else {
                 "No Files"
             };
@@ -2063,13 +2200,14 @@ impl FilesAppState {
             }
         };
 
-        draw_hdr(fb, text, px + 26, "Name", SortColumn::Name);
+        let tr = self.tr();
+        draw_hdr(fb, text, px + 26, if tr { "Ad" } else { "Name" }, SortColumn::Name);
         if show_date {
-            draw_hdr(fb, text, col_date_x, "Date Modified", SortColumn::DateModified);
+            draw_hdr(fb, text, col_date_x, if tr { "Değiştirilme" } else { "Date Modified" }, SortColumn::DateModified);
         }
-        draw_hdr(fb, text, col_size_x, "Size", SortColumn::Size);
+        draw_hdr(fb, text, col_size_x, if tr { "Boyut" } else { "Size" }, SortColumn::Size);
         if show_kind {
-            draw_hdr(fb, text, col_kind_x, "Kind", SortColumn::Kind);
+            draw_hdr(fb, text, col_kind_x, if tr { "Tür" } else { "Kind" }, SortColumn::Kind);
         }
         fill_rect_alpha(fb, px + 10, py + 24, pw - 20, 1, pal.divider, pal.divider_alpha);
 
@@ -2104,7 +2242,14 @@ impl FilesAppState {
                 }
                 draw_icon_folder_sm(fb, ix, ry + 8, 0x3B82F6, 245);
             } else if r.is_win_exe {
-                draw_win_exe_icon(fb, ix - 1, ry + 5, 18, pal.accent, false);
+                let blitted = self
+                    .engine
+                    .nodes
+                    .get(&r.node_id)
+                    .is_some_and(|node| self.blit_pe_rsrc_icon(fb, node, ix - 1, ry + 5, 18, pal));
+                if !blitted {
+                    draw_win_exe_icon(fb, ix - 1, ry + 5, 18, pal.accent, false);
+                }
             } else if let Some(slot) = r.icon_slot {
                 blit_squircle_icon(fb, ix - 1, ry + 5, 18, 4.5, atlas, slot, atlas_ready, 0xFFFFFF, 26);
             } else if let Some(node) = self.engine.nodes.get(&r.node_id) {
@@ -2155,7 +2300,7 @@ impl FilesAppState {
             }
             text.draw_clipped(fb, FontKind::SansRegular, 11, col_size_x, ry + 8, if show_kind { col_kind_x - 8 } else { px + pw - 16 }, &r.size_label, pal.ink_secondary, 225);
             if show_kind {
-                text.draw_clipped(fb, FontKind::SansRegular, 11, col_kind_x, ry + 8, px + pw - 16, r.kind_label, pal.ink_tertiary, 225);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, col_kind_x, ry + 8, px + pw - 16, Self::kind_str_i18n(r.kind_label, tr), pal.ink_tertiary, 225);
             }
         }
 
@@ -2264,10 +2409,11 @@ impl FilesAppState {
             let ty = py + 24;
             self.draw_node_thumbnail(fb, text, atlas, atlas_ready, node, tx, ty, thumb_sz, pal);
 
+            let tr = self.tr();
             let short_name = Self::truncate_ellipsis(text, FontKind::SansSemiBold, 14, &node.name, preview_w - 24);
             let nw = text.measure(FontKind::SansSemiBold, 14, &short_name).min(preview_w - 24);
             text.draw_clipped(fb, FontKind::SansSemiBold, 14, prx + (preview_w - nw) / 2, ty + thumb_sz + 16, prx + preview_w - 12, &short_name, pal.ink_primary, 255);
-            let sub = format!("{}  ·  {}", node.kind.label(), node.format_size());
+            let sub = format!("{}  ·  {}", Self::kind_str_i18n(node.kind.label(), tr), node.format_size());
             let short_sub = Self::truncate_ellipsis(text, FontKind::SansRegular, 11, &sub, preview_w - 24);
             let sw = text.measure(FontKind::SansRegular, 11, &short_sub).min(preview_w - 24);
             text.draw_clipped(fb, FontKind::SansRegular, 11, prx + (preview_w - sw) / 2, ty + thumb_sz + 36, prx + preview_w - 12, &short_sub, pal.ink_secondary, 235);
@@ -2276,9 +2422,9 @@ impl FilesAppState {
             let info_y = ty + thumb_sz + 74;
             let sz_str = node.format_size();
             let info = [
-                ("Modified", node.modified_label.as_str()),
-                ("Size", sz_str.as_str()),
-                ("Versions", if node.versions.is_empty() { "Current" } else { "Snapshots ready" }),
+                (if tr { "Değiştirilme" } else { "Modified" }, node.modified_label.as_str()),
+                (if tr { "Boyut" } else { "Size" }, sz_str.as_str()),
+                (if tr { "Sürümler" } else { "Versions" }, if node.versions.is_empty() { if tr { "Güncel" } else { "Current" } } else if tr { "Anlık görüntüler" } else { "Snapshots ready" }),
             ];
             for (ii, (k, v)) in info.iter().enumerate() {
                 let iy = info_y + (ii as i32) * 24;
@@ -2290,7 +2436,7 @@ impl FilesAppState {
                 text.draw_clipped(fb, FontKind::SansMedium, 11, (prx + preview_w - 18 - vw).max(prx + 86), iy, prx + preview_w - 16, v, pal.ink_secondary, 240);
             }
             let btn_hov = (prx + 20..=prx + preview_w - 20).contains(&self.mouse_x) && (py + ph - 44..=py + ph - 16).contains(&self.mouse_y);
-            draw_neutral_btn_themed(fb, text, pal, prx + 20, py + ph - 44, preview_w - 40, 28, "Preview (Space)", btn_hov);
+            draw_neutral_btn_themed(fb, text, pal, prx + 20, py + ph - 44, preview_w - 40, 28, if tr { "Önizleme (Boşluk)" } else { "Preview (Space)" }, btn_hov);
         }
     }
 
@@ -2324,7 +2470,9 @@ impl FilesAppState {
         if n.is_dir() {
             draw_icon_folder_sm(fb, cx + 14, ry + 6, 0x3B82F6, 245);
         } else if n.is_win_exe {
-            draw_win_exe_icon(fb, cx + 13, ry + 4, 17, pal.accent, false);
+            if !self.blit_pe_rsrc_icon(fb, n, cx + 13, ry + 4, 17, pal) {
+                draw_win_exe_icon(fb, cx + 13, ry + 4, 17, pal.accent, false);
+            }
         } else if let Some(slot) = n.icon_slot {
             blit_squircle_icon(fb, cx + 13, ry + 4, 17, 4.0, atlas, slot, atlas_ready, 0xFFFFFF, 26);
         } else {
@@ -2494,7 +2642,9 @@ impl FilesAppState {
             }
             FileKind::App => {
                 if node.is_win_exe {
-                    draw_win_exe_icon(fb, x, y, sz, pal.accent, false);
+                    if !self.blit_pe_rsrc_icon(fb, node, x, y, sz, pal) {
+                        draw_win_exe_icon(fb, x, y, sz, pal.accent, false);
+                    }
                 } else {
                     let slot = node.icon_slot.unwrap_or(1);
                     blit_squircle_icon(fb, x, y, sz, (sz as f32) * 0.22, atlas, slot, atlas_ready, 0xFFFFFF, 34);
@@ -2571,7 +2721,9 @@ impl FilesAppState {
                 fill_rounded_rect(fb, zx - 2, (teeth_end - 1).max(y + 13), 4, 3, 1.0, sheet_bg, 240);
             }
             FileKind::Binary if node.is_win_exe => {
-                draw_win_exe_icon(fb, x, y, sz, pal.accent, false);
+                if !self.blit_pe_rsrc_icon(fb, node, x, y, sz, pal) {
+                    draw_win_exe_icon(fb, x, y, sz, pal.accent, false);
+                }
             }
             _ => {
                 draw_file_icon_scaled_themed(fb, x, y, sz, pal.accent, pal.is_light);
@@ -2657,11 +2809,18 @@ impl FilesAppState {
         let pane = tab.active();
 
         // Right Status (`X items · real free space`) + Continuous Icon Size Slider in Icon View
+        let tr = self.tr();
         let count = self.pane_items(tab.active_pane).len();
         let sel_n = pane.selected_ids.len();
         let free_str = format_bytes_human(self.active_free_bytes(tab.active_pane));
         let status = if sel_n > 0 {
-            format!("{sel_n} of {count} selected  ·  {free_str} available")
+            if tr {
+                format!("{sel_n} / {count} seçili  ·  {free_str} boş")
+            } else {
+                format!("{sel_n} of {count} selected  ·  {free_str} available")
+            }
+        } else if tr {
+            format!("{count} öğe  ·  {free_str} boş")
         } else {
             format!("{count} item{}  ·  {free_str} available", if count == 1 { "" } else { "s" })
         };
@@ -2686,9 +2845,10 @@ impl FilesAppState {
                         cx += 11;
                     }
                     let is_last = i + 1 == chain.len();
-                    let nw = text.measure(if is_last { FontKind::SansMedium } else { FontKind::SansRegular }, 11, name);
+                    let loc_name = self.folder_name_i18n(*cid, name, tr);
+                    let nw = text.measure(if is_last { FontKind::SansMedium } else { FontKind::SansRegular }, 11, loc_name);
                     if cx + nw > max_x {
-                        let short = Self::truncate_ellipsis(text, FontKind::SansMedium, 11, name, (max_x - cx).max(20));
+                        let short = Self::truncate_ellipsis(text, FontKind::SansMedium, 11, loc_name, (max_x - cx).max(20));
                         let short_w = text.measure(FontKind::SansMedium, 11, &short);
                         text.draw_clipped(fb, FontKind::SansMedium, 11, cx, py + 6, max_x, &short, if is_last { pal.ink_primary } else { pal.ink_secondary }, 240);
                         crumbs.push((cx - mx, cx - mx + short_w, *cid));
@@ -2704,7 +2864,7 @@ impl FilesAppState {
                         11,
                         cx,
                         py + 6,
-                        name,
+                        loc_name,
                         if is_last || hov { pal.ink_primary } else { pal.ink_secondary },
                         if is_last { 250 } else { 230 },
                     );
@@ -2841,27 +3001,40 @@ impl FilesAppState {
             }
         };
 
+        let tr = self.tr();
         if let Some(nid) = self.ctx_menu.target_node {
             let in_trash = self.cur_tab().active().source == PaneSource::Folder(self.engine.trash_id);
             let multi_n = self.cur_tab().active().selected_ids.len();
-            let rename_lbl = if multi_n >= 2 { format!("Rename {multi_n} Items...") } else { "Rename".into() };
+            let rename_lbl = if multi_n >= 2 {
+                if tr { format!("{multi_n} Öğeyi Adlandır...") } else { format!("Rename {multi_n} Items...") }
+            } else if tr {
+                "Yeniden Adlandır".into()
+            } else {
+                "Rename".into()
+            };
 
             // Safe macOS ordering: Open & Preview first, actions in middle, destructive Move to Trash isolated at bottom!
-            draw_row(fb, text, 8, "Open", "", pal.ink_primary, in_x && (8..=32).contains(&rmy));
-            draw_row(fb, text, 34, "Preview", "Space", pal.ink_primary, in_x && (34..=58).contains(&rmy));
+            draw_row(fb, text, 8, if tr { "Aç" } else { "Open" }, "", pal.ink_primary, in_x && (8..=32).contains(&rmy));
+            draw_row(fb, text, 34, if tr { "Önizleme" } else { "Preview" }, if tr { "Boşluk" } else { "Space" }, pal.ink_primary, in_x && (34..=58).contains(&rmy));
             fill_rect_alpha(fb, mx + 12, my + 62, mw - 24, 1, pal.divider, pal.divider_alpha);
-            draw_row(fb, text, 66, "Get Info", "", pal.ink_primary, in_x && (66..=90).contains(&rmy));
+            draw_row(fb, text, 66, if tr { "Bilgi Ver" } else { "Get Info" }, "", pal.ink_primary, in_x && (66..=90).contains(&rmy));
             draw_row(fb, text, 92, &rename_lbl, "", pal.ink_primary, in_x && (92..=116).contains(&rmy));
-            draw_row(fb, text, 118, "Compress", "", pal.ink_primary, in_x && (118..=142).contains(&rmy));
-            draw_row(fb, text, 144, "Duplicate", "", pal.ink_primary, in_x && (144..=168).contains(&rmy));
-            draw_row(fb, text, 170, "Quick Actions", "›", pal.ink_primary, (in_x && (170..=194).contains(&rmy)) || self.ctx_menu.quick_actions_open);
-            draw_row(fb, text, 196, "Previous Versions...", "", pal.ink_primary, in_x && (196..=220).contains(&rmy));
+            draw_row(fb, text, 118, if tr { "Sıkıştır" } else { "Compress" }, "", pal.ink_primary, in_x && (118..=142).contains(&rmy));
+            draw_row(fb, text, 144, if tr { "Çoğalt" } else { "Duplicate" }, "", pal.ink_primary, in_x && (144..=168).contains(&rmy));
+            draw_row(fb, text, 170, if tr { "Hızlı Eylemler" } else { "Quick Actions" }, "›", pal.ink_primary, (in_x && (170..=194).contains(&rmy)) || self.ctx_menu.quick_actions_open);
+            draw_row(fb, text, 196, if tr { "Önceki Sürümler..." } else { "Previous Versions..." }, "", pal.ink_primary, in_x && (196..=220).contains(&rmy));
             fill_rect_alpha(fb, mx + 12, my + 225, mw - 24, 1, pal.divider, pal.divider_alpha);
             draw_row(
                 fb,
                 text,
                 230,
-                if in_trash { "Put Back" } else { "Move to Trash" },
+                if in_trash {
+                    if tr { "Geri Koy" } else { "Put Back" }
+                } else if tr {
+                    "Çöp Kutusuna Taşı"
+                } else {
+                    "Move to Trash"
+                },
                 "",
                 if in_trash { pal.ink_primary } else { pal.status_red },
                 in_x && (230..=254).contains(&rmy),
@@ -2872,15 +3045,15 @@ impl FilesAppState {
             let mut hov_tag: Option<&str> = None;
             let ty = my + 292;
             if (ty - 10..=ty + 10).contains(&self.mouse_y) {
-                for (ti, name) in TAG_NAMES.iter().enumerate() {
+                for ti in 0..TAG_NAMES.len() {
                     let tx = mx + 24 + (ti as i32) * 28;
                     if (tx - 11..=tx + 11).contains(&self.mouse_x) {
-                        hov_tag = Some(*name);
+                        hov_tag = Some(Self::tag_name_i18n(ti, tr));
                         break;
                     }
                 }
             }
-            text.draw(fb, FontKind::SansSemiBold, 10, mx + 14, my + 266, "Tags", pal.ink_tertiary, 230);
+            text.draw(fb, FontKind::SansSemiBold, 10, mx + 14, my + 266, if tr { "Etiketler" } else { "Tags" }, pal.ink_tertiary, 230);
             if let Some(tn) = hov_tag {
                 let tw = text.measure(FontKind::SansMedium, 10, tn);
                 text.draw(fb, FontKind::SansMedium, 10, mx + mw - 14 - tw, my + 266, tn, pal.accent, 240);
@@ -2917,16 +3090,28 @@ impl FilesAppState {
             }
         } else {
             // Empty canvas context menu
-            draw_row(fb, text, 8, "New Folder", "", pal.ink_primary, in_x && (8..=32).contains(&rmy));
-            let dual_lbl = if self.cur_tab().dual_pane { "Single Pane" } else { "Dual Pane" };
+            draw_row(fb, text, 8, if tr { "Yeni Klasör" } else { "New Folder" }, "", pal.ink_primary, in_x && (8..=32).contains(&rmy));
+            let dual_lbl = if self.cur_tab().dual_pane {
+                if tr { "Tek Bölme" } else { "Single Pane" }
+            } else if tr {
+                "Çift Bölme"
+            } else {
+                "Dual Pane"
+            };
             draw_row(fb, text, 34, dual_lbl, "Cmd+D", pal.ink_primary, in_x && (34..=58).contains(&rmy));
-            draw_row(fb, text, 60, "New Tab", "Cmd+T", pal.ink_primary, in_x && (60..=84).contains(&rmy));
-            draw_row(fb, text, 86, "Connect to Server...", "Cmd+K", pal.ink_primary, in_x && (86..=110).contains(&rmy));
+            draw_row(fb, text, 60, if tr { "Yeni Sekme" } else { "New Tab" }, "Cmd+T", pal.ink_primary, in_x && (60..=84).contains(&rmy));
+            draw_row(fb, text, 86, if tr { "Sunucuya Bağlan..." } else { "Connect to Server..." }, "Cmd+K", pal.ink_primary, in_x && (86..=110).contains(&rmy));
             fill_rect_alpha(fb, mx + 12, my + 114, mw - 24, 1, pal.divider, pal.divider_alpha);
-            draw_row(fb, text, 118, "New Terminal at Folder", "", pal.ink_primary, in_x && (118..=142).contains(&rmy));
-            let hid_lbl = if self.engine.show_hidden { "Hide Hidden Files" } else { "Show Hidden Files" };
+            draw_row(fb, text, 118, if tr { "Klasörde Terminal Aç" } else { "New Terminal at Folder" }, "", pal.ink_primary, in_x && (118..=142).contains(&rmy));
+            let hid_lbl = if self.engine.show_hidden {
+                if tr { "Gizli Dosyaları Gizle" } else { "Hide Hidden Files" }
+            } else if tr {
+                "Gizli Dosyaları Göster"
+            } else {
+                "Show Hidden Files"
+            };
             draw_row(fb, text, 144, hid_lbl, "", pal.ink_primary, in_x && (144..=168).contains(&rmy));
-            draw_row(fb, text, 170, "Optimize Storage", "", pal.ink_primary, in_x && (170..=192).contains(&rmy));
+            draw_row(fb, text, 170, if tr { "Depolamayı En İyile" } else { "Optimize Storage" }, "", pal.ink_primary, in_x && (170..=192).contains(&rmy));
         }
     }
 
@@ -3051,7 +3236,18 @@ impl FilesAppState {
                 draw_aa_line(fb, close_cx - 3.0, close_cy - 3.0, close_cx + 3.0, close_cy + 3.0, 0.9, pal.ink_primary, glass_a);
                 draw_aa_line(fb, close_cx + 3.0, close_cy - 3.0, close_cx - 3.0, close_cy + 3.0, 0.9, pal.ink_primary, glass_a);
                 text.draw_clipped(fb, FontKind::SansSemiBold, 14, px + 38, py + 14, px + pw - 154, &node.name, pal.ink_primary, glass_a);
-                draw_pill_btn(fb, text, px + pw - 138, py + 9, 124, 26, "Open in Preview", acc, p_fg, None);
+                draw_pill_btn(
+                    fb,
+                    text,
+                    px + pw - 138,
+                    py + 9,
+                    124,
+                    26,
+                    if self.tr() { "Önizlemede Aç" } else { "Open in Preview" },
+                    acc,
+                    p_fg,
+                    None,
+                );
                 fill_rect_alpha(fb, px + 1, py + 44, pw - 2, 1, pal.divider, pal.divider_alpha);
 
                 let (bx, by, bw, bh) = (px + 16, py + 56, pw - 32, ph - 72);
@@ -4453,19 +4649,19 @@ impl FilesAppState {
         let Some(node) = self.engine.nodes.get(&nid).cloned() else {
             return act;
         };
+        if node.installed_win_path.is_some()
+            || ammqr_core::pe_loader::identify_binary(&node.content).is_windows_program()
+            || node.is_win_exe
+        {
+            act.launch_vfs_node = Some(nid);
+            return act;
+        }
         match node.kind {
             FileKind::Folder => {
                 self.open_folder_direct(nid);
             }
             FileKind::App => {
-                let low = node.name.to_ascii_lowercase();
-                if low.contains("winrar") {
-                    act.launch_winrar = true;
-                } else if low.contains("chrome") {
-                    act.launch_chrome = true;
-                } else if node.is_win_exe {
-                    act.install_exe = Some((node.name, node.icon_slot.unwrap_or(26)));
-                } else if let Some(ai) = node.app_idx {
+                if let Some(ai) = node.app_idx {
                     act.open_app = Some(ai);
                 }
             }
@@ -4493,14 +4689,6 @@ impl FilesAppState {
             FileKind::Document => {
                 act.open_note_file = Some((node.name.clone(), node.content_text()));
             }
-            FileKind::Binary if node.is_win_exe => {
-                let low = node.name.to_ascii_lowercase();
-                if low.contains("winrar") {
-                    act.launch_winrar = true;
-                } else {
-                    act.install_exe = Some((node.name.trim_end_matches(".exe").into(), 26));
-                }
-            }
             _ => {
                 self.open_space_preview_for(nid);
             }
@@ -4523,6 +4711,7 @@ impl FilesAppState {
                 }
                 if (px + pw - 140..=px + pw - 12).contains(&x) && (py + 8..=py + 38).contains(&y) {
                     self.close_space_preview_animated();
+                    act.open_preview_node = Some(node_id);
                     act.open_app = Some(9); // Preview app
                     return act;
                 }

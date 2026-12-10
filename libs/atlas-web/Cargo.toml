@@ -1,10 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [package]
 name = "atlas-web"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "Ladybird-modeled pure #![no_std] #![forbid(unsafe_code)] HTML5, CSS3, Tailwind JIT, BFC/IFC/Flex/Grid Layout & Paint Web Engine for Ammqr OS Atlas v3"
+description = "Standards HTML5 (html5ever), CSS3 (cssparser), W3C Flex/Grid/Block Layout (taffy), and 2D Vector/SVG/Image Rasterization (resvg + tiny-skia + image) Web Engine for Ammqr OS Atlas"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+taffy = { version = "0.7", default-features = false, features = ["alloc", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["no-std-float", "simd"] }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+html5ever = "0.29"
+markup5ever = "0.14"
+tendril = "0.4"
+cssparser = "0.34"
+resvg = { version = "0.45", default-features = false, features = ["text", "raster-images"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }

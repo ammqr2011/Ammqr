@@ -3,6 +3,9 @@
 //! Modular Dispatcher for the 20 First-Party Ammqr OS v3.1 Sovereign Applications.
 
 pub mod atlas_ui;
+pub mod calc_engine;
+pub mod calc_ui;
+pub mod clock_math;
 pub mod developer;
 pub mod files_ui;
 pub mod media_creative;
@@ -12,6 +15,8 @@ pub mod settings_ui;
 pub mod setup_studio_ui;
 pub mod system_utils;
 pub mod wine_ui;
+
+use ammqr_core::files_engine::FilesEngine;
 
 use crate::app_registry::AppId;
 use crate::gfx::{FB_LEN, ICON_ATLAS_LEN};
@@ -84,13 +89,33 @@ impl ExtraAppsState {
         tick_ms: u64,
         clock_hms: (u64, u64, u64),
         ota_slot_b: bool,
+        files_engine: &FilesEngine,
+        host_date: Option<(i32, u32, u32)>,
+        host_utc_offset_min: i32,
+        locale: usize,
     ) {
         match app {
-            AppId::CodexNotes => self.prod.draw_codex_notes(fb, blur, text, pal, wx, wy, ww, wh, mx, my, clock_hms),
-            AppId::LedgerCalc => self.prod.draw_ledger_calc(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
-            AppId::Chronos => self.prod.draw_chronos(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, clock_hms),
-            AppId::FolioReader => self.prod.draw_folio_reader(fb, blur, text, pal, wx, wy, ww, wh, mx, my),
-            AppId::Agenda => self.prod.draw_agenda(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, tick_ms),
+            AppId::CodexNotes => self.prod.draw_codex_notes(fb, blur, text, pal, wx, wy, ww, wh, mx, my, clock_hms, locale),
+            AppId::LedgerCalc => self.prod.draw_ledger_calc(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, locale),
+            AppId::Chronos => self.prod.draw_chronos(
+                fb,
+                text,
+                atlas,
+                atlas_ready,
+                pal,
+                wx,
+                wy,
+                ww,
+                wh,
+                mx,
+                my,
+                clock_hms,
+                host_date,
+                host_utc_offset_min,
+                locale,
+            ),
+            AppId::FolioReader => self.prod.draw_folio_reader(fb, blur, text, pal, wx, wy, ww, wh, mx, my, files_engine, locale),
+            AppId::Agenda => self.prod.draw_agenda(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my, tick_ms, locale),
             AppId::ForgeIde => self.dev.draw_forge_ide(fb, blur, text, pal, wx, wy, ww, wh, mx, my, tick_ms, None),
             AppId::GitGraph => self.dev.draw_forge_ide(fb, blur, text, pal, wx, wy, ww, wh, mx, my, tick_ms, Some(1)),
             AppId::HexLab => self.dev.draw_hexlab(fb, text, atlas, atlas_ready, pal, wx, wy, ww, wh, mx, my),
@@ -109,7 +134,19 @@ impl ExtraAppsState {
         }
     }
 
-    pub fn on_mouse_down(&mut self, app: AppId, rx: i32, ry: i32, ww: i32, wh: i32, tick_ms: u64) -> AppEventResult {
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_mouse_down(
+        &mut self,
+        app: AppId,
+        rx: i32,
+        ry: i32,
+        ww: i32,
+        wh: i32,
+        tick_ms: u64,
+        files_engine: &FilesEngine,
+        host_date: Option<(i32, u32, u32)>,
+        locale: usize,
+    ) -> AppEventResult {
         let mut res = AppEventResult {
             toast: None,
             shell_cmd: None,
@@ -121,9 +158,13 @@ impl ExtraAppsState {
         };
         match app {
             AppId::CodexNotes | AppId::LedgerCalc | AppId::Chronos | AppId::FolioReader | AppId::Agenda => {
-                let (t, dirty) = self.prod.on_mouse_down(app, rx, ry, ww, wh);
-                res.toast = t;
-                res.mark_dirty = dirty;
+                let out = self.prod.on_mouse_down(app, rx, ry, ww, wh, files_engine, host_date, locale);
+                res.toast = out.toast;
+                res.mark_dirty = out.mark_dirty;
+                if let Some(c) = out.copy_text {
+                    self.sys.push_clip("CALC", c.clone());
+                    res.copy_text = Some(c);
+                }
             }
             AppId::ForgeIde | AppId::GitGraph | AppId::HexLab | AppId::ApiBench | AppId::SqlVault => {
                 let (t, cmd) = self.dev.on_mouse_down(app, rx, ry, ww, wh);
@@ -158,7 +199,7 @@ impl ExtraAppsState {
 
     pub fn on_mouse_wheel(&mut self, app: AppId, rx: i32, ry: i32, ww: i32, wh: i32, delta_y: i32) {
         match app {
-            AppId::CodexNotes | AppId::FolioReader | AppId::Agenda => {
+            AppId::CodexNotes | AppId::LedgerCalc | AppId::FolioReader | AppId::Agenda => {
                 self.prod.on_mouse_wheel(app, rx, ry, ww, wh, delta_y);
             }
             AppId::ForgeIde | AppId::GitGraph | AppId::HexLab | AppId::SqlVault => {
@@ -169,18 +210,21 @@ impl ExtraAppsState {
     }
 
     pub fn on_mouse_move(&mut self, app: AppId, rx: i32, ry: i32) {
-        if app == AppId::CanvasStudio {
-            self.media.on_mouse_move(rx, ry);
+        match app {
+            AppId::CanvasStudio => self.media.on_mouse_move(rx, ry),
+            AppId::LedgerCalc => self.prod.on_mouse_move(app, rx, ry),
+            _ => {}
         }
     }
 
     pub fn on_mouse_up(&mut self) {
         self.media.on_mouse_up();
+        self.prod.on_mouse_up();
     }
 
-    pub fn on_key_char(&mut self, app: AppId, ch: u32) -> bool {
+    pub fn on_key_char(&mut self, app: AppId, ch: u32, locale: usize) -> bool {
         match app {
-            AppId::CodexNotes | AppId::LedgerCalc | AppId::Agenda => self.prod.on_key_char(app, ch),
+            AppId::CodexNotes | AppId::LedgerCalc | AppId::Agenda => self.prod.on_key_char(app, ch, locale),
             AppId::ForgeIde | AppId::SqlVault => self.dev.on_key_char(app, ch),
             AppId::CanvasStudio if ch == 0xE017 => self.media.undo_canvas(),
             _ => false,

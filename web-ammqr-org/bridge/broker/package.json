@@ -1,0 +1,16 @@
+{
+  "name": "ammqr-bridge-broker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Upload endpoint + disposable Wine session broker for ammqr.org/try",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs",
+    "smoke": "node ../scripts/e2e-real-docker.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

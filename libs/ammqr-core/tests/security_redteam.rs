@@ -41,12 +41,15 @@ use ammqr_core::wine_wayland::WineWaylandRuntime;
 fn redteam_poc_3_ransomware_wine_jail_and_immutable_aqfs_snapshots() {
     // A. Isolated per-app WineBridge bottles, separate UIDs & separate wineserver sockets
     let mut rt = WineWaylandRuntime::new();
-    let (bp, _np, _rp) = rt.launch_chrome("https://ammqr.org/").expect("chrome launch");
+    let (clean_pe, _) = ammqr_core::pe_loader::build_real_pe32_i386_sample("PuTTY", false, false);
+    let bp = rt
+        .launch_pe_bytes_in_bottle("putty.exe", &clean_pe, Some("software"))
+        .expect("bottle launch");
     let evil_prof = rt.jail.register_bottle("evil-ransomware");
-    let chrome_prof = rt.jail.profiles.get("google-chrome").expect("chrome bottle").clone();
-    assert_ne!(evil_prof.sandbox_uid, chrome_prof.sandbox_uid);
-    assert_ne!(evil_prof.wineserver_socket, chrome_prof.wineserver_socket);
-    assert!(evil_prof.sandbox_uid >= 10_001 && chrome_prof.sandbox_uid >= 10_001);
+    let sw_prof = rt.jail.profiles.get("software").expect("software bottle").clone();
+    assert_ne!(evil_prof.sandbox_uid, sw_prof.sandbox_uid);
+    assert_ne!(evil_prof.wineserver_socket, sw_prof.wineserver_socket);
+    assert!(evil_prof.sandbox_uid >= 10_001 && sw_prof.sandbox_uid >= 10_001);
     rt.jail.bind_pid("evil-ransomware", 999);
 
     // 1. Ransomware tries to encrypt Z:\Users\mohamed\Documents\tax.pdf -> HARD DENIED!

@@ -172,6 +172,9 @@ pub struct FileNode {
     pub app_idx: Option<usize>,
     pub icon_slot: Option<usize>,
     pub is_win_exe: bool,
+    pub icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub installed_win_path: Option<String>,
+    pub bottle_slug: Option<String>,
     pub image_rotation_deg: u16,
     pub image_accent: u32,
     pub font_installed: bool,
@@ -802,17 +805,6 @@ impl FilesEngine {
             false,
             0,
         );
-        let _ = eng.insert_file(
-            eng.downloads_id,
-            "WinRAR-Setup.dmg",
-            FileKind::DiskImage,
-            b"UDIF_DMG_WINRAR_711",
-            18 * 1024 * 1024,
-            "Today, 15:20",
-            1042,
-            false,
-            0,
-        );
         let zip_id = eng.insert_file(
             eng.downloads_id,
             "Design-Assets.zip",
@@ -915,23 +907,6 @@ impl FilesEngine {
             false,
             0,
         );
-
-        let wr_exe = eng.insert_file(
-            eng.desktop_id,
-            "WinRAR.exe",
-            FileKind::App,
-            b"Extract and manage compressed archive files.",
-            15_200_000,
-            "Today, 17:15",
-            1052,
-            false,
-            0,
-        );
-        if let Some(n) = eng.nodes.get_mut(&wr_exe) {
-            n.is_win_exe = true;
-            n.app_idx = Some(25);
-            n.icon_slot = Some(26);
-        }
 
         let _ = eng.insert_file(
             eng.desktop_id,
@@ -1071,6 +1046,9 @@ impl FilesEngine {
                 app_idx: None,
                 icon_slot: None,
                 is_win_exe: false,
+                icon_rgba: None,
+                installed_win_path: None,
+                bottle_slug: None,
                 image_rotation_deg: 0,
                 image_accent: 0x5E81AC,
                 font_installed: false,
@@ -1118,7 +1096,10 @@ impl FilesEngine {
                 trashed_days_ago: 0,
                 app_idx: None,
                 icon_slot: None,
-                is_win_exe: name.to_ascii_lowercase().ends_with(".exe"),
+                is_win_exe: crate::pe_loader::identify_binary(content).is_windows_program(),
+                icon_rgba: None,
+                installed_win_path: None,
+                bottle_slug: None,
                 image_rotation_deg: 0,
                 image_accent: 0x0A84FF,
                 font_installed: false,
@@ -1126,6 +1107,101 @@ impl FilesEngine {
                 pdf_pages: Vec::new(),
             },
         );
+        id
+    }
+
+    /// Stores or overwrites an uploaded host binary in `folder_id` (e.g. `~/Downloads/<filename>`),
+    /// preserving the exact raw `bytes` and attaching any extracted `.rsrc` RGBA icon.
+    pub fn store_binary_with_icon(
+        &mut self,
+        folder_id: NodeId,
+        filename: &str,
+        kind: FileKind,
+        bytes: &[u8],
+        is_win_exe: bool,
+        icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    ) -> NodeId {
+        if let Some(existing_id) = self.find_child_by_name(folder_id, filename)
+            && let Some(node) = self.nodes.get_mut(&existing_id)
+        {
+            node.kind = kind;
+            node.content = bytes.to_vec();
+            node.logical_bytes = bytes.len() as u64;
+            node.physical_bytes = bytes.len() as u64;
+            node.is_win_exe = is_win_exe;
+            node.icon_rgba = icon_rgba;
+            node.modified_label = "Today, Just now".into();
+            node.modified_epoch = 1200 + self.watch_seq;
+            self.emit_watch(folder_id, "Import", &format!("Updated {filename}"));
+            return existing_id;
+        }
+        let id = self.insert_file(
+            folder_id,
+            filename,
+            kind,
+            bytes,
+            bytes.len() as u64,
+            "Today, Just now",
+            1200 + self.watch_seq,
+            false,
+            0,
+        );
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.is_win_exe = is_win_exe;
+            node.icon_rgba = icon_rgba;
+        }
+        self.emit_watch(folder_id, "Import", &format!("Saved {filename}"));
+        id
+    }
+
+    /// Idempotently creates or updates an installed Bottle program shortcut inside `folder_id`
+    /// (`~/Desktop` or `/Applications`) with its Windows `drive_c` path and real RGBA icon.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_bottle_program_shortcut(
+        &mut self,
+        folder_id: NodeId,
+        display_name: &str,
+        bottle_slug: &str,
+        exe_win_path: &str,
+        size_bytes: u64,
+        icon_rgba: Option<(u32, u32, Vec<u8>)>,
+        pe_bytes: Option<&[u8]>,
+    ) -> NodeId {
+        let payload = pe_bytes.unwrap_or_else(|| exe_win_path.as_bytes());
+        if let Some(existing_id) = self.find_child_by_name(folder_id, display_name)
+            && let Some(node) = self.nodes.get_mut(&existing_id)
+        {
+            node.kind = FileKind::App;
+            node.is_win_exe = true;
+            node.installed_win_path = Some(exe_win_path.to_string());
+            node.bottle_slug = Some(bottle_slug.to_string());
+            if icon_rgba.is_some() {
+                node.icon_rgba = icon_rgba;
+            }
+            if let Some(b) = pe_bytes {
+                node.content = b.to_vec();
+            }
+            node.logical_bytes = size_bytes.max(payload.len() as u64);
+            return existing_id;
+        }
+        let id = self.insert_file(
+            folder_id,
+            display_name,
+            FileKind::App,
+            payload,
+            size_bytes.max(payload.len() as u64),
+            "Today, Just now",
+            1220 + self.watch_seq,
+            false,
+            0,
+        );
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.is_win_exe = true;
+            node.installed_win_path = Some(exe_win_path.to_string());
+            node.bottle_slug = Some(bottle_slug.to_string());
+            node.icon_rgba = icon_rgba;
+        }
+        self.emit_watch(folder_id, "Bottles Scanner", &format!("Registered {display_name}"));
         id
     }
 

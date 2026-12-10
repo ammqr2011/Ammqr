@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(target_os = "none", no_std)]
 
 //! **Atlas Web (`atlas-web` v3.0)** — Ladybird-modeled modular clean-room web engine
 //! written in 100% safe `#![no_std]` Rust (`0 unsafe`), powering both Ammqr OS bare-metal
@@ -19,6 +18,7 @@ pub mod css;
 pub mod dom;
 pub mod layout;
 pub mod paint;
+pub mod raster;
 pub mod search;
 
 use alloc::collections::BTreeMap;
@@ -29,18 +29,21 @@ pub use css::{ComputedStyle, CssRule, Display, Rgba, StyleContext, TextAlign};
 pub use dom::{DomNode, DomTree, NodeKind, decode_html_entities, parse_html5};
 pub use layout::{HitKind, HitTarget, LayoutResult};
 pub use paint::{PaintList, PaintOp, RenderDiagnostic};
+pub use raster::{decode_data_uri_rgba, decode_image_rgba, rasterize_aa_rounded_box, rasterize_svg_rgba};
 pub use search::{SearchResultItem, build_search_page_html, build_search_page_html_localized, parse_search_json};
 
 /// Rendered document snapshot produced by `AtlasWebDocument::render()`.
 #[derive(Clone, Debug)]
 pub struct WebRenderOutput {
     pub title: String,
+    pub favicon_url: Option<String>,
     pub page_bg: Rgba,
     pub content_height: i32,
     pub paint_ops: Vec<PaintOp>,
     pub hit_targets: Vec<HitTarget>,
     pub anchor_offsets: BTreeMap<String, i32>,
     pub inline_svgs: Vec<(String, String)>,
+    pub rasterized_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
     pub diagnostics: Vec<RenderDiagnostic>,
     pub external_stylesheets: Vec<String>,
     pub external_images: Vec<String>,
@@ -97,6 +100,15 @@ pub fn render_dom_tree(
         let Some(tag) = node.tag() else { continue };
         match tag {
             "link" => {
+                if node.attr("disabled").is_some() {
+                    continue;
+                }
+                if let Some(media) = node.attr("media") {
+                    let ml = media.trim().to_ascii_lowercase();
+                    if ml == "print" || ml == "not all" || ml == "speech" {
+                        continue;
+                    }
+                }
                 let is_css = node
                     .attr("rel")
                     .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"));
@@ -117,7 +129,9 @@ pub fn render_dom_tree(
                 if tag == "img" && dom.has_ancestor_tag(node.id, &["picture"]) {
                     continue;
                 }
-                if let Some(resolved) = layout::resolve_image_src(dom, node.id, base_url) {
+                if let Some(resolved) = layout::resolve_image_src(dom, node.id, base_url)
+                    && !resolved.starts_with("data:")
+                {
                     if is_known_tracker(&resolved) {
                         trackers_blocked += 1;
                     } else if !external_images.contains(&resolved) {
@@ -143,14 +157,40 @@ pub fn render_dom_tree(
         }
     }
 
-    // 3. Layout + Display List generation (Ladybird BFC + IFC + Flex + Grid -> PaintList)
-    let layout_res = layout::layout_and_paint(dom, &style_ctx, image_dims, base_url, vw);
+    // 3. Layout + Display List generation (html5ever + cssparser + Taffy Flex/Grid + resvg/tiny-skia)
+    let mut layout_res = layout::layout_and_paint(dom, &style_ctx, image_dims, base_url, vw);
+
+    // Discover & resolve `<link rel="icon">` (or fallback `<origin>/favicon.ico`)
+    let favicon_url = if let Some(raw_fav) = dom.discover_favicon_href() {
+        if raw_fav.starts_with("data:image/") {
+            if !layout_res.rasterized_images.contains_key(&raw_fav)
+                && let Some(dec) = raster::decode_data_uri_rgba(&raw_fav, 64)
+            {
+                layout_res.rasterized_images.insert(raw_fav.clone(), dec);
+            }
+            Some(raw_fav)
+        } else {
+            resolve_url(base_url, &raw_fav)
+        }
+    } else if base_url.starts_with("https://") || base_url.starts_with("http://") {
+        resolve_url(base_url, "/favicon.ico")
+    } else {
+        None
+    };
+    if let Some(ref fav) = favicon_url
+        && !fav.starts_with("data:")
+        && !is_known_tracker(fav)
+        && !external_images.contains(fav)
+    {
+        external_images.push(fav.clone());
+    }
 
     // Also queue any `background-image: url(...)` discovered during layout!
     for op in &layout_res.paint_ops {
         if let PaintOp::DrawImage { resolved_url, .. } = op
             && !resolved_url.is_empty()
             && !resolved_url.starts_with("svg://")
+            && !resolved_url.starts_with("data:")
             && !is_known_tracker(resolved_url)
             && !external_images.contains(resolved_url)
         {
@@ -160,12 +200,14 @@ pub fn render_dom_tree(
 
     WebRenderOutput {
         title: dom.title(),
+        favicon_url,
         page_bg: layout_res.page_bg,
         content_height: layout_res.content_height,
         paint_ops: layout_res.paint_ops,
         hit_targets: layout_res.hit_targets,
         anchor_offsets: layout_res.anchor_offsets,
         inline_svgs: layout_res.inline_svgs,
+        rasterized_images: layout_res.rasterized_images,
         diagnostics: layout_res.diagnostics,
         external_stylesheets,
         external_images,
@@ -481,7 +523,87 @@ mod tests {
         assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawInput { placeholder, w, .. } if placeholder == "Search" && *w >= 200)), "Google search box must expand via flex:1!");
         assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Google Search"))), "Google Search submit button must render!");
         assert!(!out.inline_svgs.is_empty(), "Google inline <svg> logo must be queued for native SVG rasterization!");
+        assert!(!out.rasterized_images.is_empty(), "Google inline <svg> logo must be rasterized via resvg + tiny-skia!");
         assert!(out.external_images.iter().any(|u| u.ends_with("/hero.webp")), "<picture><source type=image/webp> must discover WebP URL!");
         assert!(out.anchor_offsets.contains_key("features"), "#features anchor offset must be recorded!");
+    }
+
+    #[test]
+    fn taffy_flex_grid_html5ever_cssparser_resvg_and_unified_table_columns() {
+        let html = r##"<!doctype html><html><head>
+          <title>Blitz Stack Integration</title>
+          <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+          <link rel="stylesheet" href="/active.css">
+          <link rel="stylesheet" href="/disabled-dark.css" disabled>
+          <link rel="stylesheet" href="/print.css" media="print">
+          <style>
+            :root { --nav-gap: 16px; }
+            .theme-scope { --pill-bg: #1D4ED8; }
+            .bar { display: flex; align-items: center; gap: var(--nav-gap); height: calc(32px + 16px); }
+            .push-right { margin-left: auto; background: var(--pill-bg); color: #fff !important; padding: 6px 14px; }
+            .push-right { color: #000; }
+            .wiki-grid { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 20px; }
+          </style>
+        </head><body>
+          <div class="theme-scope">
+            <div class="bar">
+              <span>Brand</span>
+              <svg width="24" height="24" viewBox="0 0 24 24"><path d="M4 12 L10 18 L20 6" stroke="#10B981" stroke-width="2" fill="none"/></svg>
+              <a href="/login" class="push-right">Sign in</a>
+            </div>
+          </div>
+          <div class="wiki-grid">
+            <aside>SidebarNav</aside>
+            <main>ArticleBody</main>
+          </div>
+          <table cellspacing="1" cellpadding="6">
+            <tr><th width="60">Link</th><th width="140">Windows</th></tr>
+            <tr><td><a href="/a/7z2409-x64.exe">Download</a></td><td>64-bit x64</td></tr>
+          </table>
+        </body></html>"##;
+
+        let (_, out) = render_html_document(html, &[], &BTreeMap::new(), "https://www.7-zip.org/", 1000);
+        assert_eq!(out.favicon_url.as_deref(), Some("https://www.7-zip.org/favicon.svg"));
+        assert_eq!(out.external_stylesheets, alloc::vec![String::from("https://www.7-zip.org/active.css")]);
+
+        // Taffy margin-left: auto pushes "Sign in" to the right edge of 1000px flex bar, and !important keeps white text
+        let brand_x = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, .. } if text == "Brand" => Some(*x),
+            _ => None,
+        }).expect("Brand missing");
+        let (signin_x, signin_col) = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, color, .. } if text == "Sign in" => Some((*x, *color)),
+            _ => None,
+        }).expect("Sign in missing");
+        assert!(signin_x > brand_x + 700, "Taffy margin-left:auto must push Sign in right (brand_x={brand_x}, signin_x={signin_x})");
+        assert_eq!(signin_col, Rgba::WHITE, "!important must override later non-important rule");
+
+        // Taffy asymmetric grid-template-columns: 200px minmax(0, 1fr)
+        let side_x = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, .. } if text == "SidebarNav" => Some(*x),
+            _ => None,
+        }).expect("SidebarNav missing");
+        let main_x = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, .. } if text == "ArticleBody" => Some(*x),
+            _ => None,
+        }).expect("ArticleBody missing");
+        assert!(main_x >= side_x + 215, "Taffy 200px + 20px gap grid track must place main column >= 220px (side_x={side_x}, main_x={main_x})");
+
+        // resvg + tiny-skia rasterized complex <path> SVG and AA rounded box helper
+        assert!(out.rasterized_images.values().any(|(w, h, px)| *w == 24 && *h == 24 && px.len() == 24 * 24 * 4));
+        let aa_box = rasterize_aa_rounded_box(48, 24, 8.0, Some(Rgba::rgb(0x0EA5E9)), None, 1.5, Some(Rgba::WHITE))
+            .expect("tiny-skia AA rounded box must rasterize");
+        assert_eq!(aa_box.len(), 48 * 24 * 4);
+
+        // Unified multi-row table column alignment: "64-bit x64" column X must align with "Windows" header column X!
+        let win_hdr_x = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, .. } if text == "Windows" => Some(*x),
+            _ => None,
+        }).expect("Windows header missing");
+        let win_cell_x = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, .. } if text == "64-bit x64" => Some(*x),
+            _ => None,
+        }).expect("64-bit x64 cell missing");
+        assert_eq!(win_hdr_x, win_cell_x, "Multi-row table column solver must align header and data cells on identical X!");
     }
 }

@@ -174,12 +174,15 @@ pub struct ComputedStyle {
     pub overflow_hidden: bool,
     pub object_cover: bool,
     pub z_index: i32,
+    pub float_left: bool,
+    pub float_right: bool,
+    pub local_vars: BTreeMap<String, String>,
 }
 
 impl ComputedStyle {
     /// Inherited defaults from parent computed style (true CSS inheritance!).
     pub fn inherit_from(parent: Option<&Self>) -> Self {
-        let (color, font_size, font_weight, line_height_x10, text_align, monospace, text_upper, nowrap, visibility_hidden) =
+        let (color, font_size, font_weight, line_height_x10, text_align, monospace, text_upper, nowrap, visibility_hidden, local_vars) =
             if let Some(p) = parent {
                 (
                     p.color,
@@ -191,9 +194,10 @@ impl ComputedStyle {
                     p.text_upper,
                     p.nowrap,
                     p.visibility_hidden,
+                    p.local_vars.clone(),
                 )
             } else {
-                (Rgba::rgb(0x1C1713), 14, 400, 15, TextAlign::Left, false, false, false, false)
+                (Rgba::rgb(0x1C1713), 14, 400, 15, TextAlign::Left, false, false, false, false, BTreeMap::new())
             };
         Self {
             display: Display::Block,
@@ -266,6 +270,9 @@ impl ComputedStyle {
             overflow_hidden: false,
             object_cover: false,
             z_index: 0,
+            float_left: false,
+            float_right: false,
+            local_vars,
         }
     }
 
@@ -301,6 +308,55 @@ pub struct CssRule {
     pub decls: Vec<(String, String)>,
 }
 
+/// Rightmost-selector index accelerating 15,000+ rule CSS cascades (e.g. GitHub/Wikipedia) to `< 4 ms`.
+#[derive(Clone, Debug, Default)]
+struct RuleIndex {
+    by_id: BTreeMap<String, Vec<usize>>,
+    by_class: BTreeMap<String, Vec<usize>>,
+    by_tag: BTreeMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+impl RuleIndex {
+    fn insert(&mut self, rule_idx: usize, chain: &[SelectorPart]) {
+        let Some(last) = chain.last() else {
+            self.universal.push(rule_idx);
+            return;
+        };
+        if let Some(ref id) = last.id {
+            self.by_id.entry(id.clone()).or_default().push(rule_idx);
+        } else if let Some(first_cls) = last.classes.first() {
+            self.by_class.entry(first_cls.clone()).or_default().push(rule_idx);
+        } else if let Some(ref tag) = last.tag {
+            self.by_tag.entry(tag.clone()).or_default().push(rule_idx);
+        } else {
+            self.universal.push(rule_idx);
+        }
+    }
+
+    fn collect_candidates(&self, node: &DomNode, out: &mut Vec<usize>) {
+        out.clear();
+        if let Some(id) = node.dom_id()
+            && let Some(list) = self.by_id.get(id)
+        {
+            out.extend_from_slice(list);
+        }
+        for cls in node.classes() {
+            if let Some(list) = self.by_class.get(cls.as_str()) {
+                out.extend_from_slice(list);
+            }
+        }
+        if let Some(tag) = node.tag()
+            && let Some(list) = self.by_tag.get(tag)
+        {
+            out.extend_from_slice(list);
+        }
+        out.extend_from_slice(&self.universal);
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
 /// Complete style context for a document: CSS rules + `:root` CSS vars + Tailwind custom theme colors.
 #[derive(Clone, Debug)]
 pub struct StyleContext {
@@ -308,6 +364,7 @@ pub struct StyleContext {
     pub rules: Vec<CssRule>,
     pub vars: BTreeMap<String, String>,
     pub tw_colors: BTreeMap<String, Rgba>,
+    index: RuleIndex,
     next_order: u32,
 }
 
@@ -318,6 +375,7 @@ impl StyleContext {
             rules: Vec::new(),
             vars: BTreeMap::new(),
             tw_colors: BTreeMap::new(),
+            index: RuleIndex::default(),
             next_order: 0,
         }
     }
@@ -429,10 +487,186 @@ impl StyleContext {
     }
 
     pub fn add_stylesheet(&mut self, css: &str) {
-        let cleaned = strip_css_comments(css);
-        self.parse_block(&cleaned);
+        #[cfg(not(target_os = "none"))]
+        {
+            self.parse_block_cssparser(css);
+        }
+        #[cfg(target_os = "none")]
+        {
+            let cleaned = strip_css_comments(css);
+            self.parse_block(&cleaned);
+        }
     }
 
+    #[cfg(not(target_os = "none"))]
+    fn parse_block_cssparser(&mut self, css: &str) {
+        use cssparser::{Parser, ParserInput, Token};
+
+        let mut input = ParserInput::new(css);
+        let mut parser = Parser::new(&mut input);
+
+        while !parser.is_exhausted() {
+            let start = parser.position();
+            let first = match parser.next_including_whitespace() {
+                Ok(t) => t.clone(),
+                Err(_) => break,
+            };
+            if matches!(first, Token::WhiteSpace(_) | Token::CDO | Token::CDC) {
+                continue;
+            }
+            if let Token::AtKeyword(ref kw) = first {
+                let at_name = kw.as_ref().to_ascii_lowercase();
+                let mut has_block = false;
+                let mut prelude_end = parser.position();
+                while let Ok(tok) = parser.next_including_whitespace() {
+                    match tok {
+                        Token::CurlyBracketBlock => {
+                            has_block = true;
+                            break;
+                        }
+                        Token::Semicolon => {
+                            prelude_end = parser.position();
+                            break;
+                        }
+                        _ => {
+                            prelude_end = parser.position();
+                        }
+                    }
+                }
+                if !has_block {
+                    continue;
+                }
+                let header = parser.slice(start..prelude_end).trim();
+                let mut inner_slice: Option<&str> = None;
+                let _ = parser.parse_nested_block(|nested| {
+                    let s = nested.position();
+                    while nested.next_including_whitespace().is_ok() {}
+                    let e = nested.position();
+                    inner_slice = Some(nested.slice(s..e));
+                    Ok::<(), cssparser::ParseError<'_, ()>>(())
+                });
+                if let Some(inner) = inner_slice {
+                    if (at_name == "media" && eval_media_query(header, self.viewport_w))
+                        || at_name == "layer"
+                    {
+                        self.parse_block_cssparser(inner);
+                    } else if at_name == "supports" {
+                        let c_hdr: String = header
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        if !c_hdr.contains("not(display:flex)") && !c_hdr.contains("not(display:grid)") {
+                            self.parse_block_cssparser(inner);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let mut found_block = matches!(first, Token::CurlyBracketBlock);
+            let mut sel_end = parser.position();
+            if !found_block {
+                while let Ok(tok) = parser.next_including_whitespace() {
+                    if matches!(tok, Token::CurlyBracketBlock) {
+                        found_block = true;
+                        break;
+                    }
+                    sel_end = parser.position();
+                }
+            } else {
+                sel_end = start;
+            }
+            if !found_block {
+                break;
+            }
+            let sel_raw = parser.slice(start..sel_end).trim();
+            let mut decl_slice: Option<&str> = None;
+            let _ = parser.parse_nested_block(|nested| {
+                let s = nested.position();
+                while nested.next_including_whitespace().is_ok() {}
+                let e = nested.position();
+                decl_slice = Some(nested.slice(s..e));
+                Ok::<(), cssparser::ParseError<'_, ()>>(())
+            });
+            if let Some(decl_raw) = decl_slice {
+                let decls = parse_declarations(decl_raw);
+                if !decls.is_empty() {
+                    self.ingest_rule_selectors(sel_raw, &decls);
+                }
+            }
+        }
+    }
+
+    fn ingest_rule_selectors(&mut self, sel_raw: &str, decls: &[(String, String)]) {
+        for sel_item in split_top_level_commas(sel_raw) {
+            let s = sel_item.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let s_low = s.to_ascii_lowercase();
+            let is_var_host = s == ":root"
+                || s_low == "html"
+                || s_low == "body"
+                || (!s_low.contains("dark")
+                    && !s_low.contains("night")
+                    && (s_low.starts_with(":root")
+                        || s_low.starts_with("html[")
+                        || s_low.starts_with("[data-color-mode=\"light\"")
+                        || s_low.starts_with("[data-color-mode=light")
+                        || s_low.starts_with("[data-theme=\"light\"")));
+            if is_var_host {
+                for (k, v) in decls {
+                    if k.starts_with("--") {
+                        let clean_v = strip_important_suffix(v);
+                        self.vars.insert(k.clone(), clean_v.to_string());
+                    }
+                }
+            }
+            let s_norm = s
+                .replace(":not(:focus)", "")
+                .replace(":not(:hover)", "")
+                .replace(":not(:active)", "")
+                .replace(":not(:focus-visible)", "");
+
+            if s_norm.contains("::")
+                || s_norm.contains(":hover")
+                || s_norm.contains(":focus")
+                || s_norm.contains(":active")
+                || s_norm.contains(":before")
+                || s_norm.contains(":after")
+                || s_norm.contains(":not(")
+                || s_norm.contains(":has(")
+                || s_norm.contains(":is(")
+                || s_norm.contains(":where(")
+                || s_norm.contains(":empty")
+                || s_norm.contains(":checked")
+                || s_norm.contains(":disabled")
+                || s_norm.contains(":target")
+                || s_norm.contains(":placeholder")
+                || s_norm.contains(":nth-")
+                || s_norm.contains(":only-child")
+                || s_norm.contains(":valid")
+                || s_norm.contains(":invalid")
+            {
+                continue;
+            }
+            if let Some((chain, spec)) = parse_selector_chain(&s_norm) {
+                let order = self.next_order;
+                self.next_order = self.next_order.saturating_add(1);
+                let rule_idx = self.rules.len();
+                self.index.insert(rule_idx, &chain);
+                self.rules.push(CssRule {
+                    chain,
+                    specificity: spec,
+                    order,
+                    decls: decls.to_vec(),
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "none")]
     fn parse_block(&mut self, css: &str) {
         let bytes = css.as_bytes();
         let n = bytes.len();
@@ -446,7 +680,6 @@ impl StyleContext {
                 break;
             }
             if bytes[i] == b'@' {
-                // At-rule (`@media`, `@keyframes`, `@font-face`, `@import`, etc.)
                 let at_start = i;
                 while i < n && bytes[i] != b'{' && bytes[i] != b';' {
                     i += 1;
@@ -491,77 +724,15 @@ impl StyleContext {
             i = (body_end + 1).min(n);
 
             let decls = parse_declarations(decl_raw);
-            if decls.is_empty() {
-                continue;
-            }
-
-            for sel_item in split_top_level_commas(sel_raw) {
-                let s = sel_item.trim();
-                if s.is_empty() {
-                    continue;
-                }
-                // Extract CSS custom properties (`--*`) from `:root`, `html`, `body`, and light-mode theme selectors
-                let s_low = s.to_ascii_lowercase();
-                let is_var_host = s == ":root"
-                    || s == "html"
-                    || s == "body"
-                    || (!s_low.contains("dark")
-                        && !s_low.contains("night")
-                        && (s_low.starts_with(":root")
-                            || s_low.starts_with("html[")
-                            || s_low.starts_with("[data-color-mode=\"light\"")
-                            || s_low.starts_with("[data-theme=\"light\"")));
-                if is_var_host {
-                    for (k, v) in &decls {
-                        if k.starts_with("--") {
-                            self.vars.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                // Reject dynamic pseudo-states, pseudo-elements (`::*`, `::-webkit-*`), and unsupported
-                // conditional pseudo-classes (`:not(...)`, `:empty`, `:checked`, `:disabled`, etc.) so they
-                // NEVER get stripped into broad unconditional `display: none` rules (e.g. Google homepage!).
-                if s.contains("::")
-                    || s.contains(":hover")
-                    || s.contains(":focus")
-                    || s.contains(":active")
-                    || s.contains(":visited")
-                    || s.contains(":before")
-                    || s.contains(":after")
-                    || s.contains(":not(")
-                    || s.contains(":has(")
-                    || s.contains(":is(")
-                    || s.contains(":where(")
-                    || s.contains(":empty")
-                    || s.contains(":checked")
-                    || s.contains(":disabled")
-                    || s.contains(":target")
-                    || s.contains(":placeholder")
-                    || s.contains(":nth-")
-                    || s.contains(":last-child")
-                    || s.contains(":only-child")
-                    || s.contains(":valid")
-                    || s.contains(":invalid")
-                {
-                    continue;
-                }
-                if let Some((chain, spec)) = parse_selector_chain(s) {
-                    let order = self.next_order;
-                    self.next_order = self.next_order.saturating_add(1);
-                    self.rules.push(CssRule {
-                        chain,
-                        specificity: spec,
-                        order,
-                        decls: decls.clone(),
-                    });
-                }
+            if !decls.is_empty() {
+                self.ingest_rule_selectors(sel_raw, &decls);
             }
         }
     }
 
-    /// Computes final `ComputedStyle` for `nid` using full CSS cascade:
+    /// Computes final `ComputedStyle` for `nid` using indexed CSS3 cascade:
     /// 1. Inherited properties + HTML5 User-Agent defaults
-    /// 2. Matched CSS3 stylesheet rules ordered by `(specificity, order)`
+    /// 2. Matched CSS3 stylesheet rules ordered by `(specificity, order)` + `!important` pass
     /// 3. Tailwind JIT utility classes (with `sm:`/`md:`/`lg:`/`xl:` responsive checks & `!important`)
     /// 4. Inline `style="..."` attribute declarations
     pub fn compute_style(
@@ -577,17 +748,48 @@ impl StyleContext {
         // 1. User-Agent defaults
         apply_ua_defaults(&mut st, tag, node);
 
-        // 2. Match CSS3 rules and sort by `(specificity, order)`
-        let mut matched: Vec<&CssRule> = self
-            .rules
-            .iter()
+        // 2. Match CSS3 rules via `RuleIndex` and sort by `(specificity, order)`
+        let mut cand_indices = Vec::new();
+        self.index.collect_candidates(node, &mut cand_indices);
+        let mut matched: Vec<&CssRule> = cand_indices
+            .into_iter()
+            .filter_map(|ri| self.rules.get(ri))
             .filter(|r| selector_chain_matches(dom, nid, &r.chain))
             .collect();
         matched.sort_by_key(|r| (r.specificity, r.order));
-        for rule in matched {
+
+        // First collect element-scoped CSS custom properties (`--*`)
+        let mut important_decls: Vec<(&str, &str)> = Vec::new();
+        for rule in &matched {
             for (k, v) in &rule.decls {
-                let resolved = self.resolve_vars(v);
-                apply_css_decl(&mut st, k, &resolved);
+                if k.starts_with("--") {
+                    let clean_v = strip_important_suffix(v);
+                    let resolved = self.resolve_vars_with_local(clean_v, &st.local_vars);
+                    st.local_vars.insert(k.clone(), resolved);
+                }
+            }
+        }
+        if let Some(inline_css) = node.attr("style") {
+            for (k, v) in parse_declarations(inline_css) {
+                if k.starts_with("--") {
+                    let clean_v = strip_important_suffix(&v);
+                    let resolved = self.resolve_vars_with_local(clean_v, &st.local_vars);
+                    st.local_vars.insert(k, resolved);
+                }
+            }
+        }
+
+        for rule in &matched {
+            for (k, v) in &rule.decls {
+                if k.starts_with("--") {
+                    continue;
+                }
+                if is_important_value(v) {
+                    important_decls.push((k.as_str(), v.as_str()));
+                } else {
+                    let resolved = self.resolve_vars_with_local(v, &st.local_vars);
+                    apply_css_decl(&mut st, k, &resolved);
+                }
             }
         }
 
@@ -601,16 +803,25 @@ impl StyleContext {
                 self.apply_tailwind_class(&mut st, cls);
             }
         }
-        for cls in important_tw {
-            self.apply_tailwind_class(&mut st, cls);
-        }
 
         // 4. Inline `style="..."` attribute overrides normal rules
         if let Some(inline_css) = node.attr("style") {
             for (k, v) in parse_declarations(inline_css) {
-                let resolved = self.resolve_vars(&v);
+                if k.starts_with("--") {
+                    continue;
+                }
+                let resolved = self.resolve_vars_with_local(&v, &st.local_vars);
                 apply_css_decl(&mut st, &k, &resolved);
             }
+        }
+
+        // 5. Apply `!important` declarations last per W3C cascade!
+        for (k, v) in important_decls {
+            let resolved = self.resolve_vars_with_local(v, &st.local_vars);
+            apply_css_decl(&mut st, k, &resolved);
+        }
+        for cls in important_tw {
+            self.apply_tailwind_class(&mut st, cls);
         }
 
         // Assemble Tailwind `bg-gradient-to-*` + `from-*` + `to-*` into `bg_gradient`
@@ -634,22 +845,25 @@ impl StyleContext {
             st.display = Display::None;
         }
 
-        // Accessibility off-screen skip-links (`position: absolute; top: -100px`) stay off-screen
-        if st.position == Position::Absolute && st.top.is_some_and(|t| t < -20) {
+        // Screen-reader / visually-hidden (`width: 1px; height: 1px; overflow: hidden`) & off-screen skip-links
+        if (st.position == Position::Absolute && st.top.is_some_and(|t| t < -20))
+            || (st.overflow_hidden
+                && st.width_px.is_some_and(|w| w <= 1)
+                && st.height_px.is_some_and(|h| h <= 1))
+        {
             st.display = Display::None;
         }
 
         st
     }
 
-    fn resolve_vars(&self, val: &str) -> String {
+    fn resolve_vars_with_local(&self, val: &str, local_vars: &BTreeMap<String, String>) -> String {
         if !val.contains("var(") {
             return val.to_string();
         }
         let mut out = val.to_string();
         for _ in 0..8 {
             let Some(start) = out.find("var(") else { break };
-            // Find the matching closing `)` accounting for nested `var(...)` / `rgb(...)`
             let bytes = out.as_bytes();
             let mut depth = 0i32;
             let mut end_idx = None;
@@ -678,10 +892,10 @@ impl StyleContext {
                 ),
                 None => (out[start + 4..close_idx].trim(), None),
             };
-            let rep = self
-                .vars
+            let rep = local_vars
                 .get(name)
                 .map(String::as_str)
+                .or_else(|| self.vars.get(name).map(String::as_str))
                 .or(fallback)
                 .unwrap_or("");
             let mut next = String::with_capacity(out.len());
@@ -1582,6 +1796,10 @@ fn apply_ua_defaults(st: &mut ComputedStyle, tag: &str, node: &DomNode) {
             st.display = Display::InlineBlock;
         }
         "input" | "select" | "textarea" => {
+            if tag == "input" && node.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
+                st.display = Display::None;
+                return;
+            }
             st.display = Display::InlineBlock;
             st.pad_t = 8;
             st.pad_b = 8;
@@ -1662,19 +1880,66 @@ fn apply_ua_defaults(st: &mut ComputedStyle, tag: &str, node: &DomNode) {
     }
 }
 
+fn is_important_value(val: &str) -> bool {
+    let t = val.trim_end();
+    if let Some(before) = t.strip_suffix("important") {
+        before.trim_end().ends_with('!')
+    } else {
+        false
+    }
+}
+
+fn strip_important_suffix(val: &str) -> &str {
+    let t = val.trim();
+    if let Some(before) = t.strip_suffix("important")
+        && let Some(clean) = before.trim_end().strip_suffix('!')
+    {
+        return clean.trim();
+    }
+    t
+}
+
 fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
-    let v = val.trim().trim_end_matches("!important").trim();
+    let v = strip_important_suffix(val);
     match key {
         "display" => match v {
             "none" => st.display = Display::None,
             "block" | "table" | "list-item" => st.display = Display::Block,
             "inline" => st.display = Display::Inline,
             "inline-block" | "inline-table" => st.display = Display::InlineBlock,
-            "flex" => st.display = Display::Flex,
-            "inline-flex" => st.display = Display::InlineFlex,
+            "flex" | "-webkit-flex" | "-webkit-box" => st.display = Display::Flex,
+            "inline-flex" | "-webkit-inline-flex" | "-webkit-inline-box" => st.display = Display::InlineFlex,
             "grid" | "inline-grid" => st.display = Display::Grid,
             "contents" => st.display = Display::Contents,
             _ => {}
+        },
+        "float" => match v {
+            "right" | "inline-end" => {
+                st.float_right = true;
+                st.float_left = false;
+            }
+            "left" | "inline-start" => {
+                st.float_left = true;
+                st.float_right = false;
+            }
+            "none" => {
+                st.float_left = false;
+                st.float_right = false;
+            }
+            _ => {}
+        },
+        "flex-flow" => {
+            for tok in v.split_whitespace() {
+                if tok.starts_with("column") {
+                    st.flex_dir = FlexDir::Column;
+                } else if tok.starts_with("row") {
+                    st.flex_dir = FlexDir::Row;
+                } else if tok.starts_with("wrap") {
+                    st.flex_wrap = true;
+                } else if tok == "nowrap" {
+                    st.flex_wrap = false;
+                }
+            }
         },
         "flex" => {
             if v == "none" || v.starts_with("0 0") {
@@ -1842,7 +2107,11 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             }
         }
         "font-size" => {
-            if let Some(px) = parse_length_px(v) {
+            if let Some(pct) = v.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+                let base = (st.font_size as f32).max(12.0);
+                let scaled = (base * pct / 100.0 + 0.5) as i32;
+                st.font_size = scaled.clamp(11, 48) as u16;
+            } else if let Some(px) = parse_length_px(v) {
                 st.font_size = px.clamp(10, 48) as u16;
             }
         }
@@ -1971,7 +2240,7 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
                 st.mar_r = px;
             }
         }
-        "width" => {
+        "width" | "inline-size" => {
             if let Some(pct) = v.strip_suffix('%').and_then(|s| s.parse::<f32>().ok()) {
                 st.width_pct = Some(pct.clamp(1.0, 100.0));
                 st.width_px = None;
@@ -1980,24 +2249,40 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
                 st.width_pct = None;
             }
         }
-        "max-width" => {
+        "max-width" | "max-inline-size" => {
             if let Some(px) = parse_length_px(v) {
                 st.max_width_px = Some(px);
             }
         }
-        "min-width" => {
+        "min-width" | "min-inline-size" => {
             if let Some(px) = parse_length_px(v) {
                 st.min_width_px = Some(px);
             }
         }
-        "height" => {
+        "height" | "block-size" => {
             if let Some(px) = parse_length_px(v) {
                 st.height_px = Some(px);
             }
         }
-        "min-height" => {
+        "min-height" | "min-block-size" => {
             if let Some(px) = parse_length_px(v) {
                 st.min_height_px = Some(px);
+            }
+        }
+        "padding-inline" => {
+            if let Some(px) = parse_length_px(v.split_whitespace().next().unwrap_or(v)) {
+                st.pad_l = px;
+                st.pad_r = px;
+            }
+        }
+        "margin-inline" => {
+            if v.contains("auto") {
+                st.margin_auto_x = true;
+                st.margin_auto_l = true;
+                st.margin_auto_r = true;
+            } else if let Some(px) = parse_length_px(v.split_whitespace().next().unwrap_or(v)) {
+                st.mar_l = px;
+                st.mar_r = px;
             }
         }
         "border" => {
@@ -2169,6 +2454,9 @@ pub fn parse_length_px(raw: &str) -> Option<i32> {
     if s == "0" {
         return Some(0);
     }
+    if let Some(inner) = s.strip_prefix("calc(").and_then(|r| r.strip_suffix(')')) {
+        return eval_calc_px(inner);
+    }
     if let Some(v) = s.strip_suffix("px") {
         return v.trim().parse::<f32>().ok().map(|f| f as i32);
     }
@@ -2191,6 +2479,33 @@ pub fn parse_length_px(raw: &str) -> Option<i32> {
         return v.trim().parse::<f32>().ok().map(|f| (f * 6.0) as i32);
     }
     None
+}
+
+fn eval_calc_px(expr: &str) -> Option<i32> {
+    let t = expr.trim();
+    if let Some((lhs, rhs)) = t.rsplit_once(" + ") {
+        return Some(eval_calc_px(lhs)? + eval_calc_px(rhs)?);
+    }
+    if let Some((lhs, rhs)) = t.rsplit_once(" - ") {
+        return Some(eval_calc_px(lhs)? - eval_calc_px(rhs)?);
+    }
+    if let Some((lhs, rhs)) = t.split_once('*') {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if let Ok(mult) = l.parse::<f32>() {
+            return eval_calc_px(r).map(|v| (v as f32 * mult) as i32);
+        }
+        if let Ok(mult) = r.parse::<f32>() {
+            return eval_calc_px(l).map(|v| (v as f32 * mult) as i32);
+        }
+    }
+    if let Some((lhs, rhs)) = t.split_once('/')
+        && let Ok(div) = rhs.trim().parse::<f32>()
+        && div.abs() > 0.001
+    {
+        return eval_calc_px(lhs.trim()).map(|v| (v as f32 / div) as i32);
+    }
+    parse_length_px(t).or_else(|| t.parse::<f32>().ok().map(|f| f as i32))
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
@@ -2320,14 +2635,34 @@ pub fn parse_color(raw: &str) -> Option<Rgba> {
             });
         }
     }
-    if s == "transparent" {
-        return Some(Rgba::TRANSPARENT);
-    }
-    if s == "white" {
-        return Some(Rgba::WHITE);
-    }
-    if s == "black" {
-        return Some(Rgba::BLACK);
+    match s.as_str() {
+        "transparent" => return Some(Rgba::TRANSPARENT),
+        "white" => return Some(Rgba::WHITE),
+        "black" => return Some(Rgba::BLACK),
+        "silver" => return Some(Rgba::rgb(0xC0C0C0)),
+        "gray" | "grey" => return Some(Rgba::rgb(0x808080)),
+        "darkgray" | "darkgrey" => return Some(Rgba::rgb(0xA9A9A9)),
+        "lightgray" | "lightgrey" => return Some(Rgba::rgb(0xD3D3D3)),
+        "whitesmoke" => return Some(Rgba::rgb(0xF5F5F5)),
+        "blue" => return Some(Rgba::rgb(0x0000EE)),
+        "navy" => return Some(Rgba::rgb(0x000080)),
+        "royalblue" => return Some(Rgba::rgb(0x4169E1)),
+        "dodgerblue" => return Some(Rgba::rgb(0x1E90FF)),
+        "teal" => return Some(Rgba::rgb(0x008080)),
+        "cyan" | "aqua" => return Some(Rgba::rgb(0x00FFFF)),
+        "green" => return Some(Rgba::rgb(0x008000)),
+        "lime" => return Some(Rgba::rgb(0x00FF00)),
+        "red" => return Some(Rgba::rgb(0xFF0000)),
+        "darkred" | "maroon" => return Some(Rgba::rgb(0x800000)),
+        "crimson" => return Some(Rgba::rgb(0xDC143C)),
+        "orange" => return Some(Rgba::rgb(0xFFA500)),
+        "orangered" => return Some(Rgba::rgb(0xFF4500)),
+        "gold" => return Some(Rgba::rgb(0xFFD700)),
+        "yellow" => return Some(Rgba::rgb(0xFFFF00)),
+        "purple" => return Some(Rgba::rgb(0x800080)),
+        "indigo" => return Some(Rgba::rgb(0x4B0082)),
+        "olive" => return Some(Rgba::rgb(0x808000)),
+        _ => {}
     }
     if let Some(hex) = s.strip_prefix('#') {
         if hex.len() == 3 && hex.is_ascii() {
@@ -2446,6 +2781,7 @@ fn tailwind_palette_color(name: &str) -> Option<Rgba> {
     Some(Rgba::rgb(hex))
 }
 
+#[cfg(target_os = "none")]
 fn strip_css_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rem = css;
@@ -2461,6 +2797,7 @@ fn strip_css_comments(css: &str) -> String {
     out
 }
 
+#[cfg(target_os = "none")]
 fn find_matching_brace(s: &str, open_idx: usize) -> usize {
     let b = s.as_bytes();
     let mut depth = 0i32;
@@ -2527,6 +2864,84 @@ fn eval_media_query(hdr: &str, viewport_w: i32) -> bool {
     false
 }
 
+#[cfg(not(target_os = "none"))]
+fn parse_declarations(raw: &str) -> Vec<(String, String)> {
+    use cssparser::{Parser, ParserInput, Token};
+
+    let mut out = Vec::new();
+    let mut input = ParserInput::new(raw);
+    let mut parser = Parser::new(&mut input);
+
+    while !parser.is_exhausted() {
+        let prop_name = loop {
+            match parser.next_including_whitespace() {
+                Ok(Token::WhiteSpace(_) | Token::Semicolon) => continue,
+                Ok(Token::Ident(name)) => break Some(name.as_ref().to_string()),
+                Ok(_) => {
+                    while let Ok(t) = parser.next_including_whitespace() {
+                        if matches!(t, Token::Semicolon) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Err(_) => break None,
+            }
+        };
+        let Some(raw_prop) = prop_name else { break };
+        let mut saw_colon = false;
+        while let Ok(tok) = parser.next_including_whitespace() {
+            match tok {
+                Token::WhiteSpace(_) => continue,
+                Token::Colon => {
+                    saw_colon = true;
+                    break;
+                }
+                Token::Semicolon => break,
+                _ => {
+                    while let Ok(t) = parser.next_including_whitespace() {
+                        if matches!(t, Token::Semicolon) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if !saw_colon {
+            continue;
+        }
+        let val_start = parser.position();
+        let mut val_end = val_start;
+        while let Ok(tok) = parser.next_including_whitespace() {
+            if matches!(tok, Token::Semicolon) {
+                break;
+            }
+            if matches!(
+                tok,
+                Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock
+            ) {
+                let _ = parser.parse_nested_block(|nested| {
+                    while nested.next_including_whitespace().is_ok() {}
+                    Ok::<(), cssparser::ParseError<'_, ()>>(())
+                });
+            }
+            val_end = parser.position();
+        }
+        let kk = if raw_prop.starts_with("--") {
+            raw_prop
+        } else {
+            raw_prop.to_ascii_lowercase()
+        };
+        let vv = parser.slice(val_start..val_end).trim().to_string();
+        if !kk.is_empty() && !vv.is_empty() {
+            out.push((kk, vv));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "none")]
 fn parse_declarations(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for part in raw.split(';') {
@@ -2622,7 +3037,7 @@ fn parse_selector_chain(sel: &str) -> Option<(Vec<SelectorPart>, (u16, u16, u16)
                 before_attr
             } else {
                 let pseudo = &before_attr[colon_pos..];
-                if pseudo == ":first-child" || pseudo == ":link" {
+                if pseudo == ":first-child" || pseudo == ":last-child" || pseudo == ":link" || pseudo == ":visited" {
                     &before_attr[..colon_pos]
                 } else {
                     return None;

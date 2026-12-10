@@ -1,0 +1,10 @@
+# Track essential <12 MB self-hosted WASM x86 BIOS ROMs & buildroot kernel+initrd
+!*.bin
+!seabios.bin
+!vgabios.bin
+!buildroot-bzimage.bin
+
+# Ignore optional heavy >25 MB full disk images if staged locally
+*.iso
+*.img
+*.qcow2

@@ -1,0 +1,4 @@
+scratch/
+broker/node_modules/
+downloads/
+*.log

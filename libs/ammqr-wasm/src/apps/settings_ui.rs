@@ -340,6 +340,9 @@ pub struct SettingsAppState {
     pub sync_in_progress_ms: u32,
     hover_rx: i32,
     hover_ry: i32,
+    last_wx: std::cell::Cell<i32>,
+    last_wy: std::cell::Cell<i32>,
+    last_locale: std::cell::Cell<usize>,
 }
 
 impl Default for SettingsAppState {
@@ -407,6 +410,18 @@ impl SettingsAppState {
             sync_in_progress_ms: 0,
             hover_rx: -1,
             hover_ry: -1,
+            last_wx: std::cell::Cell::new(0),
+            last_wy: std::cell::Cell::new(0),
+            last_locale: std::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn hover_screen(&self) -> (i32, i32) {
+        if self.hover_rx < 0 || self.hover_ry < 0 {
+            (-9999, -9999)
+        } else {
+            (self.last_wx.get() + self.hover_rx, self.last_wy.get() + self.hover_ry)
         }
     }
 
@@ -670,6 +685,9 @@ impl SettingsAppState {
 
         // 2. Left Sidebar (clipped safely to window height so small resizes never overflow)
         let tr = ctx.locale == 1;
+        self.last_wx.set(wx);
+        self.last_wy.set(wy);
+        self.last_locale.set(ctx.locale);
         self.draw_sidebar(fb, text, wx, wy, SB_W, wh, &pal, tr);
 
         // 3. Right Stage Clipped Scrollable Content Area (drawn BEFORE sticky header so content can NEVER bleed over header!)
@@ -684,16 +702,16 @@ impl SettingsAppState {
 
         text.set_clip_y(clip_top, clip_bot);
         match self.category {
-            SettingsCategory::Account => self.draw_account_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::Wifi => self.draw_wifi_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::Network => self.draw_network_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::Bluetooth => self.draw_bluetooth_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::General => self.draw_general_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
+            SettingsCategory::Account => self.draw_account_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::Wifi => self.draw_wifi_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::Network => self.draw_network_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::Bluetooth => self.draw_bluetooth_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::General => self.draw_general_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
             SettingsCategory::Appearance => self.draw_appearance_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design, tr),
-            SettingsCategory::Displays => self.draw_displays_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design),
-            SettingsCategory::Sound => self.draw_sound_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::KeyboardMouse => self.draw_keyboard_mouse_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
-            SettingsCategory::Power => self.draw_power_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal),
+            SettingsCategory::Displays => self.draw_displays_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design, tr),
+            SettingsCategory::Sound => self.draw_sound_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::KeyboardMouse => self.draw_keyboard_mouse_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::Power => self.draw_power_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
             SettingsCategory::PrivacySecurity => self.draw_privacy_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, ctx),
             SettingsCategory::SoftwareUpdate => self.draw_software_update_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, ctx),
         }
@@ -1118,6 +1136,10 @@ impl SettingsAppState {
         y1: i32,
         pal: &ThemePalette,
     ) {
+        let (hmx, hmy) = self.hover_screen();
+        if (x + 4..=x + w - 4).contains(&hmx) && (y + 2..=y + h - 2).contains(&hmy) && hmy >= y0 && hmy < y1 {
+            fill_rounded_rect_y_clip(fb, x + 3, y + 2, w - 6, h - 4, (pal.card_radius - 3.0).max(6.0), pal.card_hover, 135, y0, y1);
+        }
         self.draw_row_highlight(fb, row_id, x, y, w, h, y0, y1, pal);
         if let Some(sub) = subtitle {
             text.draw_clipped(fb, FontKind::SansMedium, 13, x + 16, y + 9, x + w - 70, title, pal.ink_primary, 252);
@@ -1145,6 +1167,10 @@ impl SettingsAppState {
         y1: i32,
         pal: &ThemePalette,
     ) {
+        let (hmx, hmy) = self.hover_screen();
+        if (x + 4..=x + w - 4).contains(&hmx) && (y + 2..=y + h - 2).contains(&hmy) && hmy >= y0 && hmy < y1 {
+            fill_rounded_rect_y_clip(fb, x + 3, y + 2, w - 6, h - 4, (pal.card_radius - 3.0).max(6.0), pal.card_hover, 155, y0, y1);
+        }
         self.draw_row_highlight(fb, row_id, x, y, w, h, y0, y1, pal);
         let right_reserve = right_val
             .map(|rv| text.measure(FontKind::SansRegular, 12, rv) + 46)
@@ -1656,9 +1682,10 @@ impl SettingsAppState {
         y0: i32,
         y1: i32,
         pal: &ThemePalette,
+        tr: bool,
     ) {
         if self.subpage == SettingsSubpage::AccountSeals {
-            self.draw_seals_gallery_subpage(fb, text, cx, cy, cw, y0, y1, pal);
+            self.draw_seals_gallery_subpage(fb, text, cx, cy, cw, y0, y1, pal, tr);
             return;
         }
 
@@ -1672,21 +1699,29 @@ impl SettingsAppState {
                         draw_sym_user(fb, mx, (cy + 50) as f32, pal.accent, 248);
                     }
                 }
-                let h1 = "Sign in with Ammqr ID";
+                let h1 = if tr { "Ammqr Kimliği ile Giriş Yap" } else { "Sign in with Ammqr ID" };
                 let w1 = text.measure(FontKind::SansSemiBold, 16, h1);
                 text.draw(fb, FontKind::SansSemiBold, 16, cx + (cw - w1) / 2, cy + 90, h1, pal.ink_primary, 255);
-                let sub = "Optional end-to-end encrypted sync, Keychain, System Blueprint & Seals.";
+                let sub = if tr {
+                    "İsteğe bağlı uçtan uca şifreli eşitleme, Anahtar Zinciri ve Mühürler."
+                } else {
+                    "Optional end-to-end encrypted sync, Keychain, System Blueprint & Seals."
+                };
                 let ws = text.measure(FontKind::SansRegular, 12, sub);
                 text.draw_clipped(fb, FontKind::SansRegular, 12, cx + ((cw - ws) / 2).max(16), cy + 116, cx + cw - 16, sub, pal.ink_secondary, 235);
-                let sub2 = "Ammqr OS works 100% locally without an account.";
+                let sub2 = if tr {
+                    "Ammqr OS hesap olmadan %100 yerel olarak çalışır."
+                } else {
+                    "Ammqr OS works 100% locally without an account."
+                };
                 let ws2 = text.measure(FontKind::SansRegular, 11, sub2);
                 text.draw(fb, FontKind::SansRegular, 11, cx + (cw - ws2) / 2, cy + 138, sub2, pal.ink_tertiary, 225);
-                Self::draw_pill_btn(fb, text, cx + cw / 2 - 134, cy + 168, 128, 32, "Pair with Code", true, y0, y1, pal);
-                Self::draw_pill_btn(fb, text, cx + cw / 2 + 6, cy + 168, 128, 32, "Email Sign In", false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw / 2 - 134, cy + 168, 128, 32, if tr { "Kod ile Eşle" } else { "Pair with Code" }, true, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw / 2 + 6, cy + 168, 128, 32, if tr { "E-posta Girişi" } else { "Email Sign In" }, false, y0, y1, pal);
 
                 let cy2 = cy + 240;
                 Self::draw_card(fb, cx, cy2, cw, 130, y0, y1, pal);
-                self.draw_seals_summary_block(fb, text, cx, cy2, cw, y0, y1, pal);
+                self.draw_seals_summary_block(fb, text, cx, cy2, cw, y0, y1, pal, tr);
             }
             AccountSession::SignedIn(user) => {
                 // Clean Hero Identity Bento Card (`h = 70`) — ZERO overlap between name & Sign Out!
@@ -1700,26 +1735,28 @@ impl SettingsAppState {
                 text.draw_clipped(fb, FontKind::SansSemiBold, 16, cx + 70, cy + 15, cx + cw - 116, &user.display_name, pal.ink_primary, 255);
                 let meta = format!("@{}  ·  ammqr.org/u/{}", user.username, user.username);
                 text.draw_clipped(fb, FontKind::SansRegular, 12, cx + 70, cy + 38, cx + cw - 116, &meta, pal.ink_secondary, 235);
-                Self::draw_pill_btn(fb, text, cx + cw - 96, cy + 20, 80, 30, "Sign Out", false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 96, cy + 20, 80, 30, if tr { "Çıkış Yap" } else { "Sign Out" }, false, y0, y1, pal);
 
                 // Card 1: Encrypted Sync (`y = cy + 84`, `h = 194`)
                 let y2 = cy + 84;
                 Self::draw_card(fb, cx, y2, cw, 194, y0, y1, pal);
-                text.draw(fb, FontKind::SansSemiBold, 13, cx + 16, y2 + 10, "Encrypted Sync", pal.ink_primary, 255);
+                text.draw(fb, FontKind::SansSemiBold, 13, cx + 16, y2 + 10, if tr { "Şifreli Eşitleme" } else { "Encrypted Sync" }, pal.ink_primary, 255);
                 let sync_sub = if self.sync_in_progress_ms > 0 {
-                    "Encrypting locally...".to_string()
+                    if tr { "Yerel olarak şifreleniyor...".to_string() } else { "Encrypting locally...".to_string() }
+                } else if tr {
+                    String::from("Kişisel anahtarınızla uçtan uca şifrelenir")
                 } else {
                     String::from("End-to-end encrypted with your personal key")
                 };
                 text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 28, cx + cw - 108, &sync_sub, pal.ink_secondary, 230);
-                Self::draw_pill_btn(fb, text, cx + cw - 96, y2 + 12, 80, 26, "Sync Now", false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 96, y2 + 12, 80, 26, if tr { "Eşitle" } else { "Sync Now" }, false, y0, y1, pal);
                 Self::draw_divider(fb, cx, y2 + 48, cw, y0, y1, pal);
 
                 let rows: [(&str, bool, &str, bool); 4] = [
-                    ("System Preferences", user.sync_toggles.preferences_and_shortcuts, "sync_prefs", false),
-                    ("Keychain & SSH", user.sync_toggles.keychain_and_ssh_keys, "sync_keys", false),
-                    ("Notes", user.sync_toggles.notes, "sync_notes", false),
-                    ("System Blueprint", user.sync_toggles.system_blueprint, "sync_bp", true),
+                    (if tr { "Sistem Tercihleri" } else { "System Preferences" }, user.sync_toggles.preferences_and_shortcuts, "sync_prefs", false),
+                    (if tr { "Anahtar Zinciri & SSH" } else { "Keychain & SSH" }, user.sync_toggles.keychain_and_ssh_keys, "sync_keys", false),
+                    (if tr { "Notlar" } else { "Notes" }, user.sync_toggles.notes, "sync_notes", false),
+                    (if tr { "Sistem Şablonu" } else { "System Blueprint" }, user.sync_toggles.system_blueprint, "sync_bp", true),
                 ];
                 for (i, (lbl, on, id, show_restore)) in rows.iter().enumerate() {
                     let ry = y2 + 48 + (i as i32) * 36;
@@ -1730,7 +1767,12 @@ impl SettingsAppState {
                     let right_clip = if *show_restore { cx + cw - 172 } else { cx + cw - 70 };
                     text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 18, ry + 10, right_clip, lbl, pal.ink_primary, 252);
                     if *show_restore {
-                        let btn_lbl = if self.blueprint_restored { "Restored" } else { "Restore Apps" };
+                        let btn_lbl = match (self.blueprint_restored, tr) {
+                            (true, false) => "Restored",
+                            (true, true) => "Yüklendi",
+                            (false, false) => "Restore Apps",
+                            (false, true) => "Geri Yükle",
+                        };
                         Self::draw_pill_btn(fb, text, cx + cw - 166, ry + 6, 98, 24, btn_lbl, false, y0, y1, pal);
                     }
                     Self::draw_toggle(fb, cx + cw - 56, ry + 7, *on, y0, y1, pal);
@@ -1739,13 +1781,13 @@ impl SettingsAppState {
                 // Card 2: Achievements & Seals (`y = y2 + 208`, `h = 130`)
                 let y3 = y2 + 208;
                 Self::draw_card(fb, cx, y3, cw, 130, y0, y1, pal);
-                self.draw_seals_summary_block(fb, text, cx, y3, cw, y0, y1, pal);
+                self.draw_seals_summary_block(fb, text, cx, y3, cw, y0, y1, pal, tr);
 
                 // Card 3: Your Devices (`y = y3 + 144`, dynamically shows ALL linked devices!)
                 let y4 = y3 + 144;
                 let dev_h = 38 + (user.devices.len().max(1) as i32) * 26 + 6;
                 Self::draw_card(fb, cx, y4, cw, dev_h, y0, y1, pal);
-                text.draw(fb, FontKind::SansSemiBold, 12, cx + 16, y4 + 10, "Your Devices", pal.ink_primary, 252);
+                text.draw(fb, FontKind::SansSemiBold, 12, cx + 16, y4 + 10, if tr { "Aygıtlarınız" } else { "Your Devices" }, pal.ink_primary, 252);
                 for (i, dev) in user.devices.iter().enumerate() {
                     let ry = y4 + 34 + (i as i32) * 26;
                     if i > 0 {
@@ -1754,7 +1796,7 @@ impl SettingsAppState {
                     let line = format!("{}  ·  {}", dev.name, dev.status_label);
                     text.draw_clipped(fb, FontKind::SansRegular, 12, cx + 16, ry + 4, cx + cw - 90, &line, pal.ink_primary, 245);
                     if !dev.is_current {
-                        text.draw(fb, FontKind::SansMedium, 11, cx + cw - 64, ry + 5, "Remove", pal.status_red, 240);
+                        text.draw(fb, FontKind::SansMedium, 11, cx + cw - 64, ry + 5, if tr { "Kaldır" } else { "Remove" }, pal.status_red, 240);
                     }
                 }
             }
@@ -1772,16 +1814,23 @@ impl SettingsAppState {
         y0: i32,
         y1: i32,
         pal: &ThemePalette,
+        tr: bool,
     ) {
         self.draw_row_highlight(fb, "seals", cx, y, cw, 130, y0, y1, pal);
         let cnt = self.achievements.unlocked_count();
-        let hdr = "Achievements & Seals";
+        let hdr = if tr { "Başarımlar & Mühürler" } else { "Achievements & Seals" };
         let hdr_w = text.measure(FontKind::SansSemiBold, 13, hdr);
-        let view_lbl = "View All";
+        let view_lbl = if tr { "Tümünü Gör" } else { "View All" };
         let view_w = text.measure(FontKind::SansMedium, 12, view_lbl);
         let view_x = cx + cw - 28 - view_w;
         text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, y + 12, view_x - 8, hdr, pal.ink_primary, 255);
-        let stat = if cw < 420 { format!("{cnt}/12") } else { format!("{cnt} of 12 Unlocked") };
+        let stat = if cw < 420 {
+            format!("{cnt}/12")
+        } else if tr {
+            format!("12 Mühürden {cnt} Açıldı")
+        } else {
+            format!("{cnt} of 12 Unlocked")
+        };
         let stat_x = cx + 16 + hdr_w + 10;
         if stat_x + 28 < view_x - 6 {
             text.draw_clipped(fb, FontKind::SansMedium, 11, stat_x, y + 13, view_x - 6, &stat, pal.accent, 242);
@@ -1848,9 +1897,14 @@ impl SettingsAppState {
         y0: i32,
         y1: i32,
         pal: &ThemePalette,
+        tr: bool,
     ) {
         Self::draw_card(fb, cx, cy, cw, 48, y0, y1, pal);
-        let sub = format!("{} of 12 engineering seals earned  ·  Ed25519 verified", self.achievements.unlocked_count());
+        let sub = if tr {
+            format!("12 mühendislik mühründen {} kazanıldı  ·  Ed25519 doğrulamalı", self.achievements.unlocked_count())
+        } else {
+            format!("{} of 12 engineering seals earned  ·  Ed25519 verified", self.achievements.unlocked_count())
+        };
         self.draw_toggle_row(
             fb,
             text,
@@ -1858,7 +1912,7 @@ impl SettingsAppState {
             cy,
             cw,
             48,
-            "Seal Unlock Notifications",
+            if tr { "Mühür Açılma Bildirimleri" } else { "Seal Unlock Notifications" },
             Some(&sub),
             self.achievements.notifications_enabled,
             "seals_notif",
@@ -1902,7 +1956,13 @@ impl SettingsAppState {
             text.draw_clipped(fb, FontKind::SansSemiBold, 11, x + 54, y + 16, x + card_w - 8, meta.name, if unlocked { pal.ink_primary } else { pal.ink_secondary }, 250);
             text.draw_clipped(fb, FontKind::SansRegular, 10, x + 54, y + 34, x + card_w - 8, meta.latin, if unlocked { mcol } else { pal.ink_tertiary }, 225);
             let status_txt = if let Some(u) = self.achievements.get_unlocked(*id) {
-                format!("Unlocked · {}", u.unlocked_at)
+                if tr {
+                    format!("Açıldı · {}", u.unlocked_at)
+                } else {
+                    format!("Unlocked · {}", u.unlocked_at)
+                }
+            } else if tr {
+                String::from("Kilitli")
             } else {
                 String::from("Locked")
             };
@@ -1938,34 +1998,40 @@ impl SettingsAppState {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_wifi_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_wifi_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         if self.subpage == SettingsSubpage::WifiDetails {
             Self::draw_card(fb, cx, cy, cw, 196, y0, y1, pal);
-            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 16, "Configure IPv4", pal.ink_primary, 252);
-            Self::draw_segmented(fb, text, cx + cw - 168, cy + 10, 152, 28, &["DHCP", "Manual"], usize::from(!self.store.ip_mode_dhcp), y0, y1, pal);
+            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 16, if tr { "IPv4 Yapılandır" } else { "Configure IPv4" }, pal.ink_primary, 252);
+            let ip_opts: [&str; 2] = if tr { ["DHCP", "Manuel"] } else { ["DHCP", "Manual"] };
+            Self::draw_segmented(fb, text, cx + cw - 168, cy + 10, 152, 28, &ip_opts, usize::from(!self.store.ip_mode_dhcp), y0, y1, pal);
 
             Self::draw_divider(fb, cx, cy + 48, cw, y0, y1, pal);
-            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 63, "IP Address", pal.ink_primary, 250);
+            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 63, if tr { "IP Adresi" } else { "IP Address" }, pal.ink_primary, 250);
             let ip_w = text.measure(FontKind::MonoRegular, 12, &self.store.manual_ip);
             text.draw(fb, FontKind::MonoRegular, 12, cx + cw - 16 - ip_w, cy + 64, &self.store.manual_ip, pal.ink_secondary, 238);
 
             Self::draw_divider(fb, cx, cy + 96, cw, y0, y1, pal);
             self.draw_row_highlight(fb, "dns_servers", cx, cy + 96, cw, 48, y0, y1, pal);
-            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 112, "DNS Servers", pal.ink_primary, 250);
+            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 112, if tr { "DNS Sunucuları" } else { "DNS Servers" }, pal.ink_primary, 250);
             let dns_w = text.measure(FontKind::MonoRegular, 12, &self.store.dns_servers);
             text.draw(fb, FontKind::MonoRegular, 12, cx + cw - 16 - dns_w, cy + 113, &self.store.dns_servers, pal.ink_secondary, 238);
 
             Self::draw_divider(fb, cx, cy + 144, cw, y0, y1, pal);
-            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 160, "Proxies", pal.ink_primary, 250);
+            text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 160, if tr { "Vekil Sunucu" } else { "Proxies" }, pal.ink_primary, 250);
             let pw = text.measure(FontKind::SansRegular, 12, &self.store.proxy_mode);
             text.draw(fb, FontKind::SansRegular, 12, cx + cw - 16 - pw, cy + 161, &self.store.proxy_mode, pal.ink_secondary, 238);
             return;
         }
 
-        text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, "Connections", pal.ink_secondary, 235);
+        text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, if tr { "Bağlantılar" } else { "Connections" }, pal.ink_secondary, 235);
         let y1_card = cy + 20;
         Self::draw_card(fb, cx, y1_card, cw, if self.store.wifi_enabled { 108 } else { 52 }, y0, y1, pal);
-        let status = if self.store.wifi_enabled { "Connected" } else { "Off" };
+        let status = match (self.store.wifi_enabled, tr) {
+            (true, false) => "Connected",
+            (true, true) => "Bağlı",
+            (false, false) => "Off",
+            (false, true) => "Kapalı",
+        };
         self.draw_toggle_row(fb, text, cx, y1_card, cw, 52, "Wi-Fi", Some(status), self.store.wifi_enabled, "wifi", y0, y1, pal);
         if self.store.wifi_enabled {
             Self::draw_divider(fb, cx, y1_card + 52, cw, y0, y1, pal);
@@ -1976,10 +2042,10 @@ impl SettingsAppState {
             }
             let active_ssid = self.store.wifi_networks.iter().find(|n| n.connected).map(|n| n.ssid.as_str()).unwrap_or("Ammqr Studio 6GHz");
             text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 34, y1_card + 72, cx + cw - 144, active_ssid, pal.ink_primary, 255);
-            Self::draw_pill_btn(fb, text, cx + cw - 92, y1_card + 67, 76, 26, "Details...", false, y0, y1, pal);
+            Self::draw_pill_btn(fb, text, cx + cw - 92, y1_card + 67, 76, 26, if tr { "Ayrıntılar" } else { "Details..." }, false, y0, y1, pal);
 
             let y2 = y1_card + 132;
-            text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, y2 - 20, "Other Networks", pal.ink_secondary, 235);
+            text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, y2 - 20, if tr { "Diğer Ağlar" } else { "Other Networks" }, pal.ink_secondary, 235);
             let others: Vec<_> = self.store.wifi_networks.iter().filter(|n| !n.connected).collect();
             Self::draw_card(fb, cx, y2, cw, (others.len() as i32) * 46, y0, y1, pal);
             for (i, net) in others.iter().enumerate() {
@@ -1987,7 +2053,12 @@ impl SettingsAppState {
                 if i > 0 {
                     Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
                 }
-                let sec = if net.secured { "Connect" } else { "Open" };
+                let sec = match (net.secured, tr) {
+                    (true, false) => "Connect",
+                    (true, true) => "Bağlan",
+                    (false, false) => "Open",
+                    (false, true) => "Açık",
+                };
                 let sec_w = text.measure(FontKind::SansMedium, 12, sec);
                 let sec_x = cx + cw - 16 - sec_w;
                 let lock_x = sec_x - 16;
@@ -2005,22 +2076,40 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_network_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_network_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 184, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy, cw, 46, "Wi-Fi", None, Some(if self.store.wifi_enabled { "Connected" } else { "Off" }), "net_wifi", y0, y1, pal);
+        let wifi_s = match (self.store.wifi_enabled, tr) {
+            (true, false) => "Connected",
+            (true, true) => "Bağlı",
+            (false, false) => "Off",
+            (false, true) => "Kapalı",
+        };
+        self.draw_nav_row(fb, text, cx, cy, cw, 46, "Wi-Fi", None, Some(wifi_s), "net_wifi", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 46, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 46, cw, 46, "Ethernet", None, Some("Not Connected"), "net_eth", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 46, cw, 46, "Ethernet", None, Some(if tr { "Bağlı Değil" } else { "Not Connected" }), "net_eth", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 92, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, cy + 92, cw, 46, "Firewall", Some("Block incoming unauthorized connections"), self.store.firewall_enabled, "net_fw", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, cy + 92, cw, 46, if tr { "Güvenlik Duvarı" } else { "Firewall" }, Some(if tr { "Yetkisiz gelen bağlantıları engelle" } else { "Block incoming unauthorized connections" }), self.store.firewall_enabled, "net_fw", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 138, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, cy + 138, cw, 46, "VPN", Some(if self.store.vpn_connected { "Connected" } else { "Disconnected" }), self.store.vpn_connected, "net_vpn", y0, y1, pal);
+        let vpn_s = match (self.store.vpn_connected, tr) {
+            (true, false) => "Connected",
+            (true, true) => "Bağlı",
+            (false, false) => "Disconnected",
+            (false, true) => "Bağlı Değil",
+        };
+        self.draw_toggle_row(fb, text, cx, cy + 138, cw, 46, "VPN", Some(vpn_s), self.store.vpn_connected, "net_vpn", y0, y1, pal);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_bluetooth_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_bluetooth_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 52, y0, y1, pal);
         let sub = if self.store.bluetooth_enabled {
-            format!("Discoverable as “{}”", self.store.device_name)
+            if tr {
+                format!("“{}” olarak keşfedilebilir", self.store.device_name)
+            } else {
+                format!("Discoverable as “{}”", self.store.device_name)
+            }
+        } else if tr {
+            String::from("Kapalı")
         } else {
             String::from("Off")
         };
@@ -2030,7 +2119,7 @@ impl SettingsAppState {
         }
         let paired: Vec<_> = self.store.bt_devices.iter().filter(|d| d.paired).collect();
         let y2 = cy + 78;
-        text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, y2 - 20, "My Devices", pal.ink_secondary, 235);
+        text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, y2 - 20, if tr { "Aygıtlarım" } else { "My Devices" }, pal.ink_secondary, 235);
         Self::draw_card(fb, cx, y2, cw, (paired.len() as i32) * 52, y0, y1, pal);
         for (i, d) in paired.iter().enumerate() {
             let ry = y2 + (i as i32) * 52;
@@ -2039,12 +2128,24 @@ impl SettingsAppState {
             }
             text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, ry + 10, cx + cw - 114, &d.name, pal.ink_primary, 252);
             let sub = if d.connected {
-                format!("Connected  ·  Battery {}%", d.battery_pct)
+                if tr {
+                    format!("Bağlı  ·  Pil %{}", d.battery_pct)
+                } else {
+                    format!("Connected  ·  Battery {}%", d.battery_pct)
+                }
+            } else if tr {
+                String::from("Bağlı Değil")
             } else {
                 String::from("Not Connected")
             };
             text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, ry + 28, cx + cw - 114, &sub, if d.connected { pal.status_green } else { pal.ink_secondary }, 235);
-            Self::draw_pill_btn(fb, text, cx + cw - 104, ry + 13, 88, 26, if d.connected { "Disconnect" } else { "Connect" }, false, y0, y1, pal);
+            let btn_lbl = match (d.connected, tr) {
+                (true, false) => "Disconnect",
+                (true, true) => "Kes",
+                (false, false) => "Connect",
+                (false, true) => "Bağlan",
+            };
+            Self::draw_pill_btn(fb, text, cx + cw - 104, ry + 13, 88, 26, btn_lbl, false, y0, y1, pal);
         }
     }
 
@@ -2053,17 +2154,17 @@ impl SettingsAppState {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_general_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_general_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         match self.subpage {
             SettingsSubpage::GeneralAbout => {
                 Self::draw_card(fb, cx, cy, cw, 276, y0, y1, pal);
                 let rows = [
-                    ("Name", self.store.device_name.as_str()),
-                    ("OS Build", "Ammqr OS 1.0.0"),
-                    ("Kernel", "0-Unsafe Framekernel · Dual-Arch"),
-                    ("Memory", "68 MiB Active / 16 GiB"),
-                    ("Graphics", "Prism Compositor · Wayland"),
-                    ("Storage", "256 GB AQFS v3 Encrypted"),
+                    (if tr { "Aygıt Adı" } else { "Name" }, self.store.device_name.as_str()),
+                    (if tr { "İS Yapısı" } else { "OS Build" }, "Ammqr OS 1.0.0"),
+                    (if tr { "Çekirdek" } else { "Kernel" }, "0-Unsafe Framekernel · Dual-Arch"),
+                    (if tr { "Bellek" } else { "Memory" }, "68 MiB Active / 16 GiB"),
+                    (if tr { "Grafik" } else { "Graphics" }, "Prism Compositor · Wayland"),
+                    (if tr { "Depolama" } else { "Storage" }, "256 GB AQFS v3 Encrypted"),
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {
                     let ry = cy + (i as i32) * 46;
@@ -2082,7 +2183,11 @@ impl SettingsAppState {
                 let c1_h = if narrow_leg { 156 } else { 136 };
                 Self::draw_card(fb, cx, cy, cw, c1_h, y0, y1, pal);
                 let avail = self.store.storage_available_gb();
-                let u_lbl = format!("{avail} GB available of {} GB", self.store.storage_total_gb);
+                let u_lbl = if tr {
+                    format!("{} GB toplamdan {avail} GB boş", self.store.storage_total_gb)
+                } else {
+                    format!("{avail} GB available of {} GB", self.store.storage_total_gb)
+                };
                 let uw = text.measure(FontKind::SansRegular, 12, &u_lbl);
                 text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 16, cx + cw - 24 - uw, "Ammqr HD", pal.ink_primary, 255);
                 text.draw(fb, FontKind::SansRegular, 12, cx + cw - 16 - uw, cy + 16, &u_lbl, pal.ink_secondary, 235);
@@ -2100,10 +2205,10 @@ impl SettingsAppState {
                 fill_rounded_rect_y_clip(fb, bx + w_apps + w_docs + 4, by, w_sys, 16, 3.0, pal.ink_secondary, 255, y0, y1);
 
                 let legend = [
-                    ("Apps", self.store.storage_apps_gb, pal.accent),
-                    ("Docs", self.store.storage_docs_gb, pal.status_green),
-                    ("System", self.store.storage_system_gb, pal.ink_secondary),
-                    ("Free", avail, pal.ink_tertiary),
+                    (if tr { "Uygulama" } else { "Apps" }, self.store.storage_apps_gb, pal.accent),
+                    (if tr { "Belge" } else { "Docs" }, self.store.storage_docs_gb, pal.status_green),
+                    (if tr { "Sistem" } else { "System" }, self.store.storage_system_gb, pal.ink_secondary),
+                    (if tr { "Boş" } else { "Free" }, avail, pal.ink_tertiary),
                 ];
                 for (i, (lbl, gb, col)) in legend.iter().enumerate() {
                     let (lx, ly_leg, cell_w) = if narrow_leg {
@@ -2122,18 +2227,36 @@ impl SettingsAppState {
 
                 let y2 = cy + c1_h + 16;
                 Self::draw_card(fb, cx, y2, cw, 112, y0, y1, pal);
-                self.draw_toggle_row(fb, text, cx, y2, cw, 54, "Empty Trash Automatically", Some("Remove Trash items older than 30 days"), self.store.auto_empty_trash_30d, "storage_trash", y0, y1, pal);
+                self.draw_toggle_row(
+                    fb,
+                    text,
+                    cx,
+                    y2,
+                    cw,
+                    54,
+                    if tr { "Çöp Kutusunu Otomatik Boşalt" } else { "Empty Trash Automatically" },
+                    Some(if tr { "30 günden eski Çöp Kutusu öğelerini kaldır" } else { "Remove Trash items older than 30 days" }),
+                    self.store.auto_empty_trash_30d,
+                    "storage_trash",
+                    y0,
+                    y1,
+                    pal,
+                );
                 Self::draw_divider(fb, cx, y2 + 54, cw, y0, y1, pal);
-                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 64, cx + cw - 142, "Optimize Storage", pal.ink_primary, 252);
-                let opt_sub = format!("Deduplicated {} MB across snapshots", self.store.storage_dedupe_saved_mb);
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 64, cx + cw - 142, if tr { "Depolamayı En İyile" } else { "Optimize Storage" }, pal.ink_primary, 252);
+                let opt_sub = if tr {
+                    format!("Anlık görüntülerde {} MB tekilleştirildi", self.store.storage_dedupe_saved_mb)
+                } else {
+                    format!("Deduplicated {} MB across snapshots", self.store.storage_dedupe_saved_mb)
+                };
                 text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, cx + cw - 142, &opt_sub, pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, cx + cw - 134, y2 + 69, 118, 28, "Optimize Now", false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 134, y2 + 69, 118, 28, if tr { "Şimdi En İyile" } else { "Optimize Now" }, false, y0, y1, pal);
             }
             SettingsSubpage::GeneralLanguage => {
                 Self::draw_card(fb, cx, cy, cw, 92, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, cy, cw, 46, "Preferred Language", None, Some(self.store.language_label()), "lang", y0, y1, pal);
+                self.draw_nav_row(fb, text, cx, cy, cw, 46, if tr { "Tercih Edilen Dil" } else { "Preferred Language" }, None, Some(self.store.language_label()), "lang", y0, y1, pal);
                 Self::draw_divider(fb, cx, cy + 46, cw, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, cy + 46, cw, 46, "Region", None, Some(self.store.region_label()), "region", y0, y1, pal);
+                self.draw_nav_row(fb, text, cx, cy + 46, cw, 46, if tr { "Bölge" } else { "Region" }, None, Some(self.store.region_label()), "region", y0, y1, pal);
             }
             SettingsSubpage::GeneralStartupItems => {
                 Self::draw_card(fb, cx, cy, cw, (self.store.startup_items.len() as i32) * 46, y0, y1, pal);
@@ -2147,48 +2270,76 @@ impl SettingsAppState {
             }
             SettingsSubpage::GeneralDefaultApps => {
                 Self::draw_card(fb, cx, cy, cw, 92, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, cy, cw, 46, "Default Web Browser", None, Some(&self.store.default_browser), "def_apps", y0, y1, pal);
+                self.draw_nav_row(fb, text, cx, cy, cw, 46, if tr { "Varsayılan Web Tarayıcısı" } else { "Default Web Browser" }, None, Some(&self.store.default_browser), "def_apps", y0, y1, pal);
                 Self::draw_divider(fb, cx, cy + 46, cw, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, cy + 46, cw, 46, "Default Terminal", None, Some("ShellX (aqsh)"), "def_term", y0, y1, pal);
+                self.draw_nav_row(fb, text, cx, cy + 46, cw, 46, if tr { "Varsayılan Terminal" } else { "Default Terminal" }, None, Some("ShellX (aqsh)"), "def_term", y0, y1, pal);
             }
             SettingsSubpage::GeneralRecovery => {
                 Self::draw_card(fb, cx, cy, cw, 124, y0, y1, pal);
-                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, cy + 14, cx + cw - 162, "System Blueprint", pal.ink_primary, 252);
-                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 34, cx + cw - 162, "Restore verified built-in apps & config", pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, cx + cw - 154, cy + 17, 138, 28, if self.blueprint_restored { "Restored OK" } else { "Restore Blueprint" }, false, y0, y1, pal);
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, cy + 14, cx + cw - 162, if tr { "Sistem Şablonu" } else { "System Blueprint" }, pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 34, cx + cw - 162, if tr { "Doğrulanmış yerleşik uygulamaları geri yükle" } else { "Restore verified built-in apps & config" }, pal.ink_secondary, 232);
+                let bp_lbl = match (self.blueprint_restored, tr) {
+                    (true, false) => "Restored OK",
+                    (true, true) => "Yüklendi",
+                    (false, false) => "Restore Blueprint",
+                    (false, true) => "Şablonu Yükle",
+                };
+                Self::draw_pill_btn(fb, text, cx + cw - 154, cy + 17, 138, 28, bp_lbl, false, y0, y1, pal);
                 Self::draw_divider(fb, cx, cy + 62, cw, y0, y1, pal);
-                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, cy + 76, cx + cw - 162, "AQFS v3 Snapshots", pal.ink_primary, 252);
-                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 96, cx + cw - 162, "Verify atomic copy-on-write snapshot integrity", pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, cx + cw - 154, cy + 79, 138, 28, "Verify Snapshot", true, y0, y1, pal);
+                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, cy + 76, cx + cw - 162, if tr { "AQFS v3 Anlık Görüntüler" } else { "AQFS v3 Snapshots" }, pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 96, cx + cw - 162, if tr { "Atomik CoW anlık görüntü bütünlüğünü doğrula" } else { "Verify atomic copy-on-write snapshot integrity" }, pal.ink_secondary, 232);
+                Self::draw_pill_btn(fb, text, cx + cw - 154, cy + 79, 138, 28, if tr { "Görüntü Doğrula" } else { "Verify Snapshot" }, true, y0, y1, pal);
             }
             _ => {
-                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, "System Overview", pal.ink_secondary, 235);
+                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, if tr { "Sistem Özeti" } else { "System Overview" }, pal.ink_secondary, 235);
                 let y1_card = cy + 20;
                 Self::draw_card(fb, cx, y1_card, cw, 198, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, y1_card, cw, 52, "About This Device", Some("Ammqr OS 1.0.0 · 0-Unsafe Framekernel"), Some(&self.store.device_name), "about", y0, y1, pal);
+                self.draw_nav_row(fb, text, cx, y1_card, cw, 52, if tr { "Bu Aygıt Hakkında" } else { "About This Device" }, Some("Ammqr OS 1.0.0 · 0-Unsafe Framekernel"), Some(&self.store.device_name), "about", y0, y1, pal);
                 Self::draw_divider(fb, cx, y1_card + 52, cw, y0, y1, pal);
                 // Storage mini bar row (`52..138`)
-                text.draw(fb, FontKind::SansMedium, 13, cx + 16, y1_card + 62, "Storage", pal.ink_primary, 252);
+                text.draw(fb, FontKind::SansMedium, 13, cx + 16, y1_card + 62, if tr { "Depolama" } else { "Storage" }, pal.ink_primary, 252);
                 let free = self.store.storage_available_gb();
-                let st_sub = format!("{free} GB free of {} GB", self.store.storage_total_gb);
+                let st_sub = if tr {
+                    format!("{} GB toplamdan {free} GB boş", self.store.storage_total_gb)
+                } else {
+                    format!("{free} GB free of {} GB", self.store.storage_total_gb)
+                };
                 text.draw(fb, FontKind::SansRegular, 11, cx + 16, y1_card + 81, &st_sub, pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, cx + cw - 138, y1_card + 66, 108, 26, "Optimize", false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 138, y1_card + 66, 108, 26, if tr { "En İyile" } else { "Optimize" }, false, y0, y1, pal);
                 let bw = cw - 32;
                 let tot = self.store.storage_total_gb.max(1) as i32;
                 let used = (self.store.storage_apps_gb + self.store.storage_docs_gb + self.store.storage_system_gb) as i32;
                 fill_rounded_rect_y_clip(fb, cx + 16, y1_card + 110, bw, 10, 5.0, pal.control_track, 255, y0, y1);
                 fill_rounded_rect_y_clip(fb, cx + 16, y1_card + 110, (used * bw / tot).max(24), 10, 5.0, pal.accent, 255, y0, y1);
                 Self::draw_divider(fb, cx, y1_card + 138, cw, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, y1_card + 138, cw, 60, "Snapshots & Recovery", Some("AQFS v3 CoW rollback & Blueprint"), None, "recovery", y0, y1, pal);
+                self.draw_nav_row(
+                    fb,
+                    text,
+                    cx,
+                    y1_card + 138,
+                    cw,
+                    60,
+                    if tr { "Anlık Görüntüler & Kurtarma" } else { "Snapshots & Recovery" },
+                    Some(if tr { "AQFS v3 CoW geri alma & Sistem Şablonu" } else { "AQFS v3 CoW rollback & Blueprint" }),
+                    None,
+                    "recovery",
+                    y0,
+                    y1,
+                    pal,
+                );
 
                 let y2 = y1_card + 214;
                 Self::draw_card(fb, cx, y2, cw, 184, y0, y1, pal);
-                let enabled_cnt = format!("{} enabled", self.store.startup_items.iter().filter(|x| x.1).count());
+                let enabled_cnt = if tr {
+                    format!("{} etkin", self.store.startup_items.iter().filter(|x| x.1).count())
+                } else {
+                    format!("{} enabled", self.store.startup_items.iter().filter(|x| x.1).count())
+                };
                 let rows: [(&str, &str, &str); 4] = [
-                    ("Language & Region", self.store.language_label(), "lang"),
-                    ("Startup Items", enabled_cnt.as_str(), "startup"),
-                    ("Default Apps", self.store.default_browser.as_str(), "def_apps"),
-                    ("Run Setup Studio", "Make It Yours", "setup_studio"),
+                    (if tr { "Dil & Bölge" } else { "Language & Region" }, self.store.language_label(), "lang"),
+                    (if tr { "Başlangıç Öğeleri" } else { "Startup Items" }, enabled_cnt.as_str(), "startup"),
+                    (if tr { "Varsayılan Uygulamalar" } else { "Default Apps" }, self.store.default_browser.as_str(), "def_apps"),
+                    (if tr { "Kurulum Stüdyosunu Aç" } else { "Run Setup Studio" }, if tr { "Kişiselleştir" } else { "Make It Yours" }, "setup_studio"),
                 ];
                 for (i, (title, val, id)) in rows.iter().enumerate() {
                     let ry = y2 + (i as i32) * 46;
@@ -2217,11 +2368,12 @@ impl SettingsAppState {
         y1: i32,
         pal: &ThemePalette,
         design: &UiDesignConfig,
+        tr: bool,
     ) {
         Self::draw_card(fb, cx, cy, cw, 150, y0, y1, pal);
-        let hint = "Drag Display 2 to reposition";
+        let hint = if tr { "Konumlandırmak için Ekran 2'yi sürükleyin" } else { "Drag Display 2 to reposition" };
         let hint_w = text.measure(FontKind::SansRegular, 11, hint);
-        text.draw_clipped(fb, FontKind::SansSemiBold, 12, cx + 16, cy + 12, cx + cw - 24 - hint_w, "Arrangement", pal.ink_primary, 252);
+        text.draw_clipped(fb, FontKind::SansSemiBold, 12, cx + 16, cy + 12, cx + cw - 24 - hint_w, if tr { "Yerleşim" } else { "Arrangement" }, pal.ink_primary, 252);
         text.draw_clipped(fb, FontKind::SansRegular, 11, (cx + cw - 16 - hint_w).max(cx + 110), cy + 12, cx + cw - 16, hint, pal.ink_secondary, 225);
 
         let m1_x = cx + cw / 2 - 126;
@@ -2261,8 +2413,12 @@ impl SettingsAppState {
         let y2 = cy + 164;
         Self::draw_card(fb, cx, y2, cw, 286, y0, y1, pal);
         self.draw_row_highlight(fb, "display_scale", cx, y2, cw, 122, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 12, "Scaling", pal.ink_primary, 252);
-        let scales = ["Larger Text", "Default", "More Space"];
+        text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 12, if tr { "Ölçekleme" } else { "Scaling" }, pal.ink_primary, 252);
+        let scales = if tr {
+            ["Büyük Metin", "Varsayılan", "Daha Fazla Alan"]
+        } else {
+            ["Larger Text", "Default", "More Space"]
+        };
         let sw = (cw - 32 - 24) / 3;
         for (i, lbl) in scales.iter().enumerate() {
             let sx = cx + 16 + (i as i32) * (sw + 12);
@@ -2299,7 +2455,7 @@ impl SettingsAppState {
 
         // Refresh Rate (`122..172`)
         Self::draw_divider(fb, cx, y2 + 122, cw, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 139, "Refresh Rate", pal.ink_primary, 252);
+        text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 139, if tr { "Yenileme Hızı" } else { "Refresh Rate" }, pal.ink_primary, 252);
         let rate_sel = match self.store.refresh_rate_hz {
             60 => 0,
             120 => 1,
@@ -2309,7 +2465,7 @@ impl SettingsAppState {
 
         // Live Display Brightness Slider (`172..234`)
         Self::draw_divider(fb, cx, y2 + 172, cw, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 182, "Brightness", pal.ink_primary, 252);
+        text.draw(fb, FontKind::SansMedium, 13, cx + 16, y2 + 182, if tr { "Parlaklık" } else { "Brightness" }, pal.ink_primary, 252);
         let br_lbl = format!("{}%", design.brightness_pct);
         let bw = text.measure(FontKind::SansSemiBold, 12, &br_lbl);
         text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - bw, y2 + 182, &br_lbl, pal.accent, 252);
@@ -2318,16 +2474,34 @@ impl SettingsAppState {
 
         // Night Warmth (`234..286`)
         Self::draw_divider(fb, cx, y2 + 234, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, y2 + 234, cw, 52, "Night Warmth", Some("Warmer amber display colors for evening comfort"), design.night_warmth, "night", y0, y1, pal);
+        self.draw_toggle_row(
+            fb,
+            text,
+            cx,
+            y2 + 234,
+            cw,
+            52,
+            if tr { "Gece Sıcaklığı" } else { "Night Warmth" },
+            Some(if tr { "Akşam göz konforu için sıcak kehribar ekran tonları" } else { "Warmer amber display colors for evening comfort" }),
+            design.night_warmth,
+            "night",
+            y0,
+            y1,
+            pal,
+        );
 
         if self.store.revert_countdown_secs > 0 {
             let by = y2 + 298;
             fill_rounded_rect_y_clip(fb, cx, by, cw, 48, 10.0, pal.pill_active_bg, 252, y0, y1);
             draw_rounded_border_y_clip(fb, cx, by, cw, 48, 10.0, pal.accent, 200, y0, y1);
-            let msg = format!("Keep this display scale? Reverting in {}s...", self.store.revert_countdown_secs);
+            let msg = if tr {
+                format!("Bu ölçek korunsun mu? {} sn içinde geri alınıyor...", self.store.revert_countdown_secs)
+            } else {
+                format!("Keep this display scale? Reverting in {}s...", self.store.revert_countdown_secs)
+            };
             text.draw_clipped(fb, FontKind::SansMedium, 12, cx + 16, by + 16, cx + cw - 186, &msg, pal.ink_primary, 252);
-            Self::draw_pill_btn(fb, text, cx + cw - 178, by + 11, 72, 26, "Revert", false, y0, y1, pal);
-            Self::draw_pill_btn(fb, text, cx + cw - 98, by + 11, 82, 26, "Keep", true, y0, y1, pal);
+            Self::draw_pill_btn(fb, text, cx + cw - 178, by + 11, 72, 26, if tr { "Geri Al" } else { "Revert" }, false, y0, y1, pal);
+            Self::draw_pill_btn(fb, text, cx + cw - 98, by + 11, 82, 26, if tr { "Koru" } else { "Keep" }, true, y0, y1, pal);
         }
     }
 
@@ -2336,22 +2510,22 @@ impl SettingsAppState {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_sound_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_sound_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 224, y0, y1, pal);
         self.draw_row_highlight(fb, "sound", cx, cy, cw, 64, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, "Output Volume", pal.ink_primary, 252);
+        text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, if tr { "Çıkış Ses Düzeyi" } else { "Output Volume" }, pal.ink_primary, 252);
         let vl = format!("{}%", self.store.output_volume);
         let vw = text.measure(FontKind::SansSemiBold, 12, &vl);
         text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - vw, cy + 12, &vl, pal.accent, 252);
         Self::draw_slider(fb, cx + 16, cy + 36, cw - 32, (self.store.output_volume as f32) / 100.0, y0, y1, pal);
 
         Self::draw_divider(fb, cx, cy + 64, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 64, cw, 46, "Output Device", None, Some(self.store.output_device_label()), "out_dev", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 64, cw, 46, if tr { "Çıkış Aygıtı" } else { "Output Device" }, None, Some(self.store.output_device_label()), "out_dev", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 110, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 110, cw, 46, "Input Device", None, Some(self.store.input_device_label()), "in_dev", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 110, cw, 46, if tr { "Giriş Aygıtı" } else { "Input Device" }, None, Some(self.store.input_device_label()), "in_dev", y0, y1, pal);
 
         Self::draw_divider(fb, cx, cy + 156, cw, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 166, "Input Level", pal.ink_primary, 250);
+        text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 166, if tr { "Giriş Seviyesi" } else { "Input Level" }, pal.ink_primary, 250);
         let segs = 16;
         let lit = ((self.store.mic_level_pct as usize) * segs) / 100;
         let mx = cx + cw - 16 - segs as i32 * 10;
@@ -2359,24 +2533,35 @@ impl SettingsAppState {
             let col = if i < lit { pal.accent } else { pal.control_track };
             fill_rounded_rect_y_clip(fb, mx + (i as i32) * 10, cy + 170, 6, 10, 2.0, col, 248, y0, y1);
         }
-        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 188, mx - 10, "Live microphone signal", pal.ink_secondary, 225);
+        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 188, mx - 10, if tr { "Canlı mikrofon sinyali" } else { "Live microphone signal" }, pal.ink_secondary, 225);
 
         let y2 = cy + 238;
         Self::draw_card(fb, cx, y2, cw, 48, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, y2, cw, 48, "Play user interface sound effects", None, self.store.ui_sound_effects, "ui_sfx", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, y2, cw, 48, if tr { "Arayüz ses efektlerini çal" } else { "Play user interface sound effects" }, None, self.store.ui_sound_effects, "ui_sfx", y0, y1, pal);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_keyboard_mouse_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_keyboard_mouse_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         if self.subpage == SettingsSubpage::KeyboardShortcuts {
-            let items = [
-                ("Global Search (Pulse)", "Cmd + Space"),
-                ("Connect to Server (Files)", "Cmd + K"),
-                ("Split View Dual Pane (Files)", "Cmd + D"),
-                ("New Tab (Files / Terminal)", "Cmd + T"),
-                ("Quick Preview (Files)", "Space"),
-                ("Save Active File (Code)", "Cmd + S"),
-            ];
+            let items = if tr {
+                [
+                    ("Genel Arama (Pulse)", "Cmd + Space"),
+                    ("Sunucuya Bağlan (Dosyalar)", "Cmd + K"),
+                    ("Çift Bölme Görünümü (Dosyalar)", "Cmd + D"),
+                    ("Yeni Sekme (Dosyalar / Terminal)", "Cmd + T"),
+                    ("Hızlı Önizleme (Dosyalar)", "Space"),
+                    ("Etkin Dosyayı Kaydet (Kod)", "Cmd + S"),
+                ]
+            } else {
+                [
+                    ("Global Search (Pulse)", "Cmd + Space"),
+                    ("Connect to Server (Files)", "Cmd + K"),
+                    ("Split View Dual Pane (Files)", "Cmd + D"),
+                    ("New Tab (Files / Terminal)", "Cmd + T"),
+                    ("Quick Preview (Files)", "Space"),
+                    ("Save Active File (Code)", "Cmd + S"),
+                ]
+            };
             Self::draw_card(fb, cx, cy, cw, (items.len() as i32) * 46, y0, y1, pal);
             for (i, (lbl, keys)) in items.iter().enumerate() {
                 let ry = cy + (i as i32) * 46;
@@ -2393,34 +2578,46 @@ impl SettingsAppState {
         }
 
         Self::draw_card(fb, cx, cy, cw, 264, y0, y1, pal);
-        text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, "Key Repeat Rate", pal.ink_primary, 252);
+        text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, if tr { "Tuş Yineleme Hızı" } else { "Key Repeat Rate" }, pal.ink_primary, 252);
         let kr_lbl = format!("{}/10", self.store.key_repeat_rate);
         let krw = text.measure(FontKind::SansSemiBold, 12, &kr_lbl);
         text.draw(fb, FontKind::SansSemiBold, 12, cx + cw - 16 - krw, cy + 12, &kr_lbl, pal.accent, 252);
         let kr_pct = (self.store.key_repeat_rate.saturating_sub(1) as f32) / 9.0;
         Self::draw_slider(fb, cx + 16, cy + 34, cw - 32, kr_pct, y0, y1, pal);
-        text.draw(fb, FontKind::SansRegular, 10, cx + 16, cy + 58, "Slow", pal.ink_tertiary, 225);
-        let fw = text.measure(FontKind::SansRegular, 10, "Fast");
-        text.draw(fb, FontKind::SansRegular, 10, cx + cw - 16 - fw, cy + 58, "Fast", pal.ink_tertiary, 225);
+        let slow_l = if tr { "Yavaş" } else { "Slow" };
+        let fast_l = if tr { "Hızlı" } else { "Fast" };
+        text.draw(fb, FontKind::SansRegular, 10, cx + 16, cy + 58, slow_l, pal.ink_tertiary, 225);
+        let fw = text.measure(FontKind::SansRegular, 10, fast_l);
+        text.draw(fb, FontKind::SansRegular, 10, cx + cw - 16 - fw, cy + 58, fast_l, pal.ink_tertiary, 225);
 
         Self::draw_divider(fb, cx, cy + 78, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 78, cw, 46, "Keyboard Layout", None, Some(self.store.keyboard_layout_label()), "kbd_layout", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 78, cw, 46, if tr { "Klavye Düzeni" } else { "Keyboard Layout" }, None, Some(self.store.keyboard_layout_label()), "kbd_layout", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 124, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, cy + 124, cw, 46, "Natural Scrolling", None, self.store.natural_scrolling, "nat_scroll", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, cy + 124, cw, 46, if tr { "Doğal Kaydırma" } else { "Natural Scrolling" }, None, self.store.natural_scrolling, "nat_scroll", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 170, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, cy + 170, cw, 46, "Tap to Click", None, self.store.tap_to_click, "tap_click", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, cy + 170, cw, 46, if tr { "Dokunarak Tıklama" } else { "Tap to Click" }, None, self.store.tap_to_click, "tap_click", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 216, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 216, cw, 48, "Keyboard Shortcuts", None, Some("6 shortcuts"), "shortcuts", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 216, cw, 48, if tr { "Klavye Kısayolları" } else { "Keyboard Shortcuts" }, None, Some(if tr { "6 kısayol" } else { "6 shortcuts" }), "shortcuts", y0, y1, pal);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_power_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_power_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 134, y0, y1, pal);
         self.draw_row_highlight(fb, "power", cx, cy, cw, 134, y0, y1, pal);
         let pct_txt = format!("{}%", self.store.battery_pct);
         let pct_w = text.measure(FontKind::SansSemiBold, 22, &pct_txt);
         text.draw(fb, FontKind::SansSemiBold, 22, cx + 16, cy + 12, &pct_txt, pal.ink_primary, 255);
-        text.draw_clipped(fb, FontKind::SansRegular, 12, cx + 16 + pct_w + 12, cy + 19, cx + cw - 16, "Battery  ·  Estimated 9h 40m remaining", pal.ink_secondary, 232);
+        text.draw_clipped(
+            fb,
+            FontKind::SansRegular,
+            12,
+            cx + 16 + pct_w + 12,
+            cy + 19,
+            cx + cw - 16,
+            if tr { "Pil  ·  Tahmini 9 sa 40 dk kaldı" } else { "Battery  ·  Estimated 9h 40m remaining" },
+            pal.ink_secondary,
+            232,
+        );
 
         // Accurate Left-to-Right 12-Cell Charge Meter (`88%` lights 11 of 12 green cells!)
         let gx = cx + 16;
@@ -2450,17 +2647,18 @@ impl SettingsAppState {
             let col = if i == 11 { pal.status_green } else { pal.accent };
             fill_rounded_rect_y_clip(fb, bx, by, (h_col_w - 6).max(6), bh, 3.0, col, if i == 11 { 235 } else { 115 }, y0, y1);
         }
-        text.draw(fb, FontKind::SansRegular, 10, gx, cy + 114, "Last 12 hours", pal.ink_tertiary, 225);
-        let nw = text.measure(FontKind::SansRegular, 10, "Now");
-        text.draw(fb, FontKind::SansRegular, 10, gx + gw - nw, cy + 114, "Now", pal.ink_tertiary, 225);
+        text.draw(fb, FontKind::SansRegular, 10, gx, cy + 114, if tr { "Son 12 saat" } else { "Last 12 hours" }, pal.ink_tertiary, 225);
+        let now_l = if tr { "Şimdi" } else { "Now" };
+        let nw = text.measure(FontKind::SansRegular, 10, now_l);
+        text.draw(fb, FontKind::SansRegular, 10, gx + gw - nw, cy + 114, now_l, pal.ink_tertiary, 225);
 
         let y2 = cy + 148;
         Self::draw_card(fb, cx, y2, cw, 146, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, y2, cw, 48, "Low Power Mode", Some("Reduce energy usage to extend battery life"), self.store.low_power_mode, "low_pwr", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, y2, cw, 48, if tr { "Düşük Güç Modu" } else { "Low Power Mode" }, Some(if tr { "Pil ömrünü uzatmak için enerji kullanımını azalt" } else { "Reduce energy usage to extend battery life" }), self.store.low_power_mode, "low_pwr", y0, y1, pal);
         Self::draw_divider(fb, cx, y2 + 48, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, y2 + 48, cw, 48, "Turn display off after", None, Some(self.store.display_sleep_label()), "disp_sleep", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, y2 + 48, cw, 48, if tr { "Ekranı şu süreden sonra kapat" } else { "Turn display off after" }, None, Some(self.store.display_sleep_label()), "disp_sleep", y0, y1, pal);
         Self::draw_divider(fb, cx, y2 + 96, cw, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, y2 + 96, cw, 50, "Limit Charge to 80%", Some("Preserve long-term battery health on desktop power"), self.store.limit_charge_80, "limit_80", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, y2 + 96, cw, 50, if tr { "Şarjı %80 ile Sınırla" } else { "Limit Charge to 80%" }, Some(if tr { "Masaüstü gücünde uzun vadeli pil sağlığını koru" } else { "Preserve long-term battery health on desktop power" }), self.store.limit_charge_80, "limit_80", y0, y1, pal);
     }
 
     // =========================================================================
@@ -2480,6 +2678,7 @@ impl SettingsAppState {
         pal: &ThemePalette,
         ctx: &SettingsViewContext,
     ) {
+        let tr = ctx.locale == 1;
         match self.subpage {
             SettingsSubpage::PrivacySshKeys => {
                 let btn_w = if cw < 430 { 90 } else { 108 };
@@ -2487,11 +2686,15 @@ impl SettingsAppState {
                 let b1_x = b2_x - 8 - btn_w;
                 Self::draw_card(fb, cx, cy, cw, 240, y0, y1, pal);
                 self.draw_row_highlight(fb, "ssh_keys", cx, cy, cw, 62, y0, y1, pal);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 14, b1_x - 8, "System Keychain SSH Keys", pal.ink_primary, 252);
-                let sub = format!("{} Ed25519 key(s) loaded in ssh-agent", ctx.ssh_keys.len());
+                text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, cy + 14, b1_x - 8, if tr { "Sistem Anahtar Zinciri SSH Anahtarları" } else { "System Keychain SSH Keys" }, pal.ink_primary, 252);
+                let sub = if tr {
+                    format!("ssh-agent içinde {} Ed25519 anahtar yüklü", ctx.ssh_keys.len())
+                } else {
+                    format!("{} Ed25519 key(s) loaded in ssh-agent", ctx.ssh_keys.len())
+                };
                 text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, cy + 33, b1_x - 8, &sub, pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, b1_x, cy + 16, btn_w, 28, if cw < 430 { "New Key" } else { "Generate Key" }, true, y0, y1, pal);
-                Self::draw_pill_btn(fb, text, b2_x, cy + 16, btn_w, 28, if cw < 430 { "Copy Key" } else { "Copy Public" }, false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, b1_x, cy + 16, btn_w, 28, if tr { "Yeni Anahtar" } else if cw < 430 { "New Key" } else { "Generate Key" }, true, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, b2_x, cy + 16, btn_w, 28, if tr { "Kopyala" } else if cw < 430 { "Copy Key" } else { "Copy Public" }, false, y0, y1, pal);
 
                 Self::draw_divider(fb, cx, cy + 62, cw, y0, y1, pal);
                 for (i, (name, fp, _pub)) in ctx.ssh_keys.iter().take(3).enumerate() {
@@ -2505,7 +2708,7 @@ impl SettingsAppState {
             }
             SettingsSubpage::PrivacyAppPermissions => {
                 Self::draw_card(fb, cx, cy, cw, 232, y0, y1, pal);
-                text.draw(fb, FontKind::SansMedium, 12, cx + 16, cy + 12, "Select Application", pal.ink_secondary, 230);
+                text.draw(fb, FontKind::SansMedium, 12, cx + 16, cy + 12, if tr { "Uygulama Seçin" } else { "Select Application" }, pal.ink_secondary, 230);
                 let count = self.store.app_permissions.len().max(1) as i32;
                 let pill_gap = 8;
                 let pill_w = ((cw - 32 - pill_gap * (count - 1)) / count).clamp(64, 86);
@@ -2519,11 +2722,11 @@ impl SettingsAppState {
                 }
                 if let Some(app) = self.store.app_permissions.get(self.selected_perm_app) {
                     Self::draw_divider(fb, cx, cy + 74, cw, y0, y1, pal);
-                    self.draw_toggle_row(fb, text, cx, cy + 74, cw, 52, "Network Access", Some("Allow outbound internet and local sockets"), app.network_access, "perm_net", y0, y1, pal);
+                    self.draw_toggle_row(fb, text, cx, cy + 74, cw, 52, if tr { "Ağ Erişimi" } else { "Network Access" }, Some(if tr { "Giden internet ve yerel soketlere izin ver" } else { "Allow outbound internet and local sockets" }), app.network_access, "perm_net", y0, y1, pal);
                     Self::draw_divider(fb, cx, cy + 126, cw, y0, y1, pal);
-                    self.draw_toggle_row(fb, text, cx, cy + 126, cw, 52, "Files & Folders", Some("Read and write documents in your home folder"), app.files_and_folders, "perm_files", y0, y1, pal);
+                    self.draw_toggle_row(fb, text, cx, cy + 126, cw, 52, if tr { "Dosyalar & Klasörler" } else { "Files & Folders" }, Some(if tr { "Ev klasörünüzdeki belgeleri okuma ve yazma" } else { "Read and write documents in your home folder" }), app.files_and_folders, "perm_files", y0, y1, pal);
                     Self::draw_divider(fb, cx, cy + 178, cw, y0, y1, pal);
-                    self.draw_toggle_row(fb, text, cx, cy + 178, cw, 52, "Camera & Microphone", Some("Access capture hardware when app is active"), app.camera_and_mic, "perm_cam", y0, y1, pal);
+                    self.draw_toggle_row(fb, text, cx, cy + 178, cw, 52, if tr { "Kamera & Mikrofon" } else { "Camera & Microphone" }, Some(if tr { "Uygulama etkinken kayıt donanımına erişim" } else { "Access capture hardware when app is active" }), app.camera_and_mic, "perm_cam", y0, y1, pal);
                 }
             }
             SettingsSubpage::PrivacyTelemetryPool => {
@@ -2535,11 +2738,12 @@ impl SettingsAppState {
                     cy,
                     cw,
                     62,
-                    "Contribute to Open Telemetry Pool",
-                    Some(if self.telemetry.enabled {
-                        "Active  ·  Anonymous blind token  ·  Published at ammqr.org/telemetry"
-                    } else {
-                        "Off by default. Zero bytes leave this device unless you opt in."
+                    if tr { "Açık Telemetri Havuzuna Katkıda Bulun" } else { "Contribute to Open Telemetry Pool" },
+                    Some(match (self.telemetry.enabled, tr) {
+                        (true, false) => "Active  ·  Anonymous blind token  ·  Published at ammqr.org/telemetry",
+                        (true, true) => "Etkin  ·  Anonim kör belirteç  ·  ammqr.org/telemetry üzerinde açık",
+                        (false, false) => "Off by default. Zero bytes leave this device unless you opt in.",
+                        (false, true) => "Varsayılan olarak kapalı. Siz açmadıkça bu aygıttan sıfır bayt çıkar.",
                     }),
                     self.telemetry.enabled,
                     "telemetry_pool",
@@ -2548,54 +2752,67 @@ impl SettingsAppState {
                     pal,
                 );
                 Self::draw_divider(fb, cx, cy + 62, cw, y0, y1, pal);
-                let token_line = format!("Blind Token: {}  ·  Unlinked from Ammqr Account", self.telemetry.blind_token);
+                let token_line = if tr {
+                    format!("Kör Belirteç: {}  ·  Ammqr Hesabından Bağımsız", self.telemetry.blind_token)
+                } else {
+                    format!("Blind Token: {}  ·  Unlinked from Ammqr Account", self.telemetry.blind_token)
+                };
                 text.draw_clipped(fb, FontKind::MonoRegular, 11, cx + 16, cy + 80, cx + cw - 16, &token_line, pal.ink_secondary, 232);
 
                 let y2 = cy + 130;
                 Self::draw_card(fb, cx, y2, cw, 156, y0, y1, pal);
-                self.draw_toggle_row(fb, text, cx, y2, cw, 52, "Hardware Compatibility Profile", Some("CPU architecture, GPU PCI ID and refresh rate"), self.telemetry.enabled && self.telemetry.hw_profile, "tlm_hw", y0, y1, pal);
+                self.draw_toggle_row(fb, text, cx, y2, cw, 52, if tr { "Donanım Uyumluluk Profili" } else { "Hardware Compatibility Profile" }, Some(if tr { "CPU mimarisi, GPU kimliği ve yenileme hızı" } else { "CPU architecture, GPU PCI ID and refresh rate" }), self.telemetry.enabled && self.telemetry.hw_profile, "tlm_hw", y0, y1, pal);
                 Self::draw_divider(fb, cx, y2 + 52, cw, y0, y1, pal);
-                self.draw_toggle_row(fb, text, cx, y2 + 52, cw, 52, "Crash & Compatibility Reports", Some("Scrubbed error codes only — paths & IPs stripped"), self.telemetry.enabled && self.telemetry.crash_compat, "tlm_crash", y0, y1, pal);
+                self.draw_toggle_row(fb, text, cx, y2 + 52, cw, 52, if tr { "Çökme & Uyumluluk Raporları" } else { "Crash & Compatibility Reports" }, Some(if tr { "Yalnızca temizlenmiş hata kodları — yol ve IP yok" } else { "Scrubbed error codes only — paths & IPs stripped" }), self.telemetry.enabled && self.telemetry.crash_compat, "tlm_crash", y0, y1, pal);
                 Self::draw_divider(fb, cx, y2 + 104, cw, y0, y1, pal);
-                self.draw_toggle_row(fb, text, cx, y2 + 104, cw, 52, "LeanCore Performance Metrics", Some("Boot time, idle RAM footprint and frame pacing"), self.telemetry.enabled && self.telemetry.leancore_metrics, "tlm_perf", y0, y1, pal);
+                self.draw_toggle_row(fb, text, cx, y2 + 104, cw, 52, if tr { "LeanCore Performans Ölçümleri" } else { "LeanCore Performance Metrics" }, Some(if tr { "Açılış süresi, boşta RAM kullanımı ve kare hızı" } else { "Boot time, idle RAM footprint and frame pacing" }), self.telemetry.enabled && self.telemetry.leancore_metrics, "tlm_perf", y0, y1, pal);
 
                 let y3 = y2 + 172;
                 Self::draw_card(fb, cx, y3, cw, 64, y0, y1, pal);
                 let btn_w = ((cw - 44) / 2).min(200);
                 let narrow_btn = btn_w < 176;
-                Self::draw_pill_btn(fb, text, cx + 16, y3 + 17, btn_w, 30, if narrow_btn { "Inspect Payload..." } else { "Inspect Outgoing Payload..." }, true, y0, y1, pal);
-                Self::draw_pill_btn(fb, text, cx + cw - 16 - btn_w, y3 + 17, btn_w, 30, if narrow_btn { "Delete Data" } else { "Delete Contributed Data" }, false, y0, y1, pal);
+                let b1_l = if tr { "Veriyi İncele..." } else if narrow_btn { "Inspect Payload..." } else { "Inspect Outgoing Payload..." };
+                let b2_l = if tr { "Veriyi Sil" } else if narrow_btn { "Delete Data" } else { "Delete Contributed Data" };
+                Self::draw_pill_btn(fb, text, cx + 16, y3 + 17, btn_w, 30, b1_l, true, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 16 - btn_w, y3 + 17, btn_w, 30, b2_l, false, y0, y1, pal);
             }
             _ => {
-                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, "System Protection", pal.ink_secondary, 235);
+                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy, if tr { "Sistem Koruması" } else { "System Protection" }, pal.ink_secondary, 235);
                 let y1_card = cy + 20;
                 Self::draw_card(fb, cx, y1_card, cw, 162, y0, y1, pal);
 
-                self.draw_toggle_row(fb, text, cx, y1_card, cw, 54, "Disk Encryption", Some("AQFS v3 volume is encrypted"), self.store.disk_encryption, "disk_enc", y0, y1, pal);
+                self.draw_toggle_row(fb, text, cx, y1_card, cw, 54, if tr { "Disk Şifreleme" } else { "Disk Encryption" }, Some(if tr { "AQFS v3 birimi şifrelenmiş durumda" } else { "AQFS v3 volume is encrypted" }), self.store.disk_encryption, "disk_enc", y0, y1, pal);
                 Self::draw_divider(fb, cx, y1_card + 54, cw, y0, y1, pal);
-                self.draw_toggle_row(fb, text, cx, y1_card + 54, cw, 54, "Firewall", Some("Block unauthorized incoming connections"), self.store.firewall_enabled, "firewall", y0, y1, pal);
+                self.draw_toggle_row(fb, text, cx, y1_card + 54, cw, 54, if tr { "Güvenlik Duvarı" } else { "Firewall" }, Some(if tr { "Yetkisiz gelen bağlantıları engelle" } else { "Block unauthorized incoming connections" }), self.store.firewall_enabled, "firewall", y0, y1, pal);
                 Self::draw_divider(fb, cx, y1_card + 108, cw, y0, y1, pal);
-                let key_cnt = if ctx.ssh_keys.len() == 1 { String::from("1 key") } else { format!("{} keys", ctx.ssh_keys.len()) };
-                self.draw_nav_row(fb, text, cx, y1_card + 108, cw, 54, "SSH Keys", Some("Manage Ed25519 keys in Keychain"), Some(&key_cnt), "ssh_keys", y0, y1, pal);
+                let key_cnt = if tr {
+                    format!("{} anahtar", ctx.ssh_keys.len())
+                } else if ctx.ssh_keys.len() == 1 {
+                    String::from("1 key")
+                } else {
+                    format!("{} keys", ctx.ssh_keys.len())
+                };
+                self.draw_nav_row(fb, text, cx, y1_card + 108, cw, 54, if tr { "SSH Anahtarları" } else { "SSH Keys" }, Some(if tr { "Anahtar Zincirindeki Ed25519 anahtarları yönet" } else { "Manage Ed25519 keys in Keychain" }), Some(&key_cnt), "ssh_keys", y0, y1, pal);
 
-                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy + 196, "App Permissions", pal.ink_secondary, 235);
+                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy + 196, if tr { "Uygulama İzinleri" } else { "App Permissions" }, pal.ink_secondary, 235);
                 let y2 = cy + 216;
                 Self::draw_card(fb, cx, y2, cw, 56, y0, y1, pal);
-                self.draw_nav_row(fb, text, cx, y2, cw, 56, "App Permissions", Some("Network Access · Files & Folders · Camera & Mic"), Some("4 apps"), "app_permissions", y0, y1, pal);
+                self.draw_nav_row(fb, text, cx, y2, cw, 56, if tr { "Uygulama İzinleri" } else { "App Permissions" }, Some(if tr { "Ağ Erişimi · Dosyalar & Klasörler · Kamera & Mik" } else { "Network Access · Files & Folders · Camera & Mic" }), Some(if tr { "4 uygulama" } else { "4 apps" }), "app_permissions", y0, y1, pal);
 
-                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy + 286, "Telemetry Pool", pal.ink_secondary, 235);
+                text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, cy + 286, if tr { "Telemetri Havuzu" } else { "Telemetry Pool" }, pal.ink_secondary, 235);
                 let y3 = cy + 306;
                 Self::draw_card(fb, cx, y3, cw, 92, y0, y1, pal);
                 self.draw_row_highlight(fb, "telemetry_pool", cx, y3, cw, 92, y0, y1, pal);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, y3 + 16, cx + cw - 72, "Analytics & Telemetry Pool", pal.ink_primary, 252);
+                text.draw_clipped(fb, FontKind::SansSemiBold, 13, cx + 16, y3 + 16, cx + cw - 72, if tr { "Analiz & Telemetri Havuzu" } else { "Analytics & Telemetry Pool" }, pal.ink_primary, 252);
                 Self::draw_toggle(fb, cx + cw - 56, y3 + 15, self.telemetry.enabled, y0, y1, pal);
-                let tlm_sub = if self.telemetry.enabled {
-                    "Opted in · Anonymous blind token · Zero PII"
-                } else {
-                    "100% Opt-in · 0 Bytes sent by default"
+                let tlm_sub = match (self.telemetry.enabled, tr) {
+                    (true, false) => "Opted in · Anonymous blind token · Zero PII",
+                    (true, true) => "Açık · Anonim kör belirteç · Sıfır kişisel veri",
+                    (false, false) => "100% Opt-in · 0 Bytes sent by default",
+                    (false, true) => "%100 İsteğe bağlı · Varsayılan olarak 0 Bayt gönderilir",
                 };
                 text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y3 + 58, cx + cw - 156, tlm_sub, pal.ink_secondary, 235);
-                Self::draw_pill_btn(fb, text, cx + cw - 144, y3 + 52, 128, 26, "Inspect Payload...", false, y0, y1, pal);
+                Self::draw_pill_btn(fb, text, cx + cw - 144, y3 + 52, 128, 26, if tr { "Veriyi İncele..." } else { "Inspect Payload..." }, false, y0, y1, pal);
             }
         }
     }
@@ -2626,26 +2843,49 @@ impl SettingsAppState {
             );
         }
 
+        let tr = ctx.locale == 1;
         let y1_card = cy + 94;
         Self::draw_card(fb, cx, y1_card, cw, 84, y0, y1, pal);
         let (headline, sub) = if ctx.ota_updating {
-            ("Installing Ammqr OS 1.1...", format!("Downloading & verifying... {}%", ctx.ota_progress.min(100)))
+            (
+                if tr { "Ammqr OS 1.1 Yükleniyor..." } else { "Installing Ammqr OS 1.1..." },
+                if tr {
+                    format!("İndiriliyor & doğrulanıyor... %{}", ctx.ota_progress.min(100))
+                } else {
+                    format!("Downloading & verifying... {}%", ctx.ota_progress.min(100))
+                },
+            )
         } else if ctx.ota_checking {
-            ("Checking for updates...", String::from("Contacting Ammqr Update Server"))
+            (
+                if tr { "Güncellemeler denetleniyor..." } else { "Checking for updates..." },
+                String::from(if tr { "Ammqr Güncelleme Sunucusuna bağlanılıyor" } else { "Contacting Ammqr Update Server" }),
+            )
         } else if ctx.ota_available {
-            ("Ammqr OS 1.1 is available", String::from("Stability improvements and security updates"))
+            (
+                if tr { "Ammqr OS 1.1 kullanılabilir" } else { "Ammqr OS 1.1 is available" },
+                String::from(if tr { "Kararlılık iyileştirmeleri ve güvenlik güncellemeleri" } else { "Stability improvements and security updates" }),
+            )
         } else {
-            ("Ammqr OS 1.0", format!("Up to date  ·  Last checked: {}", ctx.last_checked))
+            (
+                "Ammqr OS 1.0",
+                if tr {
+                    format!("Güncel  ·  Son denetim: {}", ctx.last_checked)
+                } else {
+                    format!("Up to date  ·  Last checked: {}", ctx.last_checked)
+                },
+            )
         };
         text.draw_clipped(fb, FontKind::SansSemiBold, 15, cx + 18, y1_card + 18, cx + cw - 156, headline, pal.ink_primary, 255);
         text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 18, y1_card + 44, cx + cw - 156, &sub, pal.ink_secondary, 235);
 
         let btn_lbl = if ctx.ota_updating {
-            "Updating..."
+            if tr { "Yükleniyor..." } else { "Updating..." }
         } else if ctx.ota_checking {
-            "Checking..."
+            if tr { "Denetleniyor..." } else { "Checking..." }
         } else if ctx.ota_available {
-            "Update Now"
+            if tr { "Şimdi Güncelle" } else { "Update Now" }
+        } else if tr {
+            "Denetle"
         } else {
             "Check Updates"
         };
@@ -2653,11 +2893,11 @@ impl SettingsAppState {
 
         let y2 = cy + 194;
         Self::draw_card(fb, cx, y2, cw, 112, y0, y1, pal);
-        self.draw_toggle_row(fb, text, cx, y2, cw, 56, "Automatic Updates", Some("Download and install system updates automatically"), self.store.automatic_updates, "auto_upd", y0, y1, pal);
+        self.draw_toggle_row(fb, text, cx, y2, cw, 56, if tr { "Otomatik Güncellemeler" } else { "Automatic Updates" }, Some(if tr { "Sistem güncellemelerini otomatik indir ve yükle" } else { "Download and install system updates automatically" }), self.store.automatic_updates, "auto_upd", y0, y1, pal);
         Self::draw_divider(fb, cx, y2 + 56, cw, y0, y1, pal);
         self.draw_row_highlight(fb, "beta_updates", cx, y2 + 56, cw, 56, y0, y1, pal);
-        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 65, cx + cw - 180, "Beta Updates", pal.ink_primary, 252);
-        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, cx + cw - 180, "Get early access to upcoming Ammqr OS features", pal.ink_secondary, 230);
+        text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, y2 + 65, cx + cw - 180, if tr { "Beta Güncellemeleri" } else { "Beta Updates" }, pal.ink_primary, 252);
+        text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 16, y2 + 84, cx + cw - 180, if tr { "Yaklaşan Ammqr OS özelliklerine erken erişim" } else { "Get early access to upcoming Ammqr OS features" }, pal.ink_secondary, 230);
 
         let dd_w = 156;
         let dd_x = cx + cw - dd_w - 16;
@@ -2704,6 +2944,7 @@ impl SettingsAppState {
         let Some(ov) = &self.overlay else {
             return;
         };
+        let tr = self.last_locale.get() == 1;
         let max_y = crate::gfx::HEIGHT as i32;
         fill_rounded_rect(fb, wx, wy, ww, wh, pal.radius, if pal.is_light { 0x0F172A } else { 0x040508 }, 120);
 
@@ -2722,11 +2963,17 @@ impl SettingsAppState {
                 draw_soft_shadow(fb, mx, my, mw, mh, pal.radius);
                 fill_vibrancy_glass(fb, blur, mx, my, mw, mh, pal.radius, pal.window_bg, 248, pal.border, pal.border_alpha);
 
-                let ttl = if *create_account { "Create Ammqr Account" } else { "Sign in to Ammqr" };
+                let ttl = match (*create_account, tr) {
+                    (true, false) => "Create Ammqr Account",
+                    (true, true) => "Ammqr Hesabı Oluştur",
+                    (false, false) => "Sign in to Ammqr",
+                    (false, true) => "Ammqr'a Giriş Yap",
+                };
                 let tw = text.measure(FontKind::SansSemiBold, 16, ttl);
                 text.draw(fb, FontKind::SansSemiBold, 16, mx + (mw - tw) / 2, my + 22, ttl, pal.ink_primary, 255);
 
-                Self::draw_segmented(fb, text, mx + 28, my + 54, mw - 56, 30, &["Pair with Code", "Email & Password"], usize::from(*mode_direct), 0, max_y, pal);
+                let seg_opts: [&str; 2] = if tr { ["Kod ile Eşle", "E-posta & Parola"] } else { ["Pair with Code", "Email & Password"] };
+                Self::draw_segmented(fb, text, mx + 28, my + 54, mw - 56, 30, &seg_opts, usize::from(*mode_direct), 0, max_y, pal);
 
                 if !*mode_direct {
                     let (code, matrix) = match &self.account {
@@ -2782,8 +3029,8 @@ impl SettingsAppState {
                 draw_soft_shadow(fb, mx, my, mw, mh, pal.radius);
                 fill_vibrancy_glass(fb, blur, mx, my, mw, mh, pal.radius, pal.window_bg, 252, pal.border, pal.border_alpha);
 
-                text.draw(fb, FontKind::SansSemiBold, 15, mx + 22, my + 18, "Outgoing Telemetry Payload", pal.ink_primary, 255);
-                text.draw(fb, FontKind::SansRegular, 11, mx + 22, my + 39, "Exact JSON payload · Zero PII · Unlinked from Ammqr ID", pal.ink_secondary, 232);
+                text.draw(fb, FontKind::SansSemiBold, 15, mx + 22, my + 18, if tr { "Giden Telemetri Verisi" } else { "Outgoing Telemetry Payload" }, pal.ink_primary, 255);
+                text.draw(fb, FontKind::SansRegular, 11, mx + 22, my + 39, if tr { "Tam JSON içeriği · Sıfır kişisel veri · Ammqr Kimliğinden bağımsız" } else { "Exact JSON payload · Zero PII · Unlinked from Ammqr ID" }, pal.ink_secondary, 232);
 
                 fill_rounded_rect(fb, mx + 20, my + 62, mw - 40, mh - 124, 10.0, pal.input_bg, 255);
                 draw_rounded_border(fb, mx + 20, my + 62, mw - 40, mh - 124, 10.0, pal.card_border, pal.card_border_alpha);
@@ -2809,7 +3056,7 @@ impl SettingsAppState {
                     String::from("Telemetry is OFF  ·  0 bytes sent")
                 };
                 text.draw(fb, FontKind::SansRegular, 11, mx + 22, my + mh - 42, &byte_stat, pal.ink_secondary, 232);
-                Self::draw_pill_btn(fb, text, mx + mw - 102, my + mh - 50, 82, 30, "Done", true, 0, max_y, pal);
+                Self::draw_pill_btn(fb, text, mx + mw - 102, my + mh - 50, 82, 30, if tr { "Bitti" } else { "Done" }, true, 0, max_y, pal);
             }
         }
     }
@@ -2840,7 +3087,11 @@ impl SettingsAppState {
         if vis < 0.02 {
             return;
         }
-        let label = format!("Seal Unlocked — {}", toast.title);
+        let label = if self.last_locale.get() == 1 {
+            format!("Mühür Açıldı — {}", toast.title)
+        } else {
+            format!("Seal Unlocked — {}", toast.title)
+        };
         let tw = (text.measure(FontKind::SansMedium, 12, &label) + 46).clamp(220, 380);
         let slide_off = ((1.0 - enter_e) * 16.0).round() as i32;
         let tx = (right_x - tw + slide_off).max(16);

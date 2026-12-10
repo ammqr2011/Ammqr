@@ -3868,3 +3868,259 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
 pub fn synthesize_light_wallpaper(dst: &mut [u8; FB_LEN]) {
     synthesize_wallpaper_preset(0, dst);
 }
+
+/// Anti-aliased rounded rectangle filled with a smooth diagonal/horizontal gradient (`rgb_a -> rgb_b`)
+/// plus a crisp `1px` top specular refraction gleam (used for Calculator's `#0A84FF -> #06B6D4` `=` key).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_gradient_rect(
+    fb: &mut [u8; FB_LEN],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: f32,
+    rgb_a: u32,
+    rgb_b: u32,
+    alpha: u8,
+    top_gleam_alpha: u8,
+) {
+    if w <= 0 || h <= 0 || alpha == 0 {
+        return;
+    }
+    let ar = ((rgb_a >> 16) & 0xFF) as f32;
+    let ag = ((rgb_a >> 8) & 0xFF) as f32;
+    let ab = (rgb_a & 0xFF) as f32;
+    let br = ((rgb_b >> 16) & 0xFF) as f32;
+    let bg = ((rgb_b >> 8) & 0xFF) as f32;
+    let bb = (rgb_b & 0xFF) as f32;
+    let base_a = alpha as f32;
+
+    let x0 = x.max(0) as usize;
+    let y0 = y.max(0) as usize;
+    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
+    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+
+    let cx = x as f32 + w as f32 * 0.5;
+    let cy = y as f32 + h as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy);
+    let inv_w = 1.0 / (w.max(1) as f32);
+    let inv_h = 1.0 / (h.max(1) as f32);
+
+    for py in y0..y1 {
+        let pf_y = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let ty = ((py as i32 - y) as f32 * inv_h).clamp(0.0, 1.0);
+        let is_top = (py as i32 - y) == 1;
+        for px in x0..x1 {
+            let pf_x = px as f32 + 0.5;
+            let d = rounded_rect_sdf(pf_x, pf_y, cx, cy, hx, hy, r);
+            if d < 0.75 {
+                let tx = ((px as i32 - x) as f32 * inv_w).clamp(0.0, 1.0);
+                let t = (tx * 0.78 + ty * 0.22).clamp(0.0, 1.0);
+                let mut sr = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
+                let mut sg = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
+                let mut sb = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
+                if is_top && d < -1.0 && top_gleam_alpha > 0 {
+                    let ga = top_gleam_alpha as u32;
+                    let inv_g = 255 - ga;
+                    sr = (255 * ga + sr * inv_g) / 255;
+                    sg = (255 * ga + sg * inv_g) / 255;
+                    sb = (255 * ga + sb * inv_g) / 255;
+                }
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+            }
+        }
+    }
+}
+
+/// Anti-aliased line segment strictly clipped to `[clip_x0..clip_x1, clip_y0..clip_y1)` (used for 60 FPS function plotting).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_aa_line_clipped(
+    fb: &mut [u8; FB_LEN],
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    rgb: u32,
+    alpha: u8,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+) {
+    let cx0 = clip_x0.max(0);
+    let cy0 = clip_y0.max(0);
+    let cx1 = clip_x1.min(WIDTH as i32);
+    let cy1 = clip_y1.min(HEIGHT as i32);
+    if cx1 <= cx0 || cy1 <= cy0 || alpha == 0 {
+        return;
+    }
+    let sr = (rgb >> 16) & 0xFF;
+    let sg = (rgb >> 8) & 0xFF;
+    let sb = rgb & 0xFF;
+    let base_a = alpha as f32;
+
+    let pad = radius + 2.0;
+    let min_x = ((x0.min(x1) - pad).floor() as i32).max(cx0) as usize;
+    let max_x = ((x0.max(x1) + pad).ceil() as i32).min(cx1).max(min_x as i32) as usize;
+    let min_y = ((y0.min(y1) - pad).floor() as i32).max(cy0) as usize;
+    let max_y = ((y0.max(y1) + pad).ceil() as i32).min(cy1).max(min_y as i32) as usize;
+
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len_sq = vx * vx + vy * vy;
+
+    for py in min_y..max_y {
+        let pfy = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        for px in min_x..max_x {
+            let pfx = px as f32 + 0.5;
+            let t = if len_sq > 1e-4 {
+                (((pfx - x0) * vx + (pfy - y0) * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = x0 + t * vx;
+            let cy = y0 + t * vy;
+            let d = ((pfx - cx) * (pfx - cx) + (pfy - cy) * (pfy - cy)).sqrt() - radius;
+            if d < 0.75 {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+            }
+        }
+    }
+}
+
+/// Blits a real arbitrary `(src_w × src_h)` RGBA bitmap (e.g. an extracted PE `.rsrc` `RT_ICON` DIB)
+/// into a smooth anti-aliased squircle `(dst_x, dst_y, dst_sz, dst_sz)` with premultiplied-alpha
+/// bilinear filtering and a crisp `1px` specular glass rim.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgba_squircle_icon(
+    fb: &mut [u8; FB_LEN],
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_sz: i32,
+    rim_rgb: u32,
+    rim_alpha: u8,
+) {
+    if dst_sz <= 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let expected = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+    if src_rgba.len() < expected {
+        return;
+    }
+    if dst_sz >= 28 {
+        draw_subtle_shadow(fb, dst_x + 1, dst_y + 1, dst_sz - 2, dst_sz - 2, (dst_sz as f32) * 0.22, 6, 2, 54.0);
+    }
+    let x0 = dst_x.max(0) as usize;
+    let y0 = dst_y.max(0) as usize;
+    let x1 = (dst_x + dst_sz).min(WIDTH as i32).max(0) as usize;
+    let y1 = (dst_y + dst_sz).min(HEIGHT as i32).max(0) as usize;
+
+    let szf = dst_sz as f32;
+    let cx = dst_x as f32 + szf * 0.5;
+    let cy = dst_y as f32 + szf * 0.5;
+    let half = szf * 0.5;
+    let rad = (szf * 0.22).clamp(3.5, 16.0);
+    let max_sx = (src_w - 1) as f32;
+    let max_sy = (src_h - 1) as f32;
+    let sw = src_w as usize;
+
+    for py in y0..y1 {
+        let pfy = py as f32 + 0.5;
+        let row = py * WIDTH * 4;
+        let v = (((pfy - dst_y as f32) / szf).clamp(0.0, 1.0)) * max_sy;
+        let sy0 = (v.floor() as usize).min(sw.max(src_h as usize) - 1).min(src_h as usize - 1);
+        let sy1 = (sy0 + 1).min(src_h as usize - 1);
+        let fy = v - sy0 as f32;
+
+        for px in x0..x1 {
+            let pfx = px as f32 + 0.5;
+            let d = rounded_rect_sdf(pfx, pfy, cx, cy, half, half, rad);
+            if d >= 0.75 {
+                continue;
+            }
+            let mask_cov = (0.5 - d).clamp(0.0, 1.0);
+            let u = (((pfx - dst_x as f32) / szf).clamp(0.0, 1.0)) * max_sx;
+            let sx0 = (u.floor() as usize).min(sw - 1);
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let fx = u - sx0 as f32;
+
+            let sample = |sx: usize, sy: usize| -> (f32, f32, f32, f32) {
+                let off = (sy * sw + sx) * 4;
+                let a = src_rgba[off + 3] as f32 / 255.0;
+                (
+                    src_rgba[off] as f32 * a,
+                    src_rgba[off + 1] as f32 * a,
+                    src_rgba[off + 2] as f32 * a,
+                    a,
+                )
+            };
+            let p00 = sample(sx0, sy0);
+            let p10 = sample(sx1, sy0);
+            let p01 = sample(sx0, sy1);
+            let p11 = sample(sx1, sy1);
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let pa = p00.3 * w00 + p10.3 * w10 + p01.3 * w01 + p11.3 * w11;
+            if pa > 0.004 {
+                let pr = ((p00.0 * w00 + p10.0 * w10 + p01.0 * w01 + p11.0 * w11) / pa).clamp(0.0, 255.0) as u32;
+                let pg = ((p00.1 * w00 + p10.1 * w10 + p01.1 * w01 + p11.1 * w11) / pa).clamp(0.0, 255.0) as u32;
+                let pb = ((p00.2 * w00 + p10.2 * w10 + p01.2 * w01 + p11.2 * w11) / pa).clamp(0.0, 255.0) as u32;
+                let eff_a = (pa * mask_cov * 255.0).round().clamp(0.0, 255.0) as u32;
+                blend_px(fb, row + px * 4, pr, pg, pb, eff_a);
+            }
+        }
+    }
+    if rim_alpha > 0 {
+        draw_rounded_border(fb, dst_x, dst_y, dst_sz, dst_sz, rad, rim_rgb, rim_alpha);
+    }
+}
+
+/// Crisp anti-aliased vector Backspace keycap symbol (`⌫`) — zero missing-glyph fallback boxes.
+pub fn draw_sym_backspace(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    let tip_x = cx - 7.5;
+    let shoulder_x = cx - 3.2;
+    let right_x = cx + 7.2;
+    let top_y = cy - 5.0;
+    let bot_y = cy + 5.0;
+    draw_aa_line(fb, tip_x, cy, shoulder_x, top_y, 0.85, rgb, alpha);
+    draw_aa_line(fb, tip_x, cy, shoulder_x, bot_y, 0.85, rgb, alpha);
+    draw_aa_line(fb, shoulder_x, top_y, right_x, top_y, 0.85, rgb, alpha);
+    draw_aa_line(fb, shoulder_x, bot_y, right_x, bot_y, 0.85, rgb, alpha);
+    draw_aa_line(fb, right_x, top_y, right_x, bot_y, 0.85, rgb, alpha);
+    let x_cx = cx + 1.8;
+    draw_aa_line(fb, x_cx - 2.2, cy - 2.2, x_cx + 2.2, cy + 2.2, 0.85, rgb, alpha);
+    draw_aa_line(fb, x_cx + 2.2, cy - 2.2, x_cx - 2.2, cy + 2.2, 0.85, rgb, alpha);
+}
+
+/// Crisp anti-aliased vector Copy sheets symbol (`12×12`).
+pub fn draw_sym_copy(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    let x = cx.round() as i32;
+    let y = cy.round() as i32;
+    draw_rounded_border(fb, x - 5, y - 5, 8, 9, 2.0, rgb, (alpha as u32 * 72 / 100) as u8);
+    draw_rounded_border(fb, x - 2, y - 3, 8, 9, 2.0, rgb, alpha);
+}
+
+/// Crisp anti-aliased horizontal swap symbol (`⇄`) for Unit Converter.
+pub fn draw_sym_swap_h(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+    draw_aa_line(fb, cx - 5.5, cy - 2.5, cx + 5.0, cy - 2.5, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 2.5, cy - 4.8, cx + 5.2, cy - 2.5, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx + 2.5, cy - 0.2, cx + 5.2, cy - 2.5, 0.85, rgb, alpha);
+
+    draw_aa_line(fb, cx + 5.5, cy + 2.5, cx - 5.0, cy + 2.5, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 2.5, cy + 0.2, cx - 5.2, cy + 2.5, 0.85, rgb, alpha);
+    draw_aa_line(fb, cx - 2.5, cy + 4.8, cx - 5.2, cy + 2.5, 0.85, rgb, alpha);
+}

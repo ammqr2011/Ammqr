@@ -2,6 +2,20 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Box, LayoutGrid, Lock, Maximize2, Monitor, MousePointer2, RotateCcw, Search, Shield, Smartphone, Upload, Wifi } from 'lucide-react';
 import { ArchFrame } from '../components/CodexOrnaments';
 import { useI18n } from '../i18n/I18nContext';
+import LiveBottleWindow from '../components/LiveBottleWindow';
+import { WasmX86Surface } from '../components/WasmX86Surface';
+
+/** Identify real Windows binaries strictly by magic bytes (never by file name). */
+function sniffWindowsBinary(head: Uint8Array): { kind: 'pe' | 'msi'; machine: number } | null {
+  if (head.length >= 8 && head[0] === 0xd0 && head[1] === 0xcf && head[2] === 0x11 && head[3] === 0xe0 && head[4] === 0xa1 && head[5] === 0xb1 && head[6] === 0x1a && head[7] === 0xe1) {
+    return { kind: 'msi', machine: 0 };
+  }
+  if (head.length < 0x40 || head[0] !== 0x4d || head[1] !== 0x5a) return null;
+  const peOff = head[0x3c] | (head[0x3d] << 8) | (head[0x3e] << 16) | (head[0x3f] << 24);
+  if (peOff < 0 || peOff + 6 > head.length) return null;
+  if (head[peOff] !== 0x50 || head[peOff + 1] !== 0x45 || head[peOff + 2] !== 0 || head[peOff + 3] !== 0) return null;
+  return { kind: 'pe', machine: head[peOff + 4] | (head[peOff + 5] << 8) };
+}
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -108,6 +122,9 @@ export const TryLivePage: React.FC = () => {
     track: number;
   } | null>(null);
   const [dragOverExe, setDragOverExe] = useState(false);
+  const [bottleFile, setBottleFile] = useState<File | null>(null);
+  const [x86Probe, setX86Probe] = useState<{ filename: string; bytes: Uint8Array } | null>(null);
+  const [bottleInstalled, setBottleInstalled] = useState<string[]>([]);
   const [isMobileGuard, setIsMobileGuard] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.innerWidth < 768 && window.matchMedia?.('(pointer: coarse)').matches;
@@ -203,7 +220,7 @@ export const TryLivePage: React.FC = () => {
     let frameCount = 0;
     let fpsWindowStart = performance.now();
 
-    fetch('/live/ammqr-web-live.wasm?v=14.8.0', { headers: { Range: 'bytes=0-63' } })
+    fetch('/live/ammqr-web-live.wasm?v=15.0.0', { headers: { Range: 'bytes=0-63' } })
       .then((r) => {
         if (alive) setRangeOk(r.status === 206);
       })
@@ -225,7 +242,7 @@ export const TryLivePage: React.FC = () => {
     async function boot() {
       const t0 = performance.now();
       try {
-        const resp = await fetch('/live/ammqr-web-live.wasm?v=14.8.0');
+        const resp = await fetch('/live/ammqr-web-live.wasm?v=15.0.0');
         if (!resp.ok) throw new Error('WASM fetch failed');
         const bytes = await resp.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -1034,6 +1051,11 @@ export const TryLivePage: React.FC = () => {
     if (!ex) return;
     ensureWebAudio();
     try {
+      const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+      if (sniffWindowsBinary(head)) {
+        // Real Windows binary (by magic bytes): run it for real in a disposable server-side Wine64/WoW64 Bottle.
+        setBottleFile(file);
+      }
       const MAX_BYTES = 31 * 1024 * 1024;
       const slice = file.size > MAX_BYTES ? file.slice(0, MAX_BYTES) : file;
       const binBytes = new Uint8Array(await slice.arrayBuffer());
@@ -1236,7 +1258,7 @@ export const TryLivePage: React.FC = () => {
         <div
           ref={stageRef}
           className="wasm-stage"
-          style={dragOverExe ? { outline: '2px solid #38BDF8', boxShadow: '0 0 28px rgba(56,189,248,0.35)' } : undefined}
+          style={{ position: 'relative', ...(dragOverExe ? { outline: '2px solid #38BDF8', boxShadow: '0 0 28px rgba(56,189,248,0.35)' } : {}) }}
           onDragOver={(e) => {
             e.preventDefault();
             if (!dragOverExe) setDragOverExe(true);
@@ -1249,6 +1271,29 @@ export const TryLivePage: React.FC = () => {
             if (f) void importHostFileIntoWasm(f);
           }}
         >
+          {bottleFile && (
+            <div
+              style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,7,14,0.78)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}
+            >
+              <LiveBottleWindow
+                initialFile={bottleFile}
+                onClose={() => setBottleFile(null)}
+                onProgramInstalled={(prog) => setBottleInstalled((cur) => (cur.includes(prog.winPath) ? cur : [...cur, prog.winPath]))}
+              />
+            </div>
+          )}
+          {x86Probe && (
+            <div style={{ position: 'absolute', inset: 0, zIndex: 41, background: 'rgba(3,7,14,0.86)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+              <WasmX86Surface
+                filename={x86Probe.filename}
+                binary={x86Probe.bytes}
+                assetBaseUrl="/live/v86"
+                mode="window"
+                onClose={() => setX86Probe(null)}
+                onEscalateToTierB={() => setX86Probe(null)}
+              />
+            </div>
+          )}
           {isMobileGuard ? (
             <div
               style={{

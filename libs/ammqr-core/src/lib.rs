@@ -66,6 +66,7 @@ pub mod linux_compat_v2;
 pub mod lockdep;
 pub mod media_hv;
 pub mod mm;
+pub mod msi_cfb;
 pub mod net_unix_nl;
 pub mod net_vsock;
 pub mod netstack;

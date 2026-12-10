@@ -1,0 +1,54 @@
+# Local & Self-Hosted Docker Compose stack for ammqr.org/try Live Wine Bottle Bridge.
+#
+# Usage (from web-ammqr-org/bridge):
+#   docker compose build
+#   docker compose up -d bottle-broker
+#
+# Security:
+#   - Binds strictly to 127.0.0.1:4490 so only the local Express app (express-proxy.mjs)
+#     or local Nginx reverse proxy can reach the broker.
+#   - Every spawned Wine session container runs with `--network none`, `--cap-drop ALL`,
+#     `--security-opt no-new-privileges`, `--user 10001:10001`, memory/swap cap, CPU quota, and PID limit.
+
+services:
+  bottle-session-image:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PREWARM_VERBS: "corefonts"
+        STRICT_PREWARM: "0"
+    image: ammqr-bottle-session:latest
+    entrypoint: ["/bin/true"]
+    restart: "no"
+
+  bottle-broker:
+    build:
+      context: ./broker
+      dockerfile: Dockerfile
+    image: ammqr-bottle-broker:latest
+    container_name: ammqr-bottle-broker
+    depends_on:
+      bottle-session-image:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:4490:4490"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      BRIDGE_HOST: "0.0.0.0"
+      BRIDGE_PORT: "4490"
+      BRIDGE_SESSION_IMAGE: "ammqr-bottle-session:latest"
+      BRIDGE_PREFIX_MODE: "layer"
+      BRIDGE_CONTAINER_NETWORK: "none"
+      BRIDGE_CONTAINER_MEMORY_MB: "1536"
+      BRIDGE_CONTAINER_CPUS: "1.5"
+      BRIDGE_CONTAINER_PIDS: "256"
+      BRIDGE_MAX_SESSIONS: "4"
+      BRIDGE_MAX_SESSIONS_PER_IP: "2"
+      BRIDGE_SESSION_TTL_SEC: "300"
+      BRIDGE_FPS: "30"
+      BRIDGE_JPEG_QUALITY: "6"
+      BRIDGE_TRUST_PROXY_HOPS: "1"
+      BRIDGE_ALLOWED_ORIGINS: "https://ammqr.org,https://www.ammqr.org,http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:4173,http://127.0.0.1:4173,http://localhost:4490,http://127.0.0.1:4490"
+    restart: unless-stopped

@@ -204,8 +204,10 @@ impl DomTree {
                 }
             }
             NodeKind::Element { tag, attrs, .. } => {
-                // Skip unsafe script/foreignObject elements inside SVG
-                if matches!(tag.as_str(), "script" | "foreignobject") {
+                // Skip unsafe script/foreignObject or legacy IE8 external <image>/<img> fallbacks inside SVG
+                if matches!(tag.as_str(), "script" | "foreignobject" | "img")
+                    || (tag == "image" && !attrs.values().any(|v| v.starts_with("data:")))
+                {
                     return;
                 }
                 let canonical_tag = match tag.as_str() {
@@ -330,14 +332,105 @@ impl DomTree {
         String::from("New Tab")
     }
 
-    /// Replaces the children of an element by parsing an HTML fragment (`element.innerHTML = ...`).
+    /// Discovers the best `<link rel="icon" | "shortcut icon" | "apple-touch-icon" href="...">` in `<head>`.
+    pub fn discover_favicon_href(&self) -> Option<String> {
+        let mut fallback: Option<String> = None;
+        for n in &self.nodes {
+            if n.tag() != Some("link") {
+                continue;
+            }
+            let Some(rel) = n.attr("rel") else { continue };
+            let rel_low = rel.to_ascii_lowercase();
+            let is_icon = rel_low
+                .split_whitespace()
+                .any(|tok| tok == "icon" || tok == "apple-touch-icon")
+                || rel_low.contains("shortcut icon");
+            if !is_icon {
+                continue;
+            }
+            let Some(href) = n.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let typ = n.attr("type").unwrap_or("").to_ascii_lowercase();
+            // Prefer SVG or PNG icons first when multiple `<link rel="icon">` tags exist
+            if typ.contains("svg") || typ.contains("png") || href.ends_with(".svg") || href.ends_with(".png") {
+                return Some(href.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(href.to_string());
+            }
+        }
+        fallback
+    }
+
+    /// Detaches `child` from its current parent (used by `html5ever::TreeSink` adoption agency).
+    pub fn detach_node(&mut self, child: usize) {
+        if let Some(old_parent) = self.nodes.get(child).and_then(|n| n.parent)
+            && let Some(p) = self.nodes.get_mut(old_parent)
+        {
+            p.children.retain(|&c| c != child);
+        }
+        if let Some(c) = self.nodes.get_mut(child) {
+            c.parent = None;
+        }
+    }
+
+    /// Appends an existing arena node `child` under `parent` (preventing ancestor cycles).
+    pub fn append_existing(&mut self, parent: usize, child: usize) {
+        if parent == child || parent >= self.nodes.len() || child >= self.nodes.len() {
+            return;
+        }
+        // Guard against ancestor cycles
+        let mut cur = Some(parent);
+        while let Some(id) = cur {
+            if id == child {
+                return;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+        }
+        self.detach_node(child);
+        self.nodes[child].parent = Some(parent);
+        self.nodes[parent].children.push(child);
+    }
+
+    /// Inserts an existing arena node `child` under `parent` immediately before `before_sibling`.
+    pub fn insert_existing_before(&mut self, parent: usize, child: usize, before_sibling: usize) {
+        if parent == child || parent >= self.nodes.len() || child >= self.nodes.len() {
+            return;
+        }
+        let mut cur = Some(parent);
+        while let Some(id) = cur {
+            if id == child {
+                return;
+            }
+            cur = self.nodes.get(id).and_then(|n| n.parent);
+        }
+        self.detach_node(child);
+        self.nodes[child].parent = Some(parent);
+        if let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == before_sibling) {
+            self.nodes[parent].children.insert(pos, child);
+        } else {
+            self.nodes[parent].children.push(child);
+        }
+    }
+
+    /// Replaces the children of an element by parsing an HTML5 fragment (`element.innerHTML = ...`).
     pub fn set_inner_html(&mut self, target_nid: usize, html_fragment: &str) {
         if target_nid >= self.nodes.len() {
             return;
         }
+        let ctx_tag = self.nodes[target_nid].tag().unwrap_or("div").to_string();
         self.nodes[target_nid].children.clear();
-        let sub = parse_html5(html_fragment);
-        self.import_children_from(&sub, 0, target_nid);
+        let sub = parse_html5_fragment(&ctx_tag, html_fragment);
+        // `html5ever::parse_fragment` wraps fragment nodes inside a synthetic `<html>` child of Document (0)
+        let src_root = if sub.nodes[0].children.len() == 1
+            && sub.nodes[sub.nodes[0].children[0]].tag() == Some("html")
+        {
+            sub.nodes[0].children[0]
+        } else {
+            0
+        };
+        self.import_children_from(&sub, src_root, target_nid);
     }
 
     /// Replaces the text content of the element with `id == target_id` (`el.textContent = ...`).
@@ -624,6 +717,285 @@ fn extract_quoted_arg(s: &str) -> Option<(&str, &str)> {
     Some((&rest[..end], &rest[end + 1..]))
 }
 
+#[cfg(not(target_os = "none"))]
+mod html5ever_bridge {
+    use std::borrow::Cow;
+    use std::cell::RefCell;
+
+    use html5ever::interface::{Attribute, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
+    use html5ever::tendril::{StrTendril, TendrilSink};
+    use html5ever::{LocalName, Namespace, ParseOpts, QualName, namespace_url, ns, parse_document, parse_fragment};
+
+    use super::{BTreeMap, DomTree, NodeKind, String, ToString, Vec};
+
+    struct Html5EverSink {
+        tree: RefCell<DomTree>,
+        qual_names: RefCell<Vec<Option<QualName>>>,
+        is_non_tree: RefCell<Vec<bool>>,
+    }
+
+    impl Html5EverSink {
+        fn new() -> Self {
+            Self {
+                tree: RefCell::new(DomTree::new()),
+                qual_names: RefCell::new(alloc::vec![None]),
+                is_non_tree: RefCell::new(alloc::vec![false]),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct OwnedElemName(QualName);
+
+    impl ElemName for OwnedElemName {
+        fn ns(&self) -> &Namespace {
+            &self.0.ns
+        }
+
+        fn local_name(&self) -> &LocalName {
+            &self.0.local
+        }
+    }
+
+    impl TreeSink for Html5EverSink {
+        type Handle = usize;
+        type Output = DomTree;
+        type ElemName<'a> = OwnedElemName where Self: 'a;
+
+        fn finish(self) -> DomTree {
+            self.tree.into_inner()
+        }
+
+        fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+        fn get_document(&self) -> usize {
+            0
+        }
+
+        fn elem_name<'a>(&'a self, target: &'a usize) -> OwnedElemName {
+            let qn = self
+                .qual_names
+                .borrow()
+                .get(*target)
+                .and_then(|o| o.clone())
+                .unwrap_or_else(|| QualName::new(None, ns!(html), LocalName::from("div")));
+            OwnedElemName(qn)
+        }
+
+        fn create_element(&self, name: QualName, attrs: Vec<Attribute>, _flags: ElementFlags) -> usize {
+            let mut tree = self.tree.borrow_mut();
+            let tag = name.local.as_ref().to_ascii_lowercase();
+            let mut attr_map = BTreeMap::new();
+            for a in attrs {
+                let k = a.name.local.as_ref().to_ascii_lowercase();
+                attr_map.insert(k, a.value.to_string());
+            }
+            let classes: Vec<String> = attr_map
+                .get("class")
+                .map(|c| c.split_whitespace().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            let id = tree.nodes.len();
+            tree.nodes.push(super::DomNode {
+                id,
+                parent: None,
+                kind: NodeKind::Element {
+                    tag,
+                    attrs: attr_map,
+                    classes,
+                },
+                children: Vec::new(),
+            });
+            let mut qn = self.qual_names.borrow_mut();
+            if qn.len() <= id {
+                qn.resize(id + 1, None);
+            }
+            qn[id] = Some(name);
+            let mut nt = self.is_non_tree.borrow_mut();
+            if nt.len() <= id {
+                nt.resize(id + 1, false);
+            }
+            id
+        }
+
+        fn create_comment(&self, _text: StrTendril) -> usize {
+            let mut tree = self.tree.borrow_mut();
+            let id = tree.nodes.len();
+            tree.nodes.push(super::DomNode {
+                id,
+                parent: None,
+                kind: NodeKind::Text(String::new()),
+                children: Vec::new(),
+            });
+            self.qual_names.borrow_mut().resize(id + 1, None);
+            let mut nt = self.is_non_tree.borrow_mut();
+            if nt.len() <= id {
+                nt.resize(id + 1, false);
+            }
+            nt[id] = true;
+            id
+        }
+
+        fn create_pi(&self, _target: StrTendril, data: StrTendril) -> usize {
+            self.create_comment(data)
+        }
+
+        fn append(&self, parent: &usize, child: NodeOrText<usize>) {
+            match child {
+                NodeOrText::AppendNode(cid) => {
+                    if self.is_non_tree.borrow().get(cid).copied().unwrap_or(false) {
+                        return;
+                    }
+                    self.tree.borrow_mut().append_existing(*parent, cid);
+                }
+                NodeOrText::AppendText(txt) => {
+                    let mut tree = self.tree.borrow_mut();
+                    if let Some(&last) = tree.nodes[*parent].children.last()
+                        && let NodeKind::Text(existing) = &mut tree.nodes[last].kind
+                    {
+                        existing.push_str(&txt);
+                        return;
+                    }
+                    let id = tree.push_node(*parent, NodeKind::Text(txt.to_string()));
+                    self.qual_names.borrow_mut().resize(id + 1, None);
+                    self.is_non_tree.borrow_mut().resize(id + 1, false);
+                }
+            }
+        }
+
+        fn append_based_on_parent_node(
+            &self,
+            element: &usize,
+            prev_element: &usize,
+            child: NodeOrText<usize>,
+        ) {
+            let has_parent = self.tree.borrow().nodes[*element].parent.is_some();
+            if has_parent {
+                self.append_before_sibling(element, child);
+            } else {
+                self.append(prev_element, child);
+            }
+        }
+
+        fn append_doctype_to_document(
+            &self,
+            _name: StrTendril,
+            _public_id: StrTendril,
+            _system_id: StrTendril,
+        ) {
+        }
+
+        fn get_template_contents(&self, target: &usize) -> usize {
+            *target
+        }
+
+        fn same_node(&self, x: &usize, y: &usize) -> bool {
+            x == y
+        }
+
+        fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+        fn append_before_sibling(&self, sibling: &usize, new_node: NodeOrText<usize>) {
+            let parent_opt = self.tree.borrow().nodes[*sibling].parent;
+            let Some(parent) = parent_opt else {
+                return;
+            };
+            match new_node {
+                NodeOrText::AppendNode(cid) => {
+                    if self.is_non_tree.borrow().get(cid).copied().unwrap_or(false) {
+                        return;
+                    }
+                    self.tree.borrow_mut().insert_existing_before(parent, cid, *sibling);
+                }
+                NodeOrText::AppendText(txt) => {
+                    let mut tree = self.tree.borrow_mut();
+                    let id = tree.nodes.len();
+                    tree.nodes.push(super::DomNode {
+                        id,
+                        parent: None,
+                        kind: NodeKind::Text(txt.to_string()),
+                        children: Vec::new(),
+                    });
+                    self.qual_names.borrow_mut().resize(id + 1, None);
+                    self.is_non_tree.borrow_mut().resize(id + 1, false);
+                    tree.insert_existing_before(parent, id, *sibling);
+                }
+            }
+        }
+
+        fn add_attrs_if_missing(&self, target: &usize, attrs: Vec<Attribute>) {
+            let mut tree = self.tree.borrow_mut();
+            if let Some(super::DomNode {
+                kind: NodeKind::Element { attrs: map, classes, .. },
+                ..
+            }) = tree.nodes.get_mut(*target)
+            {
+                for a in attrs {
+                    let k = a.name.local.as_ref().to_ascii_lowercase();
+                    if !map.contains_key(&k) {
+                        let val = a.value.to_string();
+                        if k == "class" {
+                            *classes = val.split_whitespace().map(ToString::to_string).collect();
+                        }
+                        map.insert(k, val);
+                    }
+                }
+            }
+        }
+
+        fn remove_from_parent(&self, target: &usize) {
+            self.tree.borrow_mut().detach_node(*target);
+        }
+
+        fn reparent_children(&self, node: &usize, new_parent: &usize) {
+            let mut tree = self.tree.borrow_mut();
+            let children = tree.nodes[*node].children.clone();
+            for c in children {
+                tree.append_existing(*new_parent, c);
+            }
+        }
+    }
+
+    pub fn parse_full_document(raw_input: &str) -> DomTree {
+        let input = raw_input.trim_start_matches('\u{FEFF}');
+        let mut opts = ParseOpts::default();
+        opts.tree_builder.scripting_enabled = true;
+        parse_document(Html5EverSink::new(), opts).one(input)
+    }
+
+    pub fn parse_fragment_in_context(context_tag: &str, html_fragment: &str) -> DomTree {
+        let mut opts = ParseOpts::default();
+        opts.tree_builder.scripting_enabled = true;
+        let ctx = QualName::new(None, ns!(html), LocalName::from(context_tag.to_ascii_lowercase()));
+        parse_fragment(Html5EverSink::new(), opts, ctx, Vec::new()).one(html_fragment)
+    }
+}
+
+/// Real WHATWG HTML5 state-machine tokenizer & tree builder powered by Servo `html5ever`
+/// (with `#![no_std]` fallback only on bare-metal `target_os = "none"`).
+pub fn parse_html5(raw_input: &str) -> DomTree {
+    #[cfg(not(target_os = "none"))]
+    {
+        html5ever_bridge::parse_full_document(raw_input)
+    }
+    #[cfg(target_os = "none")]
+    {
+        parse_html5_nostd(raw_input)
+    }
+}
+
+pub fn parse_html5_fragment(context_tag: &str, html_fragment: &str) -> DomTree {
+    #[cfg(not(target_os = "none"))]
+    {
+        html5ever_bridge::parse_fragment_in_context(context_tag, html_fragment)
+    }
+    #[cfg(target_os = "none")]
+    {
+        let _ = context_tag;
+        parse_html5_nostd(html_fragment)
+    }
+}
+
+#[cfg(target_os = "none")]
 fn is_void_tag(tag: &str) -> bool {
     matches!(
         tag,
@@ -651,12 +1023,13 @@ fn is_void_tag(tag: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "none")]
 fn is_raw_text_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "textarea" | "title" | "noscript" | "template")
 }
 
-/// Fault-tolerant HTML5 tokenizer & tree builder (zero panics, UTF-8 safe).
-pub fn parse_html5(raw_input: &str) -> DomTree {
+#[cfg(target_os = "none")]
+fn parse_html5_nostd(raw_input: &str) -> DomTree {
     let input = raw_input.trim_start_matches('\u{FEFF}');
     let mut tree = DomTree::new();
     let mut stack: Vec<usize> = vec![0];
@@ -857,6 +1230,7 @@ pub fn parse_html5(raw_input: &str) -> DomTree {
     tree
 }
 
+#[cfg(target_os = "none")]
 fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
     let hb = haystack.as_bytes();
     let nb = needle_lower.as_bytes();

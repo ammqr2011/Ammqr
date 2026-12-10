@@ -46,6 +46,7 @@ pub struct LayoutResult {
     pub hit_targets: Vec<HitTarget>,
     pub anchor_offsets: BTreeMap<String, i32>,
     pub inline_svgs: Vec<(String, String)>,
+    pub rasterized_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
     pub diagnostics: Vec<RenderDiagnostic>,
 }
 
@@ -142,7 +143,10 @@ struct LayoutCtx<'a> {
     hits: Vec<HitTarget>,
     anchor_offsets: BTreeMap<String, i32>,
     inline_svgs: Vec<(String, String)>,
+    rasterized_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
     diagnostics: Vec<RenderDiagnostic>,
+    measure_cache: BTreeMap<(usize, i32), i32>,
+    dry_run: bool,
 }
 
 pub fn layout_and_paint(
@@ -176,7 +180,10 @@ pub fn layout_and_paint(
         hits: Vec::new(),
         anchor_offsets: BTreeMap::new(),
         inline_svgs: Vec::new(),
+        rasterized_images: BTreeMap::new(),
         diagnostics: Vec::new(),
+        measure_cache: BTreeMap::new(),
+        dry_run: false,
     };
 
     let root_nid = body_nid.or(html_nid).unwrap_or(0);
@@ -209,6 +216,7 @@ pub fn layout_and_paint(
         hit_targets: ctx.hits,
         anchor_offsets: ctx.anchor_offsets,
         inline_svgs: ctx.inline_svgs,
+        rasterized_images: ctx.rasterized_images,
         diagnostics: ctx.diagnostics,
     }
 }
@@ -1104,6 +1112,14 @@ impl<'a> LayoutCtx<'a> {
         } else {
             0
         };
+        if !self.dry_run
+            && resolved.starts_with("data:image/")
+            && !self.image_dims.contains_key(&resolved)
+            && !self.rasterized_images.contains_key(&resolved)
+            && let Some(dec) = crate::raster::decode_data_uri_rgba(&resolved, 512)
+        {
+            self.rasterized_images.insert(resolved.clone(), dec);
+        }
         self.paint.push(PaintOp::DrawImage {
             x,
             y,
@@ -1130,6 +1146,31 @@ impl<'a> LayoutCtx<'a> {
         }
     }
 
+    fn measure_subtree_height(&mut self, cid: usize, parent_st: &ComputedStyle, box_w: i32) -> i32 {
+        let clamped_w = box_w.max(1);
+        if let Some(&cached) = self.measure_cache.get(&(cid, clamped_w)) {
+            return cached;
+        }
+        let saved_dry = self.dry_run;
+        self.dry_run = true;
+        let op_len = self.paint.ops.len();
+        let hit_len = self.hits.len();
+        let svg_len = self.inline_svgs.len();
+        let diag_len = self.diagnostics.len();
+        let mut dummy_y = 0i32;
+        self.layout_node_with_box(cid, parent_st, 0, &mut dummy_y, clamped_w, None, Some((0, clamped_w, None)));
+        self.paint.ops.truncate(op_len);
+        self.hits.truncate(hit_len);
+        self.inline_svgs.truncate(svg_len);
+        self.diagnostics.truncate(diag_len);
+        self.dry_run = saved_dry;
+        let h = dummy_y.max(0);
+        if self.measure_cache.len() < 4096 {
+            self.measure_cache.insert((cid, clamped_w), h);
+        }
+        h
+    }
+
     fn layout_node(
         &mut self,
         nid: usize,
@@ -1139,17 +1180,35 @@ impl<'a> LayoutCtx<'a> {
         avail_w: i32,
         inherited_href: Option<&str>,
     ) {
+        self.layout_node_with_box(nid, parent_st, x, y, avail_w, inherited_href, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_node_with_box(
+        &mut self,
+        nid: usize,
+        parent_st: &ComputedStyle,
+        x: i32,
+        y: &mut i32,
+        avail_w: i32,
+        inherited_href: Option<&str>,
+        taffy_box: Option<(i32, i32, Option<i32>)>,
+    ) {
         let node = &self.dom.nodes[nid];
         match &node.kind {
             NodeKind::Document => {
                 self.layout_children_flow(nid, parent_st, x, y, avail_w, inherited_href);
             }
             NodeKind::Text(t) => {
+                let (tx, tw) = match taffy_box {
+                    Some((px, pw, _)) => (px, pw.max(1)),
+                    None => (x, avail_w),
+                };
                 let disp = if parent_st.text_upper { t.to_uppercase() } else { t.clone() };
                 let bold = parent_st.font_weight >= 600;
                 let (lines, th) = wrap_text_lines(
                     &disp,
-                    avail_w,
+                    tw,
                     parent_st.font_size,
                     bold,
                     parent_st.monospace,
@@ -1159,9 +1218,9 @@ impl<'a> LayoutCtx<'a> {
                 let lh = if lines.is_empty() { 0 } else { th / (lines.len() as i32) };
                 for (li, ln) in lines.into_iter().enumerate() {
                     self.paint.push(PaintOp::DrawText {
-                        x,
+                        x: tx,
                         y: *y + (li as i32) * lh,
-                        max_w: avail_w,
+                        max_w: tw,
                         text: ln,
                         color: parent_st.color,
                         font_size: parent_st.font_size,
@@ -1181,30 +1240,58 @@ impl<'a> LayoutCtx<'a> {
                 if tag == "center" {
                     st.text_align = TextAlign::Center;
                 }
-                if let Some(id_str) = node.dom_id() {
-                    self.anchor_offsets.entry(id_str.to_string()).or_insert(*y);
+                let (mar_t_eff, mar_b_eff) = if taffy_box.is_some() { (0, 0) } else { (st.mar_t, st.mar_b) };
+                if !self.dry_run {
+                    if let Some(id_str) = node.dom_id() {
+                        self.anchor_offsets.entry(id_str.to_string()).or_insert(*y);
+                    }
+                    if tag == "a"
+                        && let Some(name_str) = node.attr("name")
+                        && !name_str.is_empty()
+                    {
+                        self.anchor_offsets.entry(name_str.to_string()).or_insert(*y);
+                    }
                 }
-                if tag == "a"
-                    && let Some(name_str) = node.attr("name")
-                    && !name_str.is_empty()
-                {
-                    self.anchor_offsets.entry(name_str.to_string()).or_insert(*y);
-                }
-                // Hacker News crisp upvote triangle (`<div class="votearrow">`)
+                // Hacker News crisp anti-aliased upvote triangle (`<div class="votearrow">`)
                 if node.has_class("votearrow") {
-                    self.paint.push(PaintOp::DrawText {
-                        x,
-                        y: *y,
-                        max_w: 16,
-                        text: String::from("▲"),
-                        color: Rgba::rgb(0x828282),
-                        font_size: 10,
-                        bold: false,
-                        monospace: false,
-                        underline: false,
-                        align: TextAlign::Left,
-                    });
-                    *y += 14;
+                    const VOTE_KEY: &str = "svg://builtin/votearrow";
+                    const VOTE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" width=\"10\" height=\"10\"><polygon points=\"5,1 9.5,9 0.5,9\" fill=\"#828282\"/></svg>";
+                    if !self.dry_run && !self.rasterized_images.contains_key(VOTE_KEY) {
+                        if let Some(dec) = crate::raster::rasterize_svg_rgba(VOTE_SVG, 10, 10) {
+                            self.rasterized_images.insert(String::from(VOTE_KEY), dec);
+                        }
+                    }
+                    let vx = if parent_st.text_align == TextAlign::Center && avail_w > 10 {
+                        x + (avail_w - 10) / 2
+                    } else {
+                        x + 2
+                    };
+                    if self.rasterized_images.contains_key(VOTE_KEY) {
+                        self.paint.push(PaintOp::DrawImage {
+                            x: vx,
+                            y: *y + 2,
+                            w: 10,
+                            h: 10,
+                            radius: 0,
+                            resolved_url: String::from(VOTE_KEY),
+                            alt: String::from("▲"),
+                            object_cover: false,
+                        });
+                    } else {
+                        self.paint.push(PaintOp::DrawText {
+                            x: vx,
+                            y: *y,
+                            max_w: 14,
+                            text: String::from("^"),
+                            color: Rgba::rgb(0x828282),
+                            font_size: 11,
+                            bold: true,
+                            monospace: false,
+                            underline: false,
+                            align: TextAlign::Left,
+                        });
+                    }
+                    *y += 13;
                     return;
                 }
                 // `display: contents` renders children directly into the parent flow without creating a box!
@@ -1217,32 +1304,43 @@ impl<'a> LayoutCtx<'a> {
                     return;
                 }
                 if tag == "hr" {
-                    *y += st.mar_t;
+                    *y += mar_t_eff;
+                    let (hx, hw) = match taffy_box {
+                        Some((px, pw, _)) => (px, pw.max(1)),
+                        None => (x, avail_w),
+                    };
                     self.paint.push(PaintOp::BorderSide {
-                        x,
+                        x: hx,
                         y: *y,
-                        w: avail_w,
+                        w: hw,
                         h: 1,
-                        color: st.border_color.unwrap_or(Rgba::rgb(0xE2E8F0)),
+                        color: st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1)),
                     });
-                    *y += 1 + st.mar_b;
+                    *y += 1 + mar_b_eff;
                     return;
                 }
                 if let Some(icon_name) = node.data_lucide() {
                     let sz = st.width_px.or(st.height_px).unwrap_or(16).clamp(12, 28);
+                    let ix = taffy_box.map(|(px, _, _)| px).unwrap_or(x);
                     self.paint.push(PaintOp::DrawLucideIcon {
-                        x,
+                        x: ix,
                         y: *y,
                         size: sz,
                         name: icon_name.to_string(),
                         color: st.color,
                     });
-                    *y += sz + 2;
+                    *y += sz + if taffy_box.is_some() { 0 } else { 2 };
                     return;
                 }
                 if tag == "svg" {
                     let (sw, sh) = parse_svg_dims(node, &st);
-                    let sx_box = if (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) && sw < avail_w {
+                    let sx_box = if let Some((px, pw, _)) = taffy_box {
+                        if sw < pw && (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) {
+                            px + (pw - sw) / 2
+                        } else {
+                            px
+                        }
+                    } else if (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) && sw < avail_w {
                         x + (avail_w - sw) / 2
                     } else {
                         x
@@ -1261,8 +1359,15 @@ impl<'a> LayoutCtx<'a> {
                             existing_k.clone()
                         } else {
                             let k = format!("svg://inline/{nid}");
-                            if self.inline_svgs.len() < 128 {
-                                self.inline_svgs.push((k.clone(), xml));
+                            if !self.dry_run {
+                                if !self.rasterized_images.contains_key(&k)
+                                    && let Some(dec) = crate::raster::rasterize_svg_rgba(&xml, sw as u32, sh as u32)
+                                {
+                                    self.rasterized_images.insert(k.clone(), dec);
+                                }
+                                if self.inline_svgs.len() < 128 {
+                                    self.inline_svgs.push((k.clone(), xml));
+                                }
                             }
                             k
                         };
@@ -1290,16 +1395,16 @@ impl<'a> LayoutCtx<'a> {
                                 h: sh,
                             });
                         }
-                        if self.diagnostics.len() < 48 {
+                        if !self.dry_run && self.diagnostics.len() < 48 {
                             self.diagnostics.push(RenderDiagnostic {
                                 kind: String::from("InlineSVG"),
                                 severity: 0,
                                 element: format!("<svg {sw}x{sh}>"),
-                                detail: String::from("Complex vector paths queued to native SVG rasterizer"),
+                                detail: String::from("Complex vector paths rasterized via resvg + tiny-skia"),
                                 auto_healed: true,
                             });
                         }
-                        *y += sh + 2;
+                        *y += sh + if taffy_box.is_some() { 0 } else { 2 };
                         return;
                     }
                     let svg_key = format!("svg://inline/{nid}");
@@ -1360,8 +1465,15 @@ impl<'a> LayoutCtx<'a> {
                     }
                     if !drew_primitive {
                         let xml = self.dom.serialize_svg_standalone(nid, &col_hex, sw, sh);
-                        if !self.inline_svgs.iter().any(|(k, _)| k == &svg_key) && self.inline_svgs.len() < 48 {
-                            self.inline_svgs.push((svg_key.clone(), xml));
+                        if !self.dry_run {
+                            if !self.rasterized_images.contains_key(&svg_key)
+                                && let Some(dec) = crate::raster::rasterize_svg_rgba(&xml, sw as u32, sh as u32)
+                            {
+                                self.rasterized_images.insert(svg_key.clone(), dec);
+                            }
+                            if !self.inline_svgs.iter().any(|(k, _)| k == &svg_key) && self.inline_svgs.len() < 48 {
+                                self.inline_svgs.push((svg_key.clone(), xml));
+                            }
                         }
                         self.paint.push(PaintOp::DrawImage {
                             x: sx_box,
@@ -1374,44 +1486,39 @@ impl<'a> LayoutCtx<'a> {
                             object_cover: false,
                         });
                     }
-                    *y += sh + 2;
+                    *y += sh + if taffy_box.is_some() { 0 } else { 2 };
                     return;
                 }
 
-                // Real `<table>` -> `<tr>` -> `<td>`/`<th>` multi-column row-aligned table layout (supports nested tables, colspan, intrinsic widths, links, images & `bgcolor`!)
+                // Real W3C `<table>` -> `<tr>` -> `<td>`/`<th>` unified multi-row column-aligned table solver
+                // (supports nested tables, `cellspacing`, `cellpadding`, `colspan`, `%` & `px` widths, shrink-to-fit tables, `<tr bgcolor>`, spacer rows!)
                 if tag == "table" {
-                    *y += st.mar_t;
-                    let mut tw = if let Some(wpx) = st.width_px {
-                        wpx.min(avail_w)
-                    } else if let Some(pct) = st.width_pct {
-                        (((avail_w as f32) * pct / 100.0) as i32).clamp(24, avail_w.max(24))
-                    } else {
-                        (avail_w - st.mar_l - st.mar_r).max(24)
-                    };
-                    if let Some(mw) = st.max_width_px {
-                        tw = tw.min(mw);
-                    }
-                    tw = tw.max(24);
-                    let tx = if (st.margin_auto_x || node.attr("align").is_some_and(|a| a.eq_ignore_ascii_case("center")) || parent_st.text_align == TextAlign::Center) && tw < avail_w {
-                        x + (avail_w - tw) / 2
-                    } else {
-                        x + st.mar_l
-                    };
-                    let has_table_border = st.border_b > 0 || st.border_t > 0 || node.attr("border").is_some_and(|b| b != "0");
-                    let table_start_y = *y;
-                    let table_bg_slot = self.paint.ops.len();
-                    if st.bg.is_some_and(|c| c.a > 0) {
-                        self.paint.push(PaintOp::FillRect { x: tx, y: table_start_y, w: tw, h: 0, color: Rgba::TRANSPARENT });
-                    }
-                    let mut rows: Vec<usize> = Vec::new();
-                    collect_table_rows(self.dom, nid, &mut rows);
-                    for rid in rows {
+                    *y += mar_t_eff;
+                    let max_tw = taffy_box.map(|(_, pw, _)| pw).unwrap_or((avail_w - st.mar_l - st.mar_r).max(24));
+                    let cellspacing = node
+                        .attr("cellspacing")
+                        .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
+                        .unwrap_or(if node.attr("border").is_some_and(|b| b != "0") { 2 } else { 0 })
+                        .clamp(0, 16);
+                    let cellpadding = node
+                        .attr("cellpadding")
+                        .and_then(|s| s.trim_end_matches("px").parse::<i32>().ok())
+                        .unwrap_or(1)
+                        .clamp(0, 24);
+
+                    let mut raw_rows: Vec<usize> = Vec::new();
+                    collect_table_rows(self.dom, nid, &mut raw_rows);
+
+                    // Pass 1: discover column count and aggregate unified per-column width constraints across ALL rows!
+                    let mut visible_rows: Vec<(usize, ComputedStyle, Vec<usize>)> = Vec::with_capacity(raw_rows.len());
+                    let mut num_cols = 0usize;
+                    let mut has_pct_col = false;
+                    for rid in raw_rows {
                         let mut r_st = self.styles.compute_style(self.dom, rid, Some(&st));
                         if r_st.display == Display::None {
                             continue;
                         }
-                        // Default table cells to left-aligned unless row/cell explicitly specifies align
-                        if node.attr("align").is_none() && r_st.text_align == TextAlign::Center {
+                        if node.attr("align").is_none() && r_st.text_align == TextAlign::Center && self.dom.nodes[rid].attr("align").is_none() {
                             r_st.text_align = TextAlign::Left;
                         }
                         let cells: Vec<usize> = self.dom.nodes[rid]
@@ -1420,78 +1527,209 @@ impl<'a> LayoutCtx<'a> {
                             .copied()
                             .filter(|&cid| matches!(self.dom.nodes[cid].tag(), Some("td" | "th")))
                             .collect();
-                        if cells.is_empty() {
-                            continue;
-                        }
-                        let n_cells = cells.len() as i32;
-                        // Smart proportional column sizing: explicit widths + compact intrinsic sizing for tiny cells
-                        // (e.g. Hacker News `1.` rank / `▲` vote / `Y` logo) so main story column gets full remaining width!
-                        let mut cell_widths: Vec<i32> = Vec::with_capacity(cells.len());
-                        let mut cell_auto_flex: Vec<bool> = Vec::with_capacity(cells.len());
-                        let mut fixed_sum = 0i32;
-                        let mut flex_spans = 0i32;
+                        let mut row_cols = 0usize;
                         for &cid in &cells {
-                            let cst = self.styles.compute_style(self.dom, cid, Some(&r_st));
                             let cspan = self.dom.nodes[cid]
                                 .attr("colspan")
-                                .and_then(|s| s.parse::<i32>().ok())
+                                .and_then(|s| s.parse::<usize>().ok())
                                 .unwrap_or(1)
-                                .clamp(1, 12);
-                            if let Some(wpx) = cst.width_px {
-                                let w_clamped = wpx.clamp(16.min(tw), tw);
-                                cell_widths.push(w_clamped);
-                                cell_auto_flex.push(false);
-                                fixed_sum += w_clamped;
-                            } else if let Some(pct) = cst.width_pct {
-                                let w_clamped = (((tw as f32) * pct / 100.0) as i32).clamp(24.min(tw), tw);
-                                cell_widths.push(w_clamped);
-                                cell_auto_flex.push(false);
-                                fixed_sum += w_clamped;
-                            } else {
-                                let intr = self.measure_intrinsic_width(cid, &cst, tw);
-                                // Compact cells (rank numbers `1.`, vote arrows `▲`, `Y` logo, empty spacers even with `colspan=2`, `login`)
-                                // stay tightly sized instead of stealing 33%-60% of the table!
-                                if cells.len() >= 2 && (intr <= 4 || (cspan == 1 && intr <= 72)) {
-                                    let compact_w = if intr <= 4 {
-                                        (cspan * 22).clamp(18, 48).min(tw)
-                                    } else {
-                                        (intr + cst.pad_l + cst.pad_r + 12).clamp(18.min(tw), 84.min(tw))
-                                    };
-                                    cell_widths.push(compact_w);
-                                    cell_auto_flex.push(false);
-                                    fixed_sum += compact_w;
-                                } else {
-                                    cell_widths.push(cspan);
-                                    cell_auto_flex.push(true);
-                                    flex_spans += cspan;
-                                }
-                            }
+                                .clamp(1, 24);
+                            row_cols += cspan;
                         }
-                        if flex_spans > 0 {
-                            let rem = (tw - fixed_sum).max(flex_spans * 36);
-                            for (i, is_flex) in cell_auto_flex.iter().enumerate() {
-                                if *is_flex {
-                                    let span = cell_widths[i].max(1);
-                                    cell_widths[i] = ((rem as i64 * span as i64) / flex_spans as i64) as i32;
-                                }
-                            }
-                        } else if n_cells > 0 {
-                            let sum_w: i32 = cell_widths.iter().sum();
-                            if sum_w > tw && sum_w > 0 {
-                                for cw in &mut cell_widths {
-                                    *cw = ((*cw as i64 * tw as i64) / sum_w as i64).max(16) as i32;
-                                }
-                            } else if sum_w < tw && cells.len() == 1 {
-                                cell_widths[0] = tw;
-                            }
-                        }
+                        num_cols = num_cols.max(row_cols).min(24);
+                        visible_rows.push((rid, r_st, cells));
+                    }
 
+                    let mut col_explicit_px = alloc::vec![0i32; num_cols];
+                    let mut col_pct = alloc::vec![0.0f32; num_cols];
+                    let mut col_pref_w = alloc::vec![0i32; num_cols];
+                    let mut col_has_content = alloc::vec![false; num_cols];
+
+                    if num_cols > 0 {
+                        for (_, r_st, cells) in &visible_rows {
+                            let mut col_idx = 0usize;
+                            for &cid in cells {
+                                if col_idx >= num_cols {
+                                    break;
+                                }
+                                let cspan = self.dom.nodes[cid]
+                                    .attr("colspan")
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .unwrap_or(1)
+                                    .clamp(1, num_cols - col_idx);
+                                let cst = self.styles.compute_style(self.dom, cid, Some(r_st));
+                                let pad_h = cst.pad_l.max(cellpadding) + cst.pad_r.max(cellpadding);
+                                let intr = self.measure_intrinsic_width(cid, &cst, max_tw.max(40));
+                                if intr > 2 {
+                                    for flag in &mut col_has_content[col_idx..col_idx + cspan] {
+                                        *flag = true;
+                                    }
+                                }
+                                if cspan == 1 {
+                                    if let Some(wpx) = cst.width_px {
+                                        col_explicit_px[col_idx] = col_explicit_px[col_idx].max(wpx + cellpadding * 2);
+                                    } else if let Some(pct) = cst.width_pct {
+                                        col_pct[col_idx] = col_pct[col_idx].max(pct);
+                                        has_pct_col = true;
+                                    }
+                                    let cell_want = if intr <= 2 { 0 } else { intr + pad_h + 4 };
+                                    col_pref_w[col_idx] = col_pref_w[col_idx].max(cell_want);
+                                } else if intr > 2 {
+                                    let cur_span_sum: i32 = (col_idx..col_idx + cspan)
+                                        .map(|k| col_explicit_px[k].max(col_pref_w[k]))
+                                        .sum();
+                                    let want = intr + pad_h + 4;
+                                    if want > cur_span_sum {
+                                        let add_each = (want - cur_span_sum + (cspan as i32) - 1) / (cspan as i32);
+                                        for pref in &mut col_pref_w[col_idx..col_idx + cspan] {
+                                            *pref += add_each;
+                                        }
+                                    }
+                                }
+                                col_idx += cspan;
+                            }
+                        }
+                    }
+
+                    let total_spacing = if num_cols > 0 {
+                        cellspacing * ((num_cols as i32) + 1)
+                    } else {
+                        0
+                    };
+                    let has_explicit_table_w = st.width_px.is_some() || st.width_pct.is_some() || taffy_box.is_some();
+                    let natural_cols_sum: i32 = (0..num_cols)
+                        .map(|k| col_explicit_px[k].max(col_pref_w[k]).max(if col_has_content[k] { 18 } else { 8 }))
+                        .sum();
+                    let natural_table_w = (natural_cols_sum + total_spacing + st.pad_l + st.pad_r).clamp(24, max_tw.max(24));
+
+                    let mut tw = if let Some((_, pw, _)) = taffy_box {
+                        pw
+                    } else if let Some(wpx) = st.width_px {
+                        wpx.min(max_tw)
+                    } else if let Some(pct) = st.width_pct {
+                        (((avail_w as f32) * pct / 100.0) as i32).clamp(24, avail_w.max(24))
+                    } else if has_pct_col {
+                        max_tw
+                    } else {
+                        // Shrink-to-fit W3C auto table width (e.g. 7-zip download tables & HN story inner table!)
+                        natural_table_w
+                    };
+                    if let Some(mw) = st.max_width_px {
+                        tw = tw.min(mw);
+                    }
+                    tw = tw.max(24);
+
+                    let tx = if let Some((px, _, _)) = taffy_box {
+                        px
+                    } else if (st.margin_auto_x || node.attr("align").is_some_and(|a| a.eq_ignore_ascii_case("center")) || parent_st.text_align == TextAlign::Center) && tw < avail_w {
+                        x + (avail_w - tw) / 2
+                    } else {
+                        x + st.mar_l
+                    };
+
+                    // Pass 2: solve unified `col_widths[0..num_cols]` across the entire table!
+                    let inner_tw = (tw - total_spacing - st.pad_l - st.pad_r).max(num_cols.max(1) as i32 * 12);
+                    let mut col_widths = alloc::vec![0i32; num_cols];
+                    let mut col_is_flex = alloc::vec![false; num_cols];
+                    let mut fixed_sum = 0i32;
+                    let mut flex_weight_sum = 0i32;
+
+                    for k in 0..num_cols {
+                        if col_pct[k] > 0.0 {
+                            let pw = (((inner_tw as f32) * col_pct[k] / 100.0) as i32).max(16);
+                            col_widths[k] = pw;
+                            fixed_sum += pw;
+                        } else if col_explicit_px[k] > 0 {
+                            // Honor explicit px width while expanding enough to prevent mid-word clipping (e.g. 7-zip `Download` inside `width=60`)
+                            let min_safe = col_pref_w[k].min(120);
+                            let w_fixed = col_explicit_px[k].max(min_safe).min(inner_tw);
+                            col_widths[k] = w_fixed;
+                            fixed_sum += w_fixed;
+                        } else if num_cols >= 2 && col_pref_w[k] <= 84 {
+                            // Compact columns (`1.` rank, `▲` votearrow, `Y` logo, `login`) stay tightly fitted!
+                            let w_compact = if col_pref_w[k] == 0 {
+                                14
+                            } else {
+                                col_pref_w[k].clamp(16, 88)
+                            };
+                            col_widths[k] = w_compact;
+                            fixed_sum += w_compact;
+                        } else {
+                            let weight = col_pref_w[k].max(64);
+                            col_widths[k] = weight;
+                            col_is_flex[k] = true;
+                            flex_weight_sum += weight;
+                        }
+                    }
+
+                    if flex_weight_sum > 0 && (has_explicit_table_w || has_pct_col || fixed_sum + flex_weight_sum > inner_tw) {
+                        let rem = (inner_tw - fixed_sum).max(24);
+                        for k in 0..num_cols {
+                            if col_is_flex[k] {
+                                col_widths[k] = (((rem as i64) * (col_widths[k] as i64)) / (flex_weight_sum as i64)).max(24) as i32;
+                            }
+                        }
+                    }
+                    let sum_cols: i32 = col_widths.iter().sum();
+                    if sum_cols > inner_tw && sum_cols > 0 {
+                        for cw in &mut col_widths {
+                            *cw = (((*cw as i64) * (inner_tw as i64)) / (sum_cols as i64)).max(12) as i32;
+                        }
+                    } else if (has_explicit_table_w || has_pct_col) && sum_cols < inner_tw && num_cols > 0 {
+                        // Distribute leftover slack to flex columns, or last column if all fixed
+                        let slack = inner_tw - sum_cols;
+                        let flex_cnt = col_is_flex.iter().filter(|&&f| f).count() as i32;
+                        if flex_cnt > 0 {
+                            let add = slack / flex_cnt;
+                            for k in 0..num_cols {
+                                if col_is_flex[k] {
+                                    col_widths[k] += add;
+                                }
+                            }
+                        } else {
+                            col_widths[num_cols - 1] += slack;
+                        }
+                    } else if !has_explicit_table_w && !has_pct_col && num_cols > 0 {
+                        tw = (sum_cols + total_spacing + st.pad_l + st.pad_r).max(24);
+                    }
+
+                    let has_table_border = st.border_b > 0 || st.border_t > 0 || node.attr("border").is_some_and(|b| b != "0");
+                    let table_start_y = *y;
+                    let table_bg_slot = self.paint.ops.len();
+                    if st.bg.is_some_and(|c| c.a > 0) {
+                        self.paint.push(PaintOp::FillRect { x: tx, y: table_start_y, w: tw, h: 0, color: Rgba::TRANSPARENT });
+                    }
+
+                    if cellspacing > 0 {
+                        *y += cellspacing;
+                    }
+                    *y += st.pad_t;
+
+                    for (_rid, r_st, cells) in visible_rows {
+                        if cells.is_empty() {
+                            *y += r_st.height_px.unwrap_or(0);
+                            continue;
+                        }
                         let row_y = *y;
-                        let mut row_h = 18i32;
-                        let mut cx = tx;
+                        let row_bg = r_st.bg.filter(|c| c.a > 0);
+                        let mut row_h = r_st.height_px.unwrap_or(0);
+                        let mut col_cursor = 0usize;
+                        let mut cx = tx + st.pad_l + cellspacing;
                         let mut cell_bgs: Vec<(usize, i32, i32, Rgba)> = Vec::new();
-                        for (ci, &cid) in cells.iter().enumerate() {
-                            let col_w = cell_widths[ci];
+                        let mut row_had_nonempty = false;
+
+                        for cid in cells {
+                            if col_cursor >= num_cols {
+                                break;
+                            }
+                            let cspan = self.dom.nodes[cid]
+                                .attr("colspan")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .clamp(1, num_cols - col_cursor);
+                            let col_w: i32 = col_widths[col_cursor..col_cursor + cspan].iter().sum::<i32>()
+                                + cellspacing * ((cspan.saturating_sub(1)) as i32);
+
                             let is_th = self.dom.nodes[cid].tag() == Some("th");
                             let mut cst = self.styles.compute_style(self.dom, cid, Some(&r_st));
                             if let Some(al) = self.dom.nodes[cid].attr("align") {
@@ -1502,86 +1740,138 @@ impl<'a> LayoutCtx<'a> {
                                 } else {
                                     TextAlign::Left
                                 };
+                            } else if is_th && self.dom.nodes[cid].attr("style").is_none_or(|s| !s.contains("text-align")) {
+                                cst.text_align = TextAlign::Center;
                             }
-                            if is_th && cst.bg.is_none() {
-                                cst.bg = Some(Rgba::rgb(0xF1F5F9));
-                                cst.font_weight = 700;
+                            if is_th {
+                                if cst.bg.is_none() && row_bg.is_none() {
+                                    cst.bg = Some(Rgba::rgb(0xF1F5F9));
+                                }
+                                if cst.font_weight < 600 {
+                                    cst.font_weight = 700;
+                                }
                             }
-                            if let Some(cbg) = cst.bg.filter(|c| c.a > 0) {
+                            if let Some(cbg) = cst.bg.filter(|c| c.a > 0).or(row_bg) {
                                 let slot = self.paint.ops.len();
                                 self.paint.push(PaintOp::FillRect { x: cx, y: row_y, w: col_w, h: 0, color: Rgba::TRANSPARENT });
                                 cell_bgs.push((slot, cx, col_w, cbg));
                             }
-                            let pad_x = cst.pad_l.max(3);
-                            let pad_y = cst.pad_t.max(2);
-                            let mut cy = row_y + pad_y;
-                            let has_el_kids = self.dom.nodes[cid].children.iter().any(|&k| matches!(self.dom.nodes[k].kind, NodeKind::Element { .. }));
+                            let pad_l = cst.pad_l.max(cellpadding);
+                            let pad_r = cst.pad_r.max(cellpadding);
+                            let pad_t = cst.pad_t.max(cellpadding);
+                            let pad_b = cst.pad_b.max(cellpadding);
+                            let mut cy = row_y + pad_t;
+                            let has_el_kids = self.dom.nodes[cid]
+                                .children
+                                .iter()
+                                .any(|&k| matches!(self.dom.nodes[k].kind, NodeKind::Element { .. }));
                             if has_el_kids {
-                                self.layout_children_flow(cid, &cst, cx + pad_x, &mut cy, (col_w - pad_x * 2).max(16), inherited_href);
+                                row_had_nonempty = true;
+                                self.layout_children_flow(
+                                    cid,
+                                    &cst,
+                                    cx + pad_l,
+                                    &mut cy,
+                                    (col_w - pad_l - pad_r).max(12),
+                                    inherited_href,
+                                );
                             } else {
                                 let cell_txt = self.dom.text_content(cid);
-                                let (lines, th) = wrap_text_lines(&cell_txt, (col_w - pad_x * 2).max(16), cst.font_size.clamp(11, 16), is_th || cst.font_weight >= 600, cst.monospace, 13, false);
-                                for (li, line) in lines.iter().enumerate() {
-                                    self.paint.push(PaintOp::DrawText {
-                                        x: cx + pad_x,
-                                        y: cy + (li as i32) * 16,
-                                        max_w: (col_w - pad_x * 2).max(16),
-                                        text: line.clone(),
-                                        color: cst.color,
-                                        font_size: cst.font_size.clamp(11, 16),
-                                        bold: is_th || cst.font_weight >= 600,
-                                        monospace: cst.monospace,
-                                        underline: cst.underline,
-                                        align: cst.text_align,
-                                    });
+                                if !cell_txt.trim().is_empty() {
+                                    row_had_nonempty = true;
+                                    let fs = cst.font_size.clamp(11, 16);
+                                    let (lines, th) = wrap_text_lines(
+                                        &cell_txt,
+                                        (col_w - pad_l - pad_r).max(12),
+                                        fs,
+                                        is_th || cst.font_weight >= 600,
+                                        cst.monospace,
+                                        13,
+                                        cst.nowrap,
+                                    );
+                                    let lh = if lines.is_empty() { 16 } else { (th / (lines.len() as i32)).max(14) };
+                                    for (li, line) in lines.iter().enumerate() {
+                                        self.paint.push(PaintOp::DrawText {
+                                            x: cx + pad_l,
+                                            y: cy + (li as i32) * lh,
+                                            max_w: (col_w - pad_l - pad_r).max(12),
+                                            text: line.clone(),
+                                            color: cst.color,
+                                            font_size: fs,
+                                            bold: is_th || cst.font_weight >= 600,
+                                            monospace: cst.monospace,
+                                            underline: cst.underline,
+                                            align: cst.text_align,
+                                        });
+                                    }
+                                    cy += th;
                                 }
-                                cy += th;
                             }
-                            let ch = (cy + cst.pad_b.max(2) - row_y).max(18);
+                            let min_cell_h = if row_had_nonempty { 16 } else { (pad_t + pad_b).max(2) };
+                            let ch = (cy + pad_b - row_y).max(cst.height_px.unwrap_or(0)).max(min_cell_h);
                             if ch > row_h {
                                 row_h = ch;
                             }
-                            cx += col_w;
+                            cx += col_w + cellspacing;
+                            col_cursor += cspan;
                         }
                         for (slot, bx_c, bw_c, cbg) in cell_bgs {
                             self.paint.ops[slot] = PaintOp::FillRect { x: bx_c, y: row_y, w: bw_c, h: row_h, color: cbg };
                         }
                         if r_st.border_b > 0 || has_table_border {
-                            self.paint.push(PaintOp::BorderSide { x: tx, y: row_y + row_h - 1, w: tw, h: 1, color: Rgba::rgb(0xE2E8F0) });
+                            self.paint.push(PaintOp::BorderSide {
+                                x: tx,
+                                y: row_y + row_h - 1,
+                                w: tw,
+                                h: 1,
+                                color: st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1)),
+                            });
                         }
-                        *y = row_y + row_h;
+                        *y = row_y + row_h + cellspacing;
                     }
+                    *y += st.pad_b;
                     if let Some(tbg) = st.bg.filter(|c| c.a > 0) {
-                        self.paint.ops[table_bg_slot] = PaintOp::FillRect { x: tx, y: table_start_y, w: tw, h: (*y - table_start_y).max(0), color: tbg };
+                        self.paint.ops[table_bg_slot] = PaintOp::FillRect {
+                            x: tx,
+                            y: table_start_y,
+                            w: tw,
+                            h: (*y - table_start_y).max(0),
+                            color: tbg,
+                        };
                     }
-                    *y += st.mar_b + 4;
+                    *y += mar_b_eff + if taffy_box.is_some() { 0 } else { 2 };
                     return;
                 }
 
-                // Compute box horizontal bounds (`width`, `max-width`, `mx-auto` centering, flex-grow respect!)
-                let is_flex_grow_item = matches!(parent_st.display, Display::Flex | Display::InlineFlex)
-                    && parent_st.flex_dir == FlexDir::Row
-                    && st.flex_grow > 0.0;
-                let mut box_w = if is_flex_grow_item {
-                    avail_w
-                } else if let Some(wpx) = st.width_px {
-                    wpx.min(avail_w)
-                } else if let Some(pct) = st.width_pct {
-                    (((avail_w as f32) * pct / 100.0) as i32).min(avail_w)
-                } else if matches!(st.display, Display::InlineBlock | Display::InlineFlex) {
-                    self.measure_intrinsic_width(nid, parent_st, avail_w).min(avail_w)
+                // Compute box horizontal bounds (`taffy_box`, `float: right`, `width`, `max-width`, `mx-auto` centering!)
+                let (bx, box_w) = if let Some((px, pw, _)) = taffy_box {
+                    (px, pw.max(1))
                 } else {
-                    (avail_w - st.mar_l - st.mar_r).max(40)
-                };
-                if let Some(mw) = st.max_width_px {
-                    box_w = box_w.min(mw);
-                }
-                let bx = if (st.margin_auto_x || (st.margin_auto_l && st.margin_auto_r) || parent_st.justify_items_center) && box_w < avail_w {
-                    x + (avail_w - box_w) / 2
-                } else if st.margin_auto_l && !st.margin_auto_r && box_w < avail_w {
-                    x + (avail_w - box_w - st.mar_r).max(0)
-                } else {
-                    x + st.mar_l
+                    let mut bw = if let Some(wpx) = st.width_px {
+                        wpx.min(avail_w)
+                    } else if let Some(pct) = st.width_pct {
+                        (((avail_w as f32) * pct / 100.0) as i32).min(avail_w)
+                    } else if st.float_right || st.float_left || matches!(st.display, Display::InlineBlock | Display::InlineFlex) {
+                        self.measure_intrinsic_width(nid, parent_st, avail_w).min(avail_w)
+                    } else {
+                        (avail_w - st.mar_l - st.mar_r).max(24.min(avail_w.max(1)))
+                    };
+                    if let Some(mw) = st.max_width_px {
+                        bw = bw.min(mw);
+                    }
+                    if let Some(minw) = st.min_width_px {
+                        bw = bw.max(minw.min(avail_w));
+                    }
+                    let pos_x = if st.float_right && bw < avail_w {
+                        x + (avail_w - bw - st.mar_r).max(0)
+                    } else if (st.margin_auto_x || (st.margin_auto_l && st.margin_auto_r) || parent_st.justify_items_center) && bw < avail_w {
+                        x + (avail_w - bw) / 2
+                    } else if st.margin_auto_l && !st.margin_auto_r && bw < avail_w {
+                        x + (avail_w - bw - st.mar_r).max(0)
+                    } else {
+                        x + st.mar_l
+                    };
+                    (pos_x, bw)
                 };
 
                 let link_href = if tag == "a" {
@@ -1599,15 +1889,15 @@ impl<'a> LayoutCtx<'a> {
 
                 // `<img>` / `<picture>` leaf element
                 if tag == "img" || tag == "picture" {
-                    *y += st.mar_t;
+                    *y += mar_t_eff + st.pad_t;
                     let (iw, ih) = self.compute_image_size(nid, &st, box_w);
-                    let ix = if (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) && iw < avail_w {
+                    let ix = if taffy_box.is_none() && (st.margin_auto_x || parent_st.text_align == TextAlign::Center || parent_st.justify_items_center) && iw < avail_w {
                         x + (avail_w - iw) / 2
                     } else {
                         bx
                     };
                     self.emit_image(nid, &st, parent_st, ix, *y, iw, ih, link_href.as_deref());
-                    *y += ih + st.mar_b;
+                    *y += ih + st.pad_b + mar_b_eff;
                     return;
                 }
 
@@ -1620,15 +1910,19 @@ impl<'a> LayoutCtx<'a> {
                     // Render `<input type="submit" value="Google Search">` cleanly as a button!
                     if itype == "submit" || itype == "button" {
                         let lbl = node.attr("value").unwrap_or("Submit");
-                        let max_bw = avail_w.max(1);
-                        let bw = (estimate_text_width(lbl, st.font_size, false, false) + 28).clamp(72.min(max_bw), max_bw);
-                        let bh = st.height_px.unwrap_or(34).clamp(28, 44);
-                        let bxx = if parent_st.text_align == TextAlign::Center && bw < avail_w {
+                        let max_bw = if taffy_box.is_some() { box_w.max(1) } else { avail_w.max(1) };
+                        let bw = if taffy_box.is_some() {
+                            box_w
+                        } else {
+                            (estimate_text_width(lbl, st.font_size, false, false) + 28).clamp(72.min(max_bw), max_bw)
+                        };
+                        let bh = st.height_px.unwrap_or(34).clamp(26, 44);
+                        let bxx = if taffy_box.is_none() && parent_st.text_align == TextAlign::Center && bw < avail_w {
                             x + (avail_w - bw) / 2
                         } else {
                             bx
                         };
-                        *y += st.mar_t;
+                        *y += mar_t_eff;
                         self.paint.push(PaintOp::FillRoundedRect {
                             x: bxx,
                             y: *y,
@@ -1671,15 +1965,15 @@ impl<'a> LayoutCtx<'a> {
                             w: bw,
                             h: bh,
                         });
-                        *y += bh + st.mar_b + 6;
+                        *y += bh + mar_b_eff + if taffy_box.is_some() { 0 } else { 4 };
                         return;
                     }
-                    *y += st.mar_t;
+                    *y += mar_t_eff;
                     let ih = if tag == "textarea" {
                         let rows = node.attr("rows").and_then(|r| r.parse::<i32>().ok()).unwrap_or(1);
                         st.height_px.unwrap_or(if rows <= 1 { 38 } else { 84 })
                     } else {
-                        st.height_px.unwrap_or(36)
+                        st.height_px.unwrap_or(34)
                     };
                     let fkey = node
                         .dom_id()
@@ -1693,7 +1987,7 @@ impl<'a> LayoutCtx<'a> {
                         .or_else(|| node.attr("value"))
                         .unwrap_or(if tag == "select" { "Select..." } else { "" })
                         .to_string();
-                    let input_border = if st.border_t == 0 && st.border_r == 0 && st.border_b == 0 && st.border_l == 0 {
+                    let input_border = if st.border_t == 0 && st.border_r == 0 && st.border_b == 0 && st.border_l == 0 && node.attr("style").is_some_and(|s| s.contains("border:none") || s.contains("border:0")) {
                         Rgba::TRANSPARENT
                     } else {
                         st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1))
@@ -1723,12 +2017,12 @@ impl<'a> LayoutCtx<'a> {
                         w: box_w,
                         h: ih,
                     });
-                    *y += ih + st.mar_b + 6;
+                    *y += ih + mar_b_eff + if taffy_box.is_some() { 0 } else { 4 };
                     return;
                 }
 
                 // Container / Text / Flex / Grid element
-                *y += st.mar_t;
+                *y += mar_t_eff;
                 let start_y = *y;
                 // Reserve decoration slot BEFORE laying out children so box background paints behind children!
                 let deco_start_idx = self.paint.ops.len();
@@ -1745,7 +2039,7 @@ impl<'a> LayoutCtx<'a> {
                 }
 
                 let inner_x = bx + st.pad_l;
-                let inner_w = (box_w - st.pad_l - st.pad_r).max(32);
+                let inner_w = (box_w - st.pad_l - st.pad_r).max(16);
                 let mut cur_y = start_y + st.pad_t;
 
                 let all_kids = self.visible_children(nid);
@@ -1779,10 +2073,12 @@ impl<'a> LayoutCtx<'a> {
                         st.nowrap,
                     );
                     let lh = if lines.is_empty() { 0 } else { th / (lines.len() as i32) };
+                    let stretched_min_h = taffy_box.and_then(|(_, _, sh)| sh).unwrap_or(0);
                     let box_h = st
                         .height_px
                         .unwrap_or(th + st.pad_t + st.pad_b)
                         .max(st.min_height_px.unwrap_or(0))
+                        .max(stretched_min_h)
                         .max(th + st.pad_t + st.pad_b);
                     let text_y0 = if st.height_px.is_some() || tag == "button" {
                         start_y + ((box_h - th) / 2).max(st.pad_t)
@@ -1807,20 +2103,15 @@ impl<'a> LayoutCtx<'a> {
                     cur_y = start_y + box_h - st.pad_b;
                 } else {
                     match st.display {
-                        Display::Flex | Display::InlineFlex => {
-                            if st.flex_dir == FlexDir::Row {
-                                self.layout_flex_row(&normal_kids, &st, inner_x, &mut cur_y, inner_w, link_href.as_deref());
-                            } else {
-                                for (i, &cid) in normal_kids.iter().enumerate() {
-                                    if i > 0 {
-                                        cur_y += st.gap_y;
-                                    }
-                                    self.layout_node(cid, &st, inner_x, &mut cur_y, inner_w, link_href.as_deref());
-                                }
-                            }
-                        }
-                        Display::Grid => {
-                            self.layout_css_grid(&normal_kids, &st, inner_x, &mut cur_y, inner_w, link_href.as_deref());
+                        Display::Flex | Display::InlineFlex | Display::Grid => {
+                            self.layout_flex_or_grid_taffy(
+                                &normal_kids,
+                                &st,
+                                inner_x,
+                                &mut cur_y,
+                                inner_w,
+                                link_href.as_deref(),
+                            );
                         }
                         _ => {
                             self.layout_children_flow(nid, &st, inner_x, &mut cur_y, inner_w, link_href.as_deref());
@@ -1834,6 +2125,11 @@ impl<'a> LayoutCtx<'a> {
                 }
                 if let Some(mh) = st.min_height_px {
                     total_h = total_h.max(mh);
+                }
+                if let Some((_, _, Some(sh))) = taffy_box
+                    && !st.overflow_hidden
+                {
+                    total_h = total_h.max(sh);
                 }
                 if let Some(ratio) = st.aspect_ratio {
                     let target_h = ((box_w as f32) / ratio.max(0.25)) as i32;
@@ -1853,6 +2149,13 @@ impl<'a> LayoutCtx<'a> {
                         self.emit_box_decorations(bx, start_y, box_w, total_h, &st);
                     }
                     if let Some(bg_u) = bg_img_resolved {
+                        if !self.dry_run
+                            && bg_u.starts_with("data:image/")
+                            && !self.rasterized_images.contains_key(&bg_u)
+                            && let Some(dec) = crate::raster::decode_data_uri_rgba(&bg_u, 512)
+                        {
+                            self.rasterized_images.insert(bg_u.clone(), dec);
+                        }
                         self.paint.push(PaintOp::DrawImage {
                             x: bx,
                             y: start_y,
@@ -1995,14 +2298,13 @@ impl<'a> LayoutCtx<'a> {
                     });
                 }
 
-                *y = start_y + total_h + st.mar_b;
+                *y = start_y + total_h + mar_b_eff;
             }
         }
     }
 
-    /// True Flexbox Row Layout (`justify-between`, `justify-center`, `justify-end`, `items-center`,
-    /// `gap`, `flex-1`, `shrink-0`, `flex-wrap`) — renders modern navbars & button rows horizontally!
-    fn layout_flex_row(
+    /// Real W3C CSS Flexbox & CSS Grid Layout powered by **`taffy::TaffyTree`** (`DioxusLabs/taffy` — Blitz's layout engine!).
+    fn layout_flex_or_grid_taffy(
         &mut self,
         kids: &[usize],
         st: &ComputedStyle,
@@ -2011,274 +2313,278 @@ impl<'a> LayoutCtx<'a> {
         avail_w: i32,
         inherited_href: Option<&str>,
     ) {
-        let flat_kids = self.flatten_contents_children(kids, st, 0);
-        let mut active: Vec<(usize, i32, bool, bool, bool)> = Vec::new(); // (nid, measured_w, grows, no_shrink, auto_ml)
-        for &cid in &flat_kids {
-            let child_st = match &self.dom.nodes[cid].kind {
-                NodeKind::Element { .. } => {
-                    let cs = self.styles.compute_style(self.dom, cid, Some(st));
-                    if cs.display == Display::None || matches!(cs.position, Position::Fixed | Position::Absolute) {
-                        continue;
-                    }
-                    Some(cs)
-                }
-                NodeKind::Text(_) => None,
-                NodeKind::Document => continue,
-            };
-            let grows = child_st.as_ref().is_some_and(|c| c.flex_grow > 0.0);
-            let no_shrink = child_st.as_ref().is_some_and(|c| c.flex_shrink == 0.0 || (c.nowrap && c.min_width_px != Some(0) && !c.overflow_hidden))
-                || self.has_non_shrinking_descendant(cid, st, 0);
-            let auto_ml = child_st.as_ref().is_some_and(|c| c.margin_auto_l && !c.margin_auto_r);
-            let max_w_safe = avail_w.max(1);
-            let min_w = child_st.as_ref().and_then(|c| c.width_px).unwrap_or(1).clamp(1, 16).min(max_w_safe);
-            let iw = self.measure_intrinsic_width(cid, st, max_w_safe).clamp(min_w, max_w_safe);
-            active.push((cid, iw, grows, no_shrink, auto_ml));
-        }
-        if active.is_empty() {
-            return;
-        }
-        let gap = st.gap_x.max(4);
-        // Split into wrapped flex lines if `flex-wrap` or overflow!
-        type FlexItem = (usize, i32, bool, bool, bool);
-        let mut lines: Vec<Vec<FlexItem>> = Vec::new();
-        let mut cur_line: Vec<FlexItem> = Vec::new();
-        let mut cur_sum = 0i32;
-
-        for item in active {
-            let add_w = if cur_line.is_empty() { item.1 } else { gap + item.1 };
-            if !cur_line.is_empty() && st.flex_wrap && cur_sum + add_w > avail_w {
-                lines.push(cur_line);
-                cur_line = alloc::vec![item];
-                cur_sum = item.1;
-            } else {
-                cur_line.push(item);
-                cur_sum += add_w;
-            }
-        }
-        if !cur_line.is_empty() {
-            lines.push(cur_line);
-        }
-
-        for (line_idx, mut line) in lines.into_iter().enumerate() {
-            if line_idx > 0 {
-                *y += st.gap_y.max(6);
-            }
-            let count = line.len() as i32;
-            let total_gaps = gap * (count - 1).max(0);
-            let sum_w: i32 = line.iter().map(|it| it.1).sum();
-
-            // Shrink only shrinkable items first, preserving `shrink-0` / `whitespace-nowrap` logos & buttons!
-            if sum_w + total_gaps > avail_w && sum_w > 0 {
-                let fixed_w: i32 = line.iter().filter(|it| it.3).map(|it| it.1).sum();
-                let shrink_w: i32 = line.iter().filter(|it| !it.3).map(|it| it.1).sum();
-                let target_shrink = avail_w - total_gaps - fixed_w;
-                if shrink_w > 0 && target_shrink >= 40 {
-                    for it in &mut line {
-                        if !it.3 {
-                            it.1 = ((it.1 as i64 * target_shrink as i64) / shrink_w as i64).max(24) as i32;
-                        }
-                    }
-                } else {
-                    let target_sum = (avail_w - total_gaps).max(count * 24);
-                    for it in &mut line {
-                        it.1 = ((it.1 as i64 * target_sum as i64) / sum_w as i64).max(24) as i32;
-                    }
-                }
-            } else {
-                // Distribute spare width to `flex-1` (`grow`) children
-                let grow_cnt = line.iter().filter(|it| it.2).count() as i32;
-                let spare = (avail_w - total_gaps - sum_w).max(0);
-                if grow_cnt > 0 && spare > 0 {
-                    let extra = spare / grow_cnt;
-                    for it in &mut line {
-                        if it.2 {
-                            it.1 += extra;
-                        }
-                    }
-                }
-            }
-
-            let used_w: i32 = line.iter().map(|it| it.1).sum::<i32>() + total_gaps;
-            let free = (avail_w - used_w).max(0);
-            let has_auto_ml = line.iter().any(|it| it.4);
-            let (mut cx, extra_gap) = if has_auto_ml {
-                (x, 0)
-            } else {
-                match st.justify {
-                    Justify::Start => (x, 0),
-                    Justify::Center => (x + free / 2, 0),
-                    Justify::End => (x + free, 0),
-                    Justify::SpaceBetween if count > 1 => (x, free / (count - 1)),
-                    Justify::SpaceAround if count > 0 => (x + free / (count * 2), free / count),
-                    _ => (x, 0),
-                }
-            };
-
-            let row_start_y = *y;
-            let mut row_max_y = row_start_y;
-            let mut child_spans: Vec<(usize, usize, usize, usize, i32)> = Vec::new(); // (op_s, op_e, hit_s, hit_e, child_h)
-            let mut consumed_auto_ml = false;
-
-            for (cid, cw, _, _, auto_ml) in line {
-                if auto_ml && !consumed_auto_ml && free > 0 {
-                    cx += free;
-                    consumed_auto_ml = true;
-                }
-                let op_start = self.paint.ops.len();
-                let hit_start = self.hits.len();
-                let mut cy = row_start_y;
-                self.layout_node(cid, st, cx, &mut cy, cw, inherited_href);
-                let op_end = self.paint.ops.len();
-                let hit_end = self.hits.len();
-                child_spans.push((op_start, op_end, hit_start, hit_end, cy - row_start_y));
-                if cy > row_max_y {
-                    row_max_y = cy;
-                }
-                cx += cw + gap + extra_gap;
-            }
-
-            // Vertical alignment (`items-center` / `items-end`) inside the flex line (accounting for explicit container `st.height_px`!)
-            let content_row_h = (row_max_y - row_start_y).max(0);
-            let target_row_h = if line_idx == 0 {
-                if let Some(hpx) = st.height_px {
-                    content_row_h.max((hpx - st.pad_t - st.pad_b).max(0))
-                } else {
-                    content_row_h
-                }
-            } else {
-                content_row_h
-            };
-            if matches!(st.align_items, AlignItems::Center | AlignItems::End) && target_row_h > 0 {
-                for (op_s, op_e, hit_s, hit_e, ch) in child_spans {
-                    let dy = if st.align_items == AlignItems::Center {
-                        (target_row_h - ch) / 2
-                    } else {
-                        target_row_h - ch
-                    };
-                    if dy > 1 {
-                        shift_paint_ops_y(&mut self.paint.ops[op_s..op_e], dy);
-                        for h in &mut self.hits[hit_s..hit_e] {
-                            h.y += dy;
-                        }
-                    }
-                }
-            }
-            *y = row_start_y + target_row_h;
-        }
-    }
-
-    /// True CSS Grid Layout (`grid-cols-1..12`, `col-span-*`, `col-span-full`, asymmetric tracks like `12.25rem minmax(0, 1fr)`, `gap`).
-    fn layout_css_grid(
-        &mut self,
-        kids: &[usize],
-        st: &ComputedStyle,
-        x: i32,
-        y: &mut i32,
-        avail_w: i32,
-        inherited_href: Option<&str>,
-    ) {
-        let flat_kids = self.flatten_contents_children(kids, st, 0);
-        let cols = st.grid_cols.clamp(1, 12);
-        let gx = st.gap_x;
-        let gy = st.gap_y;
-
-        // Resolve exact per-column track widths (handles Wikipedia `12.25rem minmax(0, 1fr)` cleanly!)
-        let mut col_widths: Vec<i32> = Vec::with_capacity(cols);
-        if st.grid_col_tracks.len() == cols {
-            let total_gaps = gx * ((cols as i32) - 1).max(0);
-            let fixed_sum: i32 = st.grid_col_tracks.iter().filter(|(fx, _)| *fx > 0).map(|(fx, _)| *fx).sum();
-            let fr_sum: f32 = st.grid_col_tracks.iter().filter(|(fx, _)| *fx == 0).map(|(_, fr)| *fr).sum();
-            let rem_w = (avail_w - total_gaps - fixed_sum).max(60);
-            for &(fx, fr) in &st.grid_col_tracks {
-                if fx > 0 {
-                    col_widths.push(fx.min(avail_w / 2).max(40));
-                } else {
-                    let w_tr = ((rem_w as f32) * (fr / fr_sum.max(1.0))) as i32;
-                    col_widths.push(w_tr.max(60));
-                }
-            }
-        } else {
-            let col_w = ((avail_w - gx * ((cols as i32) - 1)) / (cols as i32)).max(40);
-            for _ in 0..cols {
-                col_widths.push(col_w);
-            }
-        }
-        let mut col_offsets: Vec<i32> = Vec::with_capacity(cols);
-        let mut acc_x = x;
-        for &cw in &col_widths {
-            col_offsets.push(acc_x);
-            acc_x += cw + gx;
-        }
-
-        let mut cur_col = 0usize;
-        let mut row_start_y = *y;
-        let mut row_max_y = row_start_y;
-        let mut row_has_items = false;
-        let mut row_spans: Vec<(usize, usize, usize, usize, i32)> = Vec::new();
-
-        let align_grid_row = |paint: &mut PaintList, hits: &mut [HitTarget], spans: &mut Vec<(usize, usize, usize, usize, i32)>, row_h: i32, align: AlignItems| {
-            if matches!(align, AlignItems::Center | AlignItems::End) && row_h > 0 {
-                for &(op_s, op_e, hit_s, hit_e, ch) in spans.iter() {
-                    let dy = if align == AlignItems::Center { (row_h - ch) / 2 } else { row_h - ch };
-                    if dy > 1 {
-                        shift_paint_ops_y(&mut paint.ops[op_s..op_e], dy);
-                        for h in &mut hits[hit_s..hit_e] {
-                            h.y += dy;
-                        }
-                    }
-                }
-            }
-            spans.clear();
+        use taffy::style_helpers::{
+            evenly_sized_tracks, flex as taffy_flex, length as taffy_len, span as taffy_span,
+        };
+        use taffy::{
+            AlignItems as TaffyAlignItems, AvailableSpace, Dimension, Display as TaffyDisplay,
+            FlexDirection, FlexWrap, GridPlacement, JustifyContent, LengthPercentage,
+            LengthPercentageAuto, Line, NodeId, Rect, Size, Style as TaffyStyle, TaffyTree,
+            TrackSizingFunction,
         };
 
-        for &cid in &flat_kids {
-            let span = if matches!(self.dom.nodes[cid].kind, NodeKind::Element { .. }) {
-                let cs = self.styles.compute_style(self.dom, cid, Some(st));
-                if cs.display == Display::None || matches!(cs.position, Position::Fixed | Position::Absolute) {
-                    continue;
-                }
-                if cs.col_span == 99 {
-                    cols
-                } else {
-                    cs.col_span.clamp(1, cols)
-                }
-            } else {
-                1
-            };
+        #[derive(Clone, Copy)]
+        struct TaffyChildCtx {
+            cid: usize,
+            no_shrink: bool,
+        }
 
-            if row_has_items && (cur_col >= cols || (cur_col > 0 && cur_col + span > cols)) {
-                align_grid_row(&mut self.paint, &mut self.hits, &mut row_spans, row_max_y - row_start_y, st.align_items);
-                row_start_y = row_max_y + gy;
-                row_max_y = row_start_y;
-                cur_col = 0;
+        let flat_kids = self.flatten_contents_children(kids, st, 0);
+        let is_grid = st.display == Display::Grid;
+        let cols = st.grid_cols.clamp(1, 12);
+
+        let mut tree: TaffyTree<TaffyChildCtx> = TaffyTree::with_capacity(flat_kids.len() + 1);
+        let mut child_entries: Vec<(NodeId, usize)> = Vec::with_capacity(flat_kids.len());
+
+        for &cid in &flat_kids {
+            let mut item_style = TaffyStyle::default();
+            let mut no_shrink = false;
+
+            match &self.dom.nodes[cid].kind {
+                NodeKind::Element { .. } => {
+                    let cs = self.styles.compute_style(self.dom, cid, Some(st));
+                    if cs.display == Display::None
+                        || cs.visibility_hidden
+                        || cs.opacity < 3
+                        || matches!(cs.position, Position::Fixed | Position::Absolute)
+                    {
+                        continue;
+                    }
+                    no_shrink = cs.flex_shrink == 0.0
+                        || (cs.nowrap && cs.min_width_px != Some(0) && !cs.overflow_hidden)
+                        || self.has_non_shrinking_descendant(cid, st, 0);
+
+                    item_style.margin = Rect {
+                        left: if cs.margin_auto_x || cs.margin_auto_l {
+                            LengthPercentageAuto::Auto
+                        } else {
+                            LengthPercentageAuto::Length(cs.mar_l as f32)
+                        },
+                        right: if cs.margin_auto_x || cs.margin_auto_r {
+                            LengthPercentageAuto::Auto
+                        } else {
+                            LengthPercentageAuto::Length(cs.mar_r as f32)
+                        },
+                        top: LengthPercentageAuto::Length(cs.mar_t as f32),
+                        bottom: LengthPercentageAuto::Length(cs.mar_b as f32),
+                    };
+
+                    item_style.size = Size {
+                        width: if let Some(wpx) = cs.width_px {
+                            Dimension::Length(wpx as f32)
+                        } else if let Some(pct) = cs.width_pct {
+                            Dimension::Percent(pct / 100.0)
+                        } else {
+                            Dimension::Auto
+                        },
+                        height: cs.height_px.map(|h| Dimension::Length(h as f32)).unwrap_or(Dimension::Auto),
+                    };
+
+                    item_style.min_size = Size {
+                        width: if let Some(mw) = cs.min_width_px {
+                            Dimension::Length(mw as f32)
+                        } else if is_grid {
+                            Dimension::Length(0.0)
+                        } else {
+                            Dimension::Auto
+                        },
+                        height: cs.min_height_px.map(|mh| Dimension::Length(mh as f32)).unwrap_or(Dimension::Auto),
+                    };
+
+                    item_style.max_size = Size {
+                        width: cs.max_width_px.map(|mw| Dimension::Length(mw as f32)).unwrap_or(Dimension::Auto),
+                        height: Dimension::Auto,
+                    };
+                    item_style.aspect_ratio = cs.aspect_ratio;
+
+                    item_style.flex_grow = cs.flex_grow;
+                    item_style.flex_shrink = if no_shrink { 0.0 } else { cs.flex_shrink };
+                    if cs.flex_grow > 0.0 && cs.width_px.is_none() && cs.width_pct.is_none() {
+                        item_style.flex_basis = Dimension::Length(0.0);
+                    }
+
+                    if is_grid {
+                        let span_cols = if cs.col_span == 99 {
+                            cols
+                        } else {
+                            cs.col_span.clamp(1, cols)
+                        };
+                        if span_cols > 1 {
+                            item_style.grid_column = Line {
+                                start: taffy_span(span_cols as u16),
+                                end: GridPlacement::Auto,
+                            };
+                        }
+                    }
+                }
+                NodeKind::Text(t) => {
+                    if t.trim().is_empty() {
+                        continue;
+                    }
+                    if is_grid {
+                        item_style.min_size.width = Dimension::Length(0.0);
+                    }
+                }
+                NodeKind::Document => continue,
             }
 
-            let cell_x = col_offsets[cur_col.min(cols - 1)];
-            let end_col = (cur_col + span).min(cols);
-            let cell_w: i32 = col_widths[cur_col.min(cols - 1)..end_col].iter().sum::<i32>()
-                + gx * ((end_col.saturating_sub(cur_col).saturating_sub(1)) as i32);
-            if st.divide_x && cur_col > 0 {
+            if let Ok(leaf_id) = tree.new_leaf_with_context(item_style, TaffyChildCtx { cid, no_shrink }) {
+                child_entries.push((leaf_id, cid));
+            }
+        }
+
+        if child_entries.is_empty() {
+            return;
+        }
+
+        let mut root_style = TaffyStyle {
+            display: if is_grid { TaffyDisplay::Grid } else { TaffyDisplay::Flex },
+            size: Size {
+                width: Dimension::Length(avail_w.max(1) as f32),
+                height: Dimension::Auto,
+            },
+            min_size: Size {
+                width: Dimension::Auto,
+                height: st
+                    .height_px
+                    .map(|hpx| Dimension::Length((hpx - st.pad_t - st.pad_b).max(0) as f32))
+                    .unwrap_or(Dimension::Auto),
+            },
+            flex_direction: match st.flex_dir {
+                FlexDir::Row => FlexDirection::Row,
+                FlexDir::Column => FlexDirection::Column,
+            },
+            flex_wrap: if st.flex_wrap { FlexWrap::Wrap } else { FlexWrap::NoWrap },
+            justify_content: Some(match st.justify {
+                Justify::Start => JustifyContent::FlexStart,
+                Justify::Center => JustifyContent::Center,
+                Justify::End => JustifyContent::FlexEnd,
+                Justify::SpaceBetween => JustifyContent::SpaceBetween,
+                Justify::SpaceAround => JustifyContent::SpaceAround,
+            }),
+            align_items: Some(match st.align_items {
+                AlignItems::Stretch => TaffyAlignItems::Stretch,
+                AlignItems::Start => TaffyAlignItems::FlexStart,
+                AlignItems::Center => TaffyAlignItems::Center,
+                AlignItems::End => TaffyAlignItems::FlexEnd,
+            }),
+            gap: Size {
+                width: LengthPercentage::Length(st.gap_x.max(0) as f32),
+                height: LengthPercentage::Length(st.gap_y.max(0) as f32),
+            },
+            ..TaffyStyle::default()
+        };
+
+        if is_grid {
+            if st.grid_col_tracks.len() == cols {
+                let mut tracks: Vec<TrackSizingFunction> = Vec::with_capacity(cols);
+                for &(fx, fr_val) in &st.grid_col_tracks {
+                    if fx > 0 {
+                        tracks.push(taffy_len(fx.min(avail_w / 2).max(40) as f32));
+                    } else {
+                        tracks.push(taffy_flex(fr_val.max(0.1)));
+                    }
+                }
+                root_style.grid_template_columns = tracks;
+            } else {
+                root_style.grid_template_columns = evenly_sized_tracks(cols as u16);
+            }
+        }
+
+        let child_node_ids: Vec<NodeId> = child_entries.iter().map(|(nid, _)| *nid).collect();
+        let Ok(root_node) = tree.new_with_children(root_style, &child_node_ids) else {
+            return;
+        };
+
+        let container_space = Size {
+            width: AvailableSpace::Definite(avail_w.max(1) as f32),
+            height: AvailableSpace::MaxContent,
+        };
+
+        let _ = tree.compute_layout_with_measure(
+            root_node,
+            container_space,
+            |known_dims, avail_space, _node_id, node_ctx, _style| {
+                let Some(item_ctx) = node_ctx else {
+                    return Size::ZERO;
+                };
+                let cid = item_ctx.cid;
+                let no_shrink = item_ctx.no_shrink;
+
+                let target_w = if let Some(kw) = known_dims.width {
+                    round_i32(kw).max(1)
+                } else {
+                    match avail_space.width {
+                        AvailableSpace::MinContent if !no_shrink => {
+                            let full_w = self.measure_intrinsic_width(cid, st, avail_w.max(1));
+                            full_w.min(48).max(1)
+                        }
+                        AvailableSpace::Definite(dw) => {
+                            let max_av = round_i32(dw).max(1);
+                            self.measure_intrinsic_width(cid, st, max_av).clamp(1, max_av)
+                        }
+                        _ => self.measure_intrinsic_width(cid, st, avail_w.max(1)).clamp(1, avail_w.max(1)),
+                    }
+                };
+
+                let target_h = if let Some(kh) = known_dims.height {
+                    kh
+                } else {
+                    self.measure_subtree_height(cid, st, target_w) as f32
+                };
+
+                Size {
+                    width: target_w as f32,
+                    height: target_h,
+                }
+            },
+        );
+
+        let start_y = *y;
+        let mut max_bottom = start_y;
+        let mut prev_x_end: Option<i32> = None;
+
+        for (leaf_id, cid) in child_entries {
+            let Ok(lay) = tree.layout(leaf_id) else {
+                continue;
+            };
+            let placed_x = x + round_i32(lay.location.x);
+            let placed_y = start_y + round_i32(lay.location.y);
+            let placed_w = round_i32(lay.size.width).max(1);
+            let placed_h = round_i32(lay.size.height).max(0);
+
+            if st.divide_x
+                && let Some(px_end) = prev_x_end
+                && placed_x >= px_end
+            {
+                let div_x = (px_end + placed_x) / 2;
                 self.paint.push(PaintOp::BorderSide {
-                    x: cell_x - gx / 2,
-                    y: row_start_y + 2,
+                    x: div_x,
+                    y: placed_y + 2,
                     w: 1,
-                    h: 28,
+                    h: placed_h.clamp(16, 40),
                     color: st.border_color.unwrap_or(Rgba::rgb(0xE7E5E4)),
                 });
             }
-            let op_s = self.paint.ops.len();
-            let hit_s = self.hits.len();
-            let mut cy = row_start_y;
-            self.layout_node(cid, st, cell_x, &mut cy, cell_w.max(40), inherited_href);
-            row_spans.push((op_s, self.paint.ops.len(), hit_s, self.hits.len(), cy - row_start_y));
-            if cy > row_max_y {
-                row_max_y = cy;
-            }
-            cur_col += span;
-            row_has_items = true;
+
+            let mut cy = placed_y;
+            self.layout_node_with_box(
+                cid,
+                st,
+                placed_x,
+                &mut cy,
+                placed_w,
+                inherited_href,
+                Some((placed_x, placed_w, Some(placed_h))),
+            );
+            max_bottom = max_bottom.max(cy).max(placed_y + placed_h);
+            prev_x_end = Some(placed_x + placed_w);
         }
-        align_grid_row(&mut self.paint, &mut self.hits, &mut row_spans, row_max_y - row_start_y, st.align_items);
-        *y = row_max_y;
+
+        if let Ok(root_lay) = tree.layout(root_node) {
+            max_bottom = max_bottom.max(start_y + round_i32(root_lay.size.height));
+        }
+        *y = max_bottom;
     }
 }
 
