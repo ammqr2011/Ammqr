@@ -574,10 +574,11 @@ impl CalculatorUiState {
         );
         // Subtle right header mode/status badge
         let hdr_badge = match self.mode {
-            CalcMode::Scientific | CalcMode::GraphConvert => match self.angle_mode {
+            CalcMode::Scientific => match self.angle_mode {
                 AngleMode::Deg => "DEG",
                 AngleMode::Rad => "RAD",
             },
+            CalcMode::GraphConvert => "RAD",
             CalcMode::Programmer => self.prog_word.label(),
             CalcMode::Standard => {
                 if self.history.is_empty() {
@@ -1891,7 +1892,7 @@ impl CalculatorUiState {
             for px_i in 2..(gw - 2) {
                 let dx_px = (gx + px_i) as f64 - pcx;
                 let (wx_val, _) = self.graph_view.to_world(dx_px, 0.0);
-                if let Ok(wy_val) = compiled.eval(wx_val, self.angle_mode) {
+                if let Ok(wy_val) = compiled.eval(wx_val, AngleMode::Rad) {
                     let (_, dy_px) = self.graph_view.to_px(wx_val, wy_val);
                     let sy = (pcy + dy_px) as f32;
                     if sy.is_finite() && sy > (gy - gh * 2) as f32 && sy < (gy + gh * 3) as f32 {
@@ -1957,7 +1958,7 @@ impl CalculatorUiState {
                 (pcx + dx1).clamp((gx + 24) as f64, (gx + gw - 24) as f64)
             };
             let (probe_wx, _) = self.graph_view.to_world(probe_sx - pcx, 0.0);
-            if let Ok(probe_wy) = compiled.eval(probe_wx, self.angle_mode) {
+            if let Ok(probe_wy) = compiled.eval(probe_wx, AngleMode::Rad) {
                 let (_, dy_px) = self.graph_view.to_px(probe_wx, probe_wy);
                 let py_f = (pcy + dy_px) as f32;
                 let px_f = probe_sx as f32;

@@ -463,30 +463,7 @@ impl AtlasEcosystemV2 {
                     permissions: String::from("activeTab"),
                 },
             ],
-            downloads_v2: vec![
-                AtlasDownloadV2 {
-                    id: 1,
-                    filename: String::from("NotepadPlusPlus-Setup.exe"),
-                    url: String::from("https://github.com/notepad-plus-plus/releases/npp-setup.exe"),
-                    total_bytes: 4_820_000,
-                    done_bytes: 4_820_000,
-                    paused: false,
-                    complete: true,
-                    quarantine_clean: true,
-                    is_windows_exe: true,
-                },
-                AtlasDownloadV2 {
-                    id: 2,
-                    filename: String::from("Ammqr-OS-1.0-x86_64.iso"),
-                    url: String::from("https://ammqr.org/download/ammqr-1.0.iso"),
-                    total_bytes: 184_000_000,
-                    done_bytes: 184_000_000,
-                    paused: false,
-                    complete: true,
-                    quarantine_clean: true,
-                    is_windows_exe: false,
-                },
-            ],
+            downloads_v2: Vec::new(),
             active_drawer: AtlasDrawerPanel::None,
             devtools_tab: DevToolsTab::Doctor,
             console_input: String::new(),
@@ -672,9 +649,9 @@ mod tests {
         assert!(recommends_compat_tab("https://www.youtube.com/watch?v=1"));
         assert!(!recommends_compat_tab("https://ammqr.org/"));
 
-        // MV3 Dark Reader toggle & Downloads .exe WineBridge flag
+        // MV3 Dark Reader toggle & clean zero-fake-downloads start state
         assert_eq!(eco.toggle_extension(1), Some(true));
         assert!(eco.auto_dark_reader);
-        assert!(eco.downloads_v2[0].is_windows_exe);
+        assert!(eco.downloads_v2.is_empty());
     }
 }

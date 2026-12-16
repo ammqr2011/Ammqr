@@ -13970,6 +13970,13 @@ pub extern "C" fn wasm_atlas_download_progress(name_len: usize, received: u32, t
                 },
             );
         }
+        if let Some(tab) = d.atlas_app.engine.tabs.get_mut(d.atlas_app.engine.active_tab) {
+            tab.is_loading = false;
+            tab.load_progress = 1.0;
+            if let Some(prev) = tab.history_back.pop() {
+                tab.url = prev;
+            }
+        }
         d.atlas_app.engine.downloads_open = true;
     })
 }
@@ -14059,6 +14066,10 @@ pub extern "C" fn wasm_atlas_download_finish(name_len: usize, bin_len: usize) ->
                     is_windows_exe: is_win,
                 },
             );
+        }
+        if let Some(tab) = d.atlas_app.engine.tabs.get_mut(d.atlas_app.engine.active_tab) {
+            tab.is_loading = false;
+            tab.load_progress = 1.0;
         }
         d.atlas_app.engine.downloads_open = true;
         d.toast(&format!("Downloaded “{filename}” -> ~/Downloads"));
@@ -15551,7 +15562,30 @@ mod visual_qa {
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
         save_png(fb_arr, "v600_wasm_atlas_v2_vertical_tabs_devtools_repl");
 
-        // 5. Atlas v2 Downloads Popover (`NotepadPlusPlus-Setup.exe` -> 1-click `Open WineBridge`)
+        // 5. Atlas v2 Downloads Popover (real PE stored in ~/Downloads -> 1-click Open!)
+        let dl_dir = d.files_app.engine.downloads_id;
+        let _ = d.files_app.engine.store_binary_with_icon(
+            dl_dir,
+            "NotepadPlusPlus-Setup.exe",
+            ammqr_core::files_engine::FileKind::Binary,
+            &pe_bytes,
+            true,
+            None,
+        );
+        d.atlas_app.eco.downloads_v2.insert(
+            0,
+            ammqr_core::atlas_browser_state::AtlasDownloadV2 {
+                id: 1,
+                filename: String::from("NotepadPlusPlus-Setup.exe"),
+                url: String::from("https://example.org/NotepadPlusPlus-Setup.exe"),
+                total_bytes: pe_bytes.len() as u64,
+                done_bytes: pe_bytes.len() as u64,
+                paused: false,
+                complete: true,
+                quarantine_clean: true,
+                is_windows_exe: true,
+            },
+        );
         d.atlas_app.engine.devtools_open = false;
         d.atlas_app.eco.tab_layout = TabLayoutMode::HorizontalTop;
         d.atlas_app.engine.sidebar_open = false;
@@ -15560,12 +15594,12 @@ mod visual_qa {
         d.render(fb_arr, sc_arr, bg_arr, blur_arr, atlas_arr, false);
         save_png(fb_arr, "v600_wasm_atlas_v2_downloads_to_winebridge");
 
-        // Click the `Open WineBridge` pill inside Downloads popover and assert WineBridge launches!
+        // Click the `Open` pill inside Downloads popover and assert Bottles launches!
         let win = d.windows[AppId::NavisBrowser as usize].clone();
-        let px = win.x + win.w - 342 - 18;
+        let px = win.x + win.w - 352 - 18;
         let py = win.y + 74 + 4;
-        d.on_mouse_down(px + 342 - 70, py + 44 + 26, 0);
-        assert!(d.wine_ui.has_open_window(), "Clicking Open WineBridge in Atlas Downloads must launch WineBridge v2!");
+        d.on_mouse_down(px + 352 - 48, py + 44 + 26, 0);
+        assert!(d.wine_ui.has_open_window(), "Clicking Open in Atlas Downloads must launch Bottle!");
     }
 
     #[test]
