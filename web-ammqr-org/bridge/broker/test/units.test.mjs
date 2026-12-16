@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WindowLimiter, ipBucket, clientIp, ConcurrencyCounter } from '../src/ratelimit.mjs';
-import { MjpegSplitter } from '../src/mjpeg.mjs';
-import { parseClientMessage, encodeFrame } from '../src/protocol.mjs';
+import { MjpegSplitter, AmFrameSplitter } from '../src/mjpeg.mjs';
+import { parseClientMessage, encodeFrame, encodeWindowFrame } from '../src/protocol.mjs';
 
 test('window limiter blocks then recovers', () => {
   let t = 0;
@@ -63,4 +63,32 @@ test('protocol: invalid messages rejected', () => {
 test('protocol: frame header', () => {
   const f = encodeFrame(0x01020304, Buffer.from([0xff, 0xd8]));
   assert.deepEqual([...f], [1, 1, 2, 3, 4, 0xff, 0xd8]);
+  const wf = encodeWindowFrame(7, 444, 210, Buffer.from([0xff, 0xd8]));
+  assert.equal(wf[0], 2);
+  assert.equal(wf.readUInt32BE(1), 7);
+  assert.equal(wf.readUInt16BE(5), 444);
+  assert.equal(wf.readUInt16BE(7), 210);
+});
+test('protocol: rootless resize and close_active messages', () => {
+  assert.deepEqual(parseClientMessage('{"t":"resize","w":640,"h":480}', screen).msg, { t: 'resize', w: 640, h: 480 });
+  assert.deepEqual(parseClientMessage('{"t":"resize","w":5000,"h":5000}', screen).msg, { t: 'resize', w: 1024, h: 768 });
+  assert.deepEqual(parseClientMessage('{"t":"close_active"}', screen).msg, { t: 'close_active' });
+  assert.equal(parseClientMessage('{"t":"resize","w":10,"h":10}', screen).ok, false);
+});
+test('AmFrameSplitter: parses cropped JPEG & window_geom across fragmented chunks', () => {
+  const meta = Buffer.from(JSON.stringify({ type: 'window_geom', w: 444, h: 210, title: '7-Zip Setup', count: 1 }));
+  const hMeta = Buffer.alloc(11);
+  hMeta.write('AM', 0); hMeta[2] = 2; hMeta.writeUInt16BE(444, 3); hMeta.writeUInt16BE(210, 5); hMeta.writeUInt32BE(meta.length, 7);
+  const jpg = Buffer.from([0xff, 0xd8, 0x11, 0x22, 0xff, 0xd9]);
+  const hJpg = Buffer.alloc(11);
+  hJpg.write('AM', 0); hJpg[2] = 1; hJpg.writeUInt16BE(444, 3); hJpg.writeUInt16BE(210, 5); hJpg.writeUInt32BE(jpg.length, 7);
+  const stream = Buffer.concat([Buffer.from([0x00]), hMeta, meta, hJpg, jpg]);
+  const pkts = [];
+  const sp = new AmFrameSplitter((p) => pkts.push(p));
+  for (let i = 0; i < stream.length; i += 4) sp.push(stream.subarray(i, i + 4));
+  assert.equal(pkts.length, 2);
+  assert.equal(pkts[0].kind, 2);
+  assert.equal(pkts[0].w, 444);
+  assert.equal(pkts[1].kind, 1);
+  assert.ok(pkts[1].payload.equals(jpg));
 });

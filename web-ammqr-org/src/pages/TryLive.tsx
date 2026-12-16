@@ -1,21 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Box, LayoutGrid, Lock, Maximize2, Monitor, MousePointer2, RotateCcw, Search, Shield, Smartphone, Upload, Wifi } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Box, LayoutGrid, Lock, Maximize2, Monitor, MousePointer2, RotateCcw, Search, Smartphone, Upload, Wifi } from 'lucide-react';
 import { ArchFrame } from '../components/CodexOrnaments';
 import { useI18n } from '../i18n/I18nContext';
-import LiveBottleWindow from '../components/LiveBottleWindow';
+import type { InstalledBottleProgram } from '../components/LiveBottleWindow';
+import { LiveBottlePortal, type LiveBottlePortalHandle, type RemoteWindowGeom } from '../components/LiveBottlePortal';
 import { WasmX86Surface } from '../components/WasmX86Surface';
-
-/** Identify real Windows binaries strictly by magic bytes (never by file name). */
-function sniffWindowsBinary(head: Uint8Array): { kind: 'pe' | 'msi'; machine: number } | null {
-  if (head.length >= 8 && head[0] === 0xd0 && head[1] === 0xcf && head[2] === 0x11 && head[3] === 0xe0 && head[4] === 0xa1 && head[5] === 0xb1 && head[6] === 0x1a && head[7] === 0xe1) {
-    return { kind: 'msi', machine: 0 };
-  }
-  if (head.length < 0x40 || head[0] !== 0x4d || head[1] !== 0x5a) return null;
-  const peOff = head[0x3c] | (head[0x3d] << 8) | (head[0x3e] << 16) | (head[0x3f] << 24);
-  if (peOff < 0 || peOff + 6 > head.length) return null;
-  if (head[peOff] !== 0x50 || head[peOff + 1] !== 0x45 || head[peOff + 2] !== 0 || head[peOff + 3] !== 0) return null;
-  return { kind: 'pe', machine: head[peOff + 4] | (head[peOff + 5] << 8) };
-}
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -80,6 +69,30 @@ interface WasmExports {
   wasm_import_state_apply?: (len: number) => number;
   wasm_import_host_file_alloc?: (len: number) => number;
   wasm_import_host_file_apply?: (nameLen: number, dataLen: number) => number;
+  wasm_live_cpu_pct?: () => number;
+  wasm_live_ram_mib?: () => number;
+  wasm_bottle_pending_exec_seq?: () => number;
+  wasm_bottle_pending_exec_json_ptr?: () => number;
+  wasm_bottle_pending_exec_json_len?: () => number;
+  wasm_bottle_pending_exec_bytes_ptr?: () => number;
+  wasm_bottle_pending_exec_bytes_len?: () => number;
+  wasm_bottle_ack_exec?: () => void;
+  wasm_bottle_pending_action_ptr?: () => number;
+  wasm_bottle_pending_action_len?: () => number;
+  wasm_bottle_ack_action?: () => void;
+  wasm_bottle_client_rect_x?: () => number;
+  wasm_bottle_client_rect_y?: () => number;
+  wasm_bottle_client_rect_w?: () => number;
+  wasm_bottle_client_rect_h?: () => number;
+  wasm_bottle_portal_visible?: () => number;
+  wasm_bottle_raise_runner?: () => void;
+  wasm_bottle_set_bridge_status?: (code: number, fps: number) => void;
+  wasm_bottle_alloc_in?: (len: number) => number;
+  wasm_bottle_sync_remote_geom?: (winW: number, winH: number, titleLen: number, resizable: number) => void;
+  wasm_bottle_close_runner_from_host?: () => void;
+  wasm_bottle_register_installed_app?: (nameLen: number, winPathLen: number, iconW: number, iconH: number, rgbaLen: number) => number;
+  wasm_atlas_download_progress?: (nameLen: number, received: number, total: number) => void;
+  wasm_atlas_download_finish?: (nameLen: number, binLen: number) => number;
 }
 
 const LOCALE_TO_IDX: Record<string, number> = {
@@ -122,7 +135,8 @@ export const TryLivePage: React.FC = () => {
     track: number;
   } | null>(null);
   const [dragOverExe, setDragOverExe] = useState(false);
-  const [bottleFile, setBottleFile] = useState<File | null>(null);
+  const bottlePortalRef = useRef<LiveBottlePortalHandle | null>(null);
+  const largeFileMapRef = useRef<Map<string, File>>(new Map());
   const [x86Probe, setX86Probe] = useState<{ filename: string; bytes: Uint8Array } | null>(null);
   const [bottleInstalled, setBottleInstalled] = useState<string[]>([]);
   const [isMobileGuard, setIsMobileGuard] = useState<boolean>(() => {
@@ -131,6 +145,8 @@ export const TryLivePage: React.FC = () => {
   });
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [fps, setFps] = useState(60);
+  const [cpuPct, setCpuPct] = useState<number>(2);
+  const [ramMib, setRamMib] = useState<number>(48);
   const [bootMs, setBootMs] = useState<number | null>(null);
   const [suiteTab, setSuiteTab] = useState<string>('All');
   const [pointerLocked, setPointerLocked] = useState(false);
@@ -212,6 +228,75 @@ export const TryLivePage: React.FC = () => {
     }
   };
 
+  const handleBottleStatus = useCallback((code: number, streamFps: number) => {
+    wasmRef.current?.wasm_bottle_set_bridge_status?.(code, streamFps);
+  }, []);
+
+  const handleBottleWindowGeom = useCallback((geom: RemoteWindowGeom) => {
+    const ex = wasmRef.current;
+    if (!ex?.wasm_bottle_alloc_in || !ex?.wasm_bottle_sync_remote_geom) return;
+    const tb = new TextEncoder().encode(geom.title || '');
+    const ptr = ex.wasm_bottle_alloc_in(Math.max(1, tb.length));
+    if (ptr && tb.length > 0) {
+      new Uint8Array(ex.memory.buffer, ptr, tb.length).set(tb);
+    }
+    ex.wasm_bottle_sync_remote_geom(geom.w, geom.h, tb.length, geom.resizable ? 1 : 0);
+  }, []);
+
+  const handleBottleWindowClosed = useCallback(() => {
+    wasmRef.current?.wasm_bottle_close_runner_from_host?.();
+    canvasRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const handleBottleRaiseWindow = useCallback(() => {
+    wasmRef.current?.wasm_bottle_raise_runner?.();
+  }, []);
+
+  const handleBottleProgramInstalled = useCallback((prog: InstalledBottleProgram) => {
+    setBottleInstalled((cur) => (cur.includes(prog.winPath) ? cur : [...cur, prog.winPath]));
+    const pushIntoWasm = (iw: number, ih: number, rgba: Uint8Array) => {
+      const ex = wasmRef.current;
+      if (!ex?.wasm_bottle_alloc_in || !ex?.wasm_bottle_register_installed_app) return;
+      const enc = new TextEncoder();
+      const nb = enc.encode(prog.name);
+      const pb = enc.encode(prog.winPath);
+      const total = nb.length + pb.length + rgba.length;
+      const ptr = ex.wasm_bottle_alloc_in(total);
+      if (!ptr) return;
+      const dst = new Uint8Array(ex.memory.buffer, ptr, total);
+      dst.set(nb, 0);
+      dst.set(pb, nb.length);
+      if (rgba.length > 0) dst.set(rgba, nb.length + pb.length);
+      ex.wasm_bottle_register_installed_app(nb.length, pb.length, iw, ih, rgba.length);
+    };
+    if (!prog.iconPngBase64) {
+      pushIntoWasm(0, 0, new Uint8Array(0));
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const sz = 48;
+        const c = document.createElement('canvas');
+        c.width = sz;
+        c.height = sz;
+        const cctx = c.getContext('2d');
+        if (!cctx) {
+          pushIntoWasm(0, 0, new Uint8Array(0));
+          return;
+        }
+        cctx.clearRect(0, 0, sz, sz);
+        cctx.drawImage(img, 0, 0, sz, sz);
+        const px = cctx.getImageData(0, 0, sz, sz).data;
+        pushIntoWasm(sz, sz, new Uint8Array(px.buffer, px.byteOffset, px.byteLength));
+      } catch {
+        pushIntoWasm(0, 0, new Uint8Array(0));
+      }
+    };
+    img.onerror = () => pushIntoWasm(0, 0, new Uint8Array(0));
+    img.src = `data:image/png;base64,${prog.iconPngBase64}`;
+  }, []);
+
   useEffect(() => {
     if (isMobileGuard) return;
     let rafId = 0;
@@ -220,7 +305,7 @@ export const TryLivePage: React.FC = () => {
     let frameCount = 0;
     let fpsWindowStart = performance.now();
 
-    fetch('/live/ammqr-web-live.wasm?v=15.0.0', { headers: { Range: 'bytes=0-63' } })
+    fetch('/live/ammqr-web-live.wasm?v=15.1.0', { headers: { Range: 'bytes=0-63' } })
       .then((r) => {
         if (alive) setRangeOk(r.status === 206);
       })
@@ -242,7 +327,7 @@ export const TryLivePage: React.FC = () => {
     async function boot() {
       const t0 = performance.now();
       try {
-        const resp = await fetch('/live/ammqr-web-live.wasm?v=15.0.0');
+        const resp = await fetch('/live/ammqr-web-live.wasm?v=15.1.0');
         if (!resp.ok) throw new Error('WASM fetch failed');
         const bytes = await resp.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -451,6 +536,13 @@ export const TryLivePage: React.FC = () => {
           }
           if (now - lastClockSyncMs >= 1000) {
             syncLiveClock();
+            const liveCpu = ex.wasm_live_cpu_pct?.();
+            if (typeof liveCpu === 'number' && Number.isFinite(liveCpu)) {
+              setCpuPct(Math.max(1, Math.min(99, liveCpu)));
+            }
+            const wasmHeapMb = Math.max(1, Math.round(ex.memory.buffer.byteLength / 1048576));
+            const osRamMb = ex.wasm_live_ram_mib?.() ?? wasmHeapMb;
+            setRamMib(Math.max(wasmHeapMb, osRamMb));
             lastClockSyncMs = now;
           }
           if (now - lastPersistMs >= 3000) {
@@ -547,8 +639,62 @@ export const TryLivePage: React.FC = () => {
               } else {
                 fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}&lang=${encodeURIComponent(reqLang)}`, { signal: ctrl.signal })
                   .then((r) => r.json())
-                  .then((data) => {
+                  .then(async (data) => {
                     if (!alive || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
+                    if (data?.download && data?.downloadUrl && ex.wasm_import_host_file_alloc && ex.wasm_atlas_download_finish) {
+                      const dlName = String(data.filename || 'download.bin').slice(0, 120);
+                      const expectedTotal = Number(data.contentLength) || 0;
+                      const enc = new TextEncoder();
+                      const pushProg = (recv: number, tot: number) => {
+                        if (!alive || !ex.wasm_atlas_download_progress || !ex.wasm_import_host_file_alloc) return;
+                        const nb = enc.encode(dlName);
+                        const p = ex.wasm_import_host_file_alloc(nb.length);
+                        if (!p) return;
+                        new Uint8Array(ex.memory.buffer, p, nb.length).set(nb);
+                        ex.wasm_atlas_download_progress(nb.length, recv, tot);
+                      };
+                      pushProg(0, expectedTotal);
+                      const dlRes = await fetch(String(data.downloadUrl), { signal: ctrl.signal });
+                      if (!dlRes.ok || !dlRes.body) throw new Error(`Download HTTP ${dlRes.status}`);
+                      const reader = dlRes.body.getReader();
+                      const chunks: Uint8Array[] = [];
+                      let received = 0;
+                      let lastTick = performance.now();
+                      for (;;) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (!alive) return;
+                        if (value) {
+                          chunks.push(value);
+                          received += value.byteLength;
+                          const nowMs = performance.now();
+                          if (nowMs - lastTick > 100) {
+                            pushProg(received, expectedTotal || received);
+                            lastTick = nowMs;
+                          }
+                        }
+                      }
+                      const merged = new Uint8Array(received);
+                      let off = 0;
+                      for (const c of chunks) {
+                        merged.set(c, off);
+                        off += c.byteLength;
+                      }
+                      const MAX_WASM_DL = 31 * 1024 * 1024;
+                      const nameB = enc.encode(dlName);
+                      const bodySlice = merged.byteLength > MAX_WASM_DL ? merged.subarray(0, MAX_WASM_DL) : merged;
+                      if (merged.byteLength > MAX_WASM_DL) {
+                        largeFileMapRef.current.set(dlName, new File([merged], dlName));
+                      }
+                      const ptr = ex.wasm_import_host_file_alloc(nameB.length + bodySlice.byteLength);
+                      if (ptr) {
+                        const dst = new Uint8Array(ex.memory.buffer, ptr, nameB.length + bodySlice.byteLength);
+                        dst.set(nameB, 0);
+                        dst.set(bodySlice, nameB.length);
+                        ex.wasm_atlas_download_finish(nameB.length, bodySlice.byteLength);
+                      }
+                      return;
+                    }
                     const enc = new TextEncoder();
                     const finalUrl = String(data?.final_url || targetUrl);
                     const html = data?.ok
@@ -714,26 +860,117 @@ export const TryLivePage: React.FC = () => {
             }
           }
 
-          // 5. Optional Gaming Oracle Telemetry Outbox
-          if (ex.wasm_telemetry_len && ex.wasm_telemetry_ptr && ex.wasm_clear_telemetry) {
-            const tlen = ex.wasm_telemetry_len();
-            if (tlen > 0 && tlen < 2048) {
-              const tptr = ex.wasm_telemetry_ptr();
-              const tbytes = new Uint8Array(ex.memory.buffer, tptr, tlen).slice();
-              ex.wasm_clear_telemetry();
-              const payload = new TextDecoder().decode(tbytes);
-              fetch('/api/v1/telemetry/game', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: payload,
-              }).catch(() => {});
+          // 5. Seamless Rootless Bottle Execution Queue (WASM -> LiveBottlePortal)
+          if (
+            ex.wasm_bottle_pending_exec_seq &&
+            ex.wasm_bottle_pending_exec_json_ptr &&
+            ex.wasm_bottle_pending_exec_json_len &&
+            ex.wasm_bottle_pending_exec_bytes_ptr &&
+            ex.wasm_bottle_pending_exec_bytes_len &&
+            ex.wasm_bottle_ack_exec
+          ) {
+            const seq = ex.wasm_bottle_pending_exec_seq();
+            if (seq > 0) {
+              const jlen = ex.wasm_bottle_pending_exec_json_len();
+              const jptr = ex.wasm_bottle_pending_exec_json_ptr();
+              const blen = ex.wasm_bottle_pending_exec_bytes_len();
+              const bptr = ex.wasm_bottle_pending_exec_bytes_ptr();
+              const metaStr = jlen > 0 && jptr ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, jptr, jlen).slice()) : '{}';
+              const binCopy = blen > 0 && bptr ? new Uint8Array(ex.memory.buffer, bptr, blen).slice() : new Uint8Array(0);
+              ex.wasm_bottle_ack_exec();
+              try {
+                const meta = JSON.parse(metaStr) as {
+                  filename?: string;
+                  installedWinPath?: string | null;
+                };
+                const portal = bottlePortalRef.current;
+                if (portal) {
+                  if (meta.installedWinPath) {
+                    const launched = portal.launchInstalled(meta.installedWinPath);
+                    if (!launched && binCopy.byteLength >= 64) {
+                      void portal.startBinary(meta.filename || 'app.exe', binCopy);
+                    }
+                  } else if (meta.filename && largeFileMapRef.current.has(meta.filename)) {
+                    const fullFile = largeFileMapRef.current.get(meta.filename)!;
+                    void fullFile.arrayBuffer().then((ab) => portal.startBinary(fullFile.name, new Uint8Array(ab)));
+                  } else if (binCopy.byteLength >= 64) {
+                    void portal.startBinary(meta.filename || 'program.exe', binCopy);
+                  }
+                }
+              } catch {
+                // Ignore malformed exec handoff json
+              }
             }
+          }
+
+          if (
+            ex.wasm_bottle_pending_action_len &&
+            ex.wasm_bottle_pending_action_ptr &&
+            ex.wasm_bottle_ack_action
+          ) {
+            const alen = ex.wasm_bottle_pending_action_len();
+            if (alen > 0 && alen < 4096) {
+              const aptr = ex.wasm_bottle_pending_action_ptr();
+              const actStr = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, aptr, alen).slice());
+              ex.wasm_bottle_ack_action();
+              try {
+                const act = JSON.parse(actStr) as { action?: string };
+                if (act.action === 'close_runner') {
+                  bottlePortalRef.current?.closeActiveWindow();
+                } else if (act.action === 'kill_all_processes') {
+                  bottlePortalRef.current?.terminateSession();
+                }
+              } catch {
+                // Ignore malformed action json
+              }
+            }
+          }
+
+          // Clear telemetry queue locally without external POST (strict zero background telemetry!)
+          if (ex.wasm_telemetry_len && ex.wasm_clear_telemetry && ex.wasm_telemetry_len() > 0) {
+            ex.wasm_clear_telemetry();
           }
 
           const ptr = ex.wasm_framebuffer_ptr();
           const slice = new Uint8ClampedArray(ex.memory.buffer, ptr, w * h * 4);
           const img = new ImageData(slice, w, h);
           ctx.putImageData(img, 0, 0);
+
+          // 6. Lock Seamless Rootless Bottle Portal 1:1 to Native Ammqr OS Prism Window Client Rect
+          if (
+            bottlePortalRef.current &&
+            ex.wasm_bottle_portal_visible &&
+            ex.wasm_bottle_client_rect_x &&
+            ex.wasm_bottle_client_rect_y &&
+            ex.wasm_bottle_client_rect_w &&
+            ex.wasm_bottle_client_rect_h
+          ) {
+            const vis = ex.wasm_bottle_portal_visible() === 1;
+            const cr = canvas.getBoundingClientRect();
+            const sr = stageRef.current?.getBoundingClientRect();
+            if (vis && cr.width > 0 && cr.height > 0 && sr) {
+              const sx = cr.width / w;
+              const sy = cr.height / h;
+              const offX = cr.left - sr.left;
+              const offY = cr.top - sr.top;
+              const cx = ex.wasm_bottle_client_rect_x();
+              const cy = ex.wasm_bottle_client_rect_y();
+              const cw = ex.wasm_bottle_client_rect_w();
+              const ch = ex.wasm_bottle_client_rect_h();
+              bottlePortalRef.current.syncLayout(
+                offX + cx * sx,
+                offY + cy * sy,
+                cw * sx,
+                ch * sy,
+                true,
+                10 * sx,
+              );
+              bottlePortalRef.current.resizeRemote(cw, ch);
+            } else {
+              bottlePortalRef.current.syncLayout(0, 0, 0, 0, false, 0);
+            }
+          }
+
           rafId = requestAnimationFrame(loop);
         };
         rafId = requestAnimationFrame(loop);
@@ -1051,12 +1288,12 @@ export const TryLivePage: React.FC = () => {
     if (!ex) return;
     ensureWebAudio();
     try {
-      const head = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
-      if (sniffWindowsBinary(head)) {
-        // Real Windows binary (by magic bytes): run it for real in a disposable server-side Wine64/WoW64 Bottle.
-        setBottleFile(file);
-      }
       const MAX_BYTES = 31 * 1024 * 1024;
+      if (file.size > MAX_BYTES) {
+        largeFileMapRef.current.set(file.name, file);
+      } else {
+        largeFileMapRef.current.delete(file.name);
+      }
       const slice = file.size > MAX_BYTES ? file.slice(0, MAX_BYTES) : file;
       const binBytes = new Uint8Array(await slice.arrayBuffer());
       const nameBytes = new TextEncoder().encode(file.name);
@@ -1219,10 +1456,10 @@ export const TryLivePage: React.FC = () => {
         <div className="arena-telemetry">
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
             <span>
-              CPU <strong style={{ color: 'var(--gold)' }}>1%</strong>
+              CPU <strong style={{ color: 'var(--gold)' }}>{cpuPct}%</strong>
             </span>
             <span>
-              RAM <strong style={{ color: 'var(--ink)' }}>64 MiB</strong>
+              RAM <strong style={{ color: 'var(--ink)' }}>{ramMib} MiB</strong>
             </span>
             <span>
               FPS <strong style={{ color: 'var(--verdigris)' }}>{fps}</strong>
@@ -1251,7 +1488,10 @@ export const TryLivePage: React.FC = () => {
           </div>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <Lock size={11} />
-            <span>AMMQR OS 1.0 WASM32 · 0 B TELEMETRY</span>
+            <span>
+              AMMQR OS 1.0 WASM32 · SANDBOXED
+              {bottleInstalled.length > 0 ? ` · ${bottleInstalled.length} BOTTLE APP${bottleInstalled.length > 1 ? 'S' : ''}` : ''}
+            </span>
           </div>
         </div>
 
@@ -1271,17 +1511,14 @@ export const TryLivePage: React.FC = () => {
             if (f) void importHostFileIntoWasm(f);
           }}
         >
-          {bottleFile && (
-            <div
-              style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,7,14,0.78)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}
-            >
-              <LiveBottleWindow
-                initialFile={bottleFile}
-                onClose={() => setBottleFile(null)}
-                onProgramInstalled={(prog) => setBottleInstalled((cur) => (cur.includes(prog.winPath) ? cur : [...cur, prog.winPath]))}
-              />
-            </div>
-          )}
+          <LiveBottlePortal
+            ref={bottlePortalRef}
+            onStatusChange={handleBottleStatus}
+            onWindowGeom={handleBottleWindowGeom}
+            onWindowClosed={handleBottleWindowClosed}
+            onProgramInstalled={handleBottleProgramInstalled}
+            onRaiseWindow={handleBottleRaiseWindow}
+          />
           {x86Probe && (
             <div style={{ position: 'absolute', inset: 0, zIndex: 41, background: 'rgba(3,7,14,0.86)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
               <WasmX86Surface
@@ -1523,8 +1760,8 @@ export const TryLivePage: React.FC = () => {
           }}
         >
           <span>{t('try.shortcutsHint')}</span>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--gold-dim)' }}>
-            <Shield size={12} /> Lock PIN: 2026 · Pass: Obsidian#2026!
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--dim)' }}>
+            Isolated WASM32 Desktop · Rootless Bottle Bridge
           </span>
         </div>
       </div>

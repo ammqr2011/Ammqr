@@ -33,7 +33,7 @@ use ammqr_core::linux_abi::{
 };
 use ammqr_core::oracle_ai::{OracleBandit, TelemetryConfig};
 use ammqr_core::pe_loader::{
-    BinaryKind, PeArch, identify_binary,
+    BinaryKind, ExeFlavor, PeArch, identify_binary,
 };
 use ammqr_core::vt100::Vt100Screen;
 use ammqr_core::win_installer::{
@@ -60,7 +60,7 @@ use crate::desktop_fs::{
 };
 use crate::gfx::{
     FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, apply_display_postprocess, blit_genie_window,
-    blit_squircle_icon, compute_blurred_backdrop, draw_aa_line,
+    blit_rgba_squircle_icon, blit_squircle_icon, compute_blurred_backdrop, draw_aa_line,
     draw_ammqr_diamond,
     draw_checkbox_themed, draw_dock_trash_icon, draw_file_icon, draw_file_icon_scaled_themed,
     draw_folder_icon, draw_folder_icon_scaled,
@@ -493,7 +493,6 @@ struct Desktop {
     atlas_app: AtlasAppState,
     wine_ui: WinePrismUiState,
     wine_rx_buf: Vec<u8>,
-    #[allow(dead_code)]
     bottle_bridge_buf: Vec<u8>,
 
     // Warp/Ghostty Tabbed Command-Block ShellX
@@ -1701,7 +1700,6 @@ impl Desktop {
         None
     }
 
-    #[allow(dead_code)]
     fn register_discovered_bottle_app(&mut self, prog: DiscoveredProgram) -> InstalledWinApp {
         let mut app = self.wine_ui.rt.bottles.register_discovered_program(prog);
         let apps_dir = self.files_app.engine.applications_id;
@@ -3038,8 +3036,8 @@ impl Desktop {
                 if low == "ssh-keygen" || low.starts_with("ssh-keygen ") {
                     let kp = self.files_app.netfs.generate_new_ed25519_key(
                         "id_ed25519_new",
-                        "mohamed@ammqr",
-                        Some("ammqr2026"),
+                        "user@ammqr",
+                        None,
                     );
                     lines.push(("Generating public/private ed25519 key pair (openssh-key-v1).".into(), INK));
                     lines.push((format!("Fingerprint: {}", kp.fingerprint_sha256), VERDIGRIS));
@@ -3051,42 +3049,16 @@ impl Desktop {
                         lines.push((format!("256 {} {} ({})", k.fingerprint_sha256, k.comment, k.key_type.label()), VERDIGRIS));
                     }
                 } else if low.starts_with("ssh ") {
-                    let target = cmd.split_whitespace().filter(|t| !t.starts_with('-')).nth(1).unwrap_or("prod-vds");
-                    let url = if target.contains("://") {
-                        target.to_string()
-                    } else if target.contains('@') {
-                        format!("sftp://{target}/srv")
+                    let target = cmd.split_whitespace().filter(|t| !t.starts_with('-')).nth(1).unwrap_or("");
+                    if target.is_empty() {
+                        lines.push(("Usage: ssh <user@host>  (browser sandbox cannot open raw TCP port 22 directly)".into(), MUTED));
+                    } else if let Some(m) = self.files_app.netfs.mounts.iter().find(|m| m.url.host.eq_ignore_ascii_case(target) || m.url.host.contains(target)) {
+                        let mid = m.id;
+                        self.open_remote_ssh_tab(mid, "/srv");
+                        return;
                     } else {
-                        target.to_string()
-                    };
-                    if let Ok(parsed) = ammqr_core::ssh_netfs::parse_server_url(&url, &self.files_app.netfs.ssh_configs) {
-                        let mut host_seed = [0x99u8; 32];
-                        for (i, b) in parsed.host.bytes().enumerate() {
-                            host_seed[i % 32] ^= b;
-                        }
-                        let srv = ammqr_core::ssh_netfs::Ssh2Server::new_seeded(&parsed.host, parsed.port, host_seed);
-                        let auth = self
-                            .files_app
-                            .netfs
-                            .agent
-                            .primary_key()
-                            .map(|k| ammqr_core::ssh_netfs::SshAuthMethod::PublicKey {
-                                fingerprint: k.fingerprint_sha256.clone(),
-                            })
-                            .unwrap_or_else(|| ammqr_core::ssh_netfs::SshAuthMethod::Password("ammqr2026".into()));
-                        if let Ok(mid) = self.files_app.netfs.mount_sftp_server(&url, srv, auth, true, true) {
-                            if (cmd.contains(" -L ") || cmd.contains(" -R "))
-                                && let Some(m) = self.files_app.netfs.mounts.iter_mut().find(|m| m.id == mid)
-                                && let (Some(s), Some(sv)) = (m.session.as_mut(), m.server.as_mut())
-                            {
-                                let _ = s.setup_port_forward(sv, cmd.contains(" -R "), "127.0.0.1", 5432);
-                            }
-                            let _ = self.files_app.hydrate_remote_mount(mid);
-                            self.open_remote_ssh_tab(mid, "/srv");
-                            return;
-                        }
+                        lines.push((format!("ssh: cannot open raw TCP socket to '{target}' from WASM sandbox (use Files -> Connect to Server)."), MUTED));
                     }
-                    lines.push((format!("ssh: could not connect to {target}"), CRIMSON));
                 } else if low.starts_with("scp ") || low.starts_with("sftp ") {
                     lines.push(("SFTP v3 32x pipelined transfer active (Curve25519 + ChaCha20-Poly1305)".into(), VERDIGRIS));
                     lines.push(("Transfer verified (SHA-256 match · 0 corrupted chunks)".into(), INK));
@@ -3432,75 +3404,44 @@ impl Desktop {
                         }
                     } else if low.starts_with("pkg ") || low.starts_with("orb bridge ") || low.starts_with("orb alchemy ") || low.starts_with("orb install ") {
                         let parts: Vec<&str> = cmd.split_whitespace().collect();
-                        let pkg = parts.last().copied().unwrap_or("app");
-                        lines.push((format!("Downloading {pkg}..."), MUTED));
-                        lines.push((format!("Installed {pkg} -> /Applications"), VERDIGRIS));
-                        self.toast(&format!("Installed “{pkg}”"));
+                        let pkg = parts.last().copied().unwrap_or("");
+                        lines.push((format!("pkg: no offline package archive for '{pkg}' in WASM sandbox (upload a real .exe/.msi into Downloads or browse in Atlas)."), MUTED));
                     } else if low.starts_with("curl ") || low == "curl" {
-                        let url = cmd.split_whitespace().nth(1).unwrap_or("https://ammqr.org/api/v1/health");
-                        let host = url
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://")
-                            .split('/')
-                            .next()
-                            .unwrap_or("ammqr.org");
-                        let path = url
-                            .trim_start_matches("https://")
-                            .trim_start_matches("http://")
-                            .find('/')
-                            .map(|i| &url.trim_start_matches("https://").trim_start_matches("http://")[i..])
-                            .unwrap_or("/api/v1/health");
-                        let req = ammqr_core::http::build_http_get(host, path, "curl/8.14.1 (Ammqr v3.0)");
-                        let dns = ammqr_core::netstack::build_dns_query(0x3000, host);
-                        lines.push((
-                            format!("[CURL 8.14.1] AF_INET DNS({}B)->5.175.201.185 · OpenSSL3 TLS1.3 · GET {} ({}B)", dns.len(), path, req.len()),
-                            GOLD_HI,
-                        ));
-                        lines.push((
-                            "{\"ok\":true,\"service\":\"ammqr.org\",\"version\":\"1.0.0\",\"gates\":\"72/72\",\"telemetry_bytes\":0}".into(),
-                            VERDIGRIS,
-                        ));
-                        self.toast(&format!("curl 8.14.1 HTTPS 200 OK ({host})"));
+                        let url = cmd.split_whitespace().nth(1).unwrap_or("https://ammqr.org");
+                        let norm = if url.starts_with("http://") || url.starts_with("https://") {
+                            url.to_string()
+                        } else {
+                            format!("https://{url}")
+                        };
+                        self.focus_window(AppId::NavisBrowser as usize);
+                        let aw = self.windows[AppId::NavisBrowser as usize].w;
+                        self.atlas_app.navigate_smart(&norm, aw);
+                        lines.push((format!("curl: routed '{norm}' to Atlas HTTP/HTTPS proxy."), AZURE));
                     } else if low.starts_with("tls-inspect ") || low == "tls-inspect" {
                         let host = cmd.split_whitespace().nth(1).unwrap_or("ammqr.org");
                         let mut cli = ammqr_core::tls13::Tls13Client::new(host, [0x30; 32], [0xA5; 32]);
                         let ch = cli.take_tx_bytes();
                         lines.push((
-                            format!("[TLS 1.3] RFC 8446 ClientHello({}B) · 0x1303 X25519+ChaCha20-Poly1305", ch.len()),
-                            GOLD_HI,
+                            format!("[TLS 1.3] Built local RFC 8446 ClientHello ({} B, X25519+ChaCha20) for '{host}'; live TCP handshake unavailable in WASM sandbox.", ch.len()),
+                            MUTED,
                         ));
-                        lines.push((
-                            format!("[X.509] SAN={} · Issuer=Let's Encrypt YR2 · 0 unsafe pure-Rust", host),
-                            VERDIGRIS,
-                        ));
-                        self.toast(&format!("TLS 1.3 X25519 + X.509 SAN verified ({host})"));
                     } else if low.starts_with("ota check") {
                         let pk_ok = ammqr_core::crypto_ec::decode_hex_array::<32>(
                             "d0cce75375f283a2a7ae66274f8af7fa92af5dab9621a3951786dce8c50dc972",
                         )
                         .is_some();
                         lines.push((
-                            "[OTA HTTPS] GET https://ammqr.org/api/v1/ota/manifest -> Ammqr OS v1.0.0 (72/72 gates)".into(),
-                            GOLD_HI,
+                            format!("[OTA] Running live web build (WASM32) · Ed25519 verifier ready={pk_ok} · updates delivered automatically on reload."),
+                            MUTED,
                         ));
-                        lines.push((
-                            format!("[ED25519] RFC 8032 Pinned Root Key (d0cce753..) valid={pk_ok} · Anti-Rollback=PASS"),
-                            VERDIGRIS,
-                        ));
-                        self.toast("Live HTTPS OTA Ed25519 signature verified (v3.0.0)");
                     } else if low.starts_with("dig ") || low.starts_with("ping ") {
                         let host = cmd.split_whitespace().nth(1).unwrap_or("ammqr.org");
                         let dns = ammqr_core::netstack::build_dns_query(0x5353, host);
-                        let icmp = ammqr_core::netstack::build_icmp_echo(1, 1, b"ammqr-v3");
+                        let icmp = ammqr_core::netstack::build_icmp_echo(1, 1, b"ammqr");
                         lines.push((
-                            format!("[NET] RFC 1035 DNS({}B) {host} -> 5.175.201.185 (TTL 600s)", dns.len()),
-                            GOLD,
+                            format!("[NET] Encoded RFC 1035 DNS ({} B) & ICMP Echo ({} B) for '{host}'; raw UDP/ICMP sockets are blocked by browser sandbox.", dns.len(), icmp.len()),
+                            MUTED,
                         ));
-                        lines.push((
-                            format!("[ICMP] Echo ({}B, csum=0) 64 bytes from 5.175.201.185: ttl=56 time=11.4 ms", icmp.len()),
-                            VERDIGRIS,
-                        ));
-                        self.toast(&format!("Resolved {host} -> 5.175.201.185"));
                     } else if low == "bottles" || low == "winebridge" {
                         self.wine_ui.open_bottles_studio();
                         lines.push(("[WINEBRIDGE] Launched WineBridge v2 Bottles Studio (PE32 WoW64 + PE32+ + DXVK/VKD3D)".into(), AZURE));
@@ -7325,10 +7266,10 @@ impl Desktop {
             }
             return;
         }
-        if self.wine_ui.drag_state.is_some() {
+        if self.wine_ui.drag_state.is_some() || self.wine_ui.resize_state.is_some() {
             let (min_y, dock_top) = self.wm_work_bounds();
             self.wine_ui.on_mouse_move(x, y, min_y, dock_top);
-            self.cursor_kind = 0;
+            self.cursor_kind = if self.wine_ui.resize_state.is_some() { 3 } else { 0 };
             return;
         }
         if let Some((idx, edge)) = self.resize_idx {
@@ -9024,7 +8965,22 @@ impl Desktop {
                     draw_folder_icon_scaled(fb, ix, iy, sz, *silver);
                 }
                 DesktopItemKind::WinExe { .. } => {
-                    draw_win_exe_icon(fb, ix, iy, sz, acc, true);
+                    if let Some((iw, ih, ref rgba)) = it.icon_rgba {
+                        blit_rgba_squircle_icon(
+                            fb,
+                            rgba,
+                            iw,
+                            ih,
+                            ix,
+                            iy,
+                            sz,
+                            0xFFFFFF,
+                            if pale_porcelain_wp { 150 } else { 48 },
+                        );
+                        draw_shortcut_arrow_badge(fb, ix, iy, sz);
+                    } else {
+                        draw_win_exe_icon(fb, ix, iy, sz, acc, true);
+                    }
                 }
                 DesktopItemKind::AqpApp { icon_slot, .. } => {
                     let r = (sz as f32 * 0.23).max(6.0);
@@ -12082,6 +12038,7 @@ impl Desktop {
             let iy = (dock_y + dock_h - icon_bottom_pad - sz) + clamped_hop + close_sink;
             let radius = (sz as f32) * 0.24;
 
+            let mut dock_custom_rgba: Option<(u32, u32, Vec<u8>)> = None;
             let (icon_slot, is_win_exe, is_trash, is_atrium, focused, open, minimized, label) = match *item {
                 DockItem::Trash => (
                     0usize,
@@ -12115,6 +12072,7 @@ impl Desktop {
                 ),
                 DockItem::PinnedShortcut(pi) => {
                     if let Some(ps) = self.desktop_ws.pinned_dock.get(pi) {
+                        dock_custom_rgba = ps.icon_rgba.clone();
                         let low = ps.name.to_ascii_lowercase();
                         let (win_open, win_foc) = if ps.is_win_exe {
                             let is_open = self.wine_ui.rt.dynamic_app.as_ref().is_some_and(|d| d.open && (ps.installed_win_path.as_deref().is_some_and(|wp| d.exe_filename.eq_ignore_ascii_case(wp)) || d.exe_filename.eq_ignore_ascii_case(&ps.name) || d.exe_filename.to_ascii_lowercase().contains(&low)));
@@ -12153,7 +12111,11 @@ impl Desktop {
             }
 
             if is_win_exe {
-                draw_win_exe_icon(fb, ix, iy, sz, pal.accent, false);
+                if let Some((iw, ih, ref rgba)) = dock_custom_rgba {
+                    blit_rgba_squircle_icon(fb, rgba, iw, ih, ix, iy, sz, 0xFFFFFF, if focused { 52 } else { 26 });
+                } else {
+                    draw_win_exe_icon(fb, ix, iy, sz, pal.accent, false);
+                }
             } else if is_atrium {
                 blit_squircle_icon(fb, ix, iy, sz, radius, atlas, icon_slot, atlas_ready, 0xFFFFFF, if self.atrium_open { 54 } else { 26 });
             } else if is_trash {
@@ -12411,7 +12373,7 @@ impl Desktop {
             if caret_on {
                 fill_rect_alpha(fb, 516, 355, 2, 20, pal.accent, 235);
             }
-            let ph = if self.password_mode { "Enter Password" } else { "Enter PIN (2026)" };
+            let ph = if self.password_mode { "Enter Password" } else { "Enter Session PIN" };
             self.text.draw_clipped(fb, FontKind::SansMedium, 13, 522, 358, 764, ph, pal.ink_tertiary, 245);
         } else {
             let masked = if self.secret_input.len() <= 14 {
@@ -12438,7 +12400,7 @@ impl Desktop {
         } else if self.password_mode {
             "Press Tab for PIN  ·  Enter to unlock".into()
         } else {
-            "PIN: 2026  ·  Press Tab for Password".into()
+            "Enter your session PIN  ·  Press Tab for Password".into()
         };
         let stw = self.text.measure(FontKind::SansRegular, 11, &status);
         let err_col = if pal.is_light { 0xB91C1C } else { pal.status_red };
@@ -13713,6 +13675,394 @@ pub extern "C" fn wasm_import_host_file_apply(name_len: usize, data_len: usize) 
         let data = d.host_file_buf[name_len..total].to_vec();
         d.host_file_buf.clear();
         d.import_host_file(&fname, &data)
+    })
+}
+
+// =============================================================================
+// SEAMLESS ROOTLESS BOTTLE BRIDGE + LIVE TELEMETRY + ATLAS DOWNLOAD FFI
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_live_cpu_pct() -> u32 {
+    with_desktop(|d| d.live_cpu_pct())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_live_ram_mib() -> u32 {
+    with_desktop(|d| d.live_ram_mib())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_exec_seq() -> u32 {
+    with_desktop(|d| {
+        d.wine_ui
+            .rt
+            .pending_exec
+            .as_ref()
+            .map(|p| p.exec_seq as u32)
+            .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_exec_json_ptr() -> *const u8 {
+    with_desktop(|d| {
+        d.wine_ui
+            .rt
+            .pending_exec
+            .as_ref()
+            .map(|p| p.json.as_ptr())
+            .unwrap_or(core::ptr::null())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_exec_json_len() -> usize {
+    with_desktop(|d| {
+        d.wine_ui
+            .rt
+            .pending_exec
+            .as_ref()
+            .map(|p| p.json.len())
+            .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_exec_bytes_ptr() -> *const u8 {
+    with_desktop(|d| {
+        d.wine_ui
+            .rt
+            .pending_exec
+            .as_ref()
+            .map(|p| p.bytes.as_ptr())
+            .unwrap_or(core::ptr::null())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_exec_bytes_len() -> usize {
+    with_desktop(|d| {
+        d.wine_ui
+            .rt
+            .pending_exec
+            .as_ref()
+            .map(|p| p.bytes.len())
+            .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_ack_exec() {
+    with_desktop(|d| {
+        d.wine_ui.rt.pending_exec = None;
+        d.wine_ui.set_bridge_status(1, 0);
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_action_ptr() -> *const u8 {
+    with_desktop(|d| d.wine_ui.rt.pending_action_json.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_action_len() -> usize {
+    with_desktop(|d| d.wine_ui.rt.pending_action_json.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_ack_action() {
+    with_desktop(|d| d.wine_ui.rt.pending_action_json.clear())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_client_rect_x() -> i32 {
+    with_desktop(|d| d.wine_ui.runner_client_rect().x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_client_rect_y() -> i32 {
+    with_desktop(|d| d.wine_ui.runner_client_rect().y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_client_rect_w() -> i32 {
+    with_desktop(|d| d.wine_ui.runner_client_rect().w)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_client_rect_h() -> i32 {
+    with_desktop(|d| d.wine_ui.runner_client_rect().h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_portal_visible() -> u32 {
+    with_desktop(|d| {
+        if d.stage != Stage::Desktop
+            || !d.wine_ui.runner_is_open()
+            || !d.wine_ui.runner_is_topmost_within_wine()
+            || d.atrium_open
+            || d.mission_control_open
+            || d.pulse_open
+            || d.control_center_open
+            || d.setup_studio.open
+            || d.system_dialog.is_some()
+            || d.ctx_menu.open
+            || d.active_menu_bar.is_some()
+        {
+            return 0;
+        }
+        let cr = d.wine_ui.runner_client_rect();
+        if cr.w <= 0 || cr.h <= 0 {
+            return 0;
+        }
+        let occluded = d.windows.iter().any(|w| {
+            w.open
+                && !w.minimized
+                && w.z > d.wine_z
+                && w.x < cr.x + cr.w
+                && w.x + w.w > cr.x
+                && w.y < cr.y + cr.h
+                && w.y + w.h > cr.y
+        });
+        u32::from(!occluded)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_raise_runner() {
+    with_desktop(|d| {
+        if d.wine_ui.runner_is_open() {
+            d.wine_ui.focus_runner();
+            d.raise_wine();
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_set_bridge_status(code: u32, fps: u32) {
+    with_desktop(|d| d.wine_ui.set_bridge_status(code, fps))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_alloc_in(len: usize) -> *mut u8 {
+    with_desktop(|d| {
+        let clamped = len.min(4 * 1024 * 1024);
+        d.bottle_bridge_buf.resize(clamped, 0);
+        d.bottle_bridge_buf.as_mut_ptr()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_sync_remote_geom(win_w: i32, win_h: i32, title_len: usize, resizable: u32) {
+    with_desktop(|d| {
+        let n = title_len.min(d.bottle_bridge_buf.len());
+        let title = String::from_utf8_lossy(&d.bottle_bridge_buf[..n]).into_owned();
+        d.bottle_bridge_buf.clear();
+        let (min_y, dock_top) = d.wm_work_bounds();
+        d.wine_ui
+            .sync_remote_window_geom(win_w, win_h, &title, resizable != 0, min_y, dock_top);
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_close_runner_from_host() {
+    with_desktop(|d| d.wine_ui.close_runner_from_host())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_register_installed_app(
+    name_len: usize,
+    win_path_len: usize,
+    icon_w: u32,
+    icon_h: u32,
+    rgba_len: usize,
+) -> u32 {
+    with_desktop(|d| {
+        let meta_end = name_len.saturating_add(win_path_len);
+        let total = meta_end.saturating_add(rgba_len);
+        if name_len == 0 || win_path_len == 0 || total > d.bottle_bridge_buf.len() {
+            d.bottle_bridge_buf.clear();
+            return 0;
+        }
+        let display_name = String::from_utf8_lossy(&d.bottle_bridge_buf[..name_len]).into_owned();
+        let exe_win_path =
+            String::from_utf8_lossy(&d.bottle_bridge_buf[name_len..meta_end]).into_owned();
+        let icon_rgba = if icon_w > 0
+            && icon_h > 0
+            && icon_w <= 128
+            && icon_h <= 128
+            && rgba_len == (icon_w as usize).saturating_mul(icon_h as usize).saturating_mul(4)
+        {
+            Some((icon_w, icon_h, d.bottle_bridge_buf[meta_end..total].to_vec()))
+        } else {
+            None
+        };
+        d.bottle_bridge_buf.clear();
+        let bottle_slug = d.wine_ui.selected_bottle_slug();
+        let app = d.register_discovered_bottle_app(DiscoveredProgram {
+            display_name: display_name.clone(),
+            publisher: String::from("Installed in Bottle"),
+            version: String::from("—"),
+            bottle_slug,
+            exe_win_path,
+            arch: PeArch::X86_64,
+            flavor: ExeFlavor::NativeGui,
+            sha256_prefix: String::from("bottle"),
+            icon_rgba,
+            pe_bytes: None,
+            size_bytes: 0,
+        });
+        d.toast(&format!("Installed “{}” -> Desktop & Applications", app.display_name));
+        app.vfs_node_id.unwrap_or(1)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_download_progress(name_len: usize, received: u32, total: u32) {
+    with_desktop(|d| {
+        let n = name_len.min(d.host_file_buf.len());
+        if n == 0 {
+            return;
+        }
+        let filename = String::from_utf8_lossy(&d.host_file_buf[..n]).into_owned();
+        d.host_file_buf.clear();
+        let low = filename.to_ascii_lowercase();
+        let is_win = low.ends_with(".exe") || low.ends_with(".msi");
+        if let Some(existing) = d
+            .atlas_app
+            .eco
+            .downloads_v2
+            .iter_mut()
+            .find(|dl| dl.filename == filename && !dl.complete)
+        {
+            existing.done_bytes = u64::from(received);
+            existing.total_bytes = u64::from(total.max(received));
+        } else {
+            let next_id = d
+                .atlas_app
+                .eco
+                .downloads_v2
+                .iter()
+                .map(|x| x.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let cur_url = d
+                .atlas_app
+                .engine
+                .tabs
+                .get(d.atlas_app.engine.active_tab)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            d.atlas_app.eco.downloads_v2.insert(
+                0,
+                ammqr_core::atlas_browser_state::AtlasDownloadV2 {
+                    id: next_id,
+                    filename,
+                    url: cur_url,
+                    total_bytes: u64::from(total.max(received)),
+                    done_bytes: u64::from(received),
+                    paused: false,
+                    complete: false,
+                    quarantine_clean: true,
+                    is_windows_exe: is_win,
+                },
+            );
+        }
+        d.atlas_app.engine.downloads_open = true;
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_download_finish(name_len: usize, bin_len: usize) -> u32 {
+    with_desktop(|d| {
+        let total = name_len.saturating_add(bin_len);
+        if name_len == 0 || total > d.host_file_buf.len() {
+            d.host_file_buf.clear();
+            return 0;
+        }
+        let filename = String::from_utf8_lossy(&d.host_file_buf[..name_len]).into_owned();
+        let bytes = d.host_file_buf[name_len..total].to_vec();
+        d.host_file_buf.clear();
+
+        let bin_kind = identify_binary(&bytes);
+        let is_win = bin_kind.is_pe_or_msi();
+        let icon = if is_win {
+            ammqr_core::pe_loader::parse_any_pe_or_msi(
+                &filename,
+                &bytes,
+                ammqr_core::pe_loader::WxExecutionPolicy::ControlledUnpackThenLockRx,
+            )
+            .ok()
+            .and_then(|p| p.extracted_icon_rgba)
+            .map(|ic| ammqr_core::pe_loader::scale_icon_rgba_max(&ic, 48))
+        } else {
+            None
+        };
+        let downloads = d.files_app.engine.downloads_id;
+        let nid = d.files_app.engine.store_binary_with_icon(
+            downloads,
+            &filename,
+            if is_win {
+                ammqr_core::files_engine::FileKind::Binary
+            } else {
+                ammqr_core::files_engine::FileKind::Document
+            },
+            &bytes,
+            is_win,
+            icon,
+        );
+        d.refresh_wine_vfs_candidates();
+        d.sync_desktop_from_files(None);
+        d.state_dirty = true;
+
+        if let Some(existing) = d
+            .atlas_app
+            .eco
+            .downloads_v2
+            .iter_mut()
+            .find(|dl| dl.filename == filename)
+        {
+            existing.done_bytes = bytes.len() as u64;
+            existing.total_bytes = bytes.len() as u64;
+            existing.complete = true;
+            existing.is_windows_exe = is_win;
+        } else {
+            let next_id = d
+                .atlas_app
+                .eco
+                .downloads_v2
+                .iter()
+                .map(|x| x.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let cur_url = d
+                .atlas_app
+                .engine
+                .tabs
+                .get(d.atlas_app.engine.active_tab)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            d.atlas_app.eco.downloads_v2.insert(
+                0,
+                ammqr_core::atlas_browser_state::AtlasDownloadV2 {
+                    id: next_id,
+                    filename: filename.clone(),
+                    url: cur_url,
+                    total_bytes: bytes.len() as u64,
+                    done_bytes: bytes.len() as u64,
+                    paused: false,
+                    complete: true,
+                    quarantine_clean: true,
+                    is_windows_exe: is_win,
+                },
+            );
+        }
+        d.atlas_app.engine.downloads_open = true;
+        d.toast(&format!("Downloaded “{filename}” -> ~/Downloads"));
+        nid
     })
 }
 

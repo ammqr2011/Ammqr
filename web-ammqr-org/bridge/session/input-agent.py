@@ -1,31 +1,53 @@
 #!/usr/bin/env python3
 """Input agent: reads newline-delimited JSON from stdin and injects X11 events via XTEST.
 
-Defense-in-depth: re-validates every message inside the container and never invokes shells/commands.
+Supports rootless seamless window cropping:
+  - Reads /tmp/win_crop.json (written atomically by capture-agent.py) so client-relative
+    coordinates (x, y) map 1:1 onto the active Wine window's exact screen coordinates.
+  - Supports {"t":"resize","w":int,"h":int} to resize resizable Wine windows smoothly.
+  - Supports {"t":"close_active"} to send clean ICCCM WM_DELETE_WINDOW to the active window.
 
-Supported shapes:
-  {"t":"mm","x":int,"y":int}               pointer move
-  {"t":"md","b":1|2|3,"x":int,"y":int}     button down (moves pointer first)
-  {"t":"mu","b":1|2|3,"x":int,"y":int}     button up
-  {"t":"dc","b":1|2|3,"x":int,"y":int}     double-click (two rapid press/release pairs)
-  {"t":"wh","dy":int}                      wheel; dy<0 up (button 4), dy>0 down (button 5)
-  {"t":"kd","ks":int} / {"t":"ku","ks":int} X11 keysym down / up (with automatic shifted keysym handling)
+Defense-in-depth: re-validates every message inside the container and never invokes shells/commands.
 """
 import json
 import os
 import sys
 import time
 
-from Xlib import X, XK, display
+from Xlib import X, XK, display, protocol
 from Xlib.ext import xtest
 
 W, H = [int(v) for v in os.environ.get("SCREEN_GEOMETRY", "1024x768x24").split("x")[:2]]
+CROP_PATH = "/tmp/win_crop.json"
+
 d = display.Display()
+root = d.screen().root
+ATOM_WM_PROTOCOLS = d.intern_atom("WM_PROTOCOLS")
+ATOM_WM_DELETE_WINDOW = d.intern_atom("WM_DELETE_WINDOW")
+
 pressed = set()
 synth_shifted = set()
 
 SHIFT_L_KC = d.keysym_to_keycode(XK.XK_Shift_L)
 SHIFT_R_KC = d.keysym_to_keycode(XK.XK_Shift_R)
+
+_crop_cache = {"x": 0, "y": 0, "w": 0, "h": 0, "wid": 0, "resizable": False, "count": 0}
+_crop_mtime = 0
+
+
+def load_crop():
+    global _crop_cache, _crop_mtime
+    try:
+        st = os.stat(CROP_PATH)
+        if st.st_mtime_ns != _crop_mtime:
+            with open(CROP_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _crop_cache = data
+                _crop_mtime = st.st_mtime_ns
+    except Exception:
+        pass
+    return _crop_cache
 
 
 def ks_ok(ks):
@@ -41,8 +63,22 @@ def clamp(v, hi):
     return max(0, min(hi - 1, v))
 
 
+def map_coords(x, y):
+    crop = load_crop()
+    cx = int(crop.get("x", 0) or 0)
+    cy = int(crop.get("y", 0) or 0)
+    cw = int(crop.get("w", 0) or 0)
+    ch = int(crop.get("h", 0) or 0)
+    if cw > 0 and ch > 0:
+        sx = clamp(cx + max(0, min(cw - 1, x)), W)
+        sy = clamp(cy + max(0, min(ch - 1, y)), H)
+        return (sx, sy)
+    return (clamp(x, W), clamp(y, H))
+
+
 def move(x, y):
-    xtest.fake_input(d, X.MotionNotify, x=clamp(x, W), y=clamp(y, H))
+    sx, sy = map_coords(x, y)
+    xtest.fake_input(d, X.MotionNotify, x=sx, y=sy)
 
 
 def resolve_keycode(ks):
@@ -58,6 +94,39 @@ def resolve_keycode(ks):
     kc, col = entries[0]
     needs_shift = (col == 1) and not shift_held and bool(SHIFT_L_KC)
     return (kc, needs_shift)
+
+
+def resize_active(rw, rh):
+    crop = load_crop()
+    wid = int(crop.get("wid", 0) or 0)
+    if wid <= 0 or not crop.get("resizable", False):
+        return
+    nw = max(240, min(W, rw))
+    nh = max(160, min(H, rh))
+    try:
+        win = d.create_resource_object("window", wid)
+        win.configure(width=nw, height=nh)
+        d.sync()
+    except Exception:
+        pass
+
+
+def close_active():
+    crop = load_crop()
+    wid = int(crop.get("wid", 0) or 0)
+    if wid <= 0:
+        return
+    try:
+        win = d.create_resource_object("window", wid)
+        ev = protocol.event.ClientMessage(
+            window=win,
+            client_type=ATOM_WM_PROTOCOLS,
+            data=(32, [ATOM_WM_DELETE_WINDOW, X.CurrentTime, 0, 0, 0]),
+        )
+        win.send_event(ev, event_mask=X.NoEventMask)
+        d.sync()
+    except Exception:
+        pass
 
 
 def handle(m):
@@ -109,6 +178,14 @@ def handle(m):
                 synth_shifted.discard(kc)
                 if SHIFT_L_KC not in pressed:
                     xtest.fake_input(d, X.KeyRelease, SHIFT_L_KC)
+    elif t == "resize":
+        rw, rh = m.get("w"), m.get("h")
+        if isinstance(rw, int) and isinstance(rh, int):
+            resize_active(rw, rh)
+        return
+    elif t == "close_active":
+        close_active()
+        return
     d.sync()
 
 

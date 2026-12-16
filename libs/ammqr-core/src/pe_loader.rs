@@ -697,7 +697,7 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<IconRgba> {
                 interlace = body[12];
                 have_ihdr = true;
             }
-            b"PLTE" => palette = body.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            b"PLTE" => palette = body.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect(),
             b"tRNS" => trns = body.to_vec(),
             b"IDAT" => idat.extend_from_slice(body),
             b"IEND" => break,
@@ -1201,10 +1201,8 @@ fn parse_resource_directory(
                     }
                 }
             }
-            RT_ACCELERATOR => {
-                if res.accelerators.is_empty() {
-                    res.accelerators = parse_rt_accelerator(payload);
-                }
+            RT_ACCELERATOR if res.accelerators.is_empty() => {
+                res.accelerators = parse_rt_accelerator(payload);
             }
             _ => {}
         }
@@ -2204,7 +2202,8 @@ pub fn build_pe_fixture(spec: &PeFixtureSpec) -> (Vec<u8>, Vec<u8>) {
     } else {
         IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE
     };
-    let secs: [(&[u8; 8], u32, usize, usize, usize, u32); 4] = [
+    type TestPeSec<'a> = (&'a [u8; 8], u32, usize, usize, usize, u32);
+    let secs: [TestPeSec<'_>; 4] = [
         (b".text\0\0\0", text_rva, 0x200, 0x200, text_ptr, text_chars),
         (
             b".rdata\0\0",

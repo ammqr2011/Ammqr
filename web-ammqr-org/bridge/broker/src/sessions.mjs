@@ -1,6 +1,6 @@
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
-import { MjpegSplitter } from './mjpeg.mjs';
-import { encodeFrame, parseClientMessage, validateWinExePath } from './protocol.mjs';
+import { AmFrameSplitter } from './mjpeg.mjs';
+import { encodeFrame, encodeWindowFrame, parseClientMessage, validateWinExePath } from './protocol.mjs';
 import { ConcurrencyCounter } from './ratelimit.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -60,6 +60,17 @@ export class SessionManager {
    */
   async create({ ip, upload, info, args, name }) {
     if (this.closing) throw new BrokerError(503, 'shutting_down', 'Broker is shutting down.');
+    // If this IP already reached its concurrency cap, immediately reap any detached (grace-period)
+    // session owned by the same IP so uploading/switching to a new .exe never hits a 15s cooldown 429.
+    if (this.perIp.get(ip) >= this.cfg.maxSessionsPerIp) {
+      const detachedIds = [];
+      for (const [sid, sess] of this.sessions.entries()) {
+        if (sess.ip === ip && !sess.ws && !sess.destroyed) detachedIds.push(sid);
+      }
+      for (const sid of detachedIds) {
+        await this.destroy(sid, 'replaced');
+      }
+    }
     if (this.sessions.size >= this.cfg.maxSessions) {
       throw new BrokerError(503, 'capacity', 'All sandbox slots are busy. Try again shortly.', { retryAfterSec: 30 });
     }
@@ -78,7 +89,7 @@ export class SessionManager {
       state: 'starting',
       ws: null, capture: null, input: null, scanner: null, scannerBuf: '',
       installedPrograms: [], installedKeys: new Set(),
-      seq: 0, lastSent: null, latest: null,
+      seq: 0, lastSent: null, latest: null, lastGeom: null,
       timers: new Set(), disconnectTimer: null, firstConnectTimer: null, destroyed: false,
     };
     this.sessions.set(id, s);
@@ -259,8 +270,10 @@ export class SessionManager {
       t: 'ready', type: 'ready', v: 1,
       id: s.id, name: s.name, arch: s.arch,
       w: this.cfg.screen.w, h: this.cfg.screen.h, fps: this.cfg.fps,
+      rootless: true,
       expiresAt: s.expiresAt, kind: s.kind, sha256: s.sha256,
     });
+    if (s.lastGeom) this.sendJson(ws, s.lastGeom);
     if (s.lastSent) this.sendFrame(s, s.lastSent, true);
     for (const prog of s.installedPrograms) {
       this.sendJson(ws, prog);
@@ -313,17 +326,29 @@ export class SessionManager {
   startPipes(s) {
     if (s.capture) return;
     const c = this.cfg;
-    s.capture = this.rt.spawnIn(s.id, [
-      'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'x11grab', '-draw_mouse', '1',
-      '-framerate', String(c.fps), '-video_size', `${c.screen.w}x${c.screen.h}`, '-i', ':99',
-      '-c:v', 'mjpeg', '-q:v', String(c.jpegQuality), '-f', 'image2pipe', 'pipe:1',
-    ]);
-    const splitter = new MjpegSplitter((jpeg) => this.onFrame(s, jpeg), {
+    s.capture = this.rt.spawnIn(s.id, ['/opt/bridge/capture-agent.py']);
+    const splitter = new AmFrameSplitter(({ kind, w, h, payload }) => {
+      if (kind === 1) {
+        this.onFrame(s, { w, h, jpeg: payload });
+      } else if (kind === 2) {
+        try {
+          const geom = JSON.parse(payload.toString('utf8'));
+          s.lastGeom = geom;
+          if (geom.count === 0) {
+            s.lastSent = null;
+            s.latest = null;
+          }
+          if (s.ws) this.sendJson(s.ws, geom);
+        } catch (e) {
+          this.log.warn?.(`session ${s.id}: bad geom json: ${e.message}`);
+        }
+      }
+    }, {
       maxFrameBytes: c.maxFrameBytes,
       onError: (e) => this.log.warn?.(`session ${s.id}: ${e.message}`),
     });
     s.capture.stdout.on('data', (d) => splitter.push(d));
-    s.capture.stderr.on('data', (d) => this.log.warn?.(`session ${s.id} ffmpeg: ${d.toString().trim().slice(0, 200)}`));
+    s.capture.stderr.on('data', (d) => this.log.warn?.(`session ${s.id} capture: ${d.toString().trim().slice(0, 200)}`));
     s.capture.on('close', (code) => {
       if (!s.destroyed) {
         this.log.warn?.(`session ${s.id}: capture exited (${code})`);
@@ -339,19 +364,29 @@ export class SessionManager {
     s.input.on('close', () => { s.input = null; });
   }
 
-  onFrame(s, jpeg) {
-    if (s.lastSent && s.lastSent.equals(jpeg)) { s.latest = null; return; }
-    s.latest = jpeg;
-    this.sendFrame(s, jpeg);
+  onFrame(s, frame) {
+    const jpeg = Buffer.isBuffer(frame) ? frame : frame.jpeg;
+    const w = Buffer.isBuffer(frame) ? 0 : frame.w;
+    const h = Buffer.isBuffer(frame) ? 0 : frame.h;
+    if (s.lastSent && s.lastSent.w === w && s.lastSent.h === h && s.lastSent.jpeg.equals(jpeg)) {
+      s.latest = null;
+      return;
+    }
+    const item = { w, h, jpeg };
+    s.latest = item;
+    this.sendFrame(s, item);
   }
 
-  sendFrame(s, jpeg, force = false) {
+  sendFrame(s, item, force = false) {
     const ws = s.ws;
     if (!ws || ws.readyState !== 1) return;
     if (!force && ws.bufferedAmount > this.cfg.wsMaxBufferedBytes) return;
-    ws.send(encodeFrame(++s.seq, jpeg), { binary: true });
-    s.lastSent = jpeg;
-    if (s.latest === jpeg) s.latest = null;
+    const wire = item.w > 0 && item.h > 0
+      ? encodeWindowFrame(++s.seq, item.w, item.h, item.jpeg)
+      : encodeFrame(++s.seq, item.jpeg);
+    ws.send(wire, { binary: true });
+    s.lastSent = item;
+    if (s.latest === item) s.latest = null;
   }
 
   writeInput(s, m) {

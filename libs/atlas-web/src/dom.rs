@@ -931,12 +931,12 @@ mod html5ever_bridge {
             {
                 for a in attrs {
                     let k = a.name.local.as_ref().to_ascii_lowercase();
-                    if !map.contains_key(&k) {
+                    if let alloc::collections::btree_map::Entry::Vacant(e) = map.entry(k) {
                         let val = a.value.to_string();
-                        if k == "class" {
+                        if e.key() == "class" {
                             *classes = val.split_whitespace().map(ToString::to_string).collect();
                         }
-                        map.insert(k, val);
+                        e.insert(val);
                     }
                 }
             }

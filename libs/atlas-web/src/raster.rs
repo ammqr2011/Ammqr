@@ -72,7 +72,7 @@ pub fn normalize_svg_xml(svg_markup: &str) -> String {
 pub fn unpremultiply_pixmap_rgba(pm: &tiny_skia::Pixmap) -> Vec<u8> {
     let src = pm.data();
     let mut out = Vec::with_capacity(src.len());
-    for px in src.chunks_exact(4) {
+    for px in src.as_chunks::<4>().0 {
         let a = px[3];
         if a == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);

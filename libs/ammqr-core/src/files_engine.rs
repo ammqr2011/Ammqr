@@ -1167,7 +1167,7 @@ impl FilesEngine {
         icon_rgba: Option<(u32, u32, Vec<u8>)>,
         pe_bytes: Option<&[u8]>,
     ) -> NodeId {
-        let payload = pe_bytes.unwrap_or_else(|| exe_win_path.as_bytes());
+        let payload = pe_bytes.unwrap_or(exe_win_path.as_bytes());
         if let Some(existing_id) = self.find_child_by_name(folder_id, display_name)
             && let Some(node) = self.nodes.get_mut(&existing_id)
         {

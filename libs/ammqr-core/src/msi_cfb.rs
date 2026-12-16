@@ -142,7 +142,7 @@ impl<'a> Cfb<'a> {
         // Directory.
         let dir_bytes = me.read_chain(first_dir)?;
         let mut entries = Vec::new();
-        for chunk in dir_bytes.chunks_exact(128) {
+        for chunk in dir_bytes.as_chunks::<128>().0 {
             let kind = chunk[66];
             if kind == 0 {
                 entries.push(CfbDirEntry { name: String::new(), kind: 0, start_sector: 0, size: 0, clsid: [0; 16] });
@@ -411,7 +411,7 @@ pub fn parse_summary_information(s: &[u8]) -> Option<MsiSummary> {
             31 => {
                 let chars = rd_u32(s, poff + 4)? as usize;
                 let raw = s.get(poff + 8..poff.checked_add(8)?.checked_add(chars.checked_mul(2)?)?)?;
-                let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+                let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
                 Some(String::from_utf16_lossy(&units))
             }
             _ => None,
@@ -636,8 +636,8 @@ pub fn write_cfb(root_clsid: [u8; 16], streams: &[(String, Vec<u8>)]) -> Vec<u8>
 
     let total_secs = fat_secs + data_secs;
     let mut fat = vec![FREESECT; fat_secs * (SS / 4)];
-    for i in 0..fat_secs {
-        fat[i] = 0xFFFF_FFFD; // FATSECT
+    for slot in fat.iter_mut().take(fat_secs) {
+        *slot = 0xFFFF_FFFD; // FATSECT
     }
     let chain = |fat: &mut Vec<u32>, start: u32, n: usize| {
         for k in 0..n {

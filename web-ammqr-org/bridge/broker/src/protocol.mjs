@@ -16,13 +16,16 @@
 //   TEXT JSON:  {"t":"ready","type":"ready","v":1,"w":W,"h":H,"fps":N,"expiresAt":ms,"kind":"exe|msi","sha256":"..."}
 //               {"type":"program_installed","t":"program_installed","name":"...","winPath":"C:\\...","linuxPath":"...","iconPngBase64":"..."}
 //               {"type":"program_launched","t":"program_launched","winPath":"C:\\...","linuxPath":"..."}
+//               {"type":"window_geom","t":"window_geom","w":W,"h":H,"title":"...","count":N,"resizable":bool}
 //               {"t":"ttl","type":"ttl","remainingMs":N}
 //               {"t":"error","type":"error","code":"...","message":"..."}
 //               {"t":"bye","type":"bye","reason":"ttl|ended|exited|shutdown|error"}
 //               {"t":"pong","type":"pong"}
 //   BINARY:     byte0 = 0x01 (JPEG full frame) | uint32 BE frame sequence | JPEG bytes
+//               byte0 = 0x02 (JPEG cropped rootless window) | uint32 BE seq | uint16 BE w | uint16 BE h | JPEG bytes
 
 export const FRAME_JPEG = 0x01;
+export const FRAME_WINDOW_JPEG = 0x02;
 export const MAX_INPUT_MSG = 256;
 export const MAX_CLIENT_MSG = 512;
 
@@ -90,6 +93,15 @@ export function parseClientMessage(raw, screen) {
     case 'ku':
       if (!KS_OK(m.ks)) return { ok: false };
       return { ok: true, msg: { t: kind, ks: m.ks }, input: true };
+    case 'resize':
+      if (!isInt(m.w) || !isInt(m.h) || m.w < 160 || m.h < 120) return { ok: false };
+      return {
+        ok: true,
+        msg: { t: 'resize', w: Math.max(240, Math.min(screen.w, m.w)), h: Math.max(160, Math.min(screen.h, m.h)) },
+        input: true,
+      };
+    case 'close_active':
+      return { ok: true, msg: { t: 'close_active' }, input: true };
     default:
       return { ok: false };
   }
@@ -99,5 +111,14 @@ export function encodeFrame(seq, jpeg) {
   const head = Buffer.allocUnsafe(5);
   head[0] = FRAME_JPEG;
   head.writeUInt32BE(seq >>> 0, 1);
+  return Buffer.concat([head, jpeg]);
+}
+
+export function encodeWindowFrame(seq, w, h, jpeg) {
+  const head = Buffer.allocUnsafe(9);
+  head[0] = FRAME_WINDOW_JPEG;
+  head.writeUInt32BE(seq >>> 0, 1);
+  head.writeUInt16BE(w & 0xffff, 5);
+  head.writeUInt16BE(h & 0xffff, 7);
   return Buffer.concat([head, jpeg]);
 }

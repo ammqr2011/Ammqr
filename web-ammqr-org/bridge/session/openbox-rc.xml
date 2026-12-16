@@ -93,4 +93,10 @@
       </mousebind>
     </context>
   </mouse>
+  <applications>
+    <!-- Rootless seamless mode: strip X11 titlebar & borders so Ammqr OS Prism renders the native window frame -->
+    <application class="*">
+      <decor>no</decor>
+    </application>
+  </applications>
 </openbox_config>

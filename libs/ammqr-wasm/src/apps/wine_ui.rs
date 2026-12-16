@@ -162,6 +162,9 @@ pub struct WinePrismUiState {
     pub prev_studio_rect: Option<(i32, i32, i32, i32)>,
     pub focused_app: Option<u8>,
     pub drag_state: Option<(u8, i32, i32)>,
+    pub resize_state: Option<(i32, i32, i32, i32)>,
+    pub runner_user_dragged: bool,
+    pub runner_remote_resizable: bool,
     pub last_title_click_ms: u32,
     pub last_title_click_which: Option<u8>,
     pub studio_tab: StudioTab,
@@ -187,6 +190,9 @@ impl WinePrismUiState {
             prev_studio_rect: None,
             focused_app: None,
             drag_state: None,
+            resize_state: None,
+            runner_user_dragged: false,
+            runner_remote_resizable: true,
             last_title_click_ms: 0,
             last_title_click_which: None,
             studio_tab: StudioTab::Overview,
@@ -211,7 +217,6 @@ impl WinePrismUiState {
 
     /// Exact client viewport `(x, y, w, h)` of the frosted `Bottles` Runner window for
     /// `TryLive.tsx` to overlay Tier A (`v86` WASM x86) or Tier B (`Wine64` WebSocket) canvas.
-    #[allow(dead_code)]
     pub fn runner_client_rect(&self) -> UiRect {
         if !self.runner_is_open() {
             return UiRect::default();
@@ -219,14 +224,82 @@ impl WinePrismUiState {
         self.compute_runner_layout().client_rect
     }
 
-    #[allow(dead_code)]
     pub fn runner_is_topmost_within_wine(&self) -> bool {
         self.runner_is_open()
             && (!self.rt.bottle_studio_open || self.focused_app == Some(WIN_RUNNER))
     }
 
+    pub fn focus_runner(&mut self) {
+        if self.runner_is_open() {
+            self.focused_app = Some(WIN_RUNNER);
+        }
+    }
+
+    pub fn is_seamless_mode(&self) -> bool {
+        self.rt.dynamic_app.as_ref().is_some_and(|w| {
+            matches!(
+                w.bridge_status,
+                RunnerBridgeStatus::Connecting
+                    | RunnerBridgeStatus::LiveWine64Stream { .. }
+                    | RunnerBridgeStatus::LiveWasmX86 { .. }
+            )
+        })
+    }
+
+    /// Snaps the native Ammqr OS Prism frame tightly around the real Win32 window's rootless bounds
+    /// (e.g. 444x205 for 7-Zip Setup, 458x444 for PuTTY, 760x500 for 7-Zip File Manager) with zero
+    /// black Xvfb box or duplicate Windows/Openbox titlebar!
+    pub fn sync_remote_window_geom(
+        &mut self,
+        win_w: i32,
+        win_h: i32,
+        title: &str,
+        resizable: bool,
+        min_y: i32,
+        dock_top: i32,
+    ) {
+        self.runner_remote_resizable = resizable;
+        if let Some(ref mut win) = self.rt.dynamic_app {
+            let clean = title.trim();
+            if !clean.is_empty() {
+                win.title = clean.to_string();
+            }
+        }
+        if win_w >= 120 && win_h >= 80 && self.resize_state.is_none() {
+            let max_w = (WIDTH as i32 - 40).max(480);
+            let max_h = (dock_top - min_y - 12).clamp(260, 628);
+            let target_w = (win_w + 4).clamp(320, max_w);
+            let target_h = (win_h + 42).clamp(180, max_h);
+            let (cur_x, cur_y, cur_w, cur_h) = self.dynamic_rect;
+            if (cur_w - target_w).abs() > 3 || (cur_h - target_h).abs() > 3 {
+                let nx = if self.runner_user_dragged {
+                    cur_x.clamp(16, (WIDTH as i32 - target_w - 16).max(16))
+                } else {
+                    ((WIDTH as i32 - target_w) / 2).clamp(16, (WIDTH as i32 - target_w - 16).max(16))
+                };
+                let ny = if self.runner_user_dragged {
+                    cur_y.clamp(min_y + 4, (dock_top - target_h - 8).max(min_y + 4))
+                } else {
+                    (min_y + ((dock_top - min_y - target_h) / 2).max(10))
+                        .clamp(min_y + 4, (dock_top - target_h - 8).max(min_y + 4))
+                };
+                self.dynamic_rect = (nx, ny, target_w, target_h);
+            }
+        }
+    }
+
+    pub fn close_runner_from_host(&mut self) {
+        if let Some(win) = self.rt.dynamic_app.take() {
+            self.rt.wineserver.terminate_pid(win.pid);
+        }
+        self.runner_user_dragged = false;
+        self.resize_state = None;
+        self.recompute_focus();
+    }
+
     pub fn blur_focus(&mut self) {
         self.drag_state = None;
+        self.resize_state = None;
     }
 
     pub fn close_all_windows(&mut self) {
@@ -368,8 +441,16 @@ impl WinePrismUiState {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32, min_y: i32, dock_top: i32) -> bool {
+        if let Some((sx, sy, ow, oh)) = self.resize_state {
+            let max_w = (WIDTH as i32 - self.dynamic_rect.0 - 16).max(320);
+            let max_h = (dock_top - self.dynamic_rect.1 - 8).max(200);
+            self.dynamic_rect.2 = (ow + (x - sx)).clamp(320, max_w);
+            self.dynamic_rect.3 = (oh + (y - sy)).clamp(200, max_h);
+            return true;
+        }
         if let Some((which, ox, oy)) = self.drag_state {
             let r = if which == WIN_RUNNER {
+                self.runner_user_dragged = true;
                 &mut self.dynamic_rect
             } else {
                 &mut self.studio_rect
@@ -385,6 +466,7 @@ impl WinePrismUiState {
 
     pub fn on_mouse_up(&mut self) {
         self.drag_state = None;
+        self.resize_state = None;
     }
 
     pub fn on_mouse_wheel(&mut self, x: i32, y: i32, delta_y: i32) -> bool {
@@ -445,29 +527,35 @@ impl WinePrismUiState {
 
     fn compute_runner_layout(&self) -> RunnerLayout {
         let (wx, wy, ww, wh) = self.dynamic_rect;
-        let has_register = self
-            .rt
-            .dynamic_app
-            .as_ref()
-            .is_some_and(|d| d.pending_install.is_some() && !d.installed_done);
+        let seamless = self.is_seamless_mode();
+        let has_register = !seamless
+            && self
+                .rt
+                .dynamic_app
+                .as_ref()
+                .is_some_and(|d| d.pending_install.is_some() && !d.installed_done);
 
-        let kill_btn = UiRect::new(wx + ww - 80, wy + 8, 66, 26);
-        let bottles_btn = UiRect::new(kill_btn.x - 86, wy + 8, 78, 26);
-        let register_btn = has_register.then(|| UiRect::new(bottles_btn.x - 132, wy + 8, 124, 26));
-        let drag_right = register_btn
-            .map(|r| r.x - 8)
-            .unwrap_or(bottles_btn.x - 8);
-
-        let info_strip = UiRect::new(wx + 10, wy + 46, ww - 20, 42);
-        let client_y = wy + 94;
-        let client_h = (wh - 104).max(160);
-        let client_rect = UiRect::new(wx + 10, client_y, ww - 20, client_h);
+        let (kill_btn, bottles_btn, register_btn, drag_right, info_strip, client_rect) = if seamless {
+            // Pure native Ammqr OS window chrome: zero debug info strip, zero red Kill banner!
+            let b_btn = UiRect::new(wx + ww - 82, wy + 7, 70, 26);
+            let drag_r = b_btn.x - 8;
+            let cr = UiRect::new(wx + 2, wy + 40, (ww - 4).max(160), (wh - 42).max(120));
+            (UiRect::default(), b_btn, None, drag_r, UiRect::default(), cr)
+        } else {
+            let k_btn = UiRect::new(wx + ww - 80, wy + 8, 66, 26);
+            let b_btn = UiRect::new(k_btn.x - 86, wy + 8, 78, 26);
+            let r_btn = has_register.then(|| UiRect::new(b_btn.x - 132, wy + 8, 124, 26));
+            let drag_r = r_btn.map(|r| r.x - 8).unwrap_or(b_btn.x - 8);
+            let strip = UiRect::new(wx + 10, wy + 46, ww - 20, 42);
+            let cr = UiRect::new(wx + 10, wy + 94, ww - 20, (wh - 104).max(160));
+            (k_btn, b_btn, r_btn, drag_r, strip, cr)
+        };
 
         RunnerLayout {
             close_btn: UiRect::new(wx + 12, wy + 10, 20, 22),
             min_btn: UiRect::new(wx + 33, wy + 10, 19, 22),
             max_btn: UiRect::new(wx + 53, wy + 10, 19, 22),
-            title_drag: UiRect::new(wx + 76, wy, (drag_right - (wx + 76)).max(40), 41),
+            title_drag: UiRect::new(wx + 76, wy, (drag_right - (wx + 76)).max(40), 40),
             bottles_btn,
             register_btn,
             kill_btn,
@@ -944,33 +1032,80 @@ impl WinePrismUiState {
             hov_b,
         );
 
-        let hov_k = lay.kill_btn.contains(mouse_x, mouse_y);
-        fill_rounded_rect(
-            fb,
-            lay.kill_btn.x,
-            lay.kill_btn.y,
-            lay.kill_btn.w,
-            lay.kill_btn.h,
-            7.0,
-            if hov_k { 0xB91C1C } else { 0xDC2626 },
-            248,
-        );
-        let klbl = if tr { "Sonlandır" } else { "Kill" };
-        let klw = text.measure(FontKind::SansSemiBold, 11, klbl);
-        text.draw(
-            fb,
-            FontKind::SansSemiBold,
-            11,
-            lay.kill_btn.x + (lay.kill_btn.w - klw) / 2,
-            lay.kill_btn.y + 7,
-            klbl,
-            0xFFFFFF,
-            255,
-        );
+        if lay.kill_btn.w > 0 {
+            let hov_k = lay.kill_btn.contains(mouse_x, mouse_y);
+            fill_rounded_rect(
+                fb,
+                lay.kill_btn.x,
+                lay.kill_btn.y,
+                lay.kill_btn.w,
+                lay.kill_btn.h,
+                7.0,
+                if hov_k { 0xB91C1C } else { 0xDC2626 },
+                248,
+            );
+            let klbl = if tr { "Sonlandır" } else { "Kill" };
+            let klw = text.measure(FontKind::SansSemiBold, 11, klbl);
+            text.draw(
+                fb,
+                FontKind::SansSemiBold,
+                11,
+                lay.kill_btn.x + (lay.kill_btn.w - klw) / 2,
+                lay.kill_btn.y + 7,
+                klbl,
+                0xFFFFFF,
+                255,
+            );
+        }
 
-        fill_rect_alpha(fb, wx + 1, wy + 41, ww - 2, 1, pal.divider, pal.divider_alpha);
+        fill_rect_alpha(fb, wx + 1, wy + 39, ww - 2, 1, pal.divider, pal.divider_alpha);
 
-        // Compact Magic-Byte Verified Binary Inspector Strip (`lay.info_strip`)
+        // Seamless Native Mode: clean frosted app viewport (zero debug strip / zero virtual Windows look!)
+        if self.is_seamless_mode() {
+            let cr = lay.client_rect;
+            let surface_bg = if pal.is_light { 0xF4F6F9 } else { 0x0E1525 };
+            fill_rounded_rect(fb, cr.x, cr.y, cr.w, cr.h, 8.0, surface_bg, 250);
+
+            if !win.bridge_status.is_live_surface_attached() {
+                // Minimal native app launch splash while Wine maps the first Win32 window (~1s)
+                let cx = cr.x + cr.w / 2;
+                let cy = cr.y + cr.h / 2 - 22;
+                Self::draw_exe_glyph_or_icon(fb, cx - 28, cy - 28, 56, &win.icon_rgba, pal);
+                let title_w = text.measure(FontKind::SansSemiBold, 14, &win.product_name);
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansSemiBold,
+                    14,
+                    (cx - title_w / 2).max(cr.x + 16),
+                    cy + 40,
+                    cr.x + cr.w - 16,
+                    &win.product_name,
+                    pal.ink_primary,
+                    252,
+                );
+                let sub = if tr {
+                    "Uygulama başlatılıyor…"
+                } else {
+                    "Starting application…"
+                };
+                let sub_w = text.measure(FontKind::SansRegular, 11, sub);
+                text.draw_clipped(
+                    fb,
+                    FontKind::SansRegular,
+                    11,
+                    (cx - sub_w / 2).max(cr.x + 16),
+                    cy + 62,
+                    cr.x + cr.w - 16,
+                    sub,
+                    pal.ink_secondary,
+                    220,
+                );
+            }
+            draw_rounded_border(fb, wx, wy, ww, wh, rad, pal.border, rim_a);
+            return;
+        }
+
+        // Compact Magic-Byte Verified Binary Inspector Strip (`lay.info_strip` — offline/static view)
         let ins = lay.info_strip;
         fill_rounded_rect(fb, ins.x, ins.y, ins.w, ins.h, 9.0, pal.card_bg, 246);
         draw_rounded_border(
@@ -2466,7 +2601,7 @@ impl WinePrismUiState {
                                     ..Default::default()
                                 };
                             }
-                            if lay.kill_btn.contains(x, y) {
+                            if lay.kill_btn.w > 0 && lay.kill_btn.contains(x, y) {
                                 self.rt.close_dynamic_app();
                                 self.recompute_focus();
                                 return WineUiAction {
@@ -2476,6 +2611,17 @@ impl WinePrismUiState {
                                     } else {
                                         "Terminated Wine process"
                                     })),
+                                    ..Default::default()
+                                };
+                            }
+                            // Bottom-right corner resize grip for resizable seamless Win32 apps
+                            if self.runner_remote_resizable
+                                && x >= wx + ww - 16
+                                && y >= wy + wh - 16
+                            {
+                                self.resize_state = Some((x, y, ww, wh));
+                                return WineUiAction {
+                                    consumed: true,
                                     ..Default::default()
                                 };
                             }

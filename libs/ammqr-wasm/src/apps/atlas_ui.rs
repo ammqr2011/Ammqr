@@ -1711,10 +1711,11 @@ impl AtlasAppState {
             }
         }
 
-        // 3. Downloads Popover (preserves 1-click "Open WineBridge" for `.exe` with WCAG-AA contrast!)
+        // 3. Downloads Popover (up to 4 real downloads with live progress pie & 1-click native Open!)
         if self.engine.downloads_open {
-            let pw = 342;
-            let ph = 176;
+            let shown = self.eco.downloads_v2.len().clamp(1, 4) as i32;
+            let pw = 352;
+            let ph = 52 + shown * 62;
             let px = wx + ww - pw - 18;
             let py = wy + CHROME_TOP_H + 4;
             draw_soft_shadow(fb, px, py, pw, ph, 12.0);
@@ -1722,17 +1723,44 @@ impl AtlasAppState {
             draw_rounded_border(fb, px, py, pw, ph, 12.0, pal.divider, pal.divider_a.max(60));
             text.draw(fb, FontKind::SansSemiBold, 12, px + 14, py + 12, if is_tr { "İndirilenler" } else { "Downloads" }, pal.ink, 255);
             fill_rect_alpha(fb, px + 14, py + 34, pw - 28, 1, pal.divider, pal.divider_a.max(40));
-            for (i, dl) in self.eco.downloads_v2.iter().take(2).enumerate() {
-                let ry = py + 44 + (i as i32) * 62;
-                draw_progress_pie(fb, (px + 26) as f32, (ry + 22) as f32, 9.0, 100, pal.status_green);
-                text.draw_clipped(fb, FontKind::SansSemiBold, 12, px + 44, ry + 6, px + pw - 16, &dl.filename, pal.ink, 250);
-                let sz = format!("{:.1} MB · {}", (dl.total_bytes as f32) / 1_000_000.0, if is_tr { "Doğrulandı" } else { "Verified" });
-                text.draw(fb, FontKind::MonoRegular, 10, px + 44, ry + 24, &sz, pal.muted, 230);
-                if dl.is_windows_exe {
-                    fill_rounded_rect(fb, px + pw - 134, ry + 18, 120, 22, 11.0, acc, 250);
-                    let lbl = if is_tr { "WineBridge ile Aç" } else { "Open WineBridge" };
-                    let lw = text.measure(FontKind::SansSemiBold, 10, lbl);
-                    text.draw(fb, FontKind::SansSemiBold, 10, px + pw - 134 + (120 - lw) / 2, ry + 23, lbl, pal.ink_on_accent, 255);
+            if self.eco.downloads_v2.is_empty() {
+                let empty = if is_tr { "Henüz indirme yok" } else { "No downloads yet" };
+                text.draw(fb, FontKind::SansRegular, 11, px + 16, py + 52, empty, pal.muted, 220);
+            } else {
+                for (i, dl) in self.eco.downloads_v2.iter().take(4).enumerate() {
+                    let ry = py + 44 + (i as i32) * 62;
+                    let pct: u8 = if dl.complete {
+                        100
+                    } else if let Some(p) = dl.done_bytes.saturating_mul(100).checked_div(dl.total_bytes) {
+                        p.min(99) as u8
+                    } else {
+                        35
+                    };
+                    let ring_col = if dl.complete { pal.status_green } else { acc };
+                    draw_progress_pie(fb, (px + 26) as f32, (ry + 22) as f32, 9.0, pct, ring_col);
+                    text.draw_clipped(fb, FontKind::SansSemiBold, 12, px + 44, ry + 6, px + pw - 96, &dl.filename, pal.ink, 250);
+                    let sz = if dl.complete {
+                        format!(
+                            "{:.2} MB · {}",
+                            (dl.total_bytes as f32) / 1_048_576.0,
+                            if is_tr { "İndirildi" } else { "Ready" }
+                        )
+                    } else if dl.total_bytes > 0 {
+                        format!(
+                            "{:.2} / {:.2} MB ({pct}%)",
+                            (dl.done_bytes as f32) / 1_048_576.0,
+                            (dl.total_bytes as f32) / 1_048_576.0
+                        )
+                    } else {
+                        format!("{:.2} MB…", (dl.done_bytes as f32) / 1_048_576.0)
+                    };
+                    text.draw_clipped(fb, FontKind::MonoRegular, 10, px + 44, ry + 24, px + pw - 96, &sz, pal.muted, 230);
+                    if dl.complete && dl.is_windows_exe {
+                        fill_rounded_rect(fb, px + pw - 84, ry + 16, 70, 24, 11.0, acc, 250);
+                        let lbl = if is_tr { "Aç" } else { "Open" };
+                        let lw = text.measure(FontKind::SansSemiBold, 11, lbl);
+                        text.draw(fb, FontKind::SansSemiBold, 11, px + pw - 84 + (70 - lw) / 2, ry + 21, lbl, pal.ink_on_accent, 255);
+                    }
                 }
             }
         }
@@ -1895,19 +1923,20 @@ impl AtlasAppState {
             return act;
         }
 
-        // 2. Downloads Popover clicks (1-click Open `.exe` in WineBridge!)
+        // 2. Downloads Popover clicks (1-click Open real downloaded binary in Ammqr Bottle!)
         if self.engine.downloads_open {
-            let pw = 342;
+            let pw = 352;
             let px = ww - pw - 18;
             let py = CHROME_TOP_H + 4;
-            for (i, dl) in self.eco.downloads_v2.iter().take(2).enumerate() {
+            for (i, dl) in self.eco.downloads_v2.iter().take(4).enumerate() {
                 let dly = py + 44 + (i as i32) * 62;
-                if dl.is_windows_exe
-                    && (px + pw - 134..=px + pw - 14).contains(&rx)
-                    && (dly + 14..=dly + 42).contains(&ry)
+                if dl.complete
+                    && dl.is_windows_exe
+                    && (px + pw - 96..=px + pw - 10).contains(&rx)
+                    && (dly + 10..=dly + 46).contains(&ry)
                 {
                     act.launch_wine_exe = Some(dl.filename.clone());
-                    act.toast = Some(format!("Launching {} in WineBridge v2", dl.filename));
+                    act.toast = Some(format!("Opening {}", dl.filename));
                     self.engine.downloads_open = false;
                     return act;
                 }

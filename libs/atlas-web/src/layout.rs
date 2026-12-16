@@ -1256,10 +1256,11 @@ impl<'a> LayoutCtx<'a> {
                 if node.has_class("votearrow") {
                     const VOTE_KEY: &str = "svg://builtin/votearrow";
                     const VOTE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" width=\"10\" height=\"10\"><polygon points=\"5,1 9.5,9 0.5,9\" fill=\"#828282\"/></svg>";
-                    if !self.dry_run && !self.rasterized_images.contains_key(VOTE_KEY) {
-                        if let Some(dec) = crate::raster::rasterize_svg_rgba(VOTE_SVG, 10, 10) {
-                            self.rasterized_images.insert(String::from(VOTE_KEY), dec);
-                        }
+                    if !self.dry_run
+                        && !self.rasterized_images.contains_key(VOTE_KEY)
+                        && let Some(dec) = crate::raster::rasterize_svg_rgba(VOTE_SVG, 10, 10)
+                    {
+                        self.rasterized_images.insert(String::from(VOTE_KEY), dec);
                     }
                     let vx = if parent_st.text_align == TextAlign::Center && avail_w > 10 {
                         x + (avail_w - 10) / 2
@@ -2517,7 +2518,7 @@ impl<'a> LayoutCtx<'a> {
                     match avail_space.width {
                         AvailableSpace::MinContent if !no_shrink => {
                             let full_w = self.measure_intrinsic_width(cid, st, avail_w.max(1));
-                            full_w.min(48).max(1)
+                            full_w.clamp(1, 48)
                         }
                         AvailableSpace::Definite(dw) => {
                             let max_av = round_i32(dw).max(1);
