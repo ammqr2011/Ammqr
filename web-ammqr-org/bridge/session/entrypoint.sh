@@ -6,7 +6,7 @@
 #   4. Marks /session/ready and enforces hard SESSION_TTL backstop
 set -eu
 
-GEOM="${SCREEN_GEOMETRY:-1024x768x24}"
+GEOM="${SCREEN_GEOMETRY:-1280x800x24}"
 TTL="${SESSION_TTL:-600}"
 MODE="${PREFIX_MODE:-layer}"
 TEMPLATE="${PREFIX_TEMPLATE:-/opt/bottles/default-software}"
@@ -14,6 +14,14 @@ TEMPLATE="${PREFIX_TEMPLATE:-/opt/bottles/default-software}"
 mkdir -p "$XDG_RUNTIME_DIR" /session/upload
 mkdir -p -m 1777 /tmp/.X11-unix 2>/dev/null || true
 chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+# Start lightweight private PulseAudio null-sink for Wine audio streaming (zero host audio hardware needed).
+if command -v pulseaudio >/dev/null 2>&1; then
+  pulseaudio --daemonize=no --exit-idle-time=-1 --disallow-exit --disallow-module-loading=0 \
+    --use-pid-file=yes --load="module-null-sink sink_name=ammqr_out sink_properties=device.description=AmmqrOut" \
+    --load="module-native-protocol-unix" >/tmp/pulse.log 2>&1 &
+  export PULSE_SINK=ammqr_out
+fi
 
 # Private unix-domain X11 display (-nolisten tcp).
 Xvfb "$DISPLAY" -screen 0 "$GEOM" -nolisten tcp -ac +extension XTEST +extension RANDR >/tmp/xvfb.log 2>&1 &
@@ -41,6 +49,11 @@ if [ "$MODE" = "tmpfs" ] && [ "$WINEPREFIX" != "$TEMPLATE" ]; then
   mkdir -p "$(dirname "$WINEPREFIX")"
   cp -a "$TEMPLATE" "$WINEPREFIX"
 fi
+
+# Ensure standard user sync folders exist inside Bottle drive_c
+mkdir -p "$WINEPREFIX/drive_c/users/wineuser/Desktop" \
+         "$WINEPREFIX/drive_c/users/wineuser/Documents" \
+         "$WINEPREFIX/drive_c/users/wineuser/Downloads" 2>/dev/null || true
 
 # Record baseline listing of drive_c (relative paths, NUL separated) before user binaries run.
 ( cd "$WINEPREFIX/drive_c" && find . -xdev -type f -printf '%P\0' ) > /session/baseline.lst 2>/dev/null || : > /session/baseline.lst

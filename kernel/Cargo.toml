@@ -21,7 +21,7 @@ bench = false
 [dependencies]
 ammqr-hal = { path = "../hal" }
 ammqr-abi = { path = "../libs/ammqr-abi" }
-ammqr-core = { path = "../libs/ammqr-core" }
+ammqr-core = { path = "../libs/ammqr-core", default-features = false }
 ab_glyph = { version = "0.2", default-features = false, features = ["libm"] }
 
 [profile.dev]
@@ -33,3 +33,4 @@ panic = "abort"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = "symbols"

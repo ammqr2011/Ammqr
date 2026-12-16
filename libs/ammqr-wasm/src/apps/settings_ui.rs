@@ -278,6 +278,7 @@ pub struct SettingsAction {
     pub set_theme_mode: Option<ThemeMode>,
     pub set_accent_idx: Option<usize>,
     pub set_high_contrast: Option<bool>,
+    pub set_reduced_motion: Option<bool>,
     pub set_light_mode: Option<bool>,
     pub set_wallpaper_idx: Option<usize>,
     pub set_glass_opacity: Option<u8>,
@@ -616,6 +617,8 @@ impl SettingsAppState {
                 if cw < 460 { 300 } else { 280 }
             }
             (SettingsCategory::General, SettingsSubpage::Root) => 456,
+            (SettingsCategory::KeyboardMouse, SettingsSubpage::KeyboardShortcuts) => 580,
+            (SettingsCategory::KeyboardMouse, _) => 430,
             (SettingsCategory::PrivacySecurity, SettingsSubpage::PrivacyTelemetryPool) => 404,
             (SettingsCategory::PrivacySecurity, _) => 436,
             (SettingsCategory::SoftwareUpdate, _) => 436,
@@ -710,7 +713,7 @@ impl SettingsAppState {
             SettingsCategory::Appearance => self.draw_appearance_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design, tr),
             SettingsCategory::Displays => self.draw_displays_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design, tr),
             SettingsCategory::Sound => self.draw_sound_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
-            SettingsCategory::KeyboardMouse => self.draw_keyboard_mouse_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
+            SettingsCategory::KeyboardMouse => self.draw_keyboard_mouse_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, &ctx.design, tr),
             SettingsCategory::Power => self.draw_power_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, tr),
             SettingsCategory::PrivacySecurity => self.draw_privacy_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, ctx),
             SettingsCategory::SoftwareUpdate => self.draw_software_update_stage(fb, text, cx, cy, cw, clip_top, clip_bot, &pal, ctx),
@@ -2541,38 +2544,50 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_keyboard_mouse_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_keyboard_mouse_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, design: &UiDesignConfig, tr: bool) {
         if self.subpage == SettingsSubpage::KeyboardShortcuts {
             let items = if tr {
                 [
-                    ("Genel Arama (Pulse)", "Cmd + Space"),
-                    ("Sunucuya Bağlan (Dosyalar)", "Cmd + K"),
-                    ("Çift Bölme Görünümü (Dosyalar)", "Cmd + D"),
-                    ("Yeni Sekme (Dosyalar / Terminal)", "Cmd + T"),
-                    ("Hızlı Önizleme (Dosyalar)", "Space"),
-                    ("Etkin Dosyayı Kaydet (Kod)", "Cmd + S"),
+                    ("Genel Arama (Pulse)", "Ctrl + Space"),
+                    ("Pencere Değiştirici (Mission Control)", "Alt + Tab"),
+                    ("Geliştirici Araçları (Atlas DevTools)", "F12"),
+                    ("Adres / Arama Odağı (Atlas / Terminal / Files)", "Ctrl + L"),
+                    ("Yeni Sekme (Atlas / Dosyalar / Terminal)", "Ctrl + T"),
+                    ("Sekmeyi / Pencereyi Kapat", "Ctrl + W"),
+                    ("Sayfa / Dosya İçi Bul", "Ctrl + F"),
+                    ("Etkin Dosyayı Kaydet (Kod)", "Ctrl + S"),
+                    ("Geri Al / Yinele", "Ctrl + Z / Y"),
+                    ("Çift Bölme Görünümü (Dosyalar)", "Ctrl + D"),
+                    ("Pencere Yasla / Tam Ekran", "Alt + Oklar"),
+                    ("Klavye Düzeni Değiştir", "Alt + Shift"),
                 ]
             } else {
                 [
-                    ("Global Search (Pulse)", "Cmd + Space"),
-                    ("Connect to Server (Files)", "Cmd + K"),
-                    ("Split View Dual Pane (Files)", "Cmd + D"),
-                    ("New Tab (Files / Terminal)", "Cmd + T"),
-                    ("Quick Preview (Files)", "Space"),
-                    ("Save Active File (Code)", "Cmd + S"),
+                    ("Global Search (Pulse)", "Ctrl + Space"),
+                    ("Window Switcher (Mission Control)", "Alt + Tab"),
+                    ("Atlas Developer Tools & Network", "F12"),
+                    ("Focus Address / Clear / Search", "Ctrl + L"),
+                    ("New Tab (Atlas / Files / Terminal)", "Ctrl + T"),
+                    ("Close Active Tab / Window", "Ctrl + W"),
+                    ("Find in Page / File", "Ctrl + F"),
+                    ("Save Active Document (Code)", "Ctrl + S"),
+                    ("Undo / Redo", "Ctrl + Z / Y"),
+                    ("Split View Dual Pane (Files)", "Ctrl + D"),
+                    ("Snap / Maximize Window", "Alt + Arrows"),
+                    ("Switch Keyboard Layout", "Alt + Shift"),
                 ]
             };
-            Self::draw_card(fb, cx, cy, cw, (items.len() as i32) * 46, y0, y1, pal);
+            Self::draw_card(fb, cx, cy, cw, (items.len() as i32) * 44, y0, y1, pal);
             for (i, (lbl, keys)) in items.iter().enumerate() {
-                let ry = cy + (i as i32) * 46;
+                let ry = cy + (i as i32) * 44;
                 if i > 0 {
                     Self::draw_divider(fb, cx, ry, cw, y0, y1, pal);
                 }
                 let kw = text.measure(FontKind::MonoRegular, 11, keys) + 18;
-                text.draw_clipped(fb, FontKind::SansMedium, 13, cx + 16, ry + 15, cx + cw - 24 - kw, lbl, pal.ink_primary, 250);
-                fill_rounded_rect_y_clip(fb, cx + cw - 16 - kw, ry + 11, kw, 24, 6.0, pal.pill_bg, 250, y0, y1);
-                draw_rounded_border_y_clip(fb, cx + cw - 16 - kw, ry + 11, kw, 24, 6.0, pal.card_border, pal.card_border_alpha, y0, y1);
-                text.draw(fb, FontKind::MonoRegular, 11, cx + cw - 16 - kw + 9, ry + 16, keys, pal.ink_primary, 242);
+                text.draw_clipped(fb, FontKind::SansMedium, 12, cx + 16, ry + 14, cx + cw - 24 - kw, lbl, pal.ink_primary, 250);
+                fill_rounded_rect_y_clip(fb, cx + cw - 16 - kw, ry + 10, kw, 24, 6.0, pal.pill_bg, 250, y0, y1);
+                draw_rounded_border_y_clip(fb, cx + cw - 16 - kw, ry + 10, kw, 24, 6.0, pal.card_border, pal.card_border_alpha, y0, y1);
+                text.draw(fb, FontKind::MonoRegular, 11, cx + cw - 16 - kw + 9, ry + 15, keys, pal.ink_primary, 242);
             }
             return;
         }
@@ -2597,7 +2612,43 @@ impl SettingsAppState {
         Self::draw_divider(fb, cx, cy + 170, cw, y0, y1, pal);
         self.draw_toggle_row(fb, text, cx, cy + 170, cw, 46, if tr { "Dokunarak Tıklama" } else { "Tap to Click" }, None, self.store.tap_to_click, "tap_click", y0, y1, pal);
         Self::draw_divider(fb, cx, cy + 216, cw, y0, y1, pal);
-        self.draw_nav_row(fb, text, cx, cy + 216, cw, 48, if tr { "Klavye Kısayolları" } else { "Keyboard Shortcuts" }, None, Some(if tr { "6 kısayol" } else { "6 shortcuts" }), "shortcuts", y0, y1, pal);
+        self.draw_nav_row(fb, text, cx, cy + 216, cw, 48, if tr { "Klavye Kısayolları" } else { "Keyboard Shortcuts" }, None, Some(if tr { "12 kısayol" } else { "12 shortcuts" }), "shortcuts", y0, y1, pal);
+
+        // Accessibility Card (`Reduced Motion` + `High Contrast Borders` + Live ARIA Status!)
+        let ay = cy + 286;
+        text.draw(fb, FontKind::SansSemiBold, 11, cx + 4, ay - 16, if tr { "ERİŞİLEBİLİRLİK" } else { "ACCESSIBILITY" }, pal.ink_tertiary, 225);
+        Self::draw_card(fb, cx, ay, cw, 92, y0, y1, pal);
+        self.draw_toggle_row(
+            fb,
+            text,
+            cx,
+            ay,
+            cw,
+            46,
+            if tr { "Hareketi Azalt (Reduced Motion)" } else { "Reduce Motion" },
+            Some(if tr { "Pencere, Dock ve Mission Control geçişlerini anlık yapar" } else { "Disables spring window, Dock & Mission Control animations" }),
+            design.reduced_motion,
+            "reduced_motion",
+            y0,
+            y1,
+            pal,
+        );
+        Self::draw_divider(fb, cx, ay + 46, cw, y0, y1, pal);
+        self.draw_toggle_row(
+            fb,
+            text,
+            cx,
+            ay + 46,
+            cw,
+            46,
+            if tr { "Yüksek Kontrast Kenarlıklar (WCAG)" } else { "High Contrast Borders (WCAG)" },
+            Some(if tr { "Tüm cam yüzeylerde yüksek kontrastlı sınırlar ve ARIA bildirimleri" } else { "Stronger glass borders & live ARIA screen-reader announcements" }),
+            design.high_contrast,
+            "a11y_hc",
+            y0,
+            y1,
+            pal,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3679,6 +3730,26 @@ impl SettingsAppState {
                         self.store.tap_to_click = !self.store.tap_to_click;
                     } else if (216..=264).contains(&ly) {
                         self.navigate(SettingsCategory::KeyboardMouse, SettingsSubpage::KeyboardShortcuts);
+                    } else if (286..332).contains(&ly) {
+                        let next_rm = !ctx.design.reduced_motion;
+                        act.set_reduced_motion = Some(next_rm);
+                        act.toast = Some(String::from(if tr {
+                            if next_rm { "Hareketi Azalt açıldı" } else { "Hareketi Azalt kapatıldı" }
+                        } else if next_rm {
+                            "Reduce Motion enabled"
+                        } else {
+                            "Reduce Motion disabled"
+                        }));
+                    } else if (332..=378).contains(&ly) {
+                        let next_hc = !ctx.design.high_contrast;
+                        act.set_high_contrast = Some(next_hc);
+                        act.toast = Some(String::from(if tr {
+                            if next_hc { "Yüksek Kontrast açıldı" } else { "Yüksek Kontrast kapatıldı" }
+                        } else if next_hc {
+                            "High Contrast Borders enabled"
+                        } else {
+                            "High Contrast Borders disabled"
+                        }));
                     }
                 }
             }

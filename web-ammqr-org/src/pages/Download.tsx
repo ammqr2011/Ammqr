@@ -46,15 +46,16 @@ export const DownloadPage: React.FC = () => {
   const [verifyDigest, setVerifyDigest] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [verifyError, setVerifyError] = useState('');
-  const qemuSnippet = `# Boot x86_64 UEFI ISO (Ammqr OS v1.0.0)
+  const qemuSnippet = `# Boot x86_64 Hybrid UEFI ISO (CD-ROM or raw USB flash)
 qemu-system-x86_64 -M q35 -m 512M -smp 2 \\
   -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \\
-  -cdrom ammqr-v11-x86_64.iso -serial stdio
+  -cdrom ammqr-v1-x86_64.iso -serial stdio
 
-# Boot ARM64 (AArch64) UEFI ISO (Ammqr OS v1.0.0)
+# Boot ARM64 (AArch64) Hybrid UEFI ISO (Ammqr OS 1.0)
 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
-  -bios QEMU_EFI.fd -device virtio-scsi-pci,id=s0 \\
-  -drive if=none,id=cd0,media=cdrom,file=ammqr-v11-arm64.iso \\
+  -bios QEMU_EFI.fd -device ramfb -device virtio-scsi-pci,id=s0 \\
+  -device virtio-keyboard-pci -device virtio-tablet-pci \\
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=ammqr-v1-arm64.iso \\
   -device scsi-cd,bus=s0.0,drive=cd0 -serial stdio`;
 
   const handleVerifyIsoFile = async (file: File | null) => {

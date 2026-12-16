@@ -30,25 +30,26 @@ const BOOKS: DocBook[] = [
         body: 'Every official Ammqr OS 1.0 release image is built deterministically (SOURCE_DATE_EPOCH) as a pure-Rust UEFI El Torito ISO and verified across 72 dual-architecture QEMU gates (including 2-reboot NVMe persistence) before publishing. Always confirm both SHA256SUMS.txt and the detached Ed25519 .sig before flashing.',
         code: `# Download checksums + Ed25519 detached signature and verify
 curl -fsSLO https://ammqr.org/downloads/SHA256SUMS.txt
-curl -fsSLO https://ammqr.org/downloads/releases/ammqr-v11-x86_64.iso.sig
+curl -fsSLO https://ammqr.org/downloads/releases/ammqr-v1-x86_64.iso.sig
 sha256sum -c SHA256SUMS.txt
 
-# Write directly to USB flash media (Linux / macOS)
-sudo dd if=ammqr-v11-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync`,
+# Write Hybrid MBR/GPT + UEFI ISO directly to USB flash media (Linux / macOS)
+sudo dd if=ammqr-v1-x86_64.iso of=/dev/sdX bs=4M status=progress conv=fsync`,
       },
       {
         id: 'qemu-boot',
         heading: '1.2 Booting in QEMU (x86_64 & AArch64)',
-        body: 'Ammqr ships native hardware abstraction layers for both Intel/AMD x86_64 (Q35 + OVMF) and Apple/ARM AArch64 (virt + EDK2) with NVMe 1.4, AHCI SATA, VirtIO 1.0 DMA storage, VirtIO-Net & Intel e1000 networking, Intel HDA + AC’97 audio, xHCI USB 3.0, and double-buffered UEFI GOP (391 ms fast desktop boot).',
-        code: `# x86_64 UEFI boot (2 vCPU, 512 MiB RAM, VirtIO-Net + GOP)
+        body: 'Ammqr ships native hardware abstraction layers for both Intel/AMD x86_64 (Q35 + OVMF) and Apple/ARM AArch64 (virt + EDK2) with NVMe 1.4, AHCI SATA, VirtIO 1.0 DMA storage, VirtIO-Net & Intel e1000 networking, Intel HDA + AC’97 audio, xHCI USB 3.0, and double-buffered PMM-backed UEFI GOP (non-destructive live RAM-disk safety on host disks).',
+        code: `# x86_64 Hybrid UEFI boot (2 vCPU, 512 MiB RAM, VirtIO-Net + GOP)
 qemu-system-x86_64 -M q35 -m 512M -smp 2 \\
   -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \\
-  -cdrom ammqr-v11-x86_64.iso -serial stdio
+  -cdrom ammqr-v1-x86_64.iso -serial stdio
 
-# ARM64 (AArch64) UEFI boot
+# ARM64 (AArch64) Hybrid UEFI boot
 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -smp 2 \\
-  -bios QEMU_EFI.fd -device virtio-scsi-pci,id=s0 \\
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=ammqr-v11-arm64.iso \\
+  -bios QEMU_EFI.fd -device ramfb -device virtio-scsi-pci,id=s0 \\
+  -device virtio-keyboard-pci -device virtio-tablet-pci \\
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=ammqr-v1-arm64.iso \\
   -device scsi-cd,bus=s0.0,drive=cd0 -serial stdio`,
       },
       {

@@ -11,14 +11,16 @@ Defense-in-depth: re-validates every message inside the container and never invo
 """
 import json
 import os
+import subprocess
 import sys
 import time
 
 from Xlib import X, XK, display, protocol
 from Xlib.ext import xtest
 
-W, H = [int(v) for v in os.environ.get("SCREEN_GEOMETRY", "1024x768x24").split("x")[:2]]
+W, H = [int(v) for v in os.environ.get("SCREEN_GEOMETRY", "1280x800x24").split("x")[:2]]
 CROP_PATH = "/tmp/win_crop.json"
+CLIP_ECHO_PATH = "/tmp/clip_echo.txt"
 
 d = display.Display()
 root = d.screen().root
@@ -113,7 +115,8 @@ def resize_active(rw, rh):
 
 def close_active():
     crop = load_crop()
-    wid = int(crop.get("wid", 0) or 0)
+    # Close topmost transient dialog (Save As / Extract / Add to Archive) first without killing parent app!
+    wid = int(crop.get("top_wid", 0) or crop.get("wid", 0) or 0)
     if wid <= 0:
         return
     try:
@@ -125,6 +128,27 @@ def close_active():
         )
         win.send_event(ev, event_mask=X.NoEventMask)
         d.sync()
+    except Exception:
+        pass
+
+
+def set_clipboard(text: str):
+    if not isinstance(text, str):
+        return
+    clean = text[:32768]
+    try:
+        with open(CLIP_ECHO_PATH, "w", encoding="utf-8") as ef:
+            ef.write(clean)
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            ["xclip", "-i", "-selection", "clipboard"],
+            input=clean.encode("utf-8"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
     except Exception:
         pass
 
@@ -186,6 +210,11 @@ def handle(m):
     elif t == "close_active":
         close_active()
         return
+    elif t == "clip":
+        txt = m.get("text")
+        if isinstance(txt, str):
+            set_clipboard(txt)
+        return
     d.sync()
 
 
@@ -201,7 +230,7 @@ def release_all():
 def main():
     try:
         for line in sys.stdin:
-            if len(line) > 512:
+            if len(line) > 65536:
                 continue
             try:
                 m = json.loads(line)

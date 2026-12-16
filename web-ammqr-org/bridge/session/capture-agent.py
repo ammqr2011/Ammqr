@@ -14,7 +14,9 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -22,11 +24,13 @@ from PIL import Image
 from Xlib import X, Xatom, display, error
 
 SCREEN_W, SCREEN_H = [
-    int(v) for v in os.environ.get("SCREEN_GEOMETRY", "1024x768x24").split("x")[:2]
+    int(v) for v in os.environ.get("SCREEN_GEOMETRY", "1280x800x24").split("x")[:2]
 ]
 TARGET_FPS = max(5, min(60, int(os.environ.get("CAPTURE_FPS", "25"))))
 JPEG_QUALITY = max(55, min(95, int(os.environ.get("CAPTURE_JPEG_QUALITY", "84"))))
 CROP_PATH = "/tmp/win_crop.json"
+CLIP_ECHO_PATH = "/tmp/clip_echo.txt"
+WINEPREFIX = os.environ.get("WINEPREFIX", "/opt/bottles/default-software")
 
 d = display.Display()
 root = d.screen().root
@@ -41,15 +45,19 @@ ATOM_TYPE_DESKTOP = d.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")
 ATOM_TYPE_DOCK = d.intern_atom("_NET_WM_WINDOW_TYPE_DOCK")
 ATOM_WM_STATE = d.intern_atom("_NET_WM_STATE")
 ATOM_STATE_HIDDEN = d.intern_atom("_NET_WM_STATE_HIDDEN")
+ATOM_WM_TRANSIENT_FOR = d.intern_atom("WM_TRANSIENT_FOR")
 
 OUT = sys.stdout.buffer
+OUT_LOCK = threading.Lock()
+_centered_transients = set()
 
 
 def write_packet(kind: int, w: int, h: int, payload: bytes) -> None:
     hdr = b"AM" + struct.pack(">BHHI", kind, w & 0xFFFF, h & 0xFFFF, len(payload))
-    OUT.write(hdr)
-    OUT.write(payload)
-    OUT.flush()
+    with OUT_LOCK:
+        OUT.write(hdr)
+        OUT.write(payload)
+        OUT.flush()
 
 
 def write_crop_file(info: dict) -> None:
@@ -137,11 +145,22 @@ def get_managed_windows():
     return wids, active_wid
 
 
+def get_transient_for(win) -> int:
+    try:
+        prop = win.get_full_property(ATOM_WM_TRANSIENT_FOR, Xatom.WINDOW)
+        if prop and prop.value:
+            return int(prop.value[0])
+    except Exception:
+        pass
+    return 0
+
+
 def inspect_visible_windows():
-    """Returns (bx, by, bw, bh, active_wid, title, count, resizable)."""
+    """Returns (bx, by, bw, bh, active_wid, top_wid, title, count, resizable, win_summary)."""
     managed_wids, active_wid = get_managed_windows()
     boxes = []
     managed_visible = []
+    rect_by_wid = {}
 
     for wid in managed_wids:
         try:
@@ -155,21 +174,38 @@ def inspect_visible_windows():
             if geom.width < 32 or geom.height < 20:
                 continue
             pos = root.translate_coords(win, 0, 0)
+            trans_parent = get_transient_for(win)
+            # Auto-center transient dialogs (Save As / Extract / Add to Archive) cleanly over parent!
+            if trans_parent > 0 and wid not in _centered_transients and trans_parent in rect_by_wid:
+                px1, py1, px2, py2 = rect_by_wid[trans_parent]
+                nx = max(0, min(SCREEN_W - geom.width, px1 + ((px2 - px1) - geom.width) // 2))
+                ny = max(0, min(SCREEN_H - geom.height, py1 + ((py2 - py1) - geom.height) // 2))
+                try:
+                    win.configure(x=nx, y=ny)
+                    d.sync()
+                    pos = root.translate_coords(win, 0, 0)
+                except Exception:
+                    pass
+                _centered_transients.add(wid)
             x1 = max(0, min(SCREEN_W, pos.x))
             y1 = max(0, min(SCREEN_H, pos.y))
             x2 = max(0, min(SCREEN_W, pos.x + geom.width))
             y2 = max(0, min(SCREEN_H, pos.y + geom.height))
             if x2 - x1 < 32 or y2 - y1 < 20:
                 continue
+            rect_by_wid[wid] = (x1, y1, x2, y2)
             boxes.append((x1, y1, x2, y2))
-            managed_visible.append((wid, win, x2 - x1, y2 - y1))
+            managed_visible.append((wid, win, x2 - x1, y2 - y1, trans_parent))
         except (error.BadWindow, error.BadMatch, error.BadDrawable):
             continue
         except Exception:
             continue
 
+    if len(_centered_transients) > 64:
+        alive = {w[0] for w in managed_visible}
+        _centered_transients.intersection_update(alive)
+
     # Also include viewable override_redirect popups/dropdowns/context menus when a managed app is open
-    # (or standalone Wine splash/override windows if no managed window matched yet).
     try:
         children = root.query_tree().children
         managed_set = set(managed_wids)
@@ -183,7 +219,6 @@ def inspect_visible_windows():
                 if not attr.override_redirect:
                     continue
                 geom = ch.get_geometry()
-                # Skip tiny tray/helper windows and full-screen Openbox background guards
                 if geom.width < 24 or geom.height < 18:
                     continue
                 if geom.width >= SCREEN_W - 2 and geom.height >= SCREEN_H - 2:
@@ -202,7 +237,7 @@ def inspect_visible_windows():
         pass
 
     if not boxes:
-        return (0, 0, 0, 0, 0, "", 0, False)
+        return (0, 0, 0, 0, 0, 0, "", 0, False, [])
 
     bx1 = min(b[0] for b in boxes)
     by1 = min(b[1] for b in boxes)
@@ -213,17 +248,163 @@ def inspect_visible_windows():
 
     chosen_wid = 0
     chosen_win = None
-    for wid, win, _w, _h in managed_visible:
+    for wid, win, _w, _h, _tp in managed_visible:
         if wid == active_wid:
             chosen_wid = wid
             chosen_win = win
             break
     if chosen_win is None and managed_visible:
-        chosen_wid, chosen_win, _, _ = managed_visible[-1]
+        chosen_wid, chosen_win, _, _, _ = managed_visible[-1]
 
+    # Prefer topmost transient dialog for `close_active` so closing a Save As / Extract dialog never kills parent app!
+    top_wid = chosen_wid
+    for wid, _win, _w, _h, tp in reversed(managed_visible):
+        if tp > 0:
+            top_wid = wid
+            break
+
+    win_summary = [
+        {"wid": wid, "title": get_window_title(win)[:64], "transient": tp > 0}
+        for wid, win, _w, _h, tp in managed_visible[:8]
+    ]
     title = get_window_title(chosen_win) if chosen_win is not None else ""
     resizable = is_window_resizable(chosen_win) if chosen_win is not None else False
-    return (bx1, by1, bw, bh, chosen_wid, title, len(boxes), resizable)
+    return (bx1, by1, bw, bh, chosen_wid, top_wid, title, len(boxes), resizable, win_summary)
+
+
+def start_background_watchers() -> None:
+    # 1. X11 Clipboard watcher -> emits kind=3 JSON packet on change
+    def clip_loop():
+        last_clip = ""
+        while True:
+            time.sleep(0.45)
+            try:
+                res = subprocess.run(
+                    ["xclip", "-o", "-selection", "clipboard"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+                if res.returncode != 0:
+                    continue
+                txt = res.stdout.decode("utf-8", "replace")[:32768]
+                if not txt or txt == last_clip:
+                    continue
+                # Suppress echo of clipboard text just injected from host
+                try:
+                    if os.path.exists(CLIP_ECHO_PATH):
+                        with open(CLIP_ECHO_PATH, "r", encoding="utf-8") as ef:
+                            if ef.read() == txt:
+                                last_clip = txt
+                                continue
+                except OSError:
+                    pass
+                last_clip = txt
+                evt = {"type": "clipboard", "t": "clipboard", "text": txt}
+                write_packet(3, 0, 0, json.dumps(evt, separators=(",", ":")).encode("utf-8"))
+            except Exception:
+                pass
+
+    # 2. Bidirectional user-folder watcher (Desktop, Documents, Downloads) -> emits kind=4 JSON packet
+    def file_watch_loop():
+        sync_dirs = [
+            ("Downloads", "users/wineuser/Downloads"),
+            ("Desktop", "users/wineuser/Desktop"),
+            ("Documents", "users/wineuser/Documents"),
+        ]
+        seen = {}
+        # Snapshot initial state cleanly
+        for folder, rel_dir in sync_dirs:
+            full_dir = os.path.join(WINEPREFIX, "drive_c", rel_dir)
+            if not os.path.isdir(full_dir):
+                continue
+            for fn in os.listdir(full_dir):
+                p = os.path.join(full_dir, fn)
+                if os.path.isfile(p):
+                    try:
+                        st = os.stat(p)
+                        seen[(folder, fn)] = (st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        pass
+        while True:
+            time.sleep(0.85)
+            for folder, rel_dir in sync_dirs:
+                full_dir = os.path.join(WINEPREFIX, "drive_c", rel_dir)
+                if not os.path.isdir(full_dir):
+                    continue
+                try:
+                    names = os.listdir(full_dir)
+                except OSError:
+                    continue
+                for fn in names:
+                    low = fn.lower()
+                    if fn.startswith(".") or low in ("desktop.ini", "thumbs.db") or low.endswith((".tmp", ".lnk", ".part")):
+                        continue
+                    p = os.path.join(full_dir, fn)
+                    if not os.path.isfile(p):
+                        continue
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    if st.st_size <= 0 or st.st_size > 16 * 1024 * 1024:
+                        continue
+                    sig = (st.st_size, st.st_mtime_ns)
+                    if seen.get((folder, fn)) == sig:
+                        continue
+                    seen[(folder, fn)] = sig
+                    # Skip echo of files just uploaded from Ammqr OS host
+                    marker = f"/tmp/host_sync_{folder}_{fn}"
+                    if os.path.exists(marker):
+                        try:
+                            os.remove(marker)
+                        except OSError:
+                            pass
+                        continue
+                    evt = {
+                        "type": "file_changed",
+                        "t": "file_changed",
+                        "folder": folder,
+                        "name": fn,
+                        "relPath": f"{rel_dir}/{fn}",
+                        "size": st.st_size,
+                    }
+                    write_packet(4, 0, 0, json.dumps(evt, separators=(",", ":")).encode("utf-8"))
+
+    # 3. PulseAudio null-sink PCM streamer (24kHz mono s16le, silence-gated -> kind=5)
+    def audio_loop():
+        while True:
+            time.sleep(1.5)
+            try:
+                proc = subprocess.Popen(
+                    ["parec", "--format=s16le", "--rate=24000", "--channels=1", "-d", "ammqr_out.monitor", "--latency-msec=40"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception:
+                return
+            chunk_bytes = 1920  # 40ms @ 24000 Hz * 2 bytes
+            try:
+                while proc.stdout:
+                    raw = proc.stdout.read(chunk_bytes)
+                    if not raw or len(raw) < 64:
+                        break
+                    # Fast peak silence gate (skip quiet frames so zero bandwidth is wasted!)
+                    samples = struct.unpack(f"<{len(raw)//2}h", raw)
+                    peak = max((abs(s) for s in samples[::4]), default=0)
+                    if peak > 96:
+                        write_packet(5, 24000, 1, raw)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    for fn in (clip_loop, file_watch_loop, audio_loop):
+        t = threading.Thread(target=fn, daemon=True)
+        t.start()
 
 
 def grab_cropped_rgb(bx: int, by: int, bw: int, bh: int):
@@ -240,29 +421,32 @@ def main() -> None:
     last_sent_at = 0.0
     last_size = (0, 0)
 
+    start_background_watchers()
+
     # Emit initial zero-window geometry so host shows sleek native loading state (zero black box).
-    init_meta = {"type": "window_geom", "t": "window_geom", "w": 0, "h": 0, "title": "", "count": 0, "resizable": False}
-    write_crop_file({"x": 0, "y": 0, "w": 0, "h": 0, "wid": 0, "resizable": False, "count": 0})
+    init_meta = {"type": "window_geom", "t": "window_geom", "w": 0, "h": 0, "title": "", "count": 0, "resizable": False, "windows": []}
+    write_crop_file({"x": 0, "y": 0, "w": 0, "h": 0, "wid": 0, "top_wid": 0, "resizable": False, "count": 0})
     write_packet(2, 0, 0, json.dumps(init_meta, separators=(",", ":")).encode("utf-8"))
-    last_meta = (0, 0, 0, 0, 0, "", 0, False)
+    last_meta = (0, 0, 0, 0, 0, 0, "", 0, False, 0)
 
     while True:
         t0 = time.monotonic()
         try:
-            geom_tuple = inspect_visible_windows()
-            bx, by, bw, bh, active_wid, title, count, resizable = geom_tuple
+            bx, by, bw, bh, active_wid, top_wid, title, count, resizable, win_summary = inspect_visible_windows()
+            geom_key = (bx, by, bw, bh, active_wid, top_wid, title, count, resizable, len(win_summary))
 
-            if geom_tuple != last_meta:
+            if geom_key != last_meta:
                 write_crop_file({
                     "x": bx,
                     "y": by,
                     "w": bw,
                     "h": bh,
                     "wid": active_wid,
+                    "top_wid": top_wid,
                     "resizable": resizable,
                     "count": count,
                 })
-                meta = {
+                meta_obj = {
                     "type": "window_geom",
                     "t": "window_geom",
                     "w": bw,
@@ -270,9 +454,10 @@ def main() -> None:
                     "title": title[:140],
                     "count": count,
                     "resizable": resizable,
+                    "windows": win_summary,
                 }
-                write_packet(2, bw, bh, json.dumps(meta, separators=(",", ":")).encode("utf-8"))
-                last_meta = geom_tuple
+                write_packet(2, bw, bh, json.dumps(meta_obj, separators=(",", ":")).encode("utf-8"))
+                last_meta = geom_key
                 # Force fresh frame immediately after geometry change
                 last_crc = None
 

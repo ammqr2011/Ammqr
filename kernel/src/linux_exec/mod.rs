@@ -7742,9 +7742,9 @@ pub fn verify_phase42_redteam_kernel_memory_sandbox_exploits(boot: &BootInfo) {
     diag::assert::kassert(copy_from_user_in(user_aspace, rw_va, &mut scan), "P42: read fresh");
     diag::assert::kassert(scan.iter().all(|&b| b == 0), "P42: uninitialized physical page leaked non-zero bytes!");
 
-    // FD Quota anti-DoS (`MAX_PROCESS_FDS = 256` -> `-24` `-EMFILE`)
+    // FD Quota anti-DoS (`MAX_PROCESS_FDS` -> `-24` `-EMFILE`)
     let mut got_emfile = false;
-    for _ in 0..270 {
+    for _ in 0..=MAX_PROCESS_FDS {
         if proc.alloc_fd(FdBacking::DevNull) == -24 {
             got_emfile = true;
             break;

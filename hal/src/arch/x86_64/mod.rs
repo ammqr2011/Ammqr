@@ -23,6 +23,7 @@ impl Arch for X86_64 {
         cpu::init_gdt_tss();
         idt::init();
         cpu::probe_features();
+        cpu::enable_user_sse_fpu();
         let _ = time::calibrate_tsc();
     }
 

@@ -49,9 +49,9 @@ fn iso_build_timestamp() -> (i32, u8, u8, u8, u8, u8) {
 const SECTOR_512: usize = 512;
 const SECTOR_ISO: usize = 2048;
 
-// FAT16 parameters: 8 MiB image (16384 * 512B = 4096 ISO sectors).
-// Clusters = (16384 - 100) / 2 = 8142 (strictly within FAT16 [4085..65524]).
-const FAT_TOTAL_SECTORS: usize = 16_384;
+// FAT16 parameters: 16 MiB image (32768 * 512B = 8192 ISO sectors).
+// Clusters = (32768 - 100) / 4 = 8167 (strictly within FAT16 [4085..65524] and fits 32-sector FAT).
+const FAT_TOTAL_SECTORS: usize = 32_768;
 const FAT_RESERVED_SECTORS: usize = 4;
 const FAT_NUM_FATS: usize = 2;
 const FAT_SECTORS_PER_FAT: usize = 32;
@@ -59,8 +59,8 @@ const FAT_ROOT_ENTRIES: usize = 512;
 const FAT_ROOT_SECTORS: usize = (FAT_ROOT_ENTRIES * 32) / SECTOR_512; // 32
 const FAT_DATA_START_SECTOR: usize =
     FAT_RESERVED_SECTORS + FAT_NUM_FATS * FAT_SECTORS_PER_FAT + FAT_ROOT_SECTORS; // 100
-const FAT_SECTORS_PER_CLUSTER: usize = 2;
-const FAT_CLUSTER_BYTES: usize = FAT_SECTORS_PER_CLUSTER * SECTOR_512; // 1024
+const FAT_SECTORS_PER_CLUSTER: usize = 4;
+const FAT_CLUSTER_BYTES: usize = FAT_SECTORS_PER_CLUSTER * SECTOR_512; // 2048
 
 struct Fat16Builder {
     img: Vec<u8>,
@@ -312,9 +312,119 @@ fn pad_ascii(dst: &mut [u8], s: &str) {
     dst[..n].copy_from_slice(&bytes[..n]);
 }
 
-/// Builds a bootable UEFI El Torito ISO-9660 image with an embedded FAT16
-/// EFI System Partition containing Limine UEFI (`BOOTX64.EFI` or `BOOTAA64.EFI`),
-/// `limine.conf`, and `ammqr-kernel`.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Writes a UEFI-compliant Protective MBR (LBA 0) + Primary GPT (LBA 1..33) +
+/// Backup GPT (final 33 sectors) pointing an EFI System Partition directly at the
+/// embedded FAT16 `EFIBOOT.IMG` so the exact same `.iso` boots from BOTH optical
+/// CD-ROM (El Torito) AND raw USB flash media (`dd if=ammqr-v1-*.iso of=/dev/sdX`)!
+fn write_hybrid_mbr_gpt(iso: &mut [u8], esp_start_512: u64, esp_sectors_512: u64, volume_id: &str) {
+    assert_eq!(iso.len() % SECTOR_512, 0);
+    let total_512 = (iso.len() / SECTOR_512) as u64;
+    assert!(total_512 > 128, "ISO too small for hybrid GPT");
+    let esp_end_512 = esp_start_512 + esp_sectors_512 - 1;
+    let first_usable = 34u64;
+    let last_usable = total_512 - 34;
+    assert!(esp_start_512 >= first_usable && esp_end_512 <= last_usable);
+
+    // 1. Protective MBR (512-byte LBA 0, sits cleanly inside ISO-9660 System Area 0..32768)
+    let mbr = &mut iso[0..SECTOR_512];
+    let p0 = &mut mbr[446..462];
+    p0[0] = 0x00; // Non-bootable protective entry (UEFI GPT spec §5.2.3)
+    p0[1] = 0x00;
+    p0[2] = 0x02;
+    p0[3] = 0x00;
+    p0[4] = 0xEE; // GPT Protective MBR
+    p0[5] = 0xFF;
+    p0[6] = 0xFF;
+    p0[7] = 0xFF;
+    p0[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let mbr_len = (total_512 - 1).min(0xFFFF_FFFF) as u32;
+    p0[12..16].copy_from_slice(&mbr_len.to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+
+    // 2. Partition Entry Array (128 entries * 128 bytes = 16 KiB = 32 sectors)
+    let mut part_entries = vec![0u8; 128 * 128];
+    // Entry 0: EFI System Partition GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+    let esp_type_guid: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+    ];
+    let mut part_guid: [u8; 16] = [
+        0x41, 0x4D, 0x4D, 0x51, 0x52, 0x01, 0x40, 0x10,
+        0x80, 0x01, 0x45, 0x53, 0x50, 0x00, 0x00, 0x01,
+    ];
+    let mut disk_guid: [u8; 16] = [
+        0x41, 0x4D, 0x4D, 0x51, 0x52, 0x01, 0x40, 0x00,
+        0x80, 0x00, 0x49, 0x53, 0x4F, 0x00, 0x00, 0x01,
+    ];
+    let vhash = crc32_ieee(volume_id.as_bytes()).to_le_bytes();
+    part_guid[12..16].copy_from_slice(&vhash);
+    disk_guid[12..16].copy_from_slice(&vhash);
+
+    part_entries[0..16].copy_from_slice(&esp_type_guid);
+    part_entries[16..32].copy_from_slice(&part_guid);
+    part_entries[32..40].copy_from_slice(&esp_start_512.to_le_bytes());
+    part_entries[40..48].copy_from_slice(&esp_end_512.to_le_bytes());
+    part_entries[48..56].copy_from_slice(&0u64.to_le_bytes());
+    for (i, ch) in "AMMQR EFI SYSTEM".encode_utf16().enumerate() {
+        part_entries[56 + i * 2..58 + i * 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    let entries_crc = crc32_ieee(&part_entries);
+
+    // Write Primary Entry Array (LBA 2..34 = bytes 1024..17408, strictly < ISO PVD at 32768!)
+    let primary_arr_off = 2 * SECTOR_512;
+    iso[primary_arr_off..primary_arr_off + part_entries.len()].copy_from_slice(&part_entries);
+
+    // Write Backup Entry Array (LBA total_512 - 33 .. total_512 - 1)
+    let backup_arr_lba = total_512 - 33;
+    let backup_arr_off = (backup_arr_lba as usize) * SECTOR_512;
+    iso[backup_arr_off..backup_arr_off + part_entries.len()].copy_from_slice(&part_entries);
+
+    let build_gpt_hdr = |my_lba: u64, alt_lba: u64, entries_lba: u64| -> [u8; 512] {
+        let mut hdr = [0u8; 512];
+        hdr[0..8].copy_from_slice(b"EFI PART");
+        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        hdr[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        hdr[40..48].copy_from_slice(&first_usable.to_le_bytes());
+        hdr[48..56].copy_from_slice(&last_usable.to_le_bytes());
+        hdr[56..72].copy_from_slice(&disk_guid);
+        hdr[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+        hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+        let hcrc = crc32_ieee(&hdr[..92]);
+        hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        hdr
+    };
+
+    let primary_hdr = build_gpt_hdr(1, total_512 - 1, 2);
+    iso[SECTOR_512..2 * SECTOR_512].copy_from_slice(&primary_hdr);
+
+    let backup_hdr = build_gpt_hdr(total_512 - 1, 1, backup_arr_lba);
+    let backup_hdr_off = ((total_512 - 1) as usize) * SECTOR_512;
+    iso[backup_hdr_off..backup_hdr_off + SECTOR_512].copy_from_slice(&backup_hdr);
+}
+
+/// Builds a Hybrid MBR/GPT + UEFI El Torito ISO-9660 image with an embedded 16 MiB
+/// FAT16 EFI System Partition containing Limine UEFI (`BOOTX64.EFI` or `BOOTAA64.EFI`),
+/// dual-entry `limine.conf` (Desktop default + Self-Test), and `ammqr-kernel`.
 pub fn build_uefi_iso(
     out_iso: &Path,
     limine_efi_path: &Path,
@@ -324,9 +434,9 @@ pub fn build_uefi_iso(
 ) {
     let limine_bytes = fs::read(limine_efi_path).expect("read limine EFI");
     let kernel_bytes = fs::read(kernel_elf_path).expect("read release kernel ELF");
-    let limine_conf = b"timeout: 0\nserial: yes\n\n/Ammqr OS v1.0.0\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n    cmdline: ammqr.mode=desktop\n";
+    let limine_conf = b"timeout: 2\nserial: yes\n\n/Ammqr OS 1.0 Desktop\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n    cmdline: ammqr.mode=desktop\n\n/Ammqr OS 1.0 Self-Test & Diagnostics\n    protocol: limine\n    path: boot():/boot/ammqr-kernel\n    cmdline: ammqr.mode=selftest run-self-tests\n";
 
-    // 1. Build embedded 8 MiB FAT16 EFI System Partition image
+    // 1. Build embedded 16 MiB FAT16 EFI System Partition image
     let mut fat = Fat16Builder::new(b"AMMQR_OS_10");
     let efi_dir = fat.add_dir(0, b"EFI        ", None);
     let efi_boot_dir = fat.add_dir(efi_dir, b"BOOT       ", None);
@@ -524,12 +634,21 @@ pub fn build_uefi_iso(
     let esp_off = (lba_esp_img as usize) * SECTOR_ISO;
     iso[esp_off..esp_off + esp_img.len()].copy_from_slice(&esp_img);
 
+    // Stamp Hybrid Protective MBR + Primary & Backup GPT pointing directly at EFIBOOT.IMG
+    // so raw USB (`dd if=ammqr-v1-*.iso of=/dev/sdX`) AND optical `-cdrom` both boot UEFI!
+    write_hybrid_mbr_gpt(
+        &mut iso,
+        u64::from(lba_esp_img) * 4,
+        u64::from(esp_512_sectors),
+        volume_id,
+    );
+
     if let Some(parent) = out_iso.parent() {
         fs::create_dir_all(parent).expect("create ISO output parent");
     }
     fs::write(out_iso, &iso).expect("write UEFI ISO");
     println!(
-        "[xtask:iso] Built {} ({} KiB, El Torito UEFI FAT16 ESP)",
+        "[xtask:iso] Built {} ({} KiB, Hybrid MBR/GPT + El Torito UEFI 16 MiB FAT16 ESP)",
         out_iso.display(),
         iso.len() / 1024
     );

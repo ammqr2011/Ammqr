@@ -267,13 +267,20 @@ unsafe fn submit_cmd(drv: &mut VirtioGpuDriver, cmd_len: u32, resp_len: u32) -> 
 }
 
 pub fn init() -> VirtioGpuInfo {
+    init_with_mode(true)
+}
+
+/// Initializes VirtIO-GPU PCI (`GET_DISPLAY_INFO`). When `test_scanout == false`
+/// (live bare-metal desktop / ISO mode), probes display resolution cleanly WITHOUT
+/// issuing a 32x32 `SET_SCANOUT` that would overwrite the active UEFI GOP framebuffer!
+pub fn init_with_mode(test_scanout: bool) -> VirtioGpuInfo {
     lock_gpu();
-    let res = init_inner();
+    let res = init_inner(test_scanout);
     unlock_gpu();
     res
 }
 
-fn init_inner() -> VirtioGpuInfo {
+fn init_inner(test_scanout: bool) -> VirtioGpuInfo {
     let Some(dev) = pci::devices()
         .iter()
         .copied()
@@ -353,71 +360,73 @@ fn init_inner() -> VirtioGpuInfo {
             dh = 800;
         }
 
-        // 2. Provision a real 32x32 2D hardware resource, attach backing, set scanout, transfer & flush!
+        // 2. Provision a real 32x32 2D hardware resource (CI self-test mode only so live UEFI GOP stays intact!).
         let mut scanout_ready = false;
-        ptr::write_volatile(
-            cmd_va as *mut GpuResourceCreate2d,
-            GpuResourceCreate2d {
-                hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D),
-                resource_id: 1,
-                format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
-                width: 32,
-                height: 32,
-            },
-        );
-        let ok1 = submit_cmd(&mut drv, core::mem::size_of::<GpuResourceCreate2d>() as u32, 24)
-            == VIRTIO_GPU_RESP_OK_NODATA;
-        if ok1 {
+        if test_scanout {
             ptr::write_volatile(
-                cmd_va as *mut GpuResourceAttachBacking,
-                GpuResourceAttachBacking {
-                    hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING),
+                cmd_va as *mut GpuResourceCreate2d,
+                GpuResourceCreate2d {
+                    hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D),
                     resource_id: 1,
-                    nr_entries: 1,
-                    addr: fb_pa,
-                    length: 32 * 32 * 4,
-                    padding: 0,
+                    format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                    width: 32,
+                    height: 32,
                 },
             );
-            let ok2 = submit_cmd(&mut drv, core::mem::size_of::<GpuResourceAttachBacking>() as u32, 24)
+            let ok1 = submit_cmd(&mut drv, core::mem::size_of::<GpuResourceCreate2d>() as u32, 24)
                 == VIRTIO_GPU_RESP_OK_NODATA;
-            if ok2 {
+            if ok1 {
                 ptr::write_volatile(
-                    cmd_va as *mut GpuSetScanout,
-                    GpuSetScanout {
-                        hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_SET_SCANOUT),
-                        r: GpuRect { x: 0, y: 0, width: 32, height: 32 },
-                        scanout_id: 0,
+                    cmd_va as *mut GpuResourceAttachBacking,
+                    GpuResourceAttachBacking {
+                        hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING),
                         resource_id: 1,
+                        nr_entries: 1,
+                        addr: fb_pa,
+                        length: 32 * 32 * 4,
+                        padding: 0,
                     },
                 );
-                let ok3 = submit_cmd(&mut drv, core::mem::size_of::<GpuSetScanout>() as u32, 24)
+                let ok2 = submit_cmd(&mut drv, core::mem::size_of::<GpuResourceAttachBacking>() as u32, 24)
                     == VIRTIO_GPU_RESP_OK_NODATA;
-                if ok3 {
+                if ok2 {
                     ptr::write_volatile(
-                        cmd_va as *mut GpuTransferToHost2d,
-                        GpuTransferToHost2d {
-                            hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D),
+                        cmd_va as *mut GpuSetScanout,
+                        GpuSetScanout {
+                            hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_SET_SCANOUT),
                             r: GpuRect { x: 0, y: 0, width: 32, height: 32 },
-                            offset: 0,
+                            scanout_id: 0,
                             resource_id: 1,
-                            padding: 0,
                         },
                     );
-                    let ok4 = submit_cmd(&mut drv, core::mem::size_of::<GpuTransferToHost2d>() as u32, 24)
+                    let ok3 = submit_cmd(&mut drv, core::mem::size_of::<GpuSetScanout>() as u32, 24)
                         == VIRTIO_GPU_RESP_OK_NODATA;
-                    ptr::write_volatile(
-                        cmd_va as *mut GpuResourceFlush,
-                        GpuResourceFlush {
-                            hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_FLUSH),
-                            r: GpuRect { x: 0, y: 0, width: 32, height: 32 },
-                            resource_id: 1,
-                            padding: 0,
-                        },
-                    );
-                    let ok5 = submit_cmd(&mut drv, core::mem::size_of::<GpuResourceFlush>() as u32, 24)
-                        == VIRTIO_GPU_RESP_OK_NODATA;
-                    scanout_ready = ok4 && ok5;
+                    if ok3 {
+                        ptr::write_volatile(
+                            cmd_va as *mut GpuTransferToHost2d,
+                            GpuTransferToHost2d {
+                                hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D),
+                                r: GpuRect { x: 0, y: 0, width: 32, height: 32 },
+                                offset: 0,
+                                resource_id: 1,
+                                padding: 0,
+                            },
+                        );
+                        let ok4 = submit_cmd(&mut drv, core::mem::size_of::<GpuTransferToHost2d>() as u32, 24)
+                            == VIRTIO_GPU_RESP_OK_NODATA;
+                        ptr::write_volatile(
+                            cmd_va as *mut GpuResourceFlush,
+                            GpuResourceFlush {
+                                hdr: GpuCtrlHdr::new(VIRTIO_GPU_CMD_RESOURCE_FLUSH),
+                                r: GpuRect { x: 0, y: 0, width: 32, height: 32 },
+                                resource_id: 1,
+                                padding: 0,
+                            },
+                        );
+                        let ok5 = submit_cmd(&mut drv, core::mem::size_of::<GpuResourceFlush>() as u32, 24)
+                            == VIRTIO_GPU_RESP_OK_NODATA;
+                        scanout_ready = ok4 && ok5;
+                    }
                 }
             }
         }

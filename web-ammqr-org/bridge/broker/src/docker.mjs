@@ -49,6 +49,8 @@ export class DockerRuntime {
       '-e', `WINEPREFIX=${winePrefix}`,
       '-e', `SESSION_TTL=${ttlSec}`,
       '-e', `SCREEN_GEOMETRY=${c.screen.w}x${c.screen.h}x24`,
+      '-e', `CAPTURE_FPS=${c.fps}`,
+      '-e', `CAPTURE_JPEG_QUALITY=${c.captureJpegQuality ?? 84}`,
       '-e', `MAX_UPLOAD_BYTES=${c.maxUploadBytes}`,
     ];
     if (c.dockerRuntime) args.push('--runtime', c.dockerRuntime);

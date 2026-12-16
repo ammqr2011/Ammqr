@@ -30,10 +30,73 @@ fn is_printable_unicode(c: u32) -> bool {
 pub struct CodeDocument {
     pub name: String,
     pub content: String,
+    pub fs_node_id: Option<u32>,
     pub remote_mount_id: Option<u32>,
     pub remote_host: Option<String>,
     pub remote_path: Option<String>,
     pub dirty: bool,
+    pub cursor_byte: usize,
+    pub undo_stack: Vec<(String, usize)>,
+}
+
+impl CodeDocument {
+    fn clamp_cursor(&mut self) {
+        let mut c = self.cursor_byte.min(self.content.len());
+        while c > 0 && !self.content.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.cursor_byte = c;
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 32 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.content.clone(), self.cursor_byte));
+    }
+
+    fn cursor_line_col(&self) -> (usize, usize) {
+        let c = self.cursor_byte.min(self.content.len());
+        let before = &self.content[..c];
+        let line = before.bytes().filter(|&b| b == b'\n').count();
+        let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let col = before[line_start..].chars().count();
+        (line, col)
+    }
+
+    fn set_cursor_line_col(&mut self, target_line: usize, target_col: usize) {
+        let mut cur_line = 0usize;
+        let mut line_start = 0usize;
+        for (idx, ch) in self.content.char_indices() {
+            if cur_line == target_line {
+                line_start = idx;
+                break;
+            }
+            if ch == '\n' {
+                cur_line += 1;
+                line_start = idx + 1;
+            }
+        }
+        if cur_line < target_line {
+            self.cursor_byte = self.content.len();
+            return;
+        }
+        let line_end = self.content[line_start..]
+            .find('\n')
+            .map(|r| line_start + r)
+            .unwrap_or(self.content.len());
+        let mut byte_pos = line_start;
+        for (ci, (off, _)) in self.content[line_start..line_end].char_indices().enumerate() {
+            if ci == target_col {
+                byte_pos = line_start + off;
+                self.cursor_byte = byte_pos;
+                return;
+            }
+            byte_pos = line_start + off;
+        }
+        let _ = byte_pos;
+        self.cursor_byte = line_end;
+    }
 }
 
 pub struct DeveloperState {
@@ -44,6 +107,9 @@ pub struct DeveloperState {
     pub active_commit: usize,
     pub code_scroll: usize,
     pub code_sidebar_scroll: usize,
+    pub find_open: bool,
+    pub find_query: String,
+    pub next_untitled_seq: u32,
     // Internal Inspector States
     pub hex_kind: usize,
     pub hex_scroll: usize,
@@ -64,38 +130,77 @@ impl DeveloperState {
         let sql_engine = MiniSqlEngine::new();
         let init_q = "SELECT * FROM packages WHERE source=apt".to_string();
         let sql_res = sql_engine.execute(&init_q);
+        let init_aq = String::from("// Ammqr Native Source (.aq) — click Run to compile via AQC!\nfn main() {\n    let answer = 21 + 21;\n    return answer;\n}\n");
+        let init_rs = String::from("use std::time::Duration;\n\npub fn main() {\n    let app = \"Ammqr Studio\";\n    let frame_ms = Duration::from_millis(16);\n    println!(\"{app} ready ({frame_ms:?})\");\n}\n");
+        let init_js = String::from("// Runs live in AtlasJsV2!\nconst nums = [2, 4, 6, 8];\nconst total = nums.map(x => x * 2).join(', ');\nconsole.log('Doubled:', total);\ntotal\n");
+        let init_toml = String::from("[package]\nname = \"studio-app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\n[profile.release]\nlto = \"thin\"\nstrip = \"symbols\"\n");
+        let init_json = String::from("{\n  \"name\": \"Ammqr Studio\",\n  \"version\": \"1.0.0\",\n  \"theme\": \"tri-mode\",\n  \"autosave\": true\n}\n");
         Self {
             code_tab: 0,
             forge_files: vec![
                 CodeDocument {
-                    name: "main.rs".into(),
-                    content: "use std::time::Duration;\n\npub fn main() {\n    let app = \"Ammqr Studio\";\n    let frame_ms = Duration::from_millis(16);\n    println!(\"{app} ready ({frame_ms:?})\");\n}\n".into(),
+                    name: "hello.aq".into(),
+                    cursor_byte: init_aq.len(),
+                    content: init_aq,
+                    fs_node_id: None,
                     remote_mount_id: None,
                     remote_host: None,
                     remote_path: None,
                     dirty: false,
+                    undo_stack: Vec::new(),
+                },
+                CodeDocument {
+                    name: "main.rs".into(),
+                    cursor_byte: init_rs.len(),
+                    content: init_rs,
+                    fs_node_id: None,
+                    remote_mount_id: None,
+                    remote_host: None,
+                    remote_path: None,
+                    dirty: false,
+                    undo_stack: Vec::new(),
+                },
+                CodeDocument {
+                    name: "demo.js".into(),
+                    cursor_byte: init_js.len(),
+                    content: init_js,
+                    fs_node_id: None,
+                    remote_mount_id: None,
+                    remote_host: None,
+                    remote_path: None,
+                    dirty: false,
+                    undo_stack: Vec::new(),
                 },
                 CodeDocument {
                     name: "Cargo.toml".into(),
-                    content: "[package]\nname = \"studio-app\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\n[profile.release]\nlto = \"thin\"\nstrip = \"symbols\"\n".into(),
+                    cursor_byte: init_toml.len(),
+                    content: init_toml,
+                    fs_node_id: None,
                     remote_mount_id: None,
                     remote_host: None,
                     remote_path: None,
                     dirty: false,
+                    undo_stack: Vec::new(),
                 },
                 CodeDocument {
                     name: "config.json".into(),
-                    content: "{\n  \"name\": \"Ammqr Studio\",\n  \"version\": \"1.0.0\",\n  \"theme\": \"tri-mode\",\n  \"autosave\": true\n}\n".into(),
+                    cursor_byte: init_json.len(),
+                    content: init_json,
+                    fs_node_id: None,
                     remote_mount_id: None,
                     remote_host: None,
                     remote_path: None,
                     dirty: false,
+                    undo_stack: Vec::new(),
                 },
             ],
             active_file: 0,
             active_commit: 0,
             code_scroll: 0,
             code_sidebar_scroll: 0,
+            find_open: false,
+            find_query: String::new(),
+            next_untitled_seq: 1,
             hex_kind: 0,
             hex_scroll: 0,
             api_preset: 0,
@@ -111,14 +216,20 @@ impl DeveloperState {
     }
 
     pub fn open_local_file(&mut self, name: String, content: String) {
+        self.open_vfs_file(None, name, content);
+    }
+
+    pub fn open_vfs_file(&mut self, fs_node_id: Option<u32>, name: String, content: String) {
         self.code_tab = 0;
         self.code_scroll = 0;
-        if let Some(pos) = self
-            .forge_files
-            .iter()
-            .position(|d| d.remote_mount_id.is_none() && d.name == name)
-        {
+        let len = content.len();
+        if let Some(pos) = self.forge_files.iter().position(|d| {
+            d.remote_mount_id.is_none()
+                && ((fs_node_id.is_some() && d.fs_node_id == fs_node_id) || d.name == name)
+        }) {
             self.forge_files[pos].content = content;
+            self.forge_files[pos].fs_node_id = fs_node_id.or(self.forge_files[pos].fs_node_id);
+            self.forge_files[pos].cursor_byte = len;
             self.forge_files[pos].dirty = false;
             self.active_file = pos;
             return;
@@ -126,12 +237,36 @@ impl DeveloperState {
         self.forge_files.push(CodeDocument {
             name,
             content,
+            fs_node_id,
             remote_mount_id: None,
             remote_host: None,
             remote_path: None,
             dirty: false,
+            cursor_byte: len,
+            undo_stack: Vec::new(),
         });
         self.active_file = self.forge_files.len() - 1;
+    }
+
+    pub fn new_untitled_file(&mut self) {
+        let name = format!("untitled_{}.aq", self.next_untitled_seq);
+        self.next_untitled_seq = self.next_untitled_seq.saturating_add(1);
+        let body = String::from("// New Ammqr script\nfn main() {\n    return 0;\n}\n");
+        let len = body.len();
+        self.forge_files.push(CodeDocument {
+            name,
+            content: body,
+            fs_node_id: None,
+            remote_mount_id: None,
+            remote_host: None,
+            remote_path: None,
+            dirty: true,
+            cursor_byte: len,
+            undo_stack: Vec::new(),
+        });
+        self.code_tab = 0;
+        self.active_file = self.forge_files.len() - 1;
+        self.code_scroll = 0;
     }
 
     pub fn open_remote_file(
@@ -144,12 +279,14 @@ impl DeveloperState {
     ) {
         self.code_tab = 0;
         self.code_scroll = 0;
+        let len = content.len();
         if let Some(pos) = self
             .forge_files
             .iter()
             .position(|d| d.remote_mount_id == Some(mount_id) && d.remote_path.as_deref() == Some(remote_path.as_str()))
         {
             self.forge_files[pos].content = content;
+            self.forge_files[pos].cursor_byte = len;
             self.forge_files[pos].dirty = false;
             self.active_file = pos;
             return;
@@ -157,10 +294,13 @@ impl DeveloperState {
         self.forge_files.push(CodeDocument {
             name,
             content,
+            fs_node_id: None,
             remote_mount_id: Some(mount_id),
             remote_host: Some(host),
             remote_path: Some(remote_path),
             dirty: false,
+            cursor_byte: len,
+            undo_stack: Vec::new(),
         });
         self.active_file = self.forge_files.len() - 1;
     }
@@ -206,7 +346,11 @@ impl DeveloperState {
             pal.sidebar_alpha,
         );
         fill_rect_alpha(fb, wx + sb_w, wy + 1, 1, wh - 2, pal.divider, pal.divider_alpha);
-        text.draw_clipped(fb, FontKind::SansSemiBold, 13, wx + 82, wy + 13, wx + sb_w - 10, "Code", pal.ink_primary, 248);
+        text.draw_clipped(fb, FontKind::SansSemiBold, 13, wx + 82, wy + 13, wx + sb_w - 36, "Code", pal.ink_primary, 248);
+        // `+` New File buffer button in sidebar top-right
+        let new_hov = (wx + sb_w - 30..=wx + sb_w - 10).contains(&mx) && (wy + 10..=wy + 30).contains(&my);
+        fill_rounded_rect(fb, wx + sb_w - 30, wy + 10, 20, 20, 5.0, if new_hov { pal.card_hover } else { pal.pill_bg }, 225);
+        text.draw(fb, FontKind::SansSemiBold, 13, wx + sb_w - 24, wy + 11, "+", pal.ink_primary, 245);
 
         // Sidebar Mode Switcher: `Files` | `Git`
         fill_rounded_rect(fb, wx + 12, wy + 50, sb_w - 24, 28, 8.0, pal.pill_bg, 244);
@@ -351,18 +495,48 @@ impl DeveloperState {
                     12,
                     wx + 22,
                     fy + 7,
-                    wx + sb_w - 16,
+                    wx + sb_w - 32,
                     &lbl,
                     if active { pal.ink_primary } else { pal.ink_secondary },
                     if active { 255 } else { 232 },
                 );
+                if self.forge_files.len() > 1 && (active || hov) {
+                    let chov = (wx + sb_w - 28..=wx + sb_w - 12).contains(&mx) && (fy + 4..=fy + 24).contains(&my);
+                    text.draw(fb, FontKind::SansRegular, 10, wx + sb_w - 24, fy + 8, "x", if chov { pal.ink_primary } else { pal.ink_tertiary }, 220);
+                }
             }
 
-            // Editor Lines with Day/Night calibrated syntax highlighting, `split('\n')`, scrolling, scrollbar & blinking caret!
+            // Optional `Ctrl+F` inline Find bar at top of editor canvas
+            let find_h = if self.find_open { 32 } else { 0 };
+            if self.find_open {
+                fill_rect_alpha(fb, rx, wy + 42, rw, 31, pal.card_bg, 246);
+                fill_rect_alpha(fb, rx, wy + 73, rw, 1, pal.divider, pal.divider_alpha);
+                fill_rounded_rect(fb, rx + 12, wy + 47, (rw - 120).max(120), 22, 6.0, pal.input_bg, 255);
+                draw_rounded_border(fb, rx + 12, wy + 47, (rw - 120).max(120), 22, 6.0, pal.accent, 210);
+                let fq_lbl = if self.find_query.is_empty() {
+                    String::from("Find in file... (Esc to close)")
+                } else {
+                    format!("{}|", self.find_query)
+                };
+                text.draw_clipped(fb, FontKind::MonoRegular, 11, rx + 20, wy + 52, rx + rw - 114, &fq_lbl, pal.ink_primary, 248);
+                let matches = if self.find_query.is_empty() {
+                    0
+                } else {
+                    let ql = self.find_query.to_ascii_lowercase();
+                    doc.content.to_ascii_lowercase().matches(&ql).count()
+                };
+                let mlbl = format!("{matches} hits");
+                text.draw(fb, FontKind::MonoRegular, 10, rx + rw - 96, wy + 53, &mlbl, pal.accent, 240);
+            }
+
+            // Editor Lines with multi-language syntax highlighting, active-line highlight, Find match highlights & real cursor caret!
             let all_lines: Vec<&str> = doc.content.split('\n').collect();
-            let vis_lines = ((wh - 68) / 22).max(1) as usize;
+            let status_h = 24;
+            let text_top = wy + 54 + find_h;
+            let vis_lines = ((wh - 58 - find_h - status_h) / 22).max(1) as usize;
             let max_scroll = all_lines.len().saturating_sub(vis_lines);
             let scroll = self.code_scroll.min(max_scroll);
+            let (cur_line, cur_col) = doc.cursor_line_col();
 
             let (kw_col, ty_col, str_col, num_col, com_col) = if pal.is_light {
                 (0x7C3AED, 0x0284C7, 0x059669, 0xDC2626, 0x64748B)
@@ -370,15 +544,27 @@ impl DeveloperState {
                 (pal.accent_hi, 0x38BDF8, 0x34D399, 0xFB7185, 0x64748B)
             };
 
-            let mut last_tx = rx + 46;
-            let mut last_ly = wy + 58;
+            let find_low = if self.find_open && !self.find_query.is_empty() {
+                Some(self.find_query.to_ascii_lowercase())
+            } else {
+                None
+            };
+
             for (vi, line) in all_lines.iter().skip(scroll).take(vis_lines).enumerate() {
                 let li = scroll + vi;
-                let ly = wy + 58 + (vi as i32) * 22;
+                let ly = text_top + (vi as i32) * 22;
+                if li == cur_line {
+                    fill_rect_alpha(fb, rx + 2, ly - 3, rw - 12, 21, pal.accent, if pal.is_light { 18 } else { 24 });
+                }
+                if let Some(ref fq) = find_low
+                    && line.to_ascii_lowercase().contains(fq)
+                {
+                    fill_rect_alpha(fb, rx + 42, ly - 2, rw - 56, 19, 0xF59E0B, if pal.is_light { 44 } else { 38 });
+                }
                 let lno = format!("{:>3}", li + 1);
-                text.draw(fb, FontKind::MonoRegular, 11, rx + 10, ly, &lno, pal.ink_tertiary, 200);
+                text.draw(fb, FontKind::MonoRegular, 11, rx + 10, ly, &lno, if li == cur_line { pal.accent } else { pal.ink_tertiary }, 215);
                 let mut tx = rx + 46;
-                for (tok, kind) in SyntaxHighlighter::tokenize_line(line) {
+                for (tok, kind) in SyntaxHighlighter::tokenize_line_for(&doc.name, line) {
                     let col = match kind {
                         TokenKind::Keyword => kw_col,
                         TokenKind::TypeName => ty_col,
@@ -394,24 +580,50 @@ impl DeveloperState {
                         break;
                     }
                 }
-                if li + 1 == all_lines.len() {
-                    last_tx = tx.min(rx + rw - 16);
-                    last_ly = ly;
+                if li == cur_line && !self.find_open && (tick_ms / 500).is_multiple_of(2) {
+                    let prefix_str: String = line.chars().take(cur_col).collect();
+                    let cx = (rx + 46 + text.measure(FontKind::MonoRegular, 12, &prefix_str)).min(rx + rw - 16);
+                    fill_rounded_rect(fb, cx, ly - 1, 2, 16, 1.0, pal.accent, 250);
                 }
-            }
-            // Blinking editor caret at end of active buffer when visible
-            if all_lines.len() <= scroll + vis_lines && (tick_ms / 500).is_multiple_of(2) {
-                fill_rounded_rect(fb, last_tx + 1, last_ly - 1, 2, 16, 1.0, pal.accent, 245);
             }
             if max_scroll > 0 {
                 let sb_x = rx + rw - 8;
-                let sb_y = wy + 54;
-                let sb_h = (wh - 66).max(24);
+                let sb_y = text_top - 2;
+                let sb_h = (wh - 66 - find_h - status_h).max(24);
                 fill_rounded_rect(fb, sb_x, sb_y, 4, sb_h, 2.0, pal.control_track, 110);
                 let thumb_h = ((sb_h * vis_lines as i32) / all_lines.len().max(1) as i32).clamp(20, sb_h);
                 let thumb_y = sb_y + ((sb_h - thumb_h) * scroll as i32) / max_scroll as i32;
                 fill_rounded_rect(fb, sb_x, thumb_y, 4, thumb_h, 2.0, pal.ink_secondary, 175);
             }
+            // Bottom IDE Status Bar (`Ln, Col · Language · VFS Sync · Ctrl+S / Ctrl+F / Ctrl+Z`)
+            let st_y = wy + wh - status_h;
+            fill_rect_alpha(fb, rx, st_y, rw, 1, pal.divider, pal.divider_alpha);
+            let lang_lbl = if doc.name.ends_with(".aq") {
+                "Ammqr (.aq)"
+            } else if doc.name.ends_with(".rs") {
+                "Rust"
+            } else if doc.name.ends_with(".js") || doc.name.ends_with(".ts") {
+                "JS/TS"
+            } else if doc.name.ends_with(".py") {
+                "Python"
+            } else if doc.name.ends_with(".json") {
+                "JSON"
+            } else if doc.name.ends_with(".toml") {
+                "TOML"
+            } else if doc.name.ends_with(".sh") {
+                "Shell"
+            } else {
+                "Plain"
+            };
+            let st_txt = format!(
+                "Ln {}, Col {}  ·  {}  ·  {} bytes  ·  {}",
+                cur_line + 1,
+                cur_col + 1,
+                lang_lbl,
+                doc.content.len(),
+                if doc.fs_node_id.is_some() { "AQFS Linked" } else if doc.dirty { "Modified (Ctrl+S)" } else { "Saved" }
+            );
+            text.draw_clipped(fb, FontKind::MonoRegular, 10, rx + 12, st_y + 6, rx + rw - 14, &st_txt, pal.ink_secondary, 232);
         } else {
             // Integrated Source Control View (zero per-frame allocation!)
             let (ver, msg, meta, diffs) = commits[self.active_commit.min(commits.len() - 1)];
@@ -621,23 +833,40 @@ impl DeveloperState {
         match app {
             AppId::ForgeIde => {
                 let sb_w = 204;
+                if (8..=34).contains(&ry) && (sb_w - 32..=sb_w - 8).contains(&rx) {
+                    self.new_untitled_file();
+                    return (Some(String::from("Created new file buffer")), None);
+                }
                 if (8..=34).contains(&ry) && (ww - 76..=ww - 14).contains(&rx) && self.code_tab == 0 {
                     let fname = self
                         .forge_files
                         .get(self.active_file)
                         .map(|f| f.name.clone())
-                        .unwrap_or_else(|| String::from("main.rs"));
+                        .unwrap_or_else(|| String::from("hello.aq"));
                     let content = self
                         .forge_files
                         .get(self.active_file)
                         .map(|f| f.content.clone())
                         .unwrap_or_default();
-                    let cmd = if fname.ends_with(".js") || fname.ends_with(".ts") {
-                        format!("js {}", content.replace('\n', " "))
-                    } else if fname.ends_with(".rs") {
-                        String::from("fib")
+                    let cmd = if fname.ends_with(".aq") {
+                        format!("aqc_code {fname}|{}", content.replace('\n', "\\n"))
+                    } else if fname.ends_with(".js") || fname.ends_with(".ts") {
+                        let inline: String = content
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        format!("js {inline}")
+                    } else if fname.ends_with(".sh") {
+                        content
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty() && !l.starts_with('#'))
+                            .unwrap_or("uname -a")
+                            .to_string()
                     } else {
-                        format!("cat {fname}")
+                        format!("aqc_code {fname}|{}", content.replace('\n', "\\n"))
                     };
                     return (Some(format!("Running {fname}")), Some(cmd));
                 }
@@ -651,13 +880,33 @@ impl DeveloperState {
                         let sb_scroll = self.code_sidebar_scroll.min(self.forge_files.len().saturating_sub(vis_files));
                         let fi = sb_scroll + ((ry - 92) / 32) as usize;
                         if fi < self.forge_files.len() {
+                            if self.forge_files.len() > 1 && rx >= sb_w - 30 {
+                                self.forge_files.remove(fi);
+                                self.active_file = self.active_file.min(self.forge_files.len() - 1);
+                                self.code_scroll = 0;
+                                return (Some(String::from("Closed editor buffer")), None);
+                            }
                             self.active_file = fi;
                             self.code_scroll = 0;
+                            self.find_open = false;
                         }
                     } else if self.code_tab == 1 && ry >= 92 {
                         let ci = ((ry - 92) / 58) as usize;
                         if ci < 4 {
                             self.active_commit = ci;
+                        }
+                    }
+                } else if self.code_tab == 0 && ry >= 48 && ry < wh - 24 {
+                    // Click-to-place exact caret `(line, col)` inside editor canvas!
+                    let find_h = if self.find_open { 32 } else { 0 };
+                    if ry >= 54 + find_h {
+                        self.find_open = false;
+                        let clicked_row = ((ry - (54 + find_h)) / 22).max(0) as usize;
+                        let target_line = self.code_scroll + clicked_row;
+                        let char_w = 7.2f32;
+                        let target_col = (((rx - (sb_w + 47)).max(0) as f32) / char_w).round() as usize;
+                        if let Some(doc) = self.forge_files.get_mut(self.active_file) {
+                            doc.set_cursor_line_col(target_line, target_col);
                         }
                     }
                 }
@@ -777,20 +1026,144 @@ impl DeveloperState {
     pub fn on_key_char(&mut self, app: AppId, ch: u32) -> bool {
         match app {
             AppId::ForgeIde => {
-                if let Some(doc) = self.forge_files.get_mut(self.active_file) {
-                    if ch == 8 {
-                        doc.content.pop();
-                        doc.dirty = true;
+                // `Ctrl+F` toggles Find-in-File bar
+                if ch == 0xE023 {
+                    self.find_open = !self.find_open;
+                    if !self.find_open {
+                        self.find_query.clear();
+                    }
+                    return true;
+                }
+                if self.find_open {
+                    if ch == 27 || ch == 13 {
+                        self.find_open = false;
                         return true;
-                    } else if ch == 13 {
-                        doc.content.push('\n');
-                        doc.dirty = true;
+                    } else if ch == 8 {
+                        self.find_query.pop();
                         return true;
                     } else if is_printable_unicode(ch)
-                        && doc.content.chars().count() < 2400
+                        && self.find_query.chars().count() < 48
                         && let Some(c) = char::from_u32(ch)
                     {
-                        doc.content.push(c);
+                        self.find_query.push(c);
+                        return true;
+                    }
+                    return true;
+                }
+                if let Some(doc) = self.forge_files.get_mut(self.active_file) {
+                    doc.clamp_cursor();
+                    // `Ctrl+Z` Undo
+                    if ch == 0xE017 {
+                        if let Some((prev_content, prev_cur)) = doc.undo_stack.pop() {
+                            doc.content = prev_content;
+                            doc.cursor_byte = prev_cur;
+                            doc.clamp_cursor();
+                            doc.dirty = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                    // Cursor navigation: Up(16), Down(17), Left(18), Right(19), Home(0xE02F), End(0xE030), PgUp(0xE02D), PgDn(0xE02E)
+                    if ch == 18 {
+                        if doc.cursor_byte > 0 {
+                            let mut p = doc.cursor_byte - 1;
+                            while p > 0 && !doc.content.is_char_boundary(p) {
+                                p -= 1;
+                            }
+                            doc.cursor_byte = p;
+                        }
+                        return true;
+                    } else if ch == 19 {
+                        if doc.cursor_byte < doc.content.len() {
+                            let step = doc.content[doc.cursor_byte..].chars().next().map(char::len_utf8).unwrap_or(1);
+                            doc.cursor_byte = (doc.cursor_byte + step).min(doc.content.len());
+                        }
+                        return true;
+                    } else if ch == 16 {
+                        let (l, c) = doc.cursor_line_col();
+                        if l > 0 {
+                            doc.set_cursor_line_col(l - 1, c);
+                            if l - 1 < self.code_scroll {
+                                self.code_scroll = l - 1;
+                            }
+                        }
+                        return true;
+                    } else if ch == 17 {
+                        let (l, c) = doc.cursor_line_col();
+                        let total = doc.content.split('\n').count();
+                        if l + 1 < total {
+                            doc.set_cursor_line_col(l + 1, c);
+                            if l + 1 >= self.code_scroll + 16 {
+                                self.code_scroll = self.code_scroll.saturating_add(1);
+                            }
+                        }
+                        return true;
+                    } else if ch == 0xE02F {
+                        let (l, _) = doc.cursor_line_col();
+                        doc.set_cursor_line_col(l, 0);
+                        return true;
+                    } else if ch == 0xE030 {
+                        let (l, _) = doc.cursor_line_col();
+                        doc.set_cursor_line_col(l, usize::MAX / 2);
+                        return true;
+                    } else if ch == 0xE02D {
+                        self.code_scroll = self.code_scroll.saturating_sub(10);
+                        let (l, c) = doc.cursor_line_col();
+                        doc.set_cursor_line_col(l.saturating_sub(10), c);
+                        return true;
+                    } else if ch == 0xE02E {
+                        let total = doc.content.split('\n').count();
+                        self.code_scroll = (self.code_scroll + 10).min(total.saturating_sub(1));
+                        let (l, c) = doc.cursor_line_col();
+                        doc.set_cursor_line_col((l + 10).min(total.saturating_sub(1)), c);
+                        return true;
+                    } else if ch == 8 {
+                        if doc.cursor_byte > 0 {
+                            doc.push_undo();
+                            let mut prev = doc.cursor_byte - 1;
+                            while prev > 0 && !doc.content.is_char_boundary(prev) {
+                                prev -= 1;
+                            }
+                            doc.content.drain(prev..doc.cursor_byte);
+                            doc.cursor_byte = prev;
+                            doc.dirty = true;
+                        }
+                        return true;
+                    } else if ch == 0xE01C {
+                        if doc.cursor_byte < doc.content.len() {
+                            doc.push_undo();
+                            let step = doc.content[doc.cursor_byte..].chars().next().map(char::len_utf8).unwrap_or(1);
+                            doc.content.drain(doc.cursor_byte..doc.cursor_byte + step);
+                            doc.dirty = true;
+                        }
+                        return true;
+                    } else if ch == 9 {
+                        if doc.content.len() < 65536 {
+                            doc.push_undo();
+                            doc.content.insert_str(doc.cursor_byte, "    ");
+                            doc.cursor_byte += 4;
+                            doc.dirty = true;
+                        }
+                        return true;
+                    } else if ch == 13 {
+                        if doc.content.len() < 65536 {
+                            doc.push_undo();
+                            let before = &doc.content[..doc.cursor_byte];
+                            let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+                            let indent: String = before[line_start..].chars().take_while(|&c| c == ' ').collect();
+                            let ins = format!("\n{indent}");
+                            doc.content.insert_str(doc.cursor_byte, &ins);
+                            doc.cursor_byte += ins.len();
+                            doc.dirty = true;
+                        }
+                        return true;
+                    } else if (ch == 0xE020 || is_printable_unicode(ch))
+                        && doc.content.len() < 65536
+                        && let Some(c) = if ch == 0xE020 { Some(' ') } else { char::from_u32(ch) }
+                    {
+                        doc.push_undo();
+                        doc.content.insert(doc.cursor_byte, c);
+                        doc.cursor_byte += c.len_utf8();
                         doc.dirty = true;
                         return true;
                     }

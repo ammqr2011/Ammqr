@@ -273,6 +273,7 @@ pub struct UiDesignConfig {
     pub brightness_pct: u8,        // 45..=100% live screen luminance filter
     pub surface_tint_override: Option<u32>,
     pub high_contrast: bool,       // Systemic WCAG high-contrast rims, dividers & secondary ink
+    pub reduced_motion: bool,      // Disables window/dock/Mission Control transition animations
 }
 
 impl Default for UiDesignConfig {
@@ -313,6 +314,7 @@ impl UiDesignConfig {
             brightness_pct: 100,
             surface_tint_override: p.surface_tint_override,
             high_contrast: false,
+            reduced_motion: false,
         }
     }
 

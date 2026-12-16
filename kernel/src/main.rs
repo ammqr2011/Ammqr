@@ -288,7 +288,7 @@ fn kernel_main(boot: &'static BootInfo) -> ! {
         let _ = storage::mount_persistent_aqfs();
         storage::init_live_schemes();
         let _ = net::init_fast_for_desktop(drv.dhcp_ip);
-        desktop::paint_boot_splash(boot, 100, "LAUNCHING IRONCLAD DESKTOP...");
+        desktop::paint_boot_splash(boot, 100, "LAUNCHING AMMQR OS 1.0 DESKTOP...");
         desktop::enter_fast_baremetal_desktop(boot);
     }
 

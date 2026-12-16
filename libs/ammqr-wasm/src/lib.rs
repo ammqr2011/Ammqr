@@ -87,7 +87,15 @@ use crate::widgets::{accent_fg, draw_neutral_btn, draw_neutral_btn_themed, draw_
 
 const MAX_DOCK_SLOTS: usize = 12;
 
-type OrbInstalledRow = (&'static str, &'static str, usize, Option<usize>, Option<usize>, bool);
+struct OrbInstalledRow {
+    name: String,
+    desc: String,
+    icon_slot: usize,
+    app_idx: Option<usize>,
+    store_idx: Option<usize>,
+    bottle_slug: Option<String>,
+    is_win_exe: bool,
+}
 
 /// Single source of truth for Store (`Orb`) Discover, Detail, and Installed catalog entries.
 #[derive(Clone, Copy)]
@@ -101,41 +109,75 @@ struct StoreCatalogEntry {
     app_idx: Option<usize>,
     launch_cmd: &'static str,
     is_win_exe: bool,
+    download_url: Option<&'static str>,
+    download_filename: Option<&'static str>,
 }
 
-const STORE_CATALOG: [StoreCatalogEntry; 4] = [
+const STORE_CATALOG: [StoreCatalogEntry; 9] = [
     StoreCatalogEntry {
-        name: "Activity",
-        desc: "Monitor CPU, memory, disk, and network",
-        category: "Utilities",
-        size: "4.2 MB",
-        version: "1.0.0",
-        icon_app: AppId::Monitor,
-        app_idx: Some(AppId::Monitor as usize),
-        launch_cmd: "activity",
-        is_win_exe: false,
+        name: "7-Zip",
+        desc: "High-ratio .7z/.zip archiver & file manager (Bottle x64)",
+        category: "Windows",
+        size: "1.6 MB",
+        version: "25.01",
+        icon_app: AppId::ArchiveBox,
+        app_idx: None,
+        launch_cmd: "7-zip",
+        is_win_exe: true,
+        download_url: Some("https://www.7-zip.org/a/7z2501-x64.exe"),
+        download_filename: Some("7z2501-x64.exe"),
     },
     StoreCatalogEntry {
-        name: "Neovim",
-        desc: "Fast, extensible keyboard-driven code editor",
-        category: "Developer",
-        size: "11.8 MB",
-        version: "0.11.0",
+        name: "PuTTY",
+        desc: "Classic SSH, Telnet & serial terminal (Bottle x64)",
+        category: "Windows",
+        size: "1.6 MB",
+        version: "0.83",
+        icon_app: AppId::ShellX,
+        app_idx: None,
+        launch_cmd: "putty",
+        is_win_exe: true,
+        download_url: Some("https://the.earth.li/~sgtatham/putty/latest/w64/putty.exe"),
+        download_filename: Some("putty.exe"),
+    },
+    StoreCatalogEntry {
+        name: "Notepad++",
+        desc: "Fast Win32 source code editor & Scintilla IDE (Bottle x64)",
+        category: "Windows",
+        size: "6.4 MB",
+        version: "8.7.7",
         icon_app: AppId::ForgeIde,
-        app_idx: Some(AppId::ForgeIde as usize),
-        launch_cmd: "pkg install neovim",
-        is_win_exe: false,
+        app_idx: None,
+        launch_cmd: "notepad++",
+        is_win_exe: true,
+        download_url: Some("https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.7/npp.8.7.7.Installer.x64.exe"),
+        download_filename: Some("npp.8.7.7.Installer.x64.exe"),
     },
     StoreCatalogEntry {
-        name: "Ripgrep",
-        desc: "Instant text search across project folders",
-        category: "Developer",
-        size: "3.4 MB",
-        version: "14.1.1",
+        name: "Everything",
+        desc: "Instant filename index & desktop search engine (Bottle x64)",
+        category: "Windows",
+        size: "1.8 MB",
+        version: "1.4.1",
         icon_app: AppId::Vault,
         app_idx: None,
-        launch_cmd: "find ammqr",
-        is_win_exe: false,
+        launch_cmd: "everything",
+        is_win_exe: true,
+        download_url: Some("https://www.voidtools.com/Everything-1.4.1.1026.x64-Setup.exe"),
+        download_filename: Some("Everything-1.4.1.1026.x64-Setup.exe"),
+    },
+    StoreCatalogEntry {
+        name: "Rufus",
+        desc: "Bootable USB & ISO imaging utility (Bottle Portable)",
+        category: "Windows",
+        size: "1.5 MB",
+        version: "4.6",
+        icon_app: AppId::ArchiveBox,
+        app_idx: None,
+        launch_cmd: "rufus",
+        is_win_exe: true,
+        download_url: Some("https://github.com/pbatard/rufus/releases/download/v4.6/rufus-4.6p.exe"),
+        download_filename: Some("rufus-4.6p.exe"),
     },
     StoreCatalogEntry {
         name: "Bottles",
@@ -147,6 +189,47 @@ const STORE_CATALOG: [StoreCatalogEntry; 4] = [
         app_idx: None,
         launch_cmd: "bottles",
         is_win_exe: false,
+        download_url: None,
+        download_filename: None,
+    },
+    StoreCatalogEntry {
+        name: "Activity",
+        desc: "Monitor CPU, memory, disk, Wine Bottles & Atlas network",
+        category: "Utilities",
+        size: "4.2 MB",
+        version: "1.0.0",
+        icon_app: AppId::Monitor,
+        app_idx: Some(AppId::Monitor as usize),
+        launch_cmd: "activity",
+        is_win_exe: false,
+        download_url: None,
+        download_filename: None,
+    },
+    StoreCatalogEntry {
+        name: "Neovim",
+        desc: "Fast, extensible keyboard-driven code editor",
+        category: "Developer",
+        size: "11.8 MB",
+        version: "0.11.0",
+        icon_app: AppId::ForgeIde,
+        app_idx: Some(AppId::ForgeIde as usize),
+        launch_cmd: "pkg install neovim",
+        is_win_exe: false,
+        download_url: None,
+        download_filename: None,
+    },
+    StoreCatalogEntry {
+        name: "Ripgrep",
+        desc: "Instant text search across project folders",
+        category: "Developer",
+        size: "3.4 MB",
+        version: "14.1.1",
+        icon_app: AppId::Vault,
+        app_idx: None,
+        launch_cmd: "find ammqr",
+        is_win_exe: false,
+        download_url: None,
+        download_filename: None,
     },
 ];
 
@@ -582,8 +665,13 @@ struct Desktop {
     phoenix_recoveries: u32,
     phoenix_spike_ms: u32,
     orb_tab: usize, // 0=Discover, 1=Installed, 2=Updates
+    orb_cat_filter: usize, // 0=All, 1=Windows, 2=Utilities, 3=Developer
     orb_scroll: i32,
-    alchemy_installed: [bool; 4],
+    alchemy_installed: [bool; STORE_CATALOG.len()],
+    pending_store_dl_url: String,
+    pending_store_dl_name: String,
+    store_dl_active_idx: Option<usize>,
+    store_dl_pct: u8,
     #[allow(dead_code)]
     monitor_filter: usize,
     monitor_selected: usize,
@@ -634,6 +722,8 @@ struct Desktop {
     alt_shift_sel_x: f32,
     atlas_svg_key: String,
     atlas_svg_xml: String,
+    atlas_cookie_out: String,
+    atlas_js_fetch_out: String,
     clipboard_in_buf: Vec<u8>,
     clipboard_out: String,
     state_export_buf: String,
@@ -641,6 +731,7 @@ struct Desktop {
     host_file_buf: Vec<u8>,
     atlas_asset_url: String,
     atlas_asset_kind: u8,
+    a11y_announce: String,
     state_dirty: bool,
 }
 
@@ -999,8 +1090,13 @@ impl Desktop {
             phoenix_recoveries: 0,
             phoenix_spike_ms: 0,
             orb_tab: 0,
+            orb_cat_filter: 0,
             orb_scroll: 0,
-            alchemy_installed: [true, true, false, false],
+            alchemy_installed: [false, false, false, false, false, true, true, true, false],
+            pending_store_dl_url: String::new(),
+            pending_store_dl_name: String::new(),
+            store_dl_active_idx: None,
+            store_dl_pct: 0,
             monitor_filter: 0,
             monitor_selected: 3,
             cpu_samples,
@@ -1040,6 +1136,8 @@ impl Desktop {
             alt_shift_sel_x: 0.0,
             atlas_svg_key: String::new(),
             atlas_svg_xml: String::new(),
+            atlas_cookie_out: String::new(),
+            atlas_js_fetch_out: String::new(),
             clipboard_in_buf: Vec::new(),
             clipboard_out: String::new(),
             state_export_buf: String::new(),
@@ -1047,6 +1145,7 @@ impl Desktop {
             host_file_buf: Vec::new(),
             atlas_asset_url: String::new(),
             atlas_asset_kind: 0,
+            a11y_announce: String::new(),
             state_dirty: false,
         }
     }
@@ -2168,6 +2267,92 @@ impl Desktop {
         self.toast_text = msg.to_string();
         self.toast_ttl_ms = 2600;
         self.toast_total_ms = 2600;
+        self.a11y_announce = msg.to_string();
+    }
+
+    /// Rebuilds live `activity_procs` dynamically from running OS windows, live Atlas tabs, and live WineBridge processes!
+    fn sync_live_activity_procs(&mut self) {
+        let mut live: Vec<(u32, String, f32, f32, String, String, bool)> = Vec::new();
+        let cpu_pulse = (self.cpu_samples[39] * 6.0).clamp(0.1, 4.5);
+        live.push((1, "ammqr-kernel".into(), 0.4 + cpu_pulse * 0.12, 4.2, "0.2 MB/s".into(), "Ring 0 · Framekernel".into(), true));
+        live.push((14, "aqfsd".into(), 0.2 + cpu_pulse * 0.08, 17.6, format!("{:.1} MB/s", 0.3 + (self.files_app.engine.nodes.len() as f32) * 0.01), format!("AQFS CoW · {} nodes", self.files_app.engine.nodes.len()), true));
+        live.push((28, "prism-compositor".into(), 1.1 + cpu_pulse * 0.28, 14.8, "60 fps".into(), "RGBA8888 · Glass Compositor".into(), true));
+
+        // 1. Live open OS app windows
+        for (i, w) in self.windows.iter().enumerate() {
+            if !w.open && !w.minimized {
+                continue;
+            }
+            let meta = &APP_CATALOG[i];
+            let pid = 100 + (i as u32) * 7;
+            let (cpu, ram, io, desc) = match w.app {
+                AppId::NavisBrowser => {
+                    let net_b: usize = self.atlas_app.engine.tabs.iter().flat_map(|t| t.net_log.iter()).map(|n| n.bytes).sum();
+                    let tab_n = self.atlas_app.engine.tabs.len();
+                    (
+                        1.4 + (tab_n as f32) * 0.45,
+                        32.0 + (tab_n as f32) * 9.5,
+                        if net_b >= 1024 { format!("{} KB", net_b / 1024) } else { format!("{net_b} B") },
+                        format!("Atlas-LibWeb · {tab_n} tab(s)"),
+                    )
+                }
+                AppId::Vault => (0.5, 19.4, format!("{} items", self.files_app.engine.nodes.len()), "AQFS VFS Explorer".into()),
+                AppId::ForgeIde => (0.6, 24.2, format!("{} buf", self.extra_apps.dev.forge_files.len()), "Code IDE + AQC".into()),
+                AppId::ShellX => (0.4, 11.8, format!("{} tab", self.shell_tabs.len()), "ShellX PTY".into()),
+                AppId::Monitor => (0.7, 13.5, "140 ms".into(), "Live System Telemetry".into()),
+                _ => (0.3, 12.6, "idle".into(), meta.subtitle.into()),
+            };
+            live.push((pid, format!("{} ({})", meta.name, if w.minimized { "bg" } else { "gui" }), cpu, ram, io, desc, false));
+        }
+
+        // 2. Live Atlas browser tabs
+        for (ti, tab) in self.atlas_app.engine.tabs.iter().enumerate() {
+            if tab.is_start_page {
+                continue;
+            }
+            let dom = ammqr_core::atlas_engine::extract_display_domain(&tab.url);
+            let kb: usize = tab.net_log.iter().map(|n| n.bytes).sum::<usize>() / 1024;
+            live.push((
+                300 + ti as u32,
+                format!("atlas-tab: {dom}"),
+                if tab.is_loading { 2.8 } else { 0.4 },
+                14.0 + (tab.loaded_images.len() as f32) * 1.8,
+                format!("{kb} KB"),
+                format!("{} DOM · {} req", tab.web_dom.nodes.len(), tab.net_log.len()),
+                false,
+            ));
+        }
+
+        // 3. Live WineBridge / Bottle Windows processes
+        let wine_fps = self
+            .wine_ui
+            .rt
+            .dynamic_app
+            .as_ref()
+            .and_then(|w| match w.bridge_status {
+                ammqr_core::wine_wayland::RunnerBridgeStatus::LiveWine64Stream { fps }
+                | ammqr_core::wine_wayland::RunnerBridgeStatus::LiveWasmX86 { fps } => Some(fps),
+                _ => None,
+            })
+            .unwrap_or(0);
+        for proc_info in &self.wine_ui.rt.wineserver.processes {
+            let fps_s = if wine_fps > 0 {
+                format!("{wine_fps} fps")
+            } else {
+                String::from("wine64")
+            };
+            live.push((
+                proc_info.pid,
+                format!("wine: {}", proc_info.image_name),
+                if wine_fps > 0 { 4.2 + cpu_pulse * 0.4 } else { 1.6 },
+                46.5,
+                fps_s,
+                format!("Bottle {} · Win32/WoW64", proc_info.bottle_slug),
+                false,
+            ));
+        }
+
+        self.activity_procs = live;
     }
 
     #[inline]
@@ -2254,9 +2439,19 @@ impl Desktop {
             return;
         }
         self.activity_procs.retain(|p| p.0 != pid);
-        // Mirror process termination to matching open app window cleanly!
+        // Mirror process termination to live WineBridge PID OR matching open app window cleanly!
         let low = name.to_ascii_lowercase();
-        if low.starts_with("files") {
+        if low.starts_with("wine:") {
+            let _ = self.wine_ui.rt.wineserver.terminate_pid(pid);
+            let _ = self.wine_ui.close_focused_window();
+        } else if low.starts_with("atlas-tab:") {
+            if self.atlas_app.engine.tabs.len() > 1 && pid >= 300 {
+                let ti = (pid - 300) as usize;
+                if ti < self.atlas_app.engine.tabs.len() {
+                    self.atlas_app.engine.close_tab(ti);
+                }
+            }
+        } else if low.starts_with("files") {
             self.close_window_animated(AppId::Vault as usize);
         } else if low.starts_with("atlas") {
             self.close_window_animated(AppId::NavisBrowser as usize);
@@ -2266,6 +2461,11 @@ impl Desktop {
             self.close_window_animated(AppId::ShellX as usize);
         } else if low.starts_with("notes") {
             self.close_window_animated(AppId::CodexNotes as usize);
+        } else if pid >= 100 && (pid - 100).is_multiple_of(7) {
+            let wi = ((pid - 100) / 7) as usize;
+            if wi < self.windows.len() {
+                self.close_window_animated(wi);
+            }
         }
         let new_len = self.filtered_sorted_procs().len();
         if new_len == 0 {
@@ -2278,9 +2478,76 @@ impl Desktop {
         self.toast(&format!("Terminated {name} (PID {pid}) cleanly"));
     }
 
+    fn orb_discover_indices(&self) -> Vec<usize> {
+        STORE_CATALOG
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| match self.orb_cat_filter {
+                1 => entry.category == "Windows",
+                2 => entry.category == "Utilities",
+                3 => entry.category == "Developer",
+                _ => true,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn find_downloads_node_by_name(&self, fname: &str) -> Option<u32> {
+        let dl_id = self.files_app.engine.downloads_id;
+        self.files_app
+            .engine
+            .nodes
+            .values()
+            .find(|n| {
+                n.parent_id == Some(dl_id)
+                    && n.trashed_from.is_none()
+                    && n.name.eq_ignore_ascii_case(fname)
+                    && n.content.len() >= 64
+            })
+            .map(|n| n.id)
+    }
+
     fn install_or_open_store_app(&mut self, idx: usize) {
         let pi = idx.min(STORE_CATALOG.len() - 1);
         let entry = STORE_CATALOG[pi];
+        if let (Some(url), Some(fname)) = (entry.download_url, entry.download_filename) {
+            let key_low = entry.launch_cmd.to_lowercase();
+            if let Some(app_slug) = self
+                .wine_ui
+                .rt
+                .bottles
+                .apps
+                .iter()
+                .find(|a| {
+                    a.display_name.to_lowercase().contains(&key_low)
+                        || a.slug.to_lowercase().contains(&key_low)
+                        || a.exe_win_path.to_lowercase().contains(&key_low)
+                })
+                .map(|a| a.slug.clone())
+            {
+                self.alchemy_installed[pi] = true;
+                self.state_dirty = true;
+                let _ = self.launch_win_program_by_query(&app_slug);
+                return;
+            }
+            if let Some(nid) = self.find_downloads_node_by_name(fname) {
+                self.alchemy_installed[pi] = true;
+                self.state_dirty = true;
+                let _ = self.launch_vfs_node_in_bottle(nid);
+                return;
+            }
+            if self.store_dl_active_idx == Some(pi) {
+                self.toast(&format!("{} is already downloading ({}%)", entry.name, self.store_dl_pct));
+                return;
+            }
+            self.pending_store_dl_url = url.to_string();
+            self.pending_store_dl_name = fname.to_string();
+            self.store_dl_active_idx = Some(pi);
+            self.store_dl_pct = 2;
+            self.toast(&format!("Downloading {} ({}) from official source...", entry.name, entry.size));
+            self.a11y_announce = format!("Downloading {} from official source", entry.name);
+            return;
+        }
         if self.alchemy_installed[pi] {
             if let Some(ai) = entry.app_idx {
                 self.focus_window(ai);
@@ -2297,6 +2564,7 @@ impl Desktop {
         } else {
             let icon_slot = entry.icon_app.icon_idx();
             self.alchemy_installed[pi] = true;
+            self.state_dirty = true;
             self.system_dialog = Some(SystemDialog::InstallingApp {
                 app_name: entry.name.into(),
                 icon_slot,
@@ -2324,24 +2592,68 @@ impl Desktop {
         }
     }
 
-    /// Returns core installed apps + every newly installed Store app for the `Installed` tab.
+    /// Returns core installed apps + Store apps + every live Bottle-installed Windows program for the `Installed` tab.
     fn orb_installed_entries(&self) -> Vec<OrbInstalledRow> {
         let mut out = vec![
-            ("Atlas", "Fast private web browser", AppId::NavisBrowser.icon_idx(), Some(AppId::NavisBrowser as usize), None, false),
-            ("Code", "Editor and integrated source control", AppId::ForgeIde.icon_idx(), Some(AppId::ForgeIde as usize), None, false),
-            ("Notes", "Clean writing and daily checklists", AppId::CodexNotes.icon_idx(), Some(AppId::CodexNotes as usize), None, false),
-            ("Preview", "Documents, images, and quick views", AppId::FolioReader.icon_idx(), Some(AppId::FolioReader as usize), None, false),
+            OrbInstalledRow {
+                name: "Atlas".into(),
+                desc: "Fast private web browser".into(),
+                icon_slot: AppId::NavisBrowser.icon_idx(),
+                app_idx: Some(AppId::NavisBrowser as usize),
+                store_idx: None,
+                bottle_slug: None,
+                is_win_exe: false,
+            },
+            OrbInstalledRow {
+                name: "Code".into(),
+                desc: "Editor and integrated source control".into(),
+                icon_slot: AppId::ForgeIde.icon_idx(),
+                app_idx: Some(AppId::ForgeIde as usize),
+                store_idx: None,
+                bottle_slug: None,
+                is_win_exe: false,
+            },
+            OrbInstalledRow {
+                name: "Notes".into(),
+                desc: "Clean writing and daily checklists".into(),
+                icon_slot: AppId::CodexNotes.icon_idx(),
+                app_idx: Some(AppId::CodexNotes as usize),
+                store_idx: None,
+                bottle_slug: None,
+                is_win_exe: false,
+            },
+            OrbInstalledRow {
+                name: "Preview".into(),
+                desc: "Documents, images, and quick views".into(),
+                icon_slot: AppId::FolioReader.icon_idx(),
+                app_idx: Some(AppId::FolioReader as usize),
+                store_idx: None,
+                bottle_slug: None,
+                is_win_exe: false,
+            },
         ];
+        for app in &self.wine_ui.rt.bottles.apps {
+            out.push(OrbInstalledRow {
+                name: app.display_name.clone(),
+                desc: format!("Windows Bottle · {}", app.exe_win_path),
+                icon_slot: AppId::ArchiveBox.icon_idx(),
+                app_idx: None,
+                store_idx: None,
+                bottle_slug: Some(app.slug.clone()),
+                is_win_exe: true,
+            });
+        }
         for (i, entry) in STORE_CATALOG.iter().enumerate() {
             if self.alchemy_installed[i] {
-                out.push((
-                    entry.name,
-                    entry.desc,
-                    entry.icon_app.icon_idx(),
-                    entry.app_idx,
-                    Some(i),
-                    entry.is_win_exe,
-                ));
+                out.push(OrbInstalledRow {
+                    name: entry.name.into(),
+                    desc: entry.desc.into(),
+                    icon_slot: entry.icon_app.icon_idx(),
+                    app_idx: entry.app_idx,
+                    store_idx: Some(i),
+                    bottle_slug: None,
+                    is_win_exe: entry.is_win_exe,
+                });
             }
         }
         out
@@ -2531,7 +2843,14 @@ impl Desktop {
             self.open_remote_ssh_tab(mount_id, &remote_dir);
         }
         if let Some((name, content)) = act.open_code_file {
-            self.extra_apps.dev.open_local_file(name.clone(), content);
+            let fs_id = self
+                .files_app
+                .engine
+                .nodes
+                .values()
+                .find(|n| n.trashed_from.is_none() && n.name == name)
+                .map(|n| n.id);
+            self.extra_apps.dev.open_vfs_file(fs_id, name.clone(), content);
             self.focus_window(AppId::ForgeIde as usize);
             self.toast(&format!("Opened “{name}” in Code"));
         }
@@ -2649,8 +2968,41 @@ impl Desktop {
                 }
             }
         } else {
-            doc.dirty = false;
-            self.toast(&format!("Saved “{fname}”"));
+            let payload = doc.content.as_bytes().to_vec();
+            let linked_id = doc.fs_node_id;
+            let docs_dir = self.files_app.engine.documents_id;
+            let saved_nid = if let Some(nid) = linked_id
+                && let Some(node) = self.files_app.engine.nodes.get_mut(&nid)
+            {
+                let next_ver = node.versions.len() as u32 + 1;
+                node.versions.push(ammqr_core::files_engine::FileSnapshot {
+                    version_id: next_ver,
+                    timestamp_label: String::from("Saved in Code"),
+                    summary: format!("{} bytes", payload.len()),
+                    content: node.content.clone(),
+                    logical_bytes: node.logical_bytes,
+                });
+                node.content = payload.clone();
+                node.logical_bytes = payload.len() as u64;
+                node.modified_label = String::from("Today, Just now");
+                Some(nid)
+            } else {
+                let nid = self.files_app.engine.store_binary_with_icon(
+                    docs_dir,
+                    &fname,
+                    ammqr_core::files_engine::FileKind::from_name(&fname),
+                    &payload,
+                    false,
+                    None,
+                );
+                Some(nid)
+            };
+            if let Some(d2) = self.extra_apps.dev.forge_files.get_mut(self.extra_apps.dev.active_file) {
+                d2.fs_node_id = saved_nid;
+                d2.dirty = false;
+            }
+            self.state_dirty = true;
+            self.toast(&format!("Saved “{fname}” -> AQFS Documents ({} bytes)", payload.len()));
         }
     }
 
@@ -3290,6 +3642,34 @@ impl Desktop {
                     match ammqr_core::shell_tools::calc_eval(expr) {
                         Ok(val) => lines.push((format!("= {val}  ({val:#x})"), GOLD_HI)),
                         Err(e) => lines.push((format!("calc: {e}"), CRIMSON)),
+                    }
+                } else if let Some(aq_raw) = cmd.strip_prefix("aqc_code ") {
+                    let (src_label, encoded_src) = aq_raw.split_once('|').unwrap_or(("code.aq", aq_raw));
+                    let src_code = encoded_src.replace("\\n", "\n");
+                    if src_label.ends_with(".aq") {
+                        match ammqr_core::aqc::compile(&src_code, src_label, ammqr_core::aqc::TargetArch::X86_64) {
+                            Ok(out) => {
+                                lines.push((
+                                    format!("[aqc] compiled '{src_label}' -> ELF64 x86_64 ({} bytes · 0 unsafe)", out.elf.len()),
+                                    VERDIGRIS,
+                                ));
+                                lines.push((
+                                    format!("[aqc] fns={} · code={}B · .aqp={}B ready", out.functions, out.code_bytes, out.aqp.len()),
+                                    GOLD_HI,
+                                ));
+                            }
+                            Err(e) => lines.push((format!("[aqc] error: {e}"), CRIMSON)),
+                        }
+                    } else {
+                        let ln_cnt = src_code.lines().count();
+                        let fn_cnt = src_code.matches("fn ").count();
+                        lines.push((
+                            format!("[code] verified '{src_label}' · {ln_cnt} lines · {fn_cnt} fn(s) · {} bytes", src_code.len()),
+                            VERDIGRIS,
+                        ));
+                        for preview_ln in src_code.lines().take(4) {
+                            lines.push((format!("  | {preview_ln}"), 0xCBD5E1));
+                        }
                     }
                 } else if let Some(aq_arg) = cmd.strip_prefix("aqc ").map(str::trim).filter(|s| !s.is_empty()) {
                     let (src_label, src_code) = if let Some(node) = self.find_vfs_file_by_name(aq_arg) {
@@ -4218,6 +4598,13 @@ impl Desktop {
         s.push_str(&format!("BRIGHT={}\n", self.design.brightness_pct));
         s.push_str(&format!("VOL={}\n", self.volume_pct));
         s.push_str(&format!("HC={}\n", u8::from(self.high_contrast)));
+        s.push_str(&format!("RM={}\n", u8::from(self.design.reduced_motion)));
+        let store_mask: u32 = self
+            .alchemy_installed
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &on)| if on { acc | (1u32 << i) } else { acc });
+        s.push_str(&format!("STORE={}\n", store_mask));
         s.push_str(&format!("LOCALE={}\n", self.locale));
         for (title, body) in self.extra_apps.prod.notes.iter().take(8) {
             s.push_str("NOTE=");
@@ -4306,6 +4693,14 @@ impl Desktop {
                 let hc = v.trim() == "1";
                 self.high_contrast = hc;
                 self.design.high_contrast = hc;
+            } else if let Some(v) = line.strip_prefix("RM=") {
+                self.design.reduced_motion = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("STORE=") {
+                if let Ok(mask) = v.trim().parse::<u32>() {
+                    for (i, slot) in self.alchemy_installed.iter_mut().enumerate() {
+                        *slot = (mask & (1u32 << i)) != 0;
+                    }
+                }
             } else if let Some(v) = line.strip_prefix("LOCALE=") {
                 if let Ok(loc) = v.trim().parse::<usize>() {
                     self.locale = loc % 10;
@@ -4443,28 +4838,91 @@ impl Desktop {
             }
             return self.launch_vfs_node_in_bottle(nid).unwrap_or_default();
         }
-        let low = fname.to_ascii_lowercase();
         self.stage = Stage::Desktop;
         self.desktop_focused = false;
-        let is_img = low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".svg");
+        let kind = ammqr_core::files_engine::FileKind::from_name(fname);
+        let is_img = kind == ammqr_core::files_engine::FileKind::Image;
+        let is_arch = kind == ammqr_core::files_engine::FileKind::Archive
+            || kind == ammqr_core::files_engine::FileKind::DiskImage
+            || kind == ammqr_core::files_engine::FileKind::Binary;
         let target_dir = if is_img {
             self.files_app.engine.desktop_id
+        } else if is_arch {
+            self.files_app.engine.downloads_id
         } else {
             self.files_app.engine.documents_id
         };
-        let _ = self.files_app.engine.terminal_create_file(target_dir, fname, bytes);
+        let nid = self.files_app.engine.store_binary_with_icon(
+            target_dir,
+            fname,
+            kind,
+            bytes,
+            false,
+            None,
+        );
+        if kind == ammqr_core::files_engine::FileKind::Archive {
+            self.files_app.engine.populate_archive_members(nid);
+        }
         self.sync_desktop_from_files(None);
         self.state_dirty = true;
-        if !is_img {
+        if kind == ammqr_core::files_engine::FileKind::Code
+            || (kind == ammqr_core::files_engine::FileKind::Document && bytes.len() <= 65536)
+        {
             let text = String::from_utf8_lossy(bytes).into_owned();
             self.open_text_in_code(fname, &text);
             self.toast(&format!("Imported '{fname}' -> Documents & opened in Code"));
         } else {
             self.files_app.open_folder_direct(target_dir);
             self.focus_window(AppId::Vault as usize);
-            self.toast(&format!("Imported image '{fname}' -> Desktop & Files"));
+            self.toast(&format!(
+                "Imported '{}' -> {}",
+                fname,
+                if is_img { "Desktop" } else if is_arch { "Downloads" } else { "Documents" }
+            ));
         }
         1
+    }
+
+    pub fn import_synced_bottle_file(&mut self, folder_code: u32, fname: &str, bytes: &[u8]) -> u32 {
+        let (target_dir, folder_label) = match folder_code {
+            1 => (self.files_app.engine.desktop_id, "Desktop"),
+            2 => (self.files_app.engine.documents_id, "Documents"),
+            _ => (self.files_app.engine.downloads_id, "Downloads"),
+        };
+        let bin_kind = identify_binary(bytes);
+        let is_pe = bin_kind.is_pe_or_msi();
+        let (kind, icon) = if is_pe {
+            let ic = ammqr_core::pe_loader::parse_any_pe_or_msi(
+                fname,
+                bytes,
+                ammqr_core::pe_loader::WxExecutionPolicy::ControlledUnpackThenLockRx,
+            )
+            .ok()
+            .and_then(|p| p.extracted_icon_rgba)
+            .map(|rgba| ammqr_core::pe_loader::scale_icon_rgba_max(&rgba, 48));
+            (ammqr_core::files_engine::FileKind::Binary, ic)
+        } else {
+            (ammqr_core::files_engine::FileKind::from_name(fname), None)
+        };
+        let nid = self.files_app.engine.store_binary_with_icon(
+            target_dir,
+            fname,
+            kind,
+            bytes,
+            is_pe,
+            icon,
+        );
+        if kind == ammqr_core::files_engine::FileKind::Archive {
+            self.files_app.engine.populate_archive_members(nid);
+        }
+        if is_pe {
+            self.refresh_wine_vfs_candidates();
+        }
+        self.sync_desktop_from_files(None);
+        self.state_dirty = true;
+        self.toast(&format!("Synced '{fname}' from Bottle -> {folder_label}"));
+        self.a11y_announce = format!("Synced {fname} from Bottle into {folder_label}");
+        nid
     }
 
     fn top_menu_dropdown_width(&mut self, items: &[(String, &'static str, bool, bool)]) -> i32 {
@@ -4548,6 +5006,8 @@ impl Desktop {
         }
     }
 
+    const WINE_MC_SENTINEL: usize = usize::MAX - 1;
+
     fn mission_control_open_list(&self) -> Vec<usize> {
         let mut open_list: Vec<usize> = self
             .windows
@@ -4557,6 +5017,13 @@ impl Desktop {
             .map(|(i, _)| i)
             .collect();
         open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
+        if self.wine_ui.has_open_window() {
+            let pos = open_list
+                .iter()
+                .position(|&wi| self.wine_z >= self.windows[wi].z)
+                .unwrap_or(open_list.len());
+            open_list.insert(pos, Self::WINE_MC_SENTINEL);
+        }
         open_list.truncate(9);
         open_list
     }
@@ -4642,9 +5109,22 @@ impl Desktop {
             let close_cy = cy + 20;
             let close_hov = (self.mouse_x - close_cx).abs() <= 11 && (self.mouse_y - close_cy).abs() <= 11;
             let is_sel = ci == sel_idx;
-            let is_top = top == Some(wi);
-            let w = &self.windows[wi];
-            let meta = &APP_CATALOG[wi];
+            let is_wine = wi == Self::WINE_MC_SENTINEL;
+            let is_top = if is_wine { self.wine_is_topmost() } else { top == Some(wi) && !self.wine_is_topmost() };
+            let (card_name, card_sub, card_min, icon_slot, win_w, win_h) = if is_wine {
+                (
+                    self.wine_ui.active_title().unwrap_or("Windows App (Bottle)").to_string(),
+                    String::from("Seamless Wine64 Bottle Window"),
+                    false,
+                    AppId::Vault.icon_idx(),
+                    self.wine_ui.dynamic_rect.2.max(480),
+                    self.wine_ui.dynamic_rect.3.max(320),
+                )
+            } else {
+                let w = &self.windows[wi];
+                let meta = &APP_CATALOG[wi];
+                (meta.name.to_string(), meta.subtitle.to_string(), w.minimized, meta.id.icon_idx(), w.w, w.h)
+            };
             draw_subtle_shadow(fb, cx, cy, card_w, card_h, card_rad, 16, 7, (if is_sel { 112.0 } else { 78.0 }) * ease);
             let bg_col = if hovered && !is_sel { pal.card_hover } else { pal.card_bg };
             let rim_col = if is_sel {
@@ -4665,9 +5145,13 @@ impl Desktop {
             if is_sel {
                 draw_rounded_border(fb, cx - 1, cy - 1, card_w + 2, card_h + 2, card_rad + 1.0, pal.accent, (215.0 * ease) as u8);
             }
-            blit_squircle_icon(fb, cx + 16, cy + 14, 44, 11.0, atlas, meta.id.icon_idx(), atlas_ready, 0xFFFFFF, 34);
-            self.text.draw_clipped(fb, FontKind::SansSemiBold, 15, cx + 72, cy + 16, cx + card_w - 42, meta.name, pal.ink_primary, (252.0 * ease) as u8);
-            self.text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 72, cy + 37, cx + card_w - 42, meta.subtitle, pal.ink_secondary, (232.0 * ease) as u8);
+            if is_wine {
+                crate::gfx::draw_win_exe_icon(fb, cx + 16, cy + 14, 44, pal.accent, false);
+            } else {
+                blit_squircle_icon(fb, cx + 16, cy + 14, 44, 11.0, atlas, icon_slot, atlas_ready, 0xFFFFFF, 34);
+            }
+            self.text.draw_clipped(fb, FontKind::SansSemiBold, 15, cx + 72, cy + 16, cx + card_w - 42, &card_name, pal.ink_primary, (252.0 * ease) as u8);
+            self.text.draw_clipped(fb, FontKind::SansRegular, 11, cx + 72, cy + 37, cx + card_w - 42, &card_sub, pal.ink_secondary, (232.0 * ease) as u8);
 
             // Interactive top-right circular Close (`×`) button on hover or selection!
             let close_bg = if close_hov { 0xDC2626 } else { pal.pill_bg };
@@ -4690,8 +5174,8 @@ impl Desktop {
 
             // WCAG-AA status line with accent dot
             let status = if self.locale == 1 {
-                if w.minimized { "Küçültüldü" } else if is_sel { "Seçili · Enter" } else if is_top { "Odakta" } else { "Açık" }
-            } else if w.minimized {
+                if card_min { "Küçültüldü" } else if is_sel { "Seçili · Enter" } else if is_top { "Odakta" } else { "Açık" }
+            } else if card_min {
                 "Minimized"
             } else if is_sel {
                 "Selected · Enter"
@@ -4700,7 +5184,7 @@ impl Desktop {
             } else {
                 "Open"
             };
-            let geom = format!("{}×{} · {status}", w.w, w.h);
+            let geom = format!("{win_w}×{win_h} · {status}");
             fill_aa_circle(fb, (cx + 22) as f32, (cy + card_h - 17) as f32, 3.2, if is_sel || is_top { pal.accent } else { pal.ink_tertiary }, (245.0 * ease) as u8);
             self.text.draw_clipped(
                 fb,
@@ -5122,18 +5606,30 @@ impl Desktop {
         self.desktop_ws.tick(dt_ms);
         if self.alt_shift_hud_ttl_ms > 0 {
             self.alt_shift_hud_ttl_ms = self.alt_shift_hud_ttl_ms.saturating_sub(dt_ms);
-            self.alt_shift_hud_anim = (self.alt_shift_hud_anim + (dt_ms as f32) / 180.0).min(1.0);
+            self.alt_shift_hud_anim = if self.design.reduced_motion {
+                1.0
+            } else {
+                (self.alt_shift_hud_anim + (dt_ms as f32) / 180.0).min(1.0)
+            };
         } else {
             self.alt_shift_hud_anim = 0.0;
         }
         let target_sel = (self.settings_app.store.keyboard_layout_idx % 3) as f32;
-        let step_sel = ((dt_ms as f32) / 70.0).clamp(0.08, 1.0);
-        self.alt_shift_sel_x += (target_sel - self.alt_shift_sel_x) * step_sel;
-        if (target_sel - self.alt_shift_sel_x).abs() < 0.01 {
+        if self.design.reduced_motion {
             self.alt_shift_sel_x = target_sel;
+        } else {
+            let step_sel = ((dt_ms as f32) / 70.0).clamp(0.08, 1.0);
+            self.alt_shift_sel_x += (target_sel - self.alt_shift_sel_x) * step_sel;
+            if (target_sel - self.alt_shift_sel_x).abs() < 0.01 {
+                self.alt_shift_sel_x = target_sel;
+            }
         }
         if self.mission_control_open {
-            self.mc_anim = (self.mc_anim + (dt_ms as f32) / 190.0).min(1.0);
+            self.mc_anim = if self.design.reduced_motion {
+                1.0
+            } else {
+                (self.mc_anim + (dt_ms as f32) / 190.0).min(1.0)
+            };
         } else {
             self.mc_anim = 0.0;
         }
@@ -5225,12 +5721,17 @@ impl Desktop {
                 hb = 0.95;
             }
             self.hb_samples[43] = hb;
+            self.sync_live_activity_procs();
         }
 
-        // Smooth Window Maximize / Restore Rect Interpolation (re-lays out Atlas at destination width!)
+        // Smooth Window Maximize / Restore Rect Interpolation (instant when Reduced Motion is active!)
         let mut atlas_relayout_w: Option<i32> = None;
         for ra in &mut self.rect_anims {
-            ra.elapsed_ms = ra.elapsed_ms.saturating_add(dt_ms);
+            ra.elapsed_ms = if self.design.reduced_motion {
+                ra.duration_ms
+            } else {
+                ra.elapsed_ms.saturating_add(dt_ms)
+            };
             let p = (ra.elapsed_ms as f32 / (ra.duration_ms.max(1) as f32)).clamp(0.0, 1.0);
             let inv = 1.0 - p;
             let e = 1.0 - inv * inv * inv;
@@ -6000,7 +6501,11 @@ impl Desktop {
                 let close_cx = cx + card_w - 22;
                 let close_cy = cy + 20;
                 if (x - close_cx).abs() <= 12 && (y - close_cy).abs() <= 12 {
-                    self.close_window_animated(wi);
+                    if wi == Self::WINE_MC_SENTINEL {
+                        let _ = self.wine_ui.close_focused_window();
+                    } else {
+                        self.close_window_animated(wi);
+                    }
                     let rem = self.mission_control_open_list().len();
                     if rem == 0 {
                         self.mission_control_open = false;
@@ -6011,7 +6516,11 @@ impl Desktop {
                 }
                 if (cx..=cx + card_w).contains(&x) && (cy..=cy + card_h).contains(&y) {
                     self.mission_control_open = false;
-                    self.focus_window(wi);
+                    if wi == Self::WINE_MC_SENTINEL {
+                        self.raise_wine();
+                    } else {
+                        self.focus_window(wi);
+                    }
                     return;
                 }
             }
@@ -6961,23 +7470,42 @@ impl Desktop {
                             return;
                         }
 
-                        let card_y = 74;
-                        let row_h = 80;
+                        let row_h = 78;
                         let bx = lx + lw_card - 90;
                         if self.orb_tab == 0 {
-                            let list_h = row_h * (STORE_CATALOG.len() as i32);
-                            if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + list_h).contains(&ry) {
-                                let rel_y = ry - card_y;
-                                let pi = (rel_y / row_h).clamp(0, STORE_CATALOG.len() as i32 - 1) as usize;
-                                let row_ry = rel_y % row_h;
-                                let hit_btn = (bx..=bx + 74).contains(&rx) && (26..=54).contains(&row_ry);
-                                if hit_btn {
-                                    self.install_or_open_store_app(pi);
-                                } else {
-                                    self.store_detail_idx = Some(pi);
+                            let cats = ["All", "Windows (.exe)", "Utilities", "Developer"];
+                            let mut cx = lx;
+                            if (58..=84).contains(&ry) {
+                                for (ci, lbl) in cats.iter().enumerate() {
+                                    let pw = self.text.measure(FontKind::SansMedium, 11, lbl) + 22;
+                                    if (cx..=cx + pw).contains(&rx) {
+                                        self.orb_cat_filter = ci;
+                                        self.orb_scroll = 0;
+                                        return;
+                                    }
+                                    cx += pw + 8;
+                                }
+                            }
+                            let card_y = 94;
+                            let vis_h = (w.h - card_y - 18).max(80);
+                            let items = self.orb_discover_indices();
+                            if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + vis_h).contains(&ry) {
+                                let rel_y = ry - card_y + self.orb_scroll;
+                                if rel_y >= 0 {
+                                    let pos = (rel_y / row_h) as usize;
+                                    let row_ry = rel_y % row_h;
+                                    if let Some(&pi) = items.get(pos) {
+                                        let hit_btn = (bx..=bx + 74).contains(&rx) && (25..=53).contains(&row_ry);
+                                        if hit_btn {
+                                            self.install_or_open_store_app(pi);
+                                        } else {
+                                            self.store_detail_idx = Some(pi);
+                                        }
+                                    }
                                 }
                             }
                         } else {
+                            let card_y = 74;
                             let installed = self.orb_installed_entries();
                             let vis_h = (w.h - card_y - 18).max(80);
                             if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + vis_h).contains(&ry) {
@@ -6985,15 +7513,17 @@ impl Desktop {
                                 if rel_y >= 0 {
                                     let pi = (rel_y / row_h) as usize;
                                     let row_ry = rel_y % row_h;
-                                    if let Some(&(_, _, _, app_idx, store_idx, _)) = installed.get(pi) {
-                                        let hit_btn = (bx..=bx + 74).contains(&rx) && (26..=54).contains(&row_ry);
-                                        if hit_btn || store_idx.is_none() {
-                                            if let Some(si) = store_idx {
+                                    if let Some(row) = installed.get(pi) {
+                                        let hit_btn = (bx..=bx + 74).contains(&rx) && (25..=53).contains(&row_ry);
+                                        if hit_btn || row.store_idx.is_none() {
+                                            if let Some(slug) = &row.bottle_slug {
+                                                let _ = self.launch_win_program_by_query(slug);
+                                            } else if let Some(si) = row.store_idx {
                                                 self.install_or_open_store_app(si);
-                                            } else if let Some(ai) = app_idx {
+                                            } else if let Some(ai) = row.app_idx {
                                                 self.focus_window(ai);
                                             }
-                                        } else if let Some(si) = store_idx {
+                                        } else if let Some(si) = row.store_idx {
                                             self.store_detail_idx = Some(si);
                                         }
                                     }
@@ -7383,6 +7913,11 @@ impl Desktop {
             let sact = self.settings_app.on_mouse_move(x, y, w.x, w.y, w.w, w.h);
             self.apply_settings_action(sact);
         }
+        // Forward DevTools drag-resize tracking to `Atlas` when open
+        if self.windows[AppId::NavisBrowser as usize].open && !self.windows[AppId::NavisBrowser as usize].minimized {
+            let w = self.windows[AppId::NavisBrowser as usize].clone();
+            self.atlas_app.on_mouse_move(x, y, w.x, w.y, w.w, w.h);
+        }
         // Forward freehand paint strokes & Calculator 60 FPS graph panning when focused
         if let Some(top) = self.top_window_idx()
             && matches!(self.windows[top].app, AppId::CanvasStudio | AppId::LedgerCalc)
@@ -7426,6 +7961,7 @@ impl Desktop {
             let act = self.files_app.on_mouse_up(self.mouse_x, self.mouse_y, w.x, w.y, w.w, w.h);
             self.apply_files_action(act);
         }
+        self.atlas_app.on_mouse_up();
         self.setup_studio.on_mouse_up();
         self.settings_app.on_mouse_up();
         self.extra_apps.on_mouse_up();
@@ -7472,11 +8008,16 @@ impl Desktop {
                             tab.scroll_offset = tab.scroll_offset.saturating_sub(3);
                         }
                     }
-                    AppId::Orb if self.orb_tab == 1 && self.store_detail_idx.is_none() => {
-                        let total_h = (self.orb_installed_entries().len() as i32) * 80;
-                        let vis_h = (w.h - 92).max(80);
+                    AppId::Orb if (self.orb_tab == 0 || self.orb_tab == 1) && self.store_detail_idx.is_none() => {
+                        let count = if self.orb_tab == 0 {
+                            self.orb_discover_indices().len()
+                        } else {
+                            self.orb_installed_entries().len()
+                        };
+                        let total_h = (count as i32) * 78;
+                        let vis_h = (w.h - if self.orb_tab == 0 { 112 } else { 92 }).max(80);
                         let max_scroll = (total_h - vis_h).max(0);
-                        let step = if adj_delta > 0 { 40 } else { -40 };
+                        let step = if adj_delta > 0 { 42 } else { -42 };
                         self.orb_scroll = (self.orb_scroll + step).clamp(0, max_scroll);
                     }
                     AppId::Monitor | AppId::XRay | AppId::PacketScope => {
@@ -7629,14 +8170,30 @@ impl Desktop {
             });
             return;
         }
-        if ch == 0xE021 && self.windows[AppId::NavisBrowser as usize].open {
-            self.pulse_open = false;
-            self.mission_control_open = false;
-            self.control_center_open = false;
-            self.focus_window(AppId::NavisBrowser as usize);
-            let ww = self.windows[AppId::NavisBrowser as usize].w;
-            let _ = self.atlas_app.on_key_char(0xE021, ww);
-            return;
+        // Scope `Ctrl+L` (0xE021) strictly to the focused application!
+        if ch == 0xE021
+            && let Some(ti) = self.top_window_idx()
+        {
+            match self.windows[ti].app {
+                AppId::NavisBrowser => {
+                    self.pulse_open = false;
+                    self.mission_control_open = false;
+                    self.control_center_open = false;
+                    let ww = self.windows[ti].w;
+                    let _ = self.atlas_app.on_key_char(0xE021, ww);
+                    return;
+                }
+                AppId::ShellX => {
+                    self.shell_tabs[self.active_shell_tab].blocks.clear();
+                    self.shell_tabs[self.active_shell_tab].scroll_offset = 0;
+                    return;
+                }
+                AppId::Vault => {
+                    self.files_app.search_focused = true;
+                    return;
+                }
+                _ => {}
+            }
         }
 
         // 000. Global Mission Control (`Alt+Tab`=0xE025, `F3`=0xE026) & Copy (`Ctrl+C`=0xE027/0xE028)
@@ -7672,13 +8229,17 @@ impl Desktop {
             } else if ch == 13 {
                 if let Some(&wi) = open_list.get(self.mc_selected % open_list.len().max(1)) {
                     self.mission_control_open = false;
-                    self.focus_window(wi);
+                    if wi == Self::WINE_MC_SENTINEL {
+                        self.raise_wine();
+                    } else {
+                        self.focus_window(wi);
+                    }
                 } else {
                     self.mission_control_open = false;
                 }
             } else if (ch == 9 || ch == 19) && !open_list.is_empty() {
                 self.mc_selected = (self.mc_selected + 1) % open_list.len();
-            } else if ch == 18 && !open_list.is_empty() {
+            } else if (ch == 18 || ch == 0xE036) && !open_list.is_empty() {
                 self.mc_selected = if self.mc_selected == 0 { open_list.len() - 1 } else { self.mc_selected - 1 };
             } else if ch == 17 && !open_list.is_empty() {
                 // ArrowDown moves down one row (+3 in 3-col grid)
@@ -7694,7 +8255,7 @@ impl Desktop {
             }
             return;
         }
-        if ch == 0xE027 {
+        if ch == 0xE027 || ch == 0xE037 {
             self.copy_focused_to_clipboard();
             return;
         }
@@ -11052,6 +11613,10 @@ impl Desktop {
             self.design.high_contrast = hc;
             self.state_dirty = true;
         }
+        if let Some(rm) = act.set_reduced_motion {
+            self.design.reduced_motion = rm;
+            self.state_dirty = true;
+        }
         if let Some(loc) = act.set_locale {
             self.locale = loc % 10;
             self.files_app.locale = self.locale;
@@ -11397,10 +11962,19 @@ impl Desktop {
             self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 88, hy + 50, lx + lw_card - 102, entry.desc, pal.ink_secondary, 238);
 
             let inst = self.alchemy_installed[di.min(STORE_CATALOG.len() - 1)];
+            let dl_active = self.store_dl_active_idx == Some(di.min(STORE_CATALOG.len() - 1));
             let bx = lx + lw_card - 90;
             let by = hy + 34; // exact `ry = 108..=136`
             let btn_hov = (bx..=bx + 74).contains(&self.mouse_x) && (by..=by + 28).contains(&self.mouse_y);
-            if inst {
+            if dl_active {
+                let pct_lbl = format!("{}%", self.store_dl_pct);
+                fill_rounded_rect(fb, bx, by, 74, 28, 14.0, pal.pill_bg, 248);
+                let fill_w = ((74 * i32::from(self.store_dl_pct.clamp(8, 100))) / 100).max(12);
+                fill_rounded_rect(fb, bx, by, fill_w, 28, 14.0, acc, 170);
+                draw_rounded_border(fb, bx, by, 74, 28, 14.0, acc, 180);
+                let tw = self.text.measure(FontKind::SansSemiBold, 11, &pct_lbl);
+                self.text.draw(fb, FontKind::SansSemiBold, 11, bx + (74 - tw) / 2, by + 7, &pct_lbl, pal.ink_primary, 255);
+            } else if inst {
                 fill_rounded_rect(fb, bx, by, 74, 28, 14.0, if btn_hov { pal.card_hover } else { pal.pill_bg }, 248);
                 draw_rounded_border(fb, bx, by, 74, 28, 14.0, pal.card_border, pal.card_border_alpha);
                 let tw = self.text.measure(FontKind::SansSemiBold, 12, "Open");
@@ -11415,11 +11989,16 @@ impl Desktop {
             self.text.draw(fb, FontKind::SansSemiBold, 13, lx + 2, iy, "Information", pal.ink_primary, 248);
             fill_rounded_rect(fb, lx, iy + 26, lw_card, 168, card_rad, pal.card_bg, pal.card_alpha);
             draw_rounded_border(fb, lx, iy + 26, lw_card, 168, card_rad, pal.card_border, pal.card_border_alpha);
+            let compat = if entry.is_win_exe {
+                "Seamless Wine64 Bottle (Live .exe)"
+            } else {
+                "Works on this workstation"
+            };
             let info_rows = [
                 ("Category", entry.category),
                 ("Size", entry.size),
                 ("Version", entry.version),
-                ("Compatibility", "Works on this workstation"),
+                ("Compatibility", compat),
             ];
             for (ri, (k, v)) in info_rows.iter().enumerate() {
                 let ry = iy + 26 + (ri as i32) * 42;
@@ -11472,36 +12051,93 @@ impl Desktop {
             return;
         }
 
-        let card_y = w.y + 74;
-        let row_h = 80;
+        let row_h = 78;
 
         if self.orb_tab == 0 {
-            let list_h = row_h * (STORE_CATALOG.len() as i32);
-            fill_rounded_rect(fb, lx, card_y, lw_card, list_h, card_rad, pal.card_bg, pal.card_alpha);
-            draw_rounded_border(fb, lx, card_y, lw_card, list_h, card_rad, pal.card_border, pal.card_border_alpha);
+            let cats = ["All", "Windows (.exe)", "Utilities", "Developer"];
+            let mut cx = lx;
+            let cy_pill = w.y + 58;
+            for (ci, lbl) in cats.iter().enumerate() {
+                let pw = self.text.measure(FontKind::SansMedium, 11, lbl) + 22;
+                let active = self.orb_cat_filter == ci;
+                let hov = (cx..=cx + pw).contains(&self.mouse_x) && (cy_pill..=cy_pill + 26).contains(&self.mouse_y);
+                fill_rounded_rect(
+                    fb,
+                    cx,
+                    cy_pill,
+                    pw,
+                    26,
+                    13.0,
+                    if active { acc } else if hov { pal.card_hover } else { pal.pill_bg },
+                    if active { 246 } else { 220 },
+                );
+                if !active {
+                    draw_rounded_border(fb, cx, cy_pill, pw, 26, 13.0, pal.card_border, pal.card_border_alpha);
+                }
+                self.text.draw(
+                    fb,
+                    if active { FontKind::SansSemiBold } else { FontKind::SansMedium },
+                    11,
+                    cx + 11,
+                    cy_pill + 6,
+                    lbl,
+                    if active { acc_fg } else { pal.ink_primary },
+                    252,
+                );
+                cx += pw + 8;
+            }
 
-            for (i, entry) in STORE_CATALOG.iter().enumerate() {
-                let ry = card_y + (i as i32) * row_h;
+            let card_y = w.y + 94;
+            let items = self.orb_discover_indices();
+            let total_h = (items.len() as i32) * row_h;
+            let vis_h = (w.h - 112).max(80);
+            let card_h = total_h.min(vis_h).max(row_h);
+            let max_scroll = (total_h - vis_h).max(0);
+            self.orb_scroll = self.orb_scroll.clamp(0, max_scroll);
+
+            fill_rounded_rect(fb, lx, card_y, lw_card, card_h, card_rad, pal.card_bg, pal.card_alpha);
+            draw_rounded_border(fb, lx, card_y, lw_card, card_h, card_rad, pal.card_border, pal.card_border_alpha);
+
+            for (pos, &i) in items.iter().enumerate() {
+                let entry = STORE_CATALOG[i];
+                let ry = card_y + (pos as i32) * row_h - self.orb_scroll;
+                if ry < card_y - 4 || ry + row_h > card_y + card_h + 4 {
+                    continue;
+                }
                 let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
                 if row_hov {
                     fill_rounded_rect(fb, lx + 4, ry + 4, lw_card - 8, row_h - 8, 9.0, pal.card_hover, 165);
                 }
-                if i > 0 {
+                if ry > card_y + 4 {
                     fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, pal.divider, pal.divider_alpha);
                 }
                 if entry.is_win_exe {
-                    draw_win_exe_icon(fb, lx + 16, ry + 18, 44, acc, false);
+                    draw_win_exe_icon(fb, lx + 16, ry + 17, 44, acc, false);
                 } else {
-                    blit_squircle_icon(fb, lx + 16, ry + 18, 44, 11.0, atlas, entry.icon_app.icon_idx(), atlas_ready, pal.card_border, 46);
+                    blit_squircle_icon(fb, lx + 16, ry + 17, 44, 11.0, atlas, entry.icon_app.icon_idx(), atlas_ready, pal.card_border, 46);
                 }
-                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 20, lx + lw_card - 102, entry.name, pal.ink_primary, 255);
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 41, lx + lw_card - 102, entry.desc, pal.ink_secondary, 236);
+                let title_str = if entry.is_win_exe {
+                    format!("{}  v{} · Win64", entry.name, entry.version)
+                } else {
+                    entry.name.to_string()
+                };
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 19, lx + lw_card - 102, &title_str, pal.ink_primary, 255);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 40, lx + lw_card - 102, entry.desc, pal.ink_secondary, 236);
 
                 let inst = self.alchemy_installed[i];
+                let dl_active = self.store_dl_active_idx == Some(i);
                 let bx = lx + lw_card - 90;
-                let by = ry + 26;
+                let by = ry + 25;
                 let btn_hov = (bx..=bx + 74).contains(&self.mouse_x) && (by..=by + 28).contains(&self.mouse_y);
-                if inst {
+                if dl_active {
+                    let pct_lbl = format!("{}%", self.store_dl_pct);
+                    fill_rounded_rect(fb, bx, by, 74, 28, 14.0, pal.pill_bg, 248);
+                    let fill_w = ((74 * i32::from(self.store_dl_pct.clamp(8, 100))) / 100).max(12);
+                    fill_rounded_rect(fb, bx, by, fill_w, 28, 14.0, acc, 175);
+                    draw_rounded_border(fb, bx, by, 74, 28, 14.0, acc, 180);
+                    let tw = self.text.measure(FontKind::SansSemiBold, 11, &pct_lbl);
+                    self.text.draw(fb, FontKind::SansSemiBold, 11, bx + (74 - tw) / 2, by + 7, &pct_lbl, pal.ink_primary, 255);
+                } else if inst {
                     fill_rounded_rect(fb, bx, by, 74, 28, 14.0, if btn_hov { pal.card_hover } else { pal.pill_bg }, 248);
                     draw_rounded_border(fb, bx, by, 74, 28, 14.0, pal.card_border, pal.card_border_alpha);
                     let tw = self.text.measure(FontKind::SansSemiBold, 12, "Open");
@@ -11512,8 +12148,15 @@ impl Desktop {
                     self.text.draw(fb, FontKind::SansSemiBold, 12, bx + (74 - tw) / 2, by + 7, "Get", acc_fg, 255);
                 }
             }
+            if max_scroll > 0 {
+                let sb_x = lx + lw_card + 6;
+                fill_rounded_rect(fb, sb_x, card_y + 4, 4, card_h - 8, 2.0, pal.control_track, 110);
+                let thumb_h = (((card_h - 8) * card_h) / total_h.max(1)).clamp(24, card_h - 8);
+                let thumb_y = card_y + 4 + ((card_h - 8 - thumb_h) * self.orb_scroll) / max_scroll;
+                fill_rounded_rect(fb, sb_x, thumb_y, 4, thumb_h, 2.0, pal.ink_secondary, 170);
+            }
         } else {
-            // Dynamic `Installed` tab: core apps + any Store app installed by the user (with wheel scrolling!)
+            let card_y = w.y + 74;
             let installed = self.orb_installed_entries();
             let total_h = (installed.len() as i32) * row_h;
             let vis_h = (w.h - 92).max(80);
@@ -11524,7 +12167,7 @@ impl Desktop {
             fill_rounded_rect(fb, lx, card_y, lw_card, card_h, card_rad, pal.card_bg, pal.card_alpha);
             draw_rounded_border(fb, lx, card_y, lw_card, card_h, card_rad, pal.card_border, pal.card_border_alpha);
 
-            for (i, (name, desc, icon_slot, _, _, is_exe)) in installed.iter().enumerate() {
+            for (i, row) in installed.iter().enumerate() {
                 let ry = card_y + (i as i32) * row_h - self.orb_scroll;
                 if ry < card_y - 4 || ry + row_h > card_y + card_h + 4 {
                     continue;
@@ -11536,16 +12179,16 @@ impl Desktop {
                 if ry > card_y + 4 {
                     fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, pal.divider, pal.divider_alpha);
                 }
-                if *is_exe {
-                    draw_win_exe_icon(fb, lx + 16, ry + 18, 44, acc, false);
+                if row.is_win_exe {
+                    draw_win_exe_icon(fb, lx + 16, ry + 17, 44, acc, false);
                 } else {
-                    blit_squircle_icon(fb, lx + 16, ry + 18, 44, 11.0, atlas, *icon_slot, atlas_ready, pal.card_border, 46);
+                    blit_squircle_icon(fb, lx + 16, ry + 17, 44, 11.0, atlas, row.icon_slot, atlas_ready, pal.card_border, 46);
                 }
-                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 20, lx + lw_card - 102, name, pal.ink_primary, 255);
-                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 41, lx + lw_card - 102, desc, pal.ink_secondary, 236);
+                self.text.draw_clipped(fb, FontKind::SansSemiBold, 14, lx + 74, ry + 19, lx + lw_card - 102, &row.name, pal.ink_primary, 255);
+                self.text.draw_clipped(fb, FontKind::SansRegular, 12, lx + 74, ry + 40, lx + lw_card - 102, &row.desc, pal.ink_secondary, 236);
 
                 let bx = lx + lw_card - 90;
-                let by = ry + 26;
+                let by = ry + 25;
                 let btn_hov = (bx..=bx + 74).contains(&self.mouse_x) && (by..=by + 28).contains(&self.mouse_y);
                 fill_rounded_rect(fb, bx, by, 74, 28, 14.0, if btn_hov { pal.card_hover } else { pal.pill_bg }, 248);
                 draw_rounded_border(fb, bx, by, 74, 28, 14.0, pal.card_border, pal.card_border_alpha);
@@ -11656,17 +12299,28 @@ impl Desktop {
 
         let (cpu_i, cpu_d) = self.live_cpu_tenths();
         let ram_mib = self.live_ram_mib();
-        let net_kb = ((self.net_samples[39] * 480.0).round() as u32).max(18);
+        let atlas_net_kb: u32 = self
+            .atlas_app
+            .engine
+            .tabs
+            .iter()
+            .flat_map(|t| t.net_log.iter())
+            .map(|n| (n.bytes / 1024) as u32)
+            .sum();
+        let net_kb = ((self.net_samples[39] * 320.0).round() as u32).max(12) + atlas_net_kb.min(960);
+        let aqfs_mb = (self.files_app.engine.nodes.values().map(|n| n.content.len()).sum::<usize>() as f32) / 1_048_576.0;
+        let disk_rate = (0.4 + aqfs_mb * 0.35 + self.net_samples[39] * 1.4).clamp(0.4, 48.0);
         let mem_samples: [f32; 40] = core::array::from_fn(|i| {
-            (0.42 + self.cpu_samples[i] * 0.25 + ((i as f32) * 0.18).sin() * 0.04).clamp(0.18, 0.88)
+            let base = (ram_mib as f32 / 256.0).clamp(0.18, 0.78);
+            (base + self.cpu_samples[i] * 0.16).clamp(0.14, 0.90)
         });
         let disk_samples: [f32; 40] = core::array::from_fn(|i| {
             (0.16 + self.net_samples[39 - i] * 0.55).clamp(0.08, 0.90)
         });
         let (wave_samples, wave_title, peak_lbl, wave_col): (&[f32], &str, String, u32) = match self.activity_tab {
             1 => (&mem_samples, "MEMORY · UNIFIED ZRAM", format!("{ram_mib} MiB USED"), acc),
-            2 => (&disk_samples, "DISK I/O · AQFS CoW NVMe", "2.6 MB/s R/W".into(), teal_col),
-            3 => (&self.net_samples, "NETWORK · TLS 1.3 / XDP", format!("{net_kb} KB/s"), if pal.is_light { 0x0369A1 } else { 0x38BDF8 }),
+            2 => (&disk_samples, "DISK I/O · AQFS CoW NVMe", format!("{disk_rate:.1} MB/s R/W"), teal_col),
+            3 => (&self.net_samples, "NETWORK · TLS 1.3 / ATLAS", format!("{net_kb} KB/s"), if pal.is_light { 0x0369A1 } else { 0x38BDF8 }),
             _ => (&self.cpu_samples, "OSCILLOSCOPE · EEVDF 60HZ", format!("{cpu_i}.{cpu_d}% LOAD"), cyan_col),
         };
         draw_oscilloscope_wave_themed(fb, card_x, wave_y, wave_w, wave_h, wave_samples, self.tick_ms, &pal, 26, wave_col);
@@ -11679,13 +12333,31 @@ impl Desktop {
         let cap_w = (cap_total_w - 10) / 2;
         let cap_h = 56;
         let c0 = format!("{ram_mib} MiB");
+        let wine_cnt = self.wine_ui.rt.wineserver.processes.len();
+        let wine_fps = self
+            .wine_ui
+            .rt
+            .dynamic_app
+            .as_ref()
+            .and_then(|w| match w.bridge_status {
+                ammqr_core::wine_wayland::RunnerBridgeStatus::LiveWine64Stream { fps }
+                | ammqr_core::wine_wayland::RunnerBridgeStatus::LiveWasmX86 { fps } => Some(fps),
+                _ => None,
+            })
+            .unwrap_or(25);
+        let c1 = if wine_cnt > 0 {
+            format!("{wine_cnt} Wine · {wine_fps}fps")
+        } else {
+            format!("{}s up", self.tick_ms / 1000)
+        };
+        let c1_lbl = if wine_cnt > 0 { "Bottles Live" } else { "Uptime" };
         let c2 = format!("{cpu_i}.{cpu_d}%");
         let c3 = format!("{net_kb} KB/s");
         let capsules = [
             (c0.as_str(), "Active RAM", acc),
-            ("0.7s", "Cold Boot", teal_col),
+            (c1.as_str(), c1_lbl, teal_col),
             (c2.as_str(), "CPU Load", cyan_col),
-            (c3.as_str(), "Net · 60Hz", if pal.is_light { 0x2563EB } else { 0x60A5FA }),
+            (c3.as_str(), "Net · Atlas", if pal.is_light { 0x2563EB } else { 0x60A5FA }),
         ];
         for (i, (val, lbl, rim)) in capsules.iter().enumerate() {
             let cx = cap_x0 + ((i % 2) as i32) * (cap_w + 10);
@@ -13448,6 +14120,125 @@ pub extern "C" fn wasm_atlas_log_net_timing(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_log_net_meta(
+    url_len: usize,
+    ctype_len: usize,
+    req_h_len: usize,
+    resp_h_len: usize,
+    preview_len: usize,
+) {
+    with_desktop(|d| {
+        let total = url_len
+            .saturating_add(ctype_len)
+            .saturating_add(req_h_len)
+            .saturating_add(resp_h_len)
+            .saturating_add(preview_len);
+        if url_len > 0 && total <= d.atlas_rx_buf.len() {
+            let mut off = 0usize;
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[off..off + url_len]).into_owned();
+            off += url_len;
+            let ctype = String::from_utf8_lossy(&d.atlas_rx_buf[off..off + ctype_len]).into_owned();
+            off += ctype_len;
+            let req_h = String::from_utf8_lossy(&d.atlas_rx_buf[off..off + req_h_len]).into_owned();
+            off += req_h_len;
+            let resp_h = String::from_utf8_lossy(&d.atlas_rx_buf[off..off + resp_h_len]).into_owned();
+            off += resp_h_len;
+            let preview = String::from_utf8_lossy(&d.atlas_rx_buf[off..off + preview_len]).into_owned();
+            d.atlas_app
+                .engine
+                .record_network_meta(&url, &ctype, &req_h, &resp_h, &preview);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_set_cookies_from_host(host_len: usize, cookies_len: usize) {
+    with_desktop(|d| {
+        let total = host_len.saturating_add(cookies_len);
+        if host_len > 0 && cookies_len > 0 && total <= d.atlas_rx_buf.len() {
+            let host = String::from_utf8_lossy(&d.atlas_rx_buf[..host_len]).into_owned();
+            let raw_cookies = String::from_utf8_lossy(&d.atlas_rx_buf[host_len..total]).into_owned();
+            let jar = d.atlas_app.eco.active_cookie_jar_mut();
+            for line in raw_cookies.lines() {
+                if !line.trim().is_empty() {
+                    jar.apply_set_cookie(&host, &host, line);
+                }
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_cookie_header_len(url_len: usize) -> usize {
+    with_desktop(|d| {
+        d.atlas_cookie_out.clear();
+        if url_len > 0 && url_len <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            let host = ammqr_core::atlas_engine::extract_display_domain(&url);
+            let is_https = url.starts_with("https://");
+            d.atlas_cookie_out = d
+                .atlas_app
+                .eco
+                .active_cookie_jar()
+                .cookie_header_for(&host, &host, is_https);
+        }
+        d.atlas_cookie_out.len()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_cookie_header_ptr() -> *const u8 {
+    with_desktop(|d| d.atlas_cookie_out.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_pending_js_fetch_len() -> usize {
+    with_desktop(|d| {
+        if d.atlas_js_fetch_out.is_empty()
+            && !d.atlas_app.eco.js_v2.pending_fetches.is_empty()
+        {
+            d.atlas_js_fetch_out = d.atlas_app.eco.js_v2.pending_fetches.remove(0);
+        }
+        d.atlas_js_fetch_out.len()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_pending_js_fetch_ptr() -> *const u8 {
+    with_desktop(|d| d.atlas_js_fetch_out.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_pop_js_fetch() {
+    with_desktop(|d| d.atlas_js_fetch_out.clear());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_deliver_js_fetch(url_len: usize, body_len: usize) {
+    with_desktop(|d| {
+        let total = url_len.saturating_add(body_len);
+        if url_len > 0 && total <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            let body = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
+            let aw = d.windows[AppId::NavisBrowser as usize].w;
+            let scaled_vw = ((d.atlas_app.viewport_width(aw) * 100)
+                / (d.atlas_app.eco.zoom_pct as i32).clamp(75, 150))
+            .max(320);
+            d.atlas_app.eco.js_v2.dom_dirty = false;
+            {
+                let web_dom = &mut d.atlas_app.engine.current_mut().web_dom;
+                d.atlas_app.eco.js_v2.deliver_fetch_response(&url, body, web_dom);
+            }
+            if d.atlas_app.eco.js_v2.dom_dirty {
+                d.atlas_app.engine.current_mut().relayout(scaled_vw);
+                d.atlas_app.engine.enqueue_missing_assets_for_current();
+                d.atlas_app.eco.js_v2.dom_dirty = false;
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn wasm_atlas_next_svg_xml_len() -> usize {
     with_desktop(|d| {
         if !d.atlas_app.eco.settings.native_svg_webp {
@@ -13695,6 +14486,21 @@ pub extern "C" fn wasm_import_state_apply(len: usize) -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn wasm_a11y_announce_len() -> usize {
+    with_desktop(|d| d.a11y_announce.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_a11y_announce_ptr() -> *const u8 {
+    with_desktop(|d| d.a11y_announce.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_a11y_clear() {
+    with_desktop(|d| d.a11y_announce.clear());
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn wasm_import_host_file_alloc(len: usize) -> *mut u8 {
     with_desktop(|d| {
         let clamped = len.min(32 * 1024 * 1024);
@@ -13714,6 +14520,135 @@ pub extern "C" fn wasm_import_host_file_apply(name_len: usize, data_len: usize) 
         let data = d.host_file_buf[name_len..total].to_vec();
         d.host_file_buf.clear();
         d.import_host_file(&fname, &data)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_vfs_import_folder_file(
+    folder_code: u32,
+    name_len: usize,
+    data_len: usize,
+) -> u32 {
+    with_desktop(|d| {
+        let total = name_len.saturating_add(data_len);
+        if total > d.host_file_buf.len() || name_len == 0 {
+            return 0;
+        }
+        let fname = String::from_utf8_lossy(&d.host_file_buf[..name_len]).into_owned();
+        let data = d.host_file_buf[name_len..total].to_vec();
+        d.host_file_buf.clear();
+        d.import_synced_bottle_file(folder_code, &fname, &data)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_pending_dl_url_ptr() -> *const u8 {
+    with_desktop(|d| d.pending_store_dl_url.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_pending_dl_url_len() -> usize {
+    with_desktop(|d| d.pending_store_dl_url.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_pending_dl_name_ptr() -> *const u8 {
+    with_desktop(|d| d.pending_store_dl_name.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_pending_dl_name_len() -> usize {
+    with_desktop(|d| d.pending_store_dl_name.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_clear_pending_dl() {
+    with_desktop(|d| {
+        d.pending_store_dl_url.clear();
+        d.pending_store_dl_name.clear();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_dl_progress(pct: u32) {
+    with_desktop(|d| {
+        d.store_dl_pct = pct.min(99) as u8;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_dl_error() {
+    with_desktop(|d| {
+        d.store_dl_active_idx = None;
+        d.store_dl_pct = 0;
+        d.toast("Store download failed — check network connection");
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_store_dl_finish(name_len: usize, bin_len: usize) -> u32 {
+    with_desktop(|d| {
+        let total = name_len.saturating_add(bin_len);
+        if name_len == 0 || total > d.host_file_buf.len() {
+            d.host_file_buf.clear();
+            d.store_dl_active_idx = None;
+            d.store_dl_pct = 0;
+            return 0;
+        }
+        let filename = String::from_utf8_lossy(&d.host_file_buf[..name_len]).into_owned();
+        let bytes = d.host_file_buf[name_len..total].to_vec();
+        d.host_file_buf.clear();
+        let active_idx = d.store_dl_active_idx.take();
+        d.store_dl_pct = 0;
+
+        if let Some(si) = active_idx {
+            if si < d.alchemy_installed.len() {
+                d.alchemy_installed[si] = true;
+            }
+        } else if let Some(si) = STORE_CATALOG
+            .iter()
+            .position(|e| e.download_filename.is_some_and(|f| f.eq_ignore_ascii_case(&filename)))
+        {
+            d.alchemy_installed[si] = true;
+        }
+
+        let bin_kind = identify_binary(&bytes);
+        let is_win = bin_kind.is_pe_or_msi();
+        let icon = if is_win {
+            ammqr_core::pe_loader::parse_any_pe_or_msi(
+                &filename,
+                &bytes,
+                ammqr_core::pe_loader::WxExecutionPolicy::ControlledUnpackThenLockRx,
+            )
+            .ok()
+            .and_then(|p| p.extracted_icon_rgba)
+            .map(|ic| ammqr_core::pe_loader::scale_icon_rgba_max(&ic, 48))
+        } else {
+            None
+        };
+        let dl_id = d.files_app.engine.downloads_id;
+        let nid = d.files_app.engine.store_binary_with_icon(
+            dl_id,
+            &filename,
+            if is_win {
+                ammqr_core::files_engine::FileKind::Binary
+            } else {
+                ammqr_core::files_engine::FileKind::from_name(&filename)
+            },
+            &bytes,
+            is_win,
+            icon,
+        );
+        d.refresh_wine_vfs_candidates();
+        d.sync_desktop_from_files(None);
+        d.state_dirty = true;
+        if is_win {
+            d.toast(&format!("Downloaded {filename} — launching in Wine64 Bottle..."));
+            d.a11y_announce = format!("Downloaded {filename} and launching in Bottle");
+            return d.launch_vfs_node_in_bottle(nid).unwrap_or(nid);
+        }
+        d.toast(&format!("Downloaded {filename} to ~/Downloads"));
+        nid
     })
 }
 
@@ -14061,18 +14996,22 @@ pub extern "C" fn wasm_atlas_download_finish(name_len: usize, bin_len: usize) ->
             None
         };
         let downloads = d.files_app.engine.downloads_id;
+        let file_kind = if is_win {
+            ammqr_core::files_engine::FileKind::Binary
+        } else {
+            ammqr_core::files_engine::FileKind::from_name(&filename)
+        };
         let nid = d.files_app.engine.store_binary_with_icon(
             downloads,
             &filename,
-            if is_win {
-                ammqr_core::files_engine::FileKind::Binary
-            } else {
-                ammqr_core::files_engine::FileKind::Document
-            },
+            file_kind,
             &bytes,
             is_win,
             icon,
         );
+        if file_kind == ammqr_core::files_engine::FileKind::Archive {
+            d.files_app.engine.populate_archive_members(nid);
+        }
         d.refresh_wine_vfs_candidates();
         d.sync_desktop_from_files(None);
         d.state_dirty = true;

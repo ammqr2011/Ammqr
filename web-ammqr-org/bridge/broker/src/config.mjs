@@ -13,7 +13,7 @@ const list = (name, def) => str(name, def).split(',').map((s) => s.trim()).filte
 
 export function loadConfig(env = process.env) {
   void env;
-  const screen = str('BRIDGE_SCREEN', '1024x768');
+  const screen = str('BRIDGE_SCREEN', '1280x800');
   const m = /^(\d{3,4})x(\d{3,4})$/.exec(screen);
   if (!m) throw new Error(`Invalid BRIDGE_SCREEN=${screen}`);
   const prefixMode = str('BRIDGE_PREFIX_MODE', 'layer');
@@ -70,6 +70,7 @@ export function loadConfig(env = process.env) {
     screen: { w: Number(m[1]), h: Number(m[2]) },
     fps: int('BRIDGE_FPS', 30, { min: 1, max: 60 }),
     jpegQuality: int('BRIDGE_JPEG_QUALITY', 6, { min: 2, max: 31 }),
+    captureJpegQuality: int('BRIDGE_CAPTURE_JPEG_QUALITY', 84, { min: 55, max: 95 }),
     maxFrameBytes: int('BRIDGE_MAX_FRAME_BYTES', 4 * 1024 * 1024, { min: 65536 }),
     wsMaxBufferedBytes: int('BRIDGE_WS_MAX_BUFFERED', 1024 * 1024, { min: 65536 }),
   };

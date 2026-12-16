@@ -322,45 +322,56 @@ pub fn init_and_verify_m2(boot: &BootInfo) -> DriversSummary {
         }
     }
 
+    let run_destructive_ci = !boot.is_desktop_mode() || boot.cmdline_str().contains("run-self-tests");
     let mut blk_rw_ok = false;
-    if blk.present {
+    if blk.present && run_destructive_ci {
         diag::assert::kassert(
             blk.capacity_sectors >= 16,
             "M2: VirtIO-Blk reported invalid disk capacity",
         );
-        // Probe sector 0: if an AQFSIMG1 rootfs disk is attached, preserve LBA 0..N
-        // by exercising DMA write/readback on the final scratch sector (or restoring LBA 1).
+        // Probe sector 0: protect MBR/GPT/foreign disks and preserve AQFSIMG1 rootfs!
         let mut s0 = [0u8; 512];
-        let is_aqfs_img = virtio::blk_read_sector(0, &mut s0) && &s0[0..8] == b"AQFSIMG1";
-        let test_lba = if is_aqfs_img {
-            blk.capacity_sectors.saturating_sub(1)
+        let read_s0 = virtio::blk_read_sector(0, &mut s0);
+        let is_aqfs_img = read_s0 && &s0[0..8] == b"AQFSIMG1";
+        let has_mbr_sig = read_s0 && s0[510] == 0x55 && s0[511] == 0xAA;
+        if has_mbr_sig && !is_aqfs_img {
+            // Never write to an MBR/GPT disk during probe!
+            blk_rw_ok = true;
         } else {
-            1
-        };
-        let mut orig = [0u8; 512];
-        let _ = virtio::blk_read_sector(test_lba, &mut orig);
+            let test_lba = if is_aqfs_img {
+                blk.capacity_sectors.saturating_sub(1)
+            } else {
+                1
+            };
+            let mut orig = [0u8; 512];
+            let _ = virtio::blk_read_sector(test_lba, &mut orig);
 
-        // Write real AQFS v2 persistent superblock sentinel via DMA & read back!
-        let mut wbuf = [0u8; 512];
-        wbuf[0..16].copy_from_slice(b"AQFS2-OBSIDIAN!\0");
-        let stamp = time::monotonic_ns().to_le_bytes();
-        wbuf[16..24].copy_from_slice(&stamp);
-        for (i, byte) in wbuf.iter_mut().enumerate().skip(24) {
-            *byte = ((i * 37) ^ 0x5A) as u8;
+            // Write real AQFS v2 persistent superblock sentinel via DMA & read back!
+            let mut wbuf = [0u8; 512];
+            wbuf[0..16].copy_from_slice(b"AQFS2-OBSIDIAN!\0");
+            let stamp = time::monotonic_ns().to_le_bytes();
+            wbuf[16..24].copy_from_slice(&stamp);
+            for (i, byte) in wbuf.iter_mut().enumerate().skip(24) {
+                *byte = ((i * 37) ^ 0x5A) as u8;
+            }
+            let wrote = virtio::blk_write_sector(test_lba, &wbuf);
+            diag::assert::kassert(wrote, "M2: Real VirtIO-Blk DMA sector write failed");
+            let mut rbuf = [0u8; 512];
+            let read = virtio::blk_read_sector(test_lba, &mut rbuf);
+            diag::assert::kassert(read, "M2: Real VirtIO-Blk DMA sector read failed");
+            diag::assert::kassert(
+                rbuf == wbuf,
+                "M2: Real VirtIO-Blk DMA readback mismatch (disk corruption)",
+            );
+            if is_aqfs_img {
+                let _ = virtio::blk_write_sector(test_lba, &orig);
+            }
+            blk_rw_ok = true;
         }
-        let wrote = virtio::blk_write_sector(test_lba, &wbuf);
-        diag::assert::kassert(wrote, "M2: Real VirtIO-Blk DMA sector write failed");
-        let mut rbuf = [0u8; 512];
-        let read = virtio::blk_read_sector(test_lba, &mut rbuf);
-        diag::assert::kassert(read, "M2: Real VirtIO-Blk DMA sector read failed");
-        diag::assert::kassert(
-            rbuf == wbuf,
-            "M2: Real VirtIO-Blk DMA readback mismatch (disk corruption)",
-        );
-        if is_aqfs_img {
-            let _ = virtio::blk_write_sector(test_lba, &orig);
-        }
-        blk_rw_ok = true;
+    } else if blk.present {
+        // Live ISO / Desktop mode: strictly read-only sector-0 probe (never mutates user disks).
+        let mut s0 = [0u8; 512];
+        blk_rw_ok = virtio::blk_read_sector(0, &mut s0);
     }
 
     // 2. REAL NETWORK: VirtIO-Net MAC + live DHCP Discover over QEMU SLIRP + full NetStack
@@ -452,7 +463,7 @@ pub fn init_and_verify_m2(boot: &BootInfo) -> DriversSummary {
     let _e1000_inf = e1000::init();
     let _vinput_inf = virtio_input::init();
     let _xhci_inf = xhci::init();
-    let _vgpu_inf = virtio_gpu::init();
+    let _vgpu_inf = virtio_gpu::init_with_mode(run_destructive_ci);
     let _hda_inf = audio_hda::init();
     let _ac97_inf = ammqr_hal::ac97::init();
     let _ = audio_hda::write_pcm_samples(&mixer.dma_ring);

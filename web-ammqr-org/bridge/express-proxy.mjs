@@ -19,6 +19,7 @@ const FORWARDED_REQ_HEADERS = [
   'content-length',
   'origin',
   'x-filename',
+  'x-folder',
   'x-run-args',
   'accept',
   'user-agent',

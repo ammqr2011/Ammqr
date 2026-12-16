@@ -28,7 +28,7 @@ RUN dpkg --add-architecture i386 \
       wine wine64 wine32:i386 libwine libwine:i386 fonts-wine \
       fonts-liberation fonts-liberation2 fonts-dejavu-core \
       xvfb xauth x11-utils x11-apps x11-xserver-utils openbox \
-      xdotool imagemagick ffmpeg icoutils \
+      xdotool xclip pulseaudio pulseaudio-utils imagemagick ffmpeg icoutils \
       python3 python3-xlib python3-pil \
       tini procps psmisc \
  && rm -rf /var/lib/apt/lists/*
@@ -64,7 +64,8 @@ ENV DISPLAY=:99 \
     WINEPREFIX=/opt/bottles/default-software \
     WINEDEBUG=-all \
     WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d" \
-    SCREEN_GEOMETRY=1024x768x24 \
+    SCREEN_GEOMETRY=1280x800x24 \
+    PULSE_SINK=ammqr_out \
     SESSION_TTL=600 \
     PREFIX_MODE=layer \
     XDG_RUNTIME_DIR=/tmp/xdg

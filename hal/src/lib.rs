@@ -356,6 +356,34 @@ pub fn fb_with_backbuffer<F: FnOnce()>(backbuf: &mut [u32], w: usize, h: usize, 
     fb_blit_region(0, 0, w as u32, h as u32, backbuf);
 }
 
+/// Executes `draw` into an AMA-PMM reserved contiguous physical shadow backbuffer
+/// (mapped via Limine HHDM), avoiding any kernel heap OOM at 1280x800, 1080p, or 4K!
+pub fn fb_with_phys_backbuffer<F: FnOnce()>(
+    phys: u64,
+    cap_bytes: usize,
+    w: usize,
+    h: usize,
+    draw: F,
+) {
+    let pixels = w.saturating_mul(h);
+    let need_bytes = pixels.saturating_mul(4);
+    let hhdm = mm::hhdm_offset();
+    if phys == 0 || hhdm == 0 || need_bytes == 0 || cap_bytes < need_bytes {
+        draw();
+        return;
+    }
+    let va = hhdm.wrapping_add(phys) as usize;
+    FB_SHADOW_PITCH.store(w * 4, Ordering::Release);
+    FB_SHADOW_BASE.store(va, Ordering::Release);
+    draw();
+    FB_SHADOW_BASE.store(0, Ordering::Release);
+    FB_SHADOW_PITCH.store(0, Ordering::Release);
+    // SAFETY: `phys..phys+cap_bytes` is a valid exclusive contiguous RAM range reserved
+    // during `mm::init` and mapped linearly in Limine's HHDM with `cap_bytes >= pixels * 4`.
+    let slice = unsafe { core::slice::from_raw_parts(va as *const u32, pixels) };
+    fb_blit_region(0, 0, w as u32, h as u32, slice);
+}
+
 /// Paints a solid 32-bit RGB rectangle on the UEFI framebuffer (or active double-buffer).
 pub fn fb_fill_rect(x: u32, y: u32, w: u32, h: u32, rgb: u32) {
     let (base, pitch) = fb_draw_target();

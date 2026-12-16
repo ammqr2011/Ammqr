@@ -26,8 +26,11 @@
 
 export const FRAME_JPEG = 0x01;
 export const FRAME_WINDOW_JPEG = 0x02;
+export const FRAME_AUDIO = 0x03;
 export const MAX_INPUT_MSG = 256;
-export const MAX_CLIENT_MSG = 512;
+export const MAX_CONTROL_MSG = 512;
+export const MAX_CLIP_CHARS = 32768;
+export const MAX_CLIENT_MSG = 65536;
 
 const isInt = (v) => Number.isInteger(v) && Math.abs(v) < 1_000_000;
 const KS_OK = (ks) =>
@@ -46,6 +49,23 @@ export function validateWinExePath(winPath) {
   return 'C:\\' + segments.join('\\');
 }
 
+const VALID_SYNC_FOLDERS = new Set(['Downloads', 'Desktop', 'Documents']);
+
+export function validateSyncFolder(folder) {
+  if (!folder) return 'Downloads';
+  const clean = String(folder).trim();
+  return VALID_SYNC_FOLDERS.has(clean) ? clean : null;
+}
+
+export function validateRelativeDriveCPath(rel) {
+  if (typeof rel !== 'string') return null;
+  const norm = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!norm || norm.length > 320 || /[\x00-\x1f]/.test(norm)) return null;
+  const segs = norm.split('/');
+  if (segs.some((seg) => !seg || seg === '.' || seg === '..' || /[:*?"<>|]/.test(seg))) return null;
+  return segs.join('/');
+}
+
 /**
  * @returns {{ok:true,msg:object,input?:boolean}|{ok:false}} validated, normalised message.
  */
@@ -57,8 +77,14 @@ export function parseClientMessage(raw, screen) {
   const kind = typeof m.t === 'string' ? m.t : (typeof m.type === 'string' ? m.type : null);
   if (!kind) return { ok: false };
 
-  // Strict 256-byte ceiling on high-frequency input frames; 512-byte ceiling on hello / launch_installed.
-  if (kind !== 'hello' && kind !== 'launch_installed' && raw.length > MAX_INPUT_MSG) return { ok: false };
+  // Strict ceilings: 256 B on pointer/key, 512 B on hello/launch_installed, 64 KiB on clipboard text.
+  if (kind === 'clip') {
+    if (raw.length > MAX_CLIENT_MSG) return { ok: false };
+  } else if (kind === 'hello' || kind === 'launch_installed') {
+    if (raw.length > MAX_CONTROL_MSG) return { ok: false };
+  } else if (raw.length > MAX_INPUT_MSG) {
+    return { ok: false };
+  }
 
   const clamp = (v, hi) => Math.max(0, Math.min(hi - 1, v));
   switch (kind) {
@@ -102,6 +128,10 @@ export function parseClientMessage(raw, screen) {
       };
     case 'close_active':
       return { ok: true, msg: { t: 'close_active' }, input: true };
+    case 'clip': {
+      if (typeof m.text !== 'string' || m.text.length > MAX_CLIP_CHARS) return { ok: false };
+      return { ok: true, msg: { t: 'clip', text: m.text }, input: true };
+    }
     default:
       return { ok: false };
   }
@@ -121,4 +151,13 @@ export function encodeWindowFrame(seq, w, h, jpeg) {
   head.writeUInt16BE(w & 0xffff, 5);
   head.writeUInt16BE(h & 0xffff, 7);
   return Buffer.concat([head, jpeg]);
+}
+
+export function encodeAudioFrame(seq, pcm, sampleRate = 24000, channels = 1) {
+  const head = Buffer.allocUnsafe(8);
+  head[0] = FRAME_AUDIO;
+  head.writeUInt32BE(seq >>> 0, 1);
+  head.writeUInt16BE(sampleRate & 0xffff, 5);
+  head[7] = channels & 0xff;
+  return Buffer.concat([head, pcm]);
 }

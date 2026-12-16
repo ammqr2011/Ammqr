@@ -1,6 +1,14 @@
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { AmFrameSplitter } from './mjpeg.mjs';
-import { encodeFrame, encodeWindowFrame, parseClientMessage, validateWinExePath } from './protocol.mjs';
+import {
+  encodeFrame,
+  encodeWindowFrame,
+  encodeAudioFrame,
+  parseClientMessage,
+  validateWinExePath,
+  validateRelativeDriveCPath,
+  validateSyncFolder,
+} from './protocol.mjs';
 import { ConcurrencyCounter } from './ratelimit.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -89,7 +97,7 @@ export class SessionManager {
       state: 'starting',
       ws: null, capture: null, input: null, scanner: null, scannerBuf: '',
       installedPrograms: [], installedKeys: new Set(),
-      seq: 0, lastSent: null, latest: null, lastGeom: null,
+      seq: 0, audioSeq: 0, lastSent: null, latest: null, lastGeom: null,
       timers: new Set(), disconnectTimer: null, firstConnectTimer: null, destroyed: false,
     };
     this.sessions.set(id, s);
@@ -211,6 +219,115 @@ export class SessionManager {
     }
     this.log.info?.(`session ${s.id} launched installed program: ${cleanPath}`);
     return meta;
+  }
+
+  async runAdditionalExe(s, { upload, info, args = [], name }) {
+    if (s.destroyed) throw new BrokerError(410, 'gone', 'Session already ended.');
+    const runKind = info.kind === 'exe' && info.subsystem === 'console'
+      ? 'console-extra'
+      : `${info.kind}-extra`;
+    const r = await this.rt.execIn(s.id, ['/opt/bridge/receive-and-run.sh', runKind, ...args], {
+      input: upload,
+      timeoutMs: this.cfg.uploadTimeoutMs,
+    });
+    if (r.code !== 0) {
+      throw new BrokerError(502, 'run_extra_failed', `Warm Bottle launch failed: ${r.stderr.toString().slice(0, 240)}`);
+    }
+    s.name = name;
+    s.kind = info.kind;
+    s.arch = info.arch;
+    s.subsystem = info.subsystem ?? 'gui';
+    s.sha256 = info.sha256;
+    s.size = info.size;
+    if (s.ws) {
+      this.sendJson(s.ws, {
+        type: 'program_launched',
+        t: 'program_launched',
+        name,
+        kind: info.kind,
+        arch: info.arch,
+        warmReuse: true,
+      });
+    }
+    this.log.info?.(`session ${s.id} warm-reused Bottle for "${name}" (${info.kind}/${info.arch})`);
+    return this.publicInfo(s);
+  }
+
+  async uploadUserFile(s, folder, filename, buf) {
+    if (s.destroyed) throw new BrokerError(410, 'gone', 'Session already ended.');
+    const cleanFolder = validateSyncFolder(folder);
+    if (!cleanFolder) throw new BrokerError(400, 'bad_folder', 'Allowed folders: Downloads, Desktop, Documents.');
+    const baseName = String(filename || 'file.bin')
+      .replace(/\\/g, '/')
+      .split('/')
+      .pop()
+      .replace(/[\x00-\x1f:*?"<>|]/g, '_')
+      .trim()
+      .slice(0, 120);
+    if (!baseName || baseName === '.' || baseName === '..') {
+      throw new BrokerError(400, 'bad_filename', 'Invalid file name.');
+    }
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      throw new BrokerError(400, 'empty_file', 'Empty file.');
+    }
+    if (buf.length > 16 * 1024 * 1024) {
+      throw new BrokerError(413, 'too_large', 'Sync file exceeds 16 MiB.');
+    }
+    const py = [
+      'import os, sys',
+      'folder, name = sys.argv[1], sys.argv[2]',
+      'prefix = os.environ.get("WINEPREFIX", "/opt/bottles/default-software")',
+      'dst_dir = os.path.join(prefix, "drive_c", "users", "wineuser", folder)',
+      'os.makedirs(dst_dir, exist_ok=True)',
+      'marker = f"/tmp/host_sync_{folder}_{name}"',
+      'open(marker, "wb").close()',
+      'data = sys.stdin.buffer.read()',
+      'dst = os.path.join(dst_dir, name)',
+      'tmp = dst + ".tmp"',
+      'with open(tmp, "wb") as f: f.write(data)',
+      'os.replace(tmp, dst)',
+      'print(len(data))',
+    ].join('; ');
+    const r = await this.rt.execIn(s.id, ['python3', '-c', py, cleanFolder, baseName], {
+      input: buf,
+      timeoutMs: 20_000,
+      maxBytes: 4096,
+    });
+    if (r.code !== 0) {
+      throw new BrokerError(502, 'upload_sync_failed', `Bottle file sync failed: ${r.stderr.toString().slice(0, 200)}`);
+    }
+    return {
+      ok: true,
+      folder: cleanFolder,
+      name: baseName,
+      relPath: `users/wineuser/${cleanFolder}/${baseName}`,
+      size: buf.length,
+    };
+  }
+
+  async downloadUserFile(s, relPath) {
+    if (s.destroyed) throw new BrokerError(410, 'gone', 'Session already ended.');
+    const cleanRel = validateRelativeDriveCPath(relPath);
+    if (!cleanRel) throw new BrokerError(400, 'bad_path', 'Invalid Bottle file path.');
+    const py = [
+      'import os, sys',
+      'rel = sys.argv[1]',
+      'prefix = os.environ.get("WINEPREFIX", "/opt/bottles/default-software")',
+      'base = os.path.realpath(os.path.join(prefix, "drive_c"))',
+      'target = os.path.realpath(os.path.join(base, rel))',
+      'if not target.startswith(base + os.sep) or not os.path.isfile(target): sys.exit(44)',
+      'sz = os.path.getsize(target)',
+      'if sz > 16 * 1024 * 1024: sys.exit(45)',
+      'with open(target, "rb") as f: sys.stdout.buffer.write(f.read())',
+    ].join('; ');
+    const r = await this.rt.execIn(s.id, ['python3', '-c', py, cleanRel], {
+      timeoutMs: 15_000,
+      maxBytes: 16 * 1024 * 1024 + 4096,
+    });
+    if (r.code === 44) throw new BrokerError(404, 'not_found', 'File not found in Bottle.');
+    if (r.code === 45) throw new BrokerError(413, 'too_large', 'File exceeds 16 MiB sync limit.');
+    if (r.code !== 0) throw new BrokerError(502, 'download_sync_failed', 'Could not read Bottle file.');
+    return { name: cleanRel.split('/').pop() || 'file.bin', data: r.stdout };
   }
 
   // ---------------------------------------------------------------- Bottles Program Scanner
@@ -341,6 +458,18 @@ export class SessionManager {
           if (s.ws) this.sendJson(s.ws, geom);
         } catch (e) {
           this.log.warn?.(`session ${s.id}: bad geom json: ${e.message}`);
+        }
+      } else if (kind === 3 || kind === 4) {
+        try {
+          const evt = JSON.parse(payload.toString('utf8'));
+          if (s.ws) this.sendJson(s.ws, evt);
+        } catch (e) {
+          this.log.warn?.(`session ${s.id}: bad watcher json (kind=${kind}): ${e.message}`);
+        }
+      } else if (kind === 5) {
+        const ws = s.ws;
+        if (ws && ws.readyState === 1 && ws.bufferedAmount < c.wsMaxBufferedBytes) {
+          ws.send(encodeAudioFrame(++s.audioSeq, payload, w || 24000, h || 1), { binary: true });
         }
       }
     }, {

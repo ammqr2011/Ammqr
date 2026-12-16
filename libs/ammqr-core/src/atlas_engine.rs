@@ -16,7 +16,7 @@
 //! 4. **Zero-Telemetry Privacy Shield**, **Isolated Cookie Jar**, **Reader Mode Extractor**,
 //!    **Find-in-Page (`Cmd+F`)**, **Downloads Queue**, and **DevTools DOM/Network Inspector**.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -59,6 +59,11 @@ pub struct NetworkLogEntry {
     pub duration_ms: u32,
     pub start_ms: u32,
     pub blocked: bool,
+    pub content_type: String,
+    pub req_headers: Vec<(String, String)>,
+    pub resp_headers: Vec<(String, String)>,
+    pub response_preview: String,
+    pub from_cache: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1712,6 +1717,9 @@ pub struct AtlasTab {
     pub history_fwd: Vec<String>,
     pub net_log: Vec<NetworkLogEntry>,
     pub failed_assets: Vec<(String, String)>,
+    /// Already-requested external asset URLs & inline SVG keys (prevents duplicate in-flight re-enqueue on CSS/JS relayout!).
+    pub requested_assets: BTreeSet<String>,
+    pub requested_svgs: BTreeSet<String>,
     /// Real decoded RGBA bitmaps (`w, h, rgba`) fetched via `/api/v1/atlas/asset` or rasterized from inline `<svg>`/`data:image/*`.
     pub loaded_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
     /// Atlas v3 Ladybird-modeled pure-Rust DOM + CSS3 + Tailwind JIT + 4-Context Layout & Paint output.
@@ -1744,6 +1752,8 @@ impl AtlasTab {
             history_fwd: Vec::new(),
             net_log: Vec::new(),
             failed_assets: Vec::new(),
+            requested_assets: BTreeSet::new(),
+            requested_svgs: BTreeSet::new(),
             loaded_images: BTreeMap::new(),
             web_dom: empty_dom,
             extra_css: Vec::new(),
@@ -1766,6 +1776,8 @@ impl AtlasTab {
         self.scroll_y = 0;
         self.loaded_images.clear();
         self.failed_assets.clear();
+        self.requested_assets.clear();
+        self.requested_svgs.clear();
         self.extra_css.clear();
         self.tls_secure = url.starts_with("https://") || url.starts_with("atlas://");
         self.net_log.clear();
@@ -1779,6 +1791,11 @@ impl AtlasTab {
             duration_ms: 1,
             start_ms: 0,
             blocked: false,
+            content_type: String::from("text/html; charset=utf-8"),
+            req_headers: Vec::new(),
+            resp_headers: Vec::new(),
+            response_preview: html.chars().take(1500).collect(),
+            from_cache: false,
         });
 
         // 1. Atlas v3 Ladybird-modeled `atlas-web` render (CSS3 + Tailwind JIT + BFC/IFC/Flex/Grid)
@@ -1805,6 +1822,11 @@ impl AtlasTab {
                     duration_ms: 0,
                     start_ms: 0,
                     blocked: true,
+                    content_type: String::from("blocked/tracker"),
+                    req_headers: Vec::new(),
+                    resp_headers: Vec::new(),
+                    response_preview: String::from("Blocked by Ammqr Atlas Privacy Shield"),
+                    from_cache: false,
                 });
             }
         }
@@ -2138,16 +2160,24 @@ impl AtlasBrowserEngine {
             }
         }
         for u in css_urls.into_iter().take(36) {
-            self.pending_assets.push((0, u));
+            if self.tabs[target_idx].requested_assets.insert(u.clone()) {
+                self.pending_assets.push((0, u));
+            }
         }
         for u in img_urls.into_iter().take(64) {
-            self.pending_assets.push((1, u));
+            if self.tabs[target_idx].requested_assets.insert(u.clone()) {
+                self.pending_assets.push((1, u));
+            }
         }
         for u in script_urls.into_iter().take(6) {
-            self.pending_assets.push((2, u));
+            if self.tabs[target_idx].requested_assets.insert(u.clone()) {
+                self.pending_assets.push((2, u));
+            }
         }
         for (k, xml) in inline_svgs.into_iter().take(128) {
-            self.pending_inline_svgs.push((k, xml));
+            if self.tabs[target_idx].requested_svgs.insert(k.clone()) {
+                self.pending_inline_svgs.push((k, xml));
+            }
         }
     }
 
@@ -2167,14 +2197,15 @@ impl AtlasBrowserEngine {
             .inline_svgs
             .iter()
             .filter(|(k, _)| {
-                !self.tabs[tab_idx].loaded_images.contains_key(k)
+                !self.tabs[tab_idx].requested_svgs.contains(k)
+                    && !self.tabs[tab_idx].loaded_images.contains_key(k)
                     && !self.pending_inline_svgs.iter().any(|(pk, _)| pk == k)
             })
             .cloned()
             .collect();
-        for pair in new_svgs {
-            if self.pending_inline_svgs.len() < 128 {
-                self.pending_inline_svgs.push(pair);
+        for (k, xml) in new_svgs {
+            if self.pending_inline_svgs.len() < 128 && self.tabs[tab_idx].requested_svgs.insert(k.clone()) {
+                self.pending_inline_svgs.push((k, xml));
             }
         }
         let new_imgs: Vec<String> = self.tabs[tab_idx]
@@ -2182,14 +2213,15 @@ impl AtlasBrowserEngine {
             .external_images
             .iter()
             .filter(|u| {
-                !self.tabs[tab_idx].loaded_images.contains_key(*u)
+                !self.tabs[tab_idx].requested_assets.contains(*u)
+                    && !self.tabs[tab_idx].loaded_images.contains_key(*u)
                     && !self.tabs[tab_idx].failed_assets.iter().any(|(fu, _)| fu == *u)
                     && !self.pending_assets.iter().any(|(_, pu)| pu == *u)
             })
             .cloned()
             .collect();
         for u in new_imgs {
-            if self.pending_assets.len() < 80 {
+            if self.pending_assets.len() < 80 && self.tabs[tab_idx].requested_assets.insert(u.clone()) {
                 self.pending_assets.push((1, u));
             }
         }
@@ -2271,6 +2303,11 @@ impl AtlasBrowserEngine {
             duration_ms: 0,
             start_ms: 0,
             blocked: true,
+            content_type: String::from("error/fetch"),
+            req_headers: Vec::new(),
+            resp_headers: Vec::new(),
+            response_preview: reason.to_string(),
+            from_cache: false,
         });
     }
 
@@ -2313,7 +2350,52 @@ impl AtlasBrowserEngine {
                 duration_ms: duration_ms.max(1),
                 start_ms,
                 blocked,
+                content_type: String::new(),
+                req_headers: Vec::new(),
+                resp_headers: Vec::new(),
+                response_preview: String::new(),
+                from_cache: false,
             });
+        }
+    }
+
+    /// Attaches real Request/Response HTTP headers, Content-Type, and response body preview for DevTools Network v2!
+    pub fn record_network_meta(
+        &mut self,
+        url: &str,
+        content_type: &str,
+        req_headers_raw: &str,
+        resp_headers_raw: &str,
+        preview: &str,
+    ) {
+        let idx = self.target_tab_index();
+        let tab = &mut self.tabs[idx];
+        let parse_hdrs = |raw: &str| -> Vec<(String, String)> {
+            raw.lines()
+                .filter_map(|ln| {
+                    let (k, v) = ln.split_once(':')?;
+                    let kt = k.trim();
+                    let vt = v.trim();
+                    if kt.is_empty() { None } else { Some((kt.to_string(), vt.to_string())) }
+                })
+                .take(24)
+                .collect()
+        };
+        if let Some(entry) = tab.net_log.iter_mut().rev().find(|e| e.url == url) {
+            if !content_type.is_empty() {
+                entry.content_type = content_type.to_string();
+            }
+            let rq = parse_hdrs(req_headers_raw);
+            if !rq.is_empty() {
+                entry.req_headers = rq;
+            }
+            let rs = parse_hdrs(resp_headers_raw);
+            if !rs.is_empty() {
+                entry.resp_headers = rs;
+            }
+            if !preview.is_empty() {
+                entry.response_preview = preview.chars().take(1500).collect();
+            }
         }
     }
 
@@ -2335,6 +2417,11 @@ impl AtlasBrowserEngine {
                 duration_ms: 1,
                 start_ms: 0,
                 blocked: false,
+                content_type: String::from("text/css"),
+                req_headers: Vec::new(),
+                resp_headers: Vec::new(),
+                response_preview: css_text.chars().take(1500).collect(),
+                from_cache: false,
             });
             tab.relayout(vw);
         }
@@ -2349,6 +2436,10 @@ impl AtlasBrowserEngine {
         let byte_len = rgba.len();
         let idx = self.target_tab_index();
         let tab = &mut self.tabs[idx];
+        let is_favicon_only = tab.web_render.favicon_url.as_deref() == Some(img_url)
+            && !tab.web_render.paint_ops.iter().any(|op| {
+                matches!(op, atlas_web::PaintOp::DrawImage { resolved_url, .. } if resolved_url == img_url)
+            });
         tab.loaded_images.insert(img_url.to_string(), (w, h, rgba));
         tab.net_log.push(NetworkLogEntry {
             method: String::from("GET"),
@@ -2360,8 +2451,15 @@ impl AtlasBrowserEngine {
             duration_ms: 1,
             start_ms: 0,
             blocked: false,
+            content_type: format!("image ({w}x{h} RGBA)"),
+            req_headers: Vec::new(),
+            resp_headers: Vec::new(),
+            response_preview: format!("Decoded raster image: {w} × {h} px"),
+            from_cache: false,
         });
-        tab.relayout(vw);
+        if !is_favicon_only {
+            tab.relayout(vw);
+        }
     }
 
     pub fn deliver_live_script(&mut self, script_url: &str, js_text: &str) {
@@ -2380,6 +2478,11 @@ impl AtlasBrowserEngine {
                 duration_ms: 1,
                 start_ms: 0,
                 blocked: false,
+                content_type: String::from("application/javascript"),
+                req_headers: Vec::new(),
+                resp_headers: Vec::new(),
+                response_preview: js_text.chars().take(1500).collect(),
+                from_cache: false,
             });
             // Generic hydration for catalog/program data scripts (`"programs": [...]` + empty grid target)
             if js_text.contains("\"programs\"") && js_text.contains("\"title\"") {

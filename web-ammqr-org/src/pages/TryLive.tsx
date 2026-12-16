@@ -3,7 +3,7 @@ import { Box, LayoutGrid, Lock, Maximize2, Monitor, MousePointer2, RotateCcw, Se
 import { ArchFrame } from '../components/CodexOrnaments';
 import { useI18n } from '../i18n/I18nContext';
 import type { InstalledBottleProgram } from '../components/LiveBottleWindow';
-import { LiveBottlePortal, type LiveBottlePortalHandle, type RemoteWindowGeom } from '../components/LiveBottlePortal';
+import { LiveBottlePortal, type BottleSyncFolder, type LiveBottlePortalHandle, type RemoteWindowGeom } from '../components/LiveBottlePortal';
 import { WasmX86Surface } from '../components/WasmX86Surface';
 
 interface WasmExports {
@@ -44,6 +44,14 @@ interface WasmExports {
   wasm_atlas_deliver_search?: (urlLen: number, jsonLen: number) => void;
   wasm_atlas_record_asset_error?: (urlLen: number, errLen: number) => void;
   wasm_atlas_log_net_timing?: (urlLen: number, status: number, wireBytes: number, durationMs: number, startMs: number, kindCode: number) => void;
+  wasm_atlas_log_net_meta?: (urlLen: number, ctypeLen: number, reqHLen: number, respHLen: number, previewLen: number) => void;
+  wasm_atlas_set_cookies_from_host?: (hostLen: number, cookiesLen: number) => void;
+  wasm_atlas_cookie_header_len?: (urlLen: number) => number;
+  wasm_atlas_cookie_header_ptr?: () => number;
+  wasm_atlas_pending_js_fetch_len?: () => number;
+  wasm_atlas_pending_js_fetch_ptr?: () => number;
+  wasm_atlas_pop_js_fetch?: () => void;
+  wasm_atlas_deliver_js_fetch?: (urlLen: number, bodyLen: number) => void;
   wasm_atlas_next_asset_kind?: () => number;
   wasm_atlas_next_asset_url_ptr?: () => number;
   wasm_atlas_next_asset_url_len?: () => number;
@@ -68,8 +76,20 @@ interface WasmExports {
   wasm_export_state_len?: () => number;
   wasm_import_state_alloc?: (len: number) => number;
   wasm_import_state_apply?: (len: number) => number;
+  wasm_a11y_announce_len?: () => number;
+  wasm_a11y_announce_ptr?: () => number;
+  wasm_a11y_clear?: () => void;
   wasm_import_host_file_alloc?: (len: number) => number;
   wasm_import_host_file_apply?: (nameLen: number, dataLen: number) => number;
+  wasm_vfs_import_folder_file?: (folderCode: number, nameLen: number, dataLen: number) => number;
+  wasm_store_pending_dl_url_ptr?: () => number;
+  wasm_store_pending_dl_url_len?: () => number;
+  wasm_store_pending_dl_name_ptr?: () => number;
+  wasm_store_pending_dl_name_len?: () => number;
+  wasm_store_clear_pending_dl?: () => void;
+  wasm_store_dl_progress?: (pct: number) => void;
+  wasm_store_dl_error?: () => void;
+  wasm_store_dl_finish?: (nameLen: number, binLen: number) => number;
   wasm_live_cpu_pct?: () => number;
   wasm_live_ram_mib?: () => number;
   wasm_bottle_pending_exec_seq?: () => number;
@@ -136,6 +156,7 @@ export const TryLivePage: React.FC = () => {
     track: number;
   } | null>(null);
   const [dragOverExe, setDragOverExe] = useState(false);
+  const [a11yText, setA11yText] = useState('');
   const bottlePortalRef = useRef<LiveBottlePortalHandle | null>(null);
   const largeFileMapRef = useRef<Map<string, File>>(new Map());
   const [x86Probe, setX86Probe] = useState<{ filename: string; bytes: Uint8Array } | null>(null);
@@ -253,6 +274,33 @@ export const TryLivePage: React.FC = () => {
     wasmRef.current?.wasm_bottle_raise_runner?.();
   }, []);
 
+  const handleBottleRemoteClipboard = useCallback((text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    const ex = wasmRef.current;
+    if (ex?.wasm_clipboard_alloc && ex?.wasm_clipboard_paste) {
+      const bytes = new TextEncoder().encode(text.slice(0, 8192));
+      const ptr = ex.wasm_clipboard_alloc(bytes.length);
+      if (ptr) {
+        new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+        ex.wasm_clipboard_paste(bytes.length);
+      }
+    }
+  }, []);
+
+  const handleBottleRemoteFileSynced = useCallback((folder: BottleSyncFolder, filename: string, bytes: Uint8Array) => {
+    const ex = wasmRef.current;
+    if (!ex?.wasm_import_host_file_alloc || !ex?.wasm_vfs_import_folder_file) return;
+    const folderCode = folder === 'Desktop' ? 1 : folder === 'Documents' ? 2 : 0;
+    const nb = new TextEncoder().encode(filename);
+    const total = nb.length + bytes.byteLength;
+    const ptr = ex.wasm_import_host_file_alloc(total);
+    if (!ptr) return;
+    const dst = new Uint8Array(ex.memory.buffer, ptr, total);
+    dst.set(nb, 0);
+    dst.set(bytes, nb.length);
+    ex.wasm_vfs_import_folder_file(folderCode, nb.length, bytes.byteLength);
+  }, []);
+
   const handleBottleProgramInstalled = useCallback((prog: InstalledBottleProgram) => {
     setBottleInstalled((cur) => (cur.includes(prog.winPath) ? cur : [...cur, prog.winPath]));
     const pushIntoWasm = (iw: number, ih: number, rgba: Uint8Array) => {
@@ -306,7 +354,7 @@ export const TryLivePage: React.FC = () => {
     let frameCount = 0;
     let fpsWindowStart = performance.now();
 
-    fetch('/live/ammqr-web-live.wasm?v=15.3.0', { headers: { Range: 'bytes=0-63' } })
+    fetch('/live/ammqr-web-live.wasm?v=16.0.0', { headers: { Range: 'bytes=0-63' } })
       .then((r) => {
         if (alive) setRangeOk(r.status === 206);
       })
@@ -328,10 +376,24 @@ export const TryLivePage: React.FC = () => {
     async function boot() {
       const t0 = performance.now();
       try {
-        const resp = await fetch('/live/ammqr-web-live.wasm?v=15.3.0');
+        const wasmUrl = '/live/ammqr-web-live.wasm?v=16.0.0';
+        const resp = await fetch(wasmUrl);
         if (!resp.ok) throw new Error('WASM fetch failed');
-        const bytes = await resp.arrayBuffer();
-        const { instance } = await WebAssembly.instantiate(bytes, {});
+        let instance: WebAssembly.Instance;
+        if (typeof WebAssembly.instantiateStreaming === 'function') {
+          try {
+            const streamed = await WebAssembly.instantiateStreaming(resp.clone(), {});
+            instance = streamed.instance;
+          } catch {
+            const bytes = await resp.arrayBuffer();
+            const fallback = await WebAssembly.instantiate(bytes, {});
+            instance = fallback.instance;
+          }
+        } else {
+          const bytes = await resp.arrayBuffer();
+          const fallback = await WebAssembly.instantiate(bytes, {});
+          instance = fallback.instance;
+        }
         if (!alive) return;
         const ex = instance.exports as unknown as WasmExports;
         wasmRef.current = ex;
@@ -430,6 +492,74 @@ export const TryLivePage: React.FC = () => {
           const dur = Math.max(1, Math.round(performance.now() - t0));
           const startOff = Math.max(0, Math.round(t0 - atlasNavStartMs));
           ex.wasm_atlas_log_net_timing(ub.length, status, Math.max(0, wireBytes | 0), dur, startOff, kindCode);
+        };
+
+        const formatHeadersObj = (obj: Record<string, unknown> | null | undefined): string => {
+          if (!obj || typeof obj !== 'object') return '';
+          return Object.entries(obj)
+            .slice(0, 20)
+            .map(([k, v]) => `${k}: ${String(v ?? '').slice(0, 180)}`)
+            .join('\n');
+        };
+
+        const reportNetMeta = (
+          reqUrl: string,
+          contentType: string,
+          reqHeadersText: string,
+          respHeadersText: string,
+          previewText: string,
+        ) => {
+          if (!alive || !ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_log_net_meta) return;
+          const enc = new TextEncoder();
+          const ub = enc.encode(reqUrl.slice(0, 1024));
+          const cb = enc.encode(contentType.slice(0, 128));
+          const rqb = enc.encode(reqHeadersText.slice(0, 1200));
+          const rsb = enc.encode(respHeadersText.slice(0, 1600));
+          const pb = enc.encode(previewText.slice(0, 1200));
+          const total = ub.length + cb.length + rqb.length + rsb.length + pb.length;
+          const rxPtr = ex.wasm_atlas_alloc_rx(total);
+          if (!rxPtr) return;
+          const dst = new Uint8Array(ex.memory.buffer, rxPtr, total);
+          let off = 0;
+          dst.set(ub, off); off += ub.length;
+          dst.set(cb, off); off += cb.length;
+          dst.set(rqb, off); off += rqb.length;
+          dst.set(rsb, off); off += rsb.length;
+          dst.set(pb, off);
+          ex.wasm_atlas_log_net_meta(ub.length, cb.length, rqb.length, rsb.length, pb.length);
+        };
+
+        const readScopedCookieHeader = (targetUrl: string): string => {
+          if (!alive || !ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_cookie_header_len || !ex.wasm_atlas_cookie_header_ptr) {
+            return '';
+          }
+          const ub = new TextEncoder().encode(targetUrl.slice(0, 1024));
+          const p = ex.wasm_atlas_alloc_rx(ub.length);
+          if (!p) return '';
+          new Uint8Array(ex.memory.buffer, p, ub.length).set(ub);
+          const len = ex.wasm_atlas_cookie_header_len(ub.length);
+          if (len <= 0) return '';
+          const cp = ex.wasm_atlas_cookie_header_ptr();
+          return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, cp, len).slice());
+        };
+
+        const storeHostSetCookies = (finalUrl: string, setCookies: unknown) => {
+          if (!alive || !Array.isArray(setCookies) || setCookies.length === 0) return;
+          if (!ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_set_cookies_from_host) return;
+          let host = '';
+          try { host = new URL(finalUrl).hostname.toLowerCase(); } catch { return; }
+          if (!host) return;
+          const joined = setCookies.map((s) => String(s || '').trim()).filter(Boolean).join('\n');
+          if (!joined) return;
+          const enc = new TextEncoder();
+          const hb = enc.encode(host);
+          const cb = enc.encode(joined.slice(0, 2048));
+          const p = ex.wasm_atlas_alloc_rx(hb.length + cb.length);
+          if (!p) return;
+          const dst = new Uint8Array(ex.memory.buffer, p, hb.length + cb.length);
+          dst.set(hb, 0);
+          dst.set(cb, hb.length);
+          ex.wasm_atlas_set_cookies_from_host(hb.length, cb.length);
         };
 
         const reportAssetErr = (assetUrl: string, reason: string) => {
@@ -593,7 +723,7 @@ export const TryLivePage: React.FC = () => {
             au.gain.gain.setTargetAtTime(targetGain, au.ctx.currentTime, 0.08);
           }
 
-          // 2. Host Clipboard Outbox Sync (Ctrl+C inside OS -> Host Clipboard)
+          // 2. Host Clipboard Outbox Sync (Ctrl+C inside OS -> Host Clipboard & active Bottle X11 clipboard)
           if (ex.wasm_clipboard_out_len && ex.wasm_clipboard_out_ptr && ex.wasm_clipboard_clear_out) {
             const clen = ex.wasm_clipboard_out_len();
             if (clen > 0 && clen < 65536) {
@@ -602,6 +732,7 @@ export const TryLivePage: React.FC = () => {
               ex.wasm_clipboard_clear_out();
               const txt = new TextDecoder().decode(cbytes);
               navigator.clipboard?.writeText(txt).catch(() => {});
+              bottlePortalRef.current?.sendClipboard(txt);
             }
           }
 
@@ -666,7 +797,12 @@ export const TryLivePage: React.FC = () => {
                 if (!isLikelyDownload) {
                   atlasNavStartMs = reqT0;
                 }
-                fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}&lang=${encodeURIComponent(reqLang)}`, { signal: ctrl.signal })
+                const scopedCookie = readScopedCookieHeader(targetUrl);
+                const fetchOpts: RequestInit = { signal: ctrl.signal };
+                if (scopedCookie) {
+                  fetchOpts.headers = { 'X-Atlas-Cookie': scopedCookie };
+                }
+                fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}&lang=${encodeURIComponent(reqLang)}`, fetchOpts)
                   .then(async (r) => ({ httpStatus: r.status, data: await r.json() }))
                   .then(async ({ httpStatus, data }) => {
                     if (!alive || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
@@ -740,6 +876,14 @@ export const TryLivePage: React.FC = () => {
                     dst.set(hb, fb.length);
                     ex.wasm_atlas_deliver_html!(fb.length, hb.length);
                     reportNetTiming(finalUrl, Number(data?.status) || (data?.ok ? httpStatus : 502), hb.length, reqT0, 0);
+                    storeHostSetCookies(finalUrl, data?.setCookies);
+                    reportNetMeta(
+                      finalUrl,
+                      String(data?.contentType || 'text/html; charset=utf-8'),
+                      formatHeadersObj(data?.requestHeaders),
+                      formatHeadersObj(data?.responseHeaders),
+                      html.slice(0, 1100),
+                    );
                   })
                   .catch((err) => {
                     if (!alive || ctrl.signal.aborted || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen) || !ex.wasm_atlas_deliver_error) return;
@@ -807,6 +951,16 @@ export const TryLivePage: React.FC = () => {
                     }
                     const enc = new TextEncoder();
                     const ub = enc.encode(assetUrl);
+                    const upType = r.headers.get('x-atlas-upstream-type') || r.headers.get('content-type') || '';
+                    let respHdrText = '';
+                    const rawAtlasHdr = r.headers.get('x-atlas-headers');
+                    if (rawAtlasHdr) {
+                      try {
+                        respHdrText = formatHeadersObj(JSON.parse(decodeURIComponent(rawAtlasHdr)));
+                      } catch {
+                        respHdrText = '';
+                      }
+                    }
                     if (kind === 1 && ex.wasm_atlas_deliver_css) {
                       const cssText = (await r.text()).slice(0, 256 * 1024);
                       if (!stillFresh()) return;
@@ -819,6 +973,7 @@ export const TryLivePage: React.FC = () => {
                       dst.set(cb, ub.length);
                       ex.wasm_atlas_deliver_css(ub.length, cb.length);
                       reportNetTiming(assetUrl, r.status, cb.length, assetT0, 1);
+                      reportNetMeta(assetUrl, upType || 'text/css', `GET ${assetUrl}`, respHdrText, cssText.slice(0, 1000));
                     } else if (kind === 2 && ex.wasm_atlas_deliver_image) {
                       const blob = await r.blob();
                       if (!stillFresh()) return;
@@ -834,6 +989,7 @@ export const TryLivePage: React.FC = () => {
                       }
                       deliverRgbaToWasm(assetUrl, dec.w, dec.h, dec.rgba);
                       reportNetTiming(assetUrl, r.status, blob.size, assetT0, 2);
+                      reportNetMeta(assetUrl, upType || blob.type || 'image/*', `GET ${assetUrl}`, respHdrText, `Image ${dec.w}x${dec.h} (${blob.size} bytes)`);
                     } else if (kind === 3 && ex.wasm_atlas_deliver_script) {
                       const jsText = (await r.text()).slice(0, 256 * 1024);
                       if (!stillFresh()) return;
@@ -846,6 +1002,7 @@ export const TryLivePage: React.FC = () => {
                       dst.set(jb, ub.length);
                       ex.wasm_atlas_deliver_script(ub.length, jb.length);
                       reportNetTiming(assetUrl, r.status, jb.length, assetT0, 3);
+                      reportNetMeta(assetUrl, upType || 'application/javascript', `GET ${assetUrl}`, respHdrText, jsText.slice(0, 1000));
                     }
                   })
                   .catch(() => {
@@ -897,6 +1054,124 @@ export const TryLivePage: React.FC = () => {
                 })
                 .finally(() => {
                   svgInFlightCount = Math.max(0, svgInFlightCount - 1);
+                });
+            }
+          }
+
+          // 4c. AtlasJsV2 Async `fetch(url)` Bridge (sandboxed via SSRF-guarded /api/v1/atlas/fetch)
+          if (
+            ex.wasm_atlas_pending_js_fetch_len &&
+            ex.wasm_atlas_pending_js_fetch_ptr &&
+            ex.wasm_atlas_pop_js_fetch &&
+            ex.wasm_atlas_deliver_js_fetch &&
+            ex.wasm_atlas_alloc_rx
+          ) {
+            const jflen = ex.wasm_atlas_pending_js_fetch_len();
+            if (jflen > 0 && jflen < 2048) {
+              const jfptr = ex.wasm_atlas_pending_js_fetch_ptr();
+              const jfUrl = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, jfptr, jflen).slice());
+              ex.wasm_atlas_pop_js_fetch();
+              const jfT0 = performance.now();
+              const scopedCookie = readScopedCookieHeader(jfUrl);
+              fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(jfUrl)}`, scopedCookie ? { headers: { 'X-Atlas-Cookie': scopedCookie } } : undefined)
+                .then((r) => r.json())
+                .then((data) => {
+                  if (!alive || !ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_deliver_js_fetch) return;
+                  const bodyStr = String(data?.html || '').slice(0, 65536);
+                  const enc = new TextEncoder();
+                  const ub = enc.encode(jfUrl);
+                  const bb = enc.encode(bodyStr);
+                  const ptr = ex.wasm_atlas_alloc_rx(ub.length + bb.length);
+                  if (!ptr) return;
+                  const dst = new Uint8Array(ex.memory.buffer, ptr, ub.length + bb.length);
+                  dst.set(ub, 0);
+                  dst.set(bb, ub.length);
+                  ex.wasm_atlas_deliver_js_fetch(ub.length, bb.length);
+                  reportNetTiming(jfUrl, Number(data?.status) || 200, bb.length, jfT0, 3);
+                  reportNetMeta(jfUrl, String(data?.contentType || 'text/plain'), formatHeadersObj(data?.requestHeaders), formatHeadersObj(data?.responseHeaders), bodyStr.slice(0, 900));
+                })
+                .catch(() => {
+                  if (alive) reportNetTiming(jfUrl, 0, 0, jfT0, 3);
+                });
+            }
+          }
+
+          // 4d. Screen-Reader ARIA Live Announcements Bridge (WASM -> DOM `<div aria-live="polite">`)
+          if (ex.wasm_a11y_announce_len && ex.wasm_a11y_announce_ptr && ex.wasm_a11y_clear) {
+            const alen = ex.wasm_a11y_announce_len();
+            if (alen > 0 && alen < 512) {
+              const aptr = ex.wasm_a11y_announce_ptr();
+              const msg = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, aptr, alen).slice());
+              ex.wasm_a11y_clear();
+              setA11yText(msg);
+            }
+          }
+
+          // 4e. Store 1-Click Official Windows .exe Live Download -> ~/Downloads -> Bottle Launch
+          if (
+            ex.wasm_store_pending_dl_url_len &&
+            ex.wasm_store_pending_dl_url_ptr &&
+            ex.wasm_store_pending_dl_name_len &&
+            ex.wasm_store_pending_dl_name_ptr &&
+            ex.wasm_store_clear_pending_dl &&
+            ex.wasm_import_host_file_alloc &&
+            ex.wasm_store_dl_finish
+          ) {
+            const sulen = ex.wasm_store_pending_dl_url_len();
+            if (sulen > 0 && sulen < 2048) {
+              const suptr = ex.wasm_store_pending_dl_url_ptr();
+              const snlen = ex.wasm_store_pending_dl_name_len();
+              const snptr = ex.wasm_store_pending_dl_name_ptr();
+              const storeUrl = new TextDecoder().decode(new Uint8Array(ex.memory.buffer, suptr, sulen).slice());
+              const storeFname =
+                snlen > 0 && snlen < 256
+                  ? new TextDecoder().decode(new Uint8Array(ex.memory.buffer, snptr, snlen).slice())
+                  : 'installer.exe';
+              ex.wasm_store_clear_pending_dl();
+              fetch(`/api/v1/atlas/download?url=${encodeURIComponent(storeUrl)}&filename=${encodeURIComponent(storeFname)}`)
+                .then(async (r) => {
+                  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                  const totalHdr = Number(r.headers.get('content-length')) || 0;
+                  let full: Uint8Array;
+                  if (r.body) {
+                    const reader = r.body.getReader();
+                    const chunks: Uint8Array[] = [];
+                    let rec = 0;
+                    for (;;) {
+                      const { done, value } = await reader.read();
+                      if (done) break;
+                      if (value) {
+                        chunks.push(value);
+                        rec += value.byteLength;
+                        if (alive && ex.wasm_store_dl_progress) {
+                          const pct = totalHdr > 0 ? Math.min(98, Math.round((rec * 100) / totalHdr)) : Math.min(95, Math.round(rec / 24576));
+                          ex.wasm_store_dl_progress(Math.max(4, pct));
+                        }
+                      }
+                    }
+                    full = new Uint8Array(rec);
+                    let off = 0;
+                    for (const ch of chunks) {
+                      full.set(ch, off);
+                      off += ch.byteLength;
+                    }
+                  } else {
+                    full = new Uint8Array(await r.arrayBuffer());
+                  }
+                  if (!alive || !ex.wasm_import_host_file_alloc || !ex.wasm_store_dl_finish) return;
+                  const nb = new TextEncoder().encode(storeFname);
+                  const ptr = ex.wasm_import_host_file_alloc(nb.length + full.byteLength);
+                  if (!ptr) {
+                    ex.wasm_store_dl_error?.();
+                    return;
+                  }
+                  const dst = new Uint8Array(ex.memory.buffer, ptr, nb.length + full.byteLength);
+                  dst.set(nb, 0);
+                  dst.set(full, nb.length);
+                  ex.wasm_store_dl_finish(nb.length, full.byteLength);
+                })
+                .catch(() => {
+                  if (alive) ex.wasm_store_dl_error?.();
                 });
             }
           }
@@ -958,8 +1233,11 @@ export const TryLivePage: React.FC = () => {
                 const act = JSON.parse(actStr) as { action?: string };
                 if (act.action === 'close_runner') {
                   bottlePortalRef.current?.closeActiveWindow();
-                } else if (act.action === 'kill_all_processes') {
+                } else if (act.action === 'kill_all_processes' || act.action === 'reset_bottle') {
                   bottlePortalRef.current?.terminateSession();
+                  if (act.action === 'reset_bottle') setBottleInstalled([]);
+                } else if (act.action === 'pick_host_exe') {
+                  exeInputRef.current?.click();
                 }
               } catch {
                 // Ignore malformed action json
@@ -1214,6 +1492,11 @@ export const TryLivePage: React.FC = () => {
         if (!e.repeat) wasmRef.current.wasm_key_char(0xE028);
         return;
       }
+      if (low === 'x') {
+        e.preventDefault();
+        if (!e.repeat) wasmRef.current.wasm_key_char(0xE037);
+        return;
+      }
       if (low === 'v') {
         e.preventDefault();
         if (!e.repeat) void pasteFromHostClipboard();
@@ -1268,7 +1551,7 @@ export const TryLivePage: React.FC = () => {
       wasmRef.current.wasm_key_char(8);
     } else if (e.key === 'Tab') {
       e.preventDefault();
-      wasmRef.current.wasm_key_char(9);
+      wasmRef.current.wasm_key_char(e.shiftKey ? 0xE036 : 9);
     } else if (e.key === 'Escape') {
       e.preventDefault();
       if (!e.repeat) wasmRef.current.wasm_key_char(27);
@@ -1346,6 +1629,11 @@ export const TryLivePage: React.FC = () => {
         dst.set(nameBytes, 0);
         dst.set(binBytes, nameBytes.length);
         ex.wasm_import_host_file_apply(nameBytes.length, binBytes.length);
+        // Mirror non-executable user documents/archives into an active warm Bottle's Downloads folder!
+        const isPeOrMsi = /\.(exe|msi|dll)$/i.test(file.name);
+        if (!isPeOrMsi && bottlePortalRef.current?.hasActiveSession() && binBytes.byteLength <= 16 * 1024 * 1024) {
+          void bottlePortalRef.current.uploadFileToBottle('Downloads', file.name, binBytes);
+        }
       } else if (ex.wasm_wine_alloc_exe && ex.wasm_wine_load_exe) {
         const ptr = ex.wasm_wine_alloc_exe(total);
         if (!ptr) return;
@@ -1552,12 +1840,22 @@ export const TryLivePage: React.FC = () => {
             if (f) void importHostFileIntoWasm(f);
           }}
         >
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}
+          >
+            {a11yText}
+          </div>
           <LiveBottlePortal
             ref={bottlePortalRef}
             onStatusChange={handleBottleStatus}
             onWindowGeom={handleBottleWindowGeom}
             onWindowClosed={handleBottleWindowClosed}
             onProgramInstalled={handleBottleProgramInstalled}
+            onRemoteClipboard={handleBottleRemoteClipboard}
+            onRemoteFileSynced={handleBottleRemoteFileSynced}
             onRaiseWindow={handleBottleRaiseWindow}
           />
           {x86Probe && (

@@ -1415,6 +1415,236 @@ pub fn compute_spacelens(items: &[(String, u64, u64)]) -> Vec<SpaceLensSlice> {
         .collect()
 }
 
+pub const SEVENZ_MAGIC: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SevenZipHeaderInfo {
+    pub version_major: u8,
+    pub version_minor: u8,
+    pub next_header_offset: u64,
+    pub next_header_size: u64,
+    pub total_bytes: usize,
+}
+
+/// Validates and parses a real `.7z` 32-byte signature header (magic + StartHeaderCRC32 + NextHeader metadata).
+pub fn inspect_7z_header(data: &[u8]) -> Result<SevenZipHeaderInfo, &'static str> {
+    if data.len() < 32 || data[0..6] != SEVENZ_MAGIC {
+        return Err("invalid 7z signature");
+    }
+    let version_major = data[6];
+    let version_minor = data[7];
+    let stored_crc = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let calc_crc = crc32(&data[12..32]);
+    if stored_crc != calc_crc {
+        return Err("7z start header CRC32 mismatch");
+    }
+    let next_header_offset = u64::from_le_bytes([
+        data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19],
+    ]);
+    let next_header_size = u64::from_le_bytes([
+        data[20], data[21], data[22], data[23], data[24], data[25], data[26], data[27],
+    ]);
+    Ok(SevenZipHeaderInfo {
+        version_major,
+        version_minor,
+        next_header_offset,
+        next_header_size,
+        total_bytes: data.len(),
+    })
+}
+
+fn parse_octal_field(raw: &[u8]) -> u64 {
+    let mut val = 0u64;
+    for &b in raw {
+        if b == 0 || b == b' ' {
+            if val > 0 {
+                break;
+            }
+            continue;
+        }
+        if (b'0'..=b'7').contains(&b) {
+            val = val.saturating_mul(8).saturating_add((b - b'0') as u64);
+        } else {
+            break;
+        }
+    }
+    val
+}
+
+/// Inspects a POSIX USTAR `.tar` archive without heap-unbounded allocations.
+pub fn inspect_tar(data: &[u8]) -> Result<Vec<(String, u64)>, &'static str> {
+    if data.len() < 512 {
+        return Err("tar archive truncated");
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 512 <= data.len() {
+        let hdr = &data[pos..pos + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&hdr[0..name_end]).trim().to_string();
+        let size = parse_octal_field(&hdr[124..136]);
+        let typeflag = hdr[156];
+        pos += 512;
+        if !name.is_empty() && (typeflag == 0 || typeflag == b'0') {
+            out.push((name, size));
+        }
+        let padded = ((size as usize).saturating_add(511) / 512).saturating_mul(512);
+        if pos.saturating_add(padded) > data.len() {
+            break;
+        }
+        pos += padded;
+    }
+    if out.is_empty() {
+        Err("no tar entries found")
+    } else {
+        Ok(out)
+    }
+}
+
+/// Extracts all regular files from a POSIX USTAR `.tar` archive (with Zip-Slip path sanitization).
+pub fn extract_tar_all(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
+    if data.len() < 512 {
+        return Err("tar archive truncated");
+    }
+    let mut out = Vec::new();
+    let mut total_out = 0usize;
+    let mut pos = 0usize;
+    while pos + 512 <= data.len() {
+        let hdr = &data[pos..pos + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&hdr[0..name_end]).trim().to_string();
+        let size = parse_octal_field(&hdr[124..136]) as usize;
+        let typeflag = hdr[156];
+        pos += 512;
+        let padded = (size.saturating_add(511) / 512).saturating_mul(512);
+        if pos.saturating_add(size) > data.len() {
+            return Err("tar entry truncated");
+        }
+        if !name.is_empty() && (typeflag == 0 || typeflag == b'0') {
+            let safe_segs = SafeArchiveExtractor::validate_member_path(&name)?;
+            total_out = total_out.saturating_add(size);
+            if total_out > MAX_SAFE_DECOMPRESS_BYTES {
+                return Err("archive bomb limit exceeded");
+            }
+            out.push((safe_segs.join("/"), data[pos..pos + size].to_vec()));
+        }
+        pos = pos.saturating_add(padded);
+    }
+    Ok(out)
+}
+
+/// Inspects any supported archive format (`.zip`, `.rar`, `.tar`, `.7z`) by magic bytes & extension.
+pub fn inspect_any_archive(filename: &str, data: &[u8]) -> Vec<(String, u64)> {
+    if data.len() >= 4 && data[0..2] == [0x50, 0x4B]
+        && let Ok(entries) = inspect_zip(data)
+    {
+        return entries
+            .into_iter()
+            .map(|e| (e.name, e.logical_size))
+            .collect();
+    }
+    if data.len() >= 7 && &data[0..4] == b"Rar!"
+        && let Ok(info) = parse_rar_archive(data)
+    {
+        return info
+            .entries
+            .into_iter()
+            .map(|e| (e.name, e.logical_size))
+            .collect();
+    }
+    if data.len() >= 32 && data[0..6] == SEVENZ_MAGIC
+        && let Ok(hdr) = inspect_7z_header(data)
+    {
+        return vec![(
+            alloc::format!(
+                "7z v{}.{} container (meta +{}B, {}B header) — Open with 7-Zip",
+                hdr.version_major,
+                hdr.version_minor,
+                hdr.next_header_offset,
+                hdr.next_header_size
+            ),
+            hdr.total_bytes as u64,
+        )];
+    }
+    let low = filename.to_ascii_lowercase();
+    if (low.ends_with(".tar") || (data.len() >= 265 && &data[257..262] == b"ustar"))
+        && let Ok(entries) = inspect_tar(data)
+    {
+        return entries;
+    }
+    Vec::new()
+}
+
+/// Extracts all files from a real `.zip`, `.rar` (RAR5 stored), or `.tar` archive with Zip-Slip protection.
+pub fn extract_any_archive_all(filename: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
+    if data.len() >= 4 && data[0..2] == [0x50, 0x4B] {
+        let entries = inspect_zip(data)?;
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for e in entries {
+            if e.name.ends_with('/') {
+                continue;
+            }
+            let safe_segs = SafeArchiveExtractor::validate_member_path(&e.name)?;
+            let bytes = extract_zip_entry(data, &e.name)?;
+            total = total.saturating_add(bytes.len());
+            if total > MAX_SAFE_DECOMPRESS_BYTES {
+                return Err("archive bomb limit exceeded");
+            }
+            out.push((safe_segs.join("/"), bytes));
+        }
+        return Ok(out);
+    }
+    if data.len() >= 7 && &data[0..4] == b"Rar!" {
+        let info = parse_rar_archive(data)?;
+        let mut out = Vec::new();
+        for e in info.entries {
+            if e.name.ends_with('/') {
+                continue;
+            }
+            let safe_segs = SafeArchiveExtractor::validate_member_path(&e.name)?;
+            let bytes = extract_rar5_stored_entry(data, &e.name)?;
+            out.push((safe_segs.join("/"), bytes));
+        }
+        return Ok(out);
+    }
+    if data.len() >= 32 && data[0..6] == SEVENZ_MAGIC {
+        let _ = inspect_7z_header(data)?;
+        return Err("7z_bottle_required");
+    }
+    let low = filename.to_ascii_lowercase();
+    if low.ends_with(".tar") || (data.len() >= 265 && &data[257..262] == b"ustar") {
+        return extract_tar_all(data);
+    }
+    Err("unsupported archive format")
+}
+
+/// Extracts a single named entry from a real `.zip`, `.rar`, or `.tar` archive.
+pub fn extract_any_archive_entry(filename: &str, data: &[u8], target: &str) -> Result<Vec<u8>, &'static str> {
+    if data.len() >= 4 && data[0..2] == [0x50, 0x4B] {
+        return extract_zip_entry(data, target);
+    }
+    if data.len() >= 7 && &data[0..4] == b"Rar!" {
+        return extract_rar5_stored_entry(data, target);
+    }
+    let low = filename.to_ascii_lowercase();
+    if low.ends_with(".tar") || (data.len() >= 265 && &data[257..262] == b"ustar") {
+        let all = extract_tar_all(data)?;
+        return all
+            .into_iter()
+            .find(|(n, _)| n == target)
+            .map(|(_, b)| b)
+            .ok_or("tar entry not found");
+    }
+    Err("unsupported archive format")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,5 +1711,38 @@ mod tests {
         assert!(comp.saved_pct() >= 75);
         let back = aqfs_transparent_decompress(&comp).unwrap();
         assert_eq!(back, raw.as_bytes());
+    }
+
+    #[test]
+    fn sevenz_header_and_unified_archive_dispatch() {
+        // Construct a valid 32-byte 7z signature header with exact StartHeaderCRC32
+        let mut sz = vec![0u8; 32];
+        sz[0..6].copy_from_slice(&SEVENZ_MAGIC);
+        sz[6] = 0;
+        sz[7] = 4;
+        sz[12..20].copy_from_slice(&128u64.to_le_bytes());
+        sz[20..28].copy_from_slice(&64u64.to_le_bytes());
+        let scrc = crc32(&sz[12..32]);
+        sz[8..12].copy_from_slice(&scrc.to_le_bytes());
+        let hdr = inspect_7z_header(&sz).unwrap();
+        assert_eq!((hdr.version_major, hdr.version_minor), (0, 4));
+        assert_eq!(hdr.next_header_offset, 128);
+        assert_eq!(hdr.next_header_size, 64);
+        assert_eq!(inspect_any_archive("pack.7z", &sz).len(), 1);
+        assert_eq!(extract_any_archive_all("pack.7z", &sz), Err("7z_bottle_required"));
+
+        // Unified ZIP inspect + extract
+        let z = create_zip(
+            &[ArchiveInputFile {
+                name: "notes/hi.txt".into(),
+                data: b"Real decompressed bytes!".to_vec(),
+            }],
+            false,
+        );
+        let members = inspect_any_archive("test.zip", &z);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].0, "notes/hi.txt");
+        let ex = extract_any_archive_all("test.zip", &z).unwrap();
+        assert_eq!(ex[0].1, b"Real decompressed bytes!");
     }
 }

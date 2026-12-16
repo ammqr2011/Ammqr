@@ -57,7 +57,7 @@ export class AmFrameSplitter {
       const w = this.buf.readUInt16BE(3);
       const h = this.buf.readUInt16BE(5);
       const len = this.buf.readUInt32BE(7);
-      if ((kind !== 1 && kind !== 2) || len > this.max) {
+      if (kind < 1 || kind > 5 || len > this.max) {
         this.onError(new Error(`invalid AM capture packet (kind=${kind}, len=${len})`));
         this.buf = this.buf.subarray(2);
         continue;

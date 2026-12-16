@@ -17,8 +17,10 @@ pub struct AArch64;
 impl Arch for AArch64 {
     fn early_init(hhdm_offset: u64, dtb_ptr: Option<usize>) {
         Self::disable_interrupts();
+        cpu::enable_fp_simd();
         mmio::map_low_mmio(hhdm_offset);
-        serial::init(hhdm_offset);
+        let dtb_info = crate::dtb::parse(dtb_ptr);
+        serial::init(hhdm_offset, dtb_info.pl011_base);
         time::init(hhdm_offset);
         cpu::init_vectors();
         cpu::probe_features();

@@ -197,6 +197,17 @@ extern "C" fn __ammqr_aarch64_sync_handler(esr: u64, elr: u64, far: u64, sp: u64
     crate::halt_forever();
 }
 
+/// Enables EL1/EL0 floating-point and ASIMD/NEON (`CPACR_EL1.FPEN = 0b11`).
+pub fn enable_fp_simd() {
+    // SAFETY: Standard ARMv8-A `CPACR_EL1` FPEN enable in EL1.
+    unsafe {
+        let mut cpacr: u64;
+        asm!("mrs {}, cpacr_el1", out(reg) cpacr, options(nomem, nostack, preserves_flags));
+        cpacr |= 0b11 << 20;
+        asm!("msr cpacr_el1, {}", "isb", in(reg) cpacr, options(nomem, nostack, preserves_flags));
+    }
+}
+
 pub fn init_vectors() {
     // SAFETY: Ensures EL1 uses SP_EL1 (`SPSel = 1`, `EL1h`) before installing
     // the 2048-byte aligned `VBAR_EL1` vector table, preventing null-`SP_EL1`

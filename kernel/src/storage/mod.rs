@@ -187,21 +187,84 @@ pub struct PersistentMountInfo {
     pub snap_count: u32,
 }
 
-/// Mounts (or formats once) the real persistent CoW `AQFS v3` disk volume!
+/// Mounts an existing `AQFS v3` disk volume, or formats ONLY a 100%-blank zeroed disk.
+/// NEVER formats or overwrites any disk containing MBR (`0x55AA`), GPT (`EFI PART`),
+/// Windows/Linux/macOS filesystems, or non-zero LBA 0 data (safe live-ISO RAM-disk fallback!).
 pub fn mount_persistent_aqfs() -> Option<PersistentMountInfo> {
-    let mut dev = HardwareBlockDev::probe_best_persistent()?;
-    let (fs, freshly_formatted) = AqfsDiskFs::mount_or_format(&mut dev).ok()?;
-    let info = PersistentMountInfo {
-        backend: dev.kind,
-        total_blocks_4k: dev.total_blocks_4k,
-        generation: fs.sb.generation,
-        freshly_formatted,
-        file_count: fs.sb.file_count,
-        snap_count: fs.sb.snap_count,
-    };
-    let mut g = PERSISTENT_FS.lock_checked();
-    *g = Some((dev.kind, fs));
-    Some(info)
+    let mut candidates = Vec::new();
+    if let Some(d) = HardwareBlockDev::open(HardwareBlockKind::Nvme) {
+        candidates.push(d);
+    }
+    if let Some(d) = HardwareBlockDev::open(HardwareBlockKind::Ahci) {
+        candidates.push(d);
+    }
+    if virtio::blk_device_count() >= 2
+        && let Some(d) = HardwareBlockDev::open(HardwareBlockKind::VirtioBlk(1))
+    {
+        candidates.push(d);
+    }
+    if let Some(d) = HardwareBlockDev::open(HardwareBlockKind::VirtioBlk(0)) {
+        candidates.push(d);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Pass 1: Non-destructively mount an existing valid AQFS v3 volume first.
+    for dev in &mut candidates {
+        if let Ok(fs) = AqfsDiskFs::mount(dev) {
+            let info = PersistentMountInfo {
+                backend: dev.kind,
+                total_blocks_4k: dev.total_blocks_4k,
+                generation: fs.sb.generation,
+                freshly_formatted: false,
+                file_count: fs.sb.file_count,
+                snap_count: fs.sb.snap_count,
+            };
+            let mut g = PERSISTENT_FS.lock_checked();
+            *g = Some((dev.kind, fs));
+            return Some(info);
+        }
+    }
+
+    // Pass 2: Format ONLY a strictly blank (all-zero block 0) disk; protect all foreign disks!
+    let mut protected_foreign = 0u32;
+    for dev in &mut candidates {
+        let mut blk0 = [0u8; AQFS3_BLOCK_SIZE];
+        if dev.read_block(0, &mut blk0).is_err() {
+            continue;
+        }
+        let is_blank = blk0.iter().all(|&b| b == 0);
+        if !is_blank {
+            protected_foreign += 1;
+            continue;
+        }
+        if let Ok(fs) = AqfsDiskFs::format(dev) {
+            let info = PersistentMountInfo {
+                backend: dev.kind,
+                total_blocks_4k: dev.total_blocks_4k,
+                generation: fs.sb.generation,
+                freshly_formatted: true,
+                file_count: fs.sb.file_count,
+                snap_count: fs.sb.snap_count,
+            };
+            let mut g = PERSISTENT_FS.lock_checked();
+            *g = Some((dev.kind, fs));
+            return Some(info);
+        }
+    }
+
+    if protected_foreign > 0 {
+        diag::logger::log(
+            LogLevel::Info,
+            "STORAGE",
+            format_args!(
+                "LIVE_ISO_SAFE_RAMDISK: protected {} non-AQFS disk(s) (MBR/GPT/user data untouched); running non-destructive RAM-disk",
+                protected_foreign
+            ),
+        );
+    }
+    None
 }
 
 pub fn persistent_backend_name() -> &'static str {

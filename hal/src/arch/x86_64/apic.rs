@@ -4,7 +4,7 @@
 //! Preemption Timer (Vector 32), and Cross-Core IPI (Vector 240).
 
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::serial::outb;
 
@@ -28,11 +28,15 @@ pub const VEC_SPURIOUS: u8 = 255;
 
 static LAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
 static IOAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
+static X2APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static IPI_RECEIVED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn lapic_read(reg: usize) -> u32 {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        return super::cpu::rdmsr(0x800 + ((reg as u32) >> 4)) as u32;
+    }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base == 0 {
         return 0;
@@ -43,6 +47,10 @@ fn lapic_read(reg: usize) -> u32 {
 
 #[inline]
 fn lapic_write(reg: usize, val: u32) {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        super::cpu::wrmsr(0x800 + ((reg as u32) >> 4), val as u64);
+        return;
+    }
     let base = LAPIC_VIRT.load(Ordering::Acquire);
     if base == 0 {
         return;
@@ -89,8 +97,10 @@ pub fn route_ioapic_irq(gsi: u8, vector: u8, dest_apic_id: u8) {
 pub fn init(hhdm: u64, lapic_phys: u64, ioapic_phys: u64) {
     mask_legacy_pic();
 
-    // Ensure LAPIC global enable bit (bit 11) is set while preserving BSP/mode bits.
+    // Ensure LAPIC global enable bit (bit 11) is set while respecting UEFI-enabled x2APIC (bit 10).
     let apic_msr = super::cpu::rdmsr(IA32_APIC_BASE_MSR);
+    let x2apic = (apic_msr & (1 << 10)) != 0;
+    X2APIC_ACTIVE.store(x2apic, Ordering::Release);
     let phys = if (apic_msr & 0xFFFF_F000) != 0 {
         apic_msr & 0xFFFF_F000
     } else {
@@ -144,7 +154,12 @@ pub fn init_ap() {
 
 #[inline]
 pub fn current_lapic_id() -> u8 {
-    (lapic_read(LAPIC_ID) >> 24) as u8
+    let raw = lapic_read(LAPIC_ID);
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        raw as u8
+    } else {
+        (raw >> 24) as u8
+    }
 }
 
 #[inline]
@@ -172,6 +187,11 @@ pub fn on_ipi_shootdown() {
 
 /// Broadcasts a fixed-delivery IPI to all other online cores (TLB shootdown).
 pub fn send_ipi_all_excluding_self(vector: u8) {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        // x2APIC ICR is a single 64-bit MSR at 0x830.
+        super::cpu::wrmsr(0x830, (0b11u64 << 18) | (1u64 << 14) | (vector as u64));
+        return;
+    }
     lapic_write(LAPIC_ICR_HI, 0);
     // Shorthand = 0b11 (All Excluding Self), Level=Assert (1<<14), Fixed delivery
     lapic_write(LAPIC_ICR_LO, (0b11 << 18) | (1 << 14) | (vector as u32));

@@ -12,6 +12,10 @@ description = "Pure #![no_std] #![forbid(unsafe_code)] kernel algorithms shared 
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["native-raster"]
+native-raster = ["atlas-web/native-raster"]
+
 [dependencies]
 ammqr-abi = { path = "../ammqr-abi" }
-atlas-web = { path = "../atlas-web" }
+atlas-web = { path = "../atlas-web", default-features = false }

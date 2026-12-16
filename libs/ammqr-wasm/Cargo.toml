@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ammqr-abi = { path = "../ammqr-abi" }
-ammqr-core = { path = "../ammqr-core" }
+ammqr-core = { path = "../ammqr-core", default-features = false }
 fontdue = "0.9"
 
 [profile.release]

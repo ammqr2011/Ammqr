@@ -5,7 +5,7 @@ import { validateUpload, parseArgs, safeDisplayName } from './validate.mjs';
 import { WindowLimiter, ConcurrencyCounter, ipBucket, clientIp } from './ratelimit.mjs';
 import { BrokerError } from './sessions.mjs';
 
-const ID_RE = /^\/sessions\/([0-9a-f]{24})(\/[a-z]+)?$/;
+const ID_RE = /^\/sessions\/([0-9a-f]{24})(\/[a-z-]+(?:\/[a-z-]+)?)?$/;
 const API_PREFIX = '/api/v1/bottle';
 
 function stripApiPrefix(pathname) {
@@ -48,7 +48,7 @@ export function createServer({ cfg, manager, log = console }) {
     res.setHeader('Vary', 'Origin');
     if (o && cfg.allowedOrigins.includes(o)) {
       res.setHeader('Access-Control-Allow-Origin', o);
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Filename, X-Run-Args');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Filename, X-Folder, X-Run-Args');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
       res.setHeader('Access-Control-Max-Age', '600');
@@ -126,6 +126,27 @@ export function createServer({ cfg, manager, log = console }) {
       const launched = await manager.launchInstalled(s, payload?.winPath);
       return json(res, 200, { ok: true, ...launched });
     }
+    if (req.method === 'POST' && sub === '/run-exe') {
+      return runExtraExe(req, res, ip, s);
+    }
+    if (req.method === 'POST' && sub === '/files/upload') {
+      const body = await readBody(req, 16 * 1024 * 1024, 30_000);
+      const folder = String(req.headers['x-folder'] ?? 'Downloads');
+      const filename = safeDisplayName(req.headers['x-filename']);
+      const uploaded = await manager.uploadUserFile(s, folder, filename, body);
+      return json(res, 200, uploaded);
+    }
+    if (req.method === 'GET' && sub === '/files/download') {
+      const relPath = String(url.searchParams.get('path') ?? '');
+      const file = await manager.downloadUserFile(s, relPath);
+      const safeName = file.name.replace(/["\\\r\n]/g, '_');
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': file.data.length,
+        'Content-Disposition': `attachment; filename="${safeName}"`,
+      });
+      return res.end(file.data);
+    }
     if (req.method === 'GET' && sub === '/files') {
       const prefix = (url.searchParams.get('prefix') ?? '').slice(0, 200);
       if (prefix.includes('\0') || /(^|[\\/])\.\.([\\/]|$)/.test(prefix)) return err(res, 400, 'bad_prefix', 'Invalid prefix.');
@@ -187,6 +208,40 @@ export function createServer({ cfg, manager, log = console }) {
     });
   }
 
+  async function runExtraExe(req, res, ip, s) {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > cfg.maxUploadBytes) {
+      res.setHeader('Connection', 'close');
+      return err(res, 413, 'too_large', `Upload exceeds ${cfg.maxUploadBytes} bytes.`);
+    }
+    if (uploads >= cfg.maxConcurrentUploads) return err(res, 503, 'busy', 'Too many uploads in progress.', { retryAfterSec: 5 });
+
+    uploads++;
+    let body;
+    try {
+      body = await readBody(req, cfg.maxUploadBytes, cfg.uploadTimeoutMs);
+    } finally { uploads--; }
+
+    const info = validateUpload(body);
+    if (!info.ok) return err(res, info.code === 'empty' ? 400 : 415, info.code, info.message);
+    if (denySha.has(info.sha256)) return err(res, 403, 'denied', 'This file is blocked.');
+
+    const parsed = parseArgs(req.headers['x-run-args']);
+    if (!parsed.ok) return err(res, 400, 'bad_args', 'Run arguments rejected.');
+    if (parsed.args.length && !cfg.allowArgs) return err(res, 400, 'args_disabled', 'Run arguments are disabled on this broker.');
+
+    const b = limBytes.take(ip, body.length);
+    if (!b.ok) return err(res, 429, 'rate_limited', 'Hourly upload-volume quota reached.', { retryAfterSec: b.retryAfterSec });
+
+    const updated = await manager.runAdditionalExe(s, {
+      upload: body,
+      info,
+      args: parsed.args,
+      name: safeDisplayName(req.headers['x-filename']),
+    });
+    return json(res, 200, { ok: true, warmReuse: true, ...updated });
+  }
+
   const server = http.createServer((req, res) => {
     handle(req, res).catch((e) => {
       if (e instanceof BrokerError) {
@@ -200,7 +255,7 @@ export function createServer({ cfg, manager, log = console }) {
   server.headersTimeout = 15_000;
   server.requestTimeout = cfg.uploadTimeoutMs + 5000;
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 2048, perMessageDeflate: false });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 65536, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
     const ip = ipBucket(clientIp(req, cfg.trustProxyHops));
     const reject = (status, msg) => { socket.write(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); socket.destroy(); };

@@ -10,6 +10,9 @@ import { domKeyToX11Keysym, type BottleSessionCredentials, type InstalledBottleP
 
 const FRAME_JPEG = 0x01;
 const FRAME_WINDOW_JPEG = 0x02;
+const FRAME_AUDIO = 0x03;
+
+export type BottleSyncFolder = 'Downloads' | 'Desktop' | 'Documents';
 
 export interface RemoteWindowGeom {
   w: number;
@@ -25,6 +28,8 @@ export interface LiveBottlePortalHandle {
   closeActiveWindow: () => void;
   terminateSession: () => void;
   resizeRemote: (w: number, h: number) => void;
+  sendClipboard: (text: string) => boolean;
+  uploadFileToBottle: (folder: BottleSyncFolder, filename: string, bytes: Uint8Array) => Promise<boolean>;
   syncLayout: (left: number, top: number, width: number, height: number, visible: boolean, radiusPx: number) => void;
   hasActiveSession: () => boolean;
 }
@@ -36,6 +41,8 @@ export interface LiveBottlePortalProps {
   onWindowGeom?: (geom: RemoteWindowGeom) => void;
   onWindowClosed?: () => void;
   onProgramInstalled?: (prog: InstalledBottleProgram) => void;
+  onRemoteClipboard?: (text: string) => void;
+  onRemoteFileSynced?: (folder: BottleSyncFolder, filename: string, bytes: Uint8Array) => void;
   onRaiseWindow?: () => void;
   onError?: (message: string) => void;
 }
@@ -71,6 +78,8 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
       onWindowGeom,
       onWindowClosed,
       onProgramInstalled,
+      onRemoteClipboard,
+      onRemoteFileSynced,
       onRaiseWindow,
       onError,
     },
@@ -95,8 +104,12 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
     const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
     const moveRafRef = useRef<number | null>(null);
     const clickTimestampsRef = useRef<number[]>([]);
+    const suppressNextMuRef = useRef<boolean>(false);
     const lastResizeSentRef = useRef<{ w: number; h: number; ts: number }>({ w: 0, h: 0, ts: 0 });
     const startSeqRef = useRef<number>(0);
+    const pcmAudioCtxRef = useRef<AudioContext | null>(null);
+    const pcmNextTimeRef = useRef<number>(0);
+    const [dragOverPortal, setDragOverPortal] = useState(false);
 
     const [portalMeta, setPortalMeta] = useState<{ state: string; title: string; w: number; h: number }>({
       state: 'idle',
@@ -113,10 +126,65 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
     onClosedRef.current = onWindowClosed;
     const onInstalledRef = useRef(onProgramInstalled);
     onInstalledRef.current = onProgramInstalled;
+    const onRemoteClipRef = useRef(onRemoteClipboard);
+    onRemoteClipRef.current = onRemoteClipboard;
+    const onRemoteFileRef = useRef(onRemoteFileSynced);
+    onRemoteFileRef.current = onRemoteFileSynced;
     const onRaiseRef = useRef(onRaiseWindow);
     onRaiseRef.current = onRaiseWindow;
     const onErrRef = useRef(onError);
     onErrRef.current = onError;
+
+    const ensurePcmAudio = useCallback(() => {
+      if (typeof window === 'undefined') return null;
+      if (!pcmAudioCtxRef.current) {
+        const AudioCtor =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtor) return null;
+        try {
+          pcmAudioCtxRef.current = new AudioCtor();
+          pcmNextTimeRef.current = 0;
+        } catch {
+          return null;
+        }
+      }
+      if (pcmAudioCtxRef.current.state === 'suspended') {
+        void pcmAudioCtxRef.current.resume().catch(() => {});
+      }
+      return pcmAudioCtxRef.current;
+    }, []);
+
+    const playPcmChunk = useCallback(
+      (pcmBuf: ArrayBuffer, sampleRate: number, channels: number) => {
+        const ctx = pcmAudioCtxRef.current;
+        if (!ctx || ctx.state !== 'running') return;
+        const ch = Math.max(1, Math.min(2, channels || 1));
+        const sr = Math.max(8000, Math.min(48000, sampleRate || 24000));
+        const totalSamples = Math.floor(pcmBuf.byteLength / 2);
+        const frames = Math.floor(totalSamples / ch);
+        if (frames <= 0) return;
+        const view = new DataView(pcmBuf);
+        const audioBuf = ctx.createBuffer(ch, frames, sr);
+        for (let c = 0; c < ch; c++) {
+          const out = audioBuf.getChannelData(c);
+          for (let i = 0; i < frames; i++) {
+            const s = view.getInt16((i * ch + c) * 2, true);
+            out[i] = s / 32768;
+          }
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(ctx.destination);
+        const now = ctx.currentTime;
+        if (pcmNextTimeRef.current < now + 0.01 || pcmNextTimeRef.current > now + 0.45) {
+          pcmNextTimeRef.current = now + 0.025;
+        }
+        src.start(pcmNextTimeRef.current);
+        pcmNextTimeRef.current += audioBuf.duration;
+      },
+      [],
+    );
 
     const sendWsJson = useCallback((payload: Record<string, unknown>): boolean => {
       const ws = wsRef.current;
@@ -178,6 +246,11 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         }
         const prev = credsRef.current;
         credsRef.current = null;
+        if (pcmAudioCtxRef.current) {
+          void pcmAudioCtxRef.current.close().catch(() => {});
+          pcmAudioCtxRef.current = null;
+          pcmNextTimeRef.current = 0;
+        }
         if (notifyRemoteDelete && prev) {
           await deleteSessionRemote(prev);
         }
@@ -291,6 +364,10 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
             } else if (frameType === FRAME_JPEG) {
               latestFrameRef.current = { w: 0, h: 0, buf: ev.data.slice(5) };
               pumpFrameDecode();
+            } else if (frameType === FRAME_AUDIO && ev.data.byteLength > 8) {
+              const rate = view.getUint16(5, false) || 24000;
+              const ch = view.getUint8(7) || 1;
+              playPcmChunk(ev.data.slice(8), rate, ch);
             }
             return;
           }
@@ -338,6 +415,31 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
                 iconPngBase64: String(msg.iconPngBase64 || ''),
               });
             }
+          } else if (kind === 'clipboard') {
+            const text = typeof msg.text === 'string' ? msg.text : '';
+            if (text) onRemoteClipRef.current?.(text);
+          } else if (kind === 'file_changed') {
+            const folderRaw = String(msg.folder || 'Downloads');
+            const folder: BottleSyncFolder =
+              folderRaw === 'Desktop' || folderRaw === 'Documents' ? folderRaw : 'Downloads';
+            const fname = String(msg.name || '');
+            const relPath = String(msg.relPath || '');
+            const activeCreds = credsRef.current;
+            if (fname && relPath && activeCreds) {
+              const base = apiBaseUrl.replace(/\/+$/, '');
+              void fetch(
+                `${base}/sessions/${encodeURIComponent(activeCreds.id)}/files/download?path=${encodeURIComponent(relPath)}`,
+                { headers: { Authorization: `Bearer ${activeCreds.token}` } },
+              )
+                .then(async (r) => {
+                  if (!r.ok) return;
+                  const ab = await r.arrayBuffer();
+                  if (ab.byteLength > 0) {
+                    onRemoteFileRef.current?.(folder, fname, new Uint8Array(ab));
+                  }
+                })
+                .catch(() => {});
+            }
           } else if (kind === 'error') {
             const em = String(msg.message || 'Bottle execution error');
             onStatusRef.current?.(4, 1);
@@ -359,23 +461,54 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
           window.clearInterval(pingTimer);
         };
       },
-      [pumpFrameDecode, wsBaseUrl],
+      [apiBaseUrl, playPcmChunk, pumpFrameDecode, wsBaseUrl],
     );
 
     const startBinary = useCallback(
       async (filename: string, bytes: Uint8Array) => {
         const seq = ++startSeqRef.current;
+        const base = apiBaseUrl.replace(/\/+$/, '');
+        const cleanName = filename.replace(/[\r\n]/g, '').slice(0, 120) || 'program.exe';
+        const uploadBytes = new Uint8Array(bytes.byteLength);
+        uploadBytes.set(bytes);
+
+        // Reuse an already-warm Bottle container when open so previously installed apps stay intact!
+        const warmCreds = credsRef.current;
+        if (warmCreds && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          hasFrameRef.current = false;
+          hadWindowRef.current = false;
+          onStatusRef.current?.(1, 0);
+          setPortalMeta({ state: 'uploading', title: cleanName, w: 0, h: 0 });
+          try {
+            const reuseRes = await fetch(
+              `${base}/sessions/${encodeURIComponent(warmCreds.id)}/run-exe`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${warmCreds.token}`,
+                  'Content-Type': 'application/octet-stream',
+                  'X-Filename': cleanName,
+                },
+                body: uploadBytes,
+              },
+            );
+            if (startSeqRef.current !== seq) return;
+            if (reuseRes.ok) {
+              setPortalMeta((m) => ({ ...m, state: 'connecting', title: cleanName }));
+              return;
+            }
+          } catch {
+            // Fall back to fresh Bottle session below
+          }
+        }
+
         onStatusRef.current?.(1, 0);
         setPortalMeta({ state: 'uploading', title: filename, w: 0, h: 0 });
 
         await teardownCurrentSession(true);
         if (startSeqRef.current !== seq) return;
 
-        const base = apiBaseUrl.replace(/\/+$/, '');
-        const cleanName = filename.replace(/[\r\n]/g, '').slice(0, 120) || 'program.exe';
         try {
-          const uploadBytes = new Uint8Array(bytes.byteLength);
-          uploadBytes.set(bytes);
           const res = await fetch(`${base}/sessions`, {
             method: 'POST',
             headers: {
@@ -491,6 +624,44 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
       [],
     );
 
+    const sendClipboard = useCallback(
+      (text: string): boolean => {
+        if (!text) return false;
+        return sendWsJson({ t: 'clip', text: text.slice(0, 32768) });
+      },
+      [sendWsJson],
+    );
+
+    const uploadFileToBottle = useCallback(
+      async (folder: BottleSyncFolder, filename: string, bytes: Uint8Array): Promise<boolean> => {
+        const activeCreds = credsRef.current;
+        if (!activeCreds || bytes.byteLength === 0 || bytes.byteLength > 16 * 1024 * 1024) return false;
+        const base = apiBaseUrl.replace(/\/+$/, '');
+        const cleanName = filename.replace(/[\r\n]/g, '').slice(0, 120) || 'file.bin';
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        try {
+          const res = await fetch(
+            `${base}/sessions/${encodeURIComponent(activeCreds.id)}/files/upload`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${activeCreds.token}`,
+                'Content-Type': 'application/octet-stream',
+                'X-Folder': folder,
+                'X-Filename': cleanName,
+              },
+              body: copy,
+            },
+          );
+          return res.ok;
+        } catch {
+          return false;
+        }
+      },
+      [apiBaseUrl],
+    );
+
     useImperativeHandle(
       ref,
       () => ({
@@ -499,10 +670,12 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         closeActiveWindow,
         terminateSession,
         resizeRemote,
+        sendClipboard,
+        uploadFileToBottle,
         syncLayout,
         hasActiveSession: () => Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN),
       }),
-      [closeActiveWindow, launchInstalled, resizeRemote, startBinary, syncLayout, terminateSession],
+      [closeActiveWindow, launchInstalled, resizeRemote, sendClipboard, startBinary, syncLayout, terminateSession, uploadFileToBottle],
     );
 
     useEffect(() => {
@@ -546,6 +719,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         if (!hasFrameRef.current) return;
         e.preventDefault();
         e.stopPropagation();
+        ensurePcmAudio();
         onRaiseRef.current?.();
         canvasRef.current?.focus({ preventScroll: true });
         try {
@@ -560,6 +734,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
           const hist = clickTimestampsRef.current;
           if (hist.length > 0 && now - hist[hist.length - 1] < 360) {
             hist.length = 0;
+            suppressNextMuRef.current = true;
             sendWsJson({ t: 'dc', b: 0, x: pt.x, y: pt.y });
             return;
           }
@@ -568,7 +743,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         }
         sendWsJson({ t: 'md', b: btn, x: pt.x, y: pt.y });
       },
-      [sendWsJson, toRemoteCoords],
+      [ensurePcmAudio, sendWsJson, toRemoteCoords],
     );
 
     const onPointerUp = useCallback(
@@ -578,6 +753,10 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         e.stopPropagation();
         const pt = toRemoteCoords(e.clientX, e.clientY);
         const btn = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
+        if (btn === 0 && suppressNextMuRef.current) {
+          suppressNextMuRef.current = false;
+          return;
+        }
         sendWsJson({ t: 'mu', b: btn, x: pt.x, y: pt.y });
       },
       [sendWsJson, toRemoteCoords],
@@ -627,6 +806,26 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         data-bottle-portal={portalMeta.state}
         data-bottle-title={portalMeta.title}
         data-bottle-size={`${portalMeta.w}x${portalMeta.h}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!dragOverPortal) setDragOverPortal(true);
+        }}
+        onDragLeave={() => setDragOverPortal(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setDragOverPortal(false);
+          const f = e.dataTransfer?.files?.[0];
+          if (!f) return;
+          void f.arrayBuffer().then(async (ab) => {
+            const u8 = new Uint8Array(ab);
+            const ok = await uploadFileToBottle('Downloads', f.name, u8);
+            if (ok) {
+              onRemoteFileRef.current?.('Downloads', f.name, u8);
+            }
+          });
+        }}
         style={{
           position: 'absolute',
           left: 0,
@@ -638,6 +837,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
           visibility: 'hidden',
           pointerEvents: 'none',
           willChange: 'transform, width, height',
+          ...(dragOverPortal ? { outline: '2px solid #38BDF8', outlineOffset: '-2px' } : {}),
         }}
       >
         <canvas

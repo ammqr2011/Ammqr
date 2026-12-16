@@ -750,6 +750,158 @@ impl DomTree {
             attrs.insert(String::from("class"), classes.join(" "));
         }
     }
+
+    pub fn add_class(&mut self, nid: usize, cls: &str) {
+        let c = cls.trim();
+        if c.is_empty() {
+            return;
+        }
+        if let Some(DomNode {
+            kind: NodeKind::Element { classes, attrs, .. },
+            ..
+        }) = self.nodes.get_mut(nid)
+            && !classes.iter().any(|x| x == c)
+        {
+            classes.push(c.to_string());
+            attrs.insert(String::from("class"), classes.join(" "));
+        }
+    }
+
+    pub fn remove_class(&mut self, nid: usize, cls: &str) {
+        let c = cls.trim();
+        if let Some(DomNode {
+            kind: NodeKind::Element { classes, attrs, .. },
+            ..
+        }) = self.nodes.get_mut(nid)
+        {
+            classes.retain(|x| x != c);
+            attrs.insert(String::from("class"), classes.join(" "));
+        }
+    }
+
+    pub fn node_has_class(&self, nid: usize, cls: &str) -> bool {
+        self.nodes.get(nid).is_some_and(|n| n.has_class(cls))
+    }
+
+    pub fn set_text_content(&mut self, nid: usize, text: &str) {
+        if let Some(n) = self.nodes.get_mut(nid) {
+            n.children.clear();
+        }
+        let _ = self.push_node(nid, NodeKind::Text(text.to_string()));
+    }
+
+    pub fn set_attribute(&mut self, nid: usize, key: &str, val: &str) {
+        let k = key.trim().to_ascii_lowercase();
+        if let Some(DomNode {
+            kind: NodeKind::Element { attrs, classes, .. },
+            ..
+        }) = self.nodes.get_mut(nid)
+        {
+            if k == "class" {
+                *classes = val.split_whitespace().map(ToString::to_string).collect();
+            }
+            attrs.insert(k, val.to_string());
+        }
+    }
+
+    pub fn remove_attribute(&mut self, nid: usize, key: &str) {
+        let k = key.trim().to_ascii_lowercase();
+        if let Some(DomNode {
+            kind: NodeKind::Element { attrs, classes, .. },
+            ..
+        }) = self.nodes.get_mut(nid)
+        {
+            if k == "class" {
+                classes.clear();
+            }
+            attrs.remove(&k);
+        }
+    }
+
+    /// Updates or appends an inline CSS property (`color`, `background`, `font-size`, etc.) on `nid`.
+    pub fn set_inline_style_prop(&mut self, nid: usize, prop: &str, val: &str) {
+        let prop_clean = prop.trim().to_ascii_lowercase();
+        if prop_clean.is_empty() {
+            return;
+        }
+        if let Some(DomNode {
+            kind: NodeKind::Element { attrs, .. },
+            ..
+        }) = self.nodes.get_mut(nid)
+        {
+            let existing = attrs.get("style").cloned().unwrap_or_default();
+            let mut decls: Vec<String> = existing
+                .split(';')
+                .filter_map(|part| {
+                    let p = part.trim();
+                    let (k, _) = p.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case(&prop_clean) {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    }
+                })
+                .collect();
+            let v_trim = val.trim();
+            if !v_trim.is_empty() {
+                decls.push(alloc::format!("{prop_clean}:{v_trim}"));
+            }
+            attrs.insert(String::from("style"), decls.join("; "));
+        }
+    }
+
+    pub fn create_detached_element(&mut self, tag: &str) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(DomNode {
+            id,
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Element {
+                tag: tag.trim().to_ascii_lowercase(),
+                attrs: BTreeMap::new(),
+                classes: Vec::new(),
+            },
+        });
+        id
+    }
+
+    pub fn remove_child(&mut self, parent: usize, child: usize) {
+        if let Some(p) = self.nodes.get_mut(parent) {
+            p.children.retain(|&c| c != child);
+        }
+        if let Some(c) = self.nodes.get_mut(child) {
+            c.parent = None;
+        }
+    }
+
+    pub fn query_selector(&self, sel: &str) -> Option<usize> {
+        self.query_selector_all(sel).into_iter().next()
+    }
+
+    pub fn query_selector_all(&self, sel: &str) -> Vec<usize> {
+        let s = sel.trim();
+        if s.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            let matched = if let Some(id_q) = s.strip_prefix('#') {
+                n.dom_id() == Some(id_q)
+            } else if let Some(cls_q) = s.strip_prefix('.') {
+                n.has_class(cls_q)
+            } else if let Some((tag_p, cls_p)) = s.split_once('.') {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag_p)) && n.has_class(cls_p)
+            } else if let Some((tag_p, id_p)) = s.split_once('#') {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case(tag_p)) && n.dom_id() == Some(id_p)
+            } else {
+                n.tag().is_some_and(|t| t.eq_ignore_ascii_case(s))
+            };
+            if matched {
+                out.push(n.id);
+            }
+        }
+        out
+    }
 }
 
 impl Default for DomTree {

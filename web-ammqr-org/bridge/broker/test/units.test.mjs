@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WindowLimiter, ipBucket, clientIp, ConcurrencyCounter } from '../src/ratelimit.mjs';
 import { MjpegSplitter, AmFrameSplitter } from '../src/mjpeg.mjs';
-import { parseClientMessage, encodeFrame, encodeWindowFrame } from '../src/protocol.mjs';
+import {
+  parseClientMessage,
+  encodeFrame,
+  encodeWindowFrame,
+  encodeAudioFrame,
+  validateRelativeDriveCPath,
+  validateSyncFolder,
+} from '../src/protocol.mjs';
 
 test('window limiter blocks then recovers', () => {
   let t = 0;
@@ -91,4 +98,46 @@ test('AmFrameSplitter: parses cropped JPEG & window_geom across fragmented chunk
   assert.equal(pkts[0].w, 444);
   assert.equal(pkts[1].kind, 1);
   assert.ok(pkts[1].payload.equals(jpg));
+});
+
+test('protocol & AmFrameSplitter: clipboard, audio frame, and drive_c path guards', () => {
+  const clipOk = parseClientMessage(JSON.stringify({ t: 'clip', text: 'Hello Ammqr OS!' }), screen);
+  assert.equal(clipOk.ok, true);
+  assert.equal(clipOk.input, true);
+  assert.equal(clipOk.msg.text, 'Hello Ammqr OS!');
+  assert.equal(parseClientMessage(JSON.stringify({ t: 'clip', text: 'x'.repeat(40000) }), screen).ok, false);
+
+  const pcm = Buffer.from([1, 2, 3, 4]);
+  const af = encodeAudioFrame(42, pcm, 24000, 1);
+  assert.equal(af[0], 3);
+  assert.equal(af.readUInt32BE(1), 42);
+  assert.equal(af.readUInt16BE(5), 24000);
+  assert.equal(af[7], 1);
+  assert.ok(af.subarray(8).equals(pcm));
+
+  assert.equal(validateSyncFolder('Desktop'), 'Desktop');
+  assert.equal(validateSyncFolder(''), 'Downloads');
+  assert.equal(validateSyncFolder('../etc'), null);
+  assert.equal(validateRelativeDriveCPath('users\\wineuser\\Downloads\\archive.7z'), 'users/wineuser/Downloads/archive.7z');
+  assert.equal(validateRelativeDriveCPath('../etc/passwd'), null);
+  assert.equal(validateRelativeDriveCPath('users/wineuser/../../windows'), null);
+
+  const mkPkt = (kind, w, h, payload) => {
+    const hdr = Buffer.alloc(11);
+    hdr.write('AM', 0);
+    hdr[2] = kind;
+    hdr.writeUInt16BE(w, 3);
+    hdr.writeUInt16BE(h, 5);
+    hdr.writeUInt32BE(payload.length, 7);
+    return Buffer.concat([hdr, payload]);
+  };
+  const pkts = [];
+  const sp = new AmFrameSplitter((p) => pkts.push(p));
+  sp.push(Buffer.concat([
+    mkPkt(3, 0, 0, Buffer.from('{"t":"clipboard","text":"abc"}')),
+    mkPkt(4, 0, 0, Buffer.from('{"t":"file_changed","folder":"Downloads","name":"a.7z"}')),
+    mkPkt(5, 24000, 1, pcm),
+  ]));
+  assert.deepEqual(pkts.map((p) => p.kind), [3, 4, 5]);
+  assert.ok(pkts[2].payload.equals(pcm));
 });

@@ -453,6 +453,57 @@ impl PartitionedCookieJar {
             .join("; ")
     }
 
+    /// Parses a raw HTTP `Set-Cookie` header (or JS `document.cookie` assignment) into the partitioned jar.
+    pub fn apply_set_cookie(&mut self, top_site: &str, default_domain: &str, raw: &str) {
+        let mut parts = raw.split(';');
+        let Some(first) = parts.next() else { return };
+        let Some((name, val)) = first.trim().split_once('=') else { return };
+        let name = name.trim();
+        if name.is_empty() || name.len() > 128 {
+            return;
+        }
+        let mut domain = default_domain.to_ascii_lowercase();
+        let mut http_only = false;
+        let mut secure = false;
+        let mut same_site = SameSitePolicy::Lax;
+        for attr in parts {
+            let a = attr.trim();
+            if a.eq_ignore_ascii_case("httponly") {
+                http_only = true;
+            } else if a.eq_ignore_ascii_case("secure") {
+                secure = true;
+            } else if let Some((k, v)) = a.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("domain") {
+                    let d = v.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !d.is_empty()
+                        && (default_domain.eq_ignore_ascii_case(&d)
+                            || default_domain.to_ascii_lowercase().ends_with(&format!(".{d}")))
+                    {
+                        domain = d;
+                    }
+                } else if k.trim().eq_ignore_ascii_case("samesite") {
+                    if v.trim().eq_ignore_ascii_case("strict") {
+                        same_site = SameSitePolicy::Strict;
+                    } else if v.trim().eq_ignore_ascii_case("none") {
+                        same_site = SameSitePolicy::None;
+                    }
+                }
+            }
+        }
+        if self.cookies.len() >= 128 {
+            self.cookies.remove(0);
+        }
+        self.set_cookie(PartitionedCookie {
+            partition_site: top_site.to_ascii_lowercase(),
+            domain,
+            name: name.to_string(),
+            value: val.trim().chars().take(512).collect(),
+            http_only,
+            secure,
+            same_site,
+        });
+    }
+
     pub fn clear(&mut self) {
         self.cookies.clear();
     }

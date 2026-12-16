@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { attachBottleWsUpgradeProxy, createBottleHttpProxy } from '../bridge/express-proxy.mjs';
 import cookieParser from 'cookie-parser';
 import express from 'express';
@@ -941,7 +942,7 @@ app.get('/downloads/releases/:file', (req, res) => {
     if (!foundIso) return res.status(404).json({ error: 'Release ISO not found for signature' });
     const row = db.prepare('SELECT sha256, version FROM releases WHERE filename = ?').get(foundIso.base);
     const digest = row?.sha256 || sha256File(foundIso.full);
-    const payload = `ammqr-release-v1\nfile=${foundIso.base}\nversion=${row?.version || '3.5.0'}\nsha256=${digest}\n`;
+    const payload = `ammqr-release-v1\nfile=${foundIso.base}\nversion=${row?.version || '1.0.0'}\nsha256=${digest}\n`;
     const sig = signRawTextEd25519(payload);
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${foundIso.base}.sig"`);
@@ -1649,6 +1650,100 @@ function atlasDownloadFilename(disposition, finalUrl) {
   return name || 'download.bin';
 }
 
+// Safe Atlas response header allowlist for DevTools Network Inspector (never exposes sensitive auth headers)
+const ATLAS_INSPECT_HEADER_ALLOWLIST = new Set([
+  'content-type',
+  'content-length',
+  'cache-control',
+  'etag',
+  'last-modified',
+  'content-encoding',
+  'server',
+  'vary',
+  'x-powered-by',
+  'strict-transport-security',
+  'content-security-policy',
+  'location',
+  'expires',
+  'date',
+  'age',
+  'x-cache',
+]);
+
+function extractSafeInspectHeaders(headers) {
+  const out = {};
+  if (!headers) return out;
+  for (const [k, v] of headers.entries()) {
+    const kl = k.toLowerCase();
+    if (ATLAS_INSPECT_HEADER_ALLOWLIST.has(kl)) {
+      out[kl] = String(v).slice(0, 256);
+    }
+  }
+  return out;
+}
+
+function extractSetCookies(headers) {
+  if (!headers) return [];
+  const raw = typeof headers.getSetCookie === 'function'
+    ? headers.getSetCookie()
+    : (headers.get('set-cookie') ? [headers.get('set-cookie')] : []);
+  return raw.map((s) => String(s || '').trim().slice(0, 512)).filter(Boolean).slice(0, 12);
+}
+
+function sendCompressedJson(req, res, payload, statusCode = 200) {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+  const ae = String(req.headers['accept-encoding'] || '');
+  res.status(statusCode);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (raw.length >= 1024) {
+    if (ae.includes('br')) {
+      const br = zlib.brotliCompressSync(raw, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+      res.setHeader('Content-Encoding', 'br');
+      return res.send(br);
+    }
+    if (ae.includes('gzip')) {
+      const gz = zlib.gzipSync(raw, { level: 5 });
+      res.setHeader('Content-Encoding', 'gzip');
+      return res.send(gz);
+    }
+  }
+  return res.send(raw);
+}
+
+function sendCompressedBuffer(req, res, buf, ctype, statusCode = 200) {
+  const ae = String(req.headers['accept-encoding'] || '');
+  const compressible =
+    ctype.startsWith('text/') ||
+    ctype.includes('svg') ||
+    ctype.includes('json') ||
+    ctype.includes('javascript');
+  res.status(statusCode);
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (compressible && buf.length >= 1024) {
+    if (ae.includes('br')) {
+      const br = zlib.brotliCompressSync(buf, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+      });
+      res.setHeader('Content-Encoding', 'br');
+      return res.send(br);
+    }
+    if (ae.includes('gzip')) {
+      const gz = zlib.gzipSync(buf, { level: 5 });
+      res.setHeader('Content-Encoding', 'gzip');
+      return res.send(gz);
+    }
+  }
+  return res.send(buf);
+}
+
+function sanitizeClientAtlasCookieHeader(rawHeader) {
+  const s = String(rawHeader || '').replace(/[\r\n]/g, '').trim().slice(0, 2048);
+  return s;
+}
+
 async function handleAtlasProxyOrFetchGet(req, res) {
   const rl = enforceRateLimit(`atlas-fetch:${getClientIp(req)}`, 60, 60_000);
   if (rl.blocked) {
@@ -1661,12 +1756,17 @@ async function handleAtlasProxyOrFetchGet(req, res) {
   const wantStream = req.query.stream === '1' || req.query.stream === 'true';
   const rewriteMode = req.query.rewrite === '1' || req.query.rewrite === 'proxy';
   const acceptLang = resolveAtlasAcceptLang(req.query.lang);
+  const clientCookieRaw = sanitizeClientAtlasCookieHeader(req.headers['x-atlas-cookie']);
   const t0 = Date.now();
   try {
     const dnsMod = await import('node:dns');
     let curUrl = normalizeAtlasFetchUrl(rawUrl, req.query.lang);
+    const initialOrigin = (() => {
+      try { return new URL(curUrl).origin; } catch { return ''; }
+    })();
     let redirects = 0;
     const redirectCookies = new Map();
+    const collectedSetCookies = [];
     while (redirects < 6) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
       if (!check.ok) {
@@ -1680,8 +1780,11 @@ async function handleAtlasProxyOrFetchGet(req, res) {
         'Accept': 'text/html,application/xhtml+xml,text/css,application/json,*/*;q=0.8',
         'Accept-Language': acceptLang,
       };
-      // Only cookies the server itself set during this redirect chain are replayed (real Set-Cookie echo).
+      // Scope client PartitionedCookieJar cookies strictly to the initial origin + replay redirect Set-Cookies.
       const cookieParts = [];
+      if (clientCookieRaw && parsedCur.origin === initialOrigin) {
+        cookieParts.push(clientCookieRaw);
+      }
       for (const [ck, cv] of redirectCookies.entries()) {
         cookieParts.push(`${ck}=${cv}`);
       }
@@ -1697,17 +1800,16 @@ async function handleAtlasProxyOrFetchGet(req, res) {
           signal: ctrl.signal,
           headers: reqHeaders,
         });
-        if ([301, 302, 303, 307, 308].includes(upstream.status)) {
-          const setCookies = typeof upstream.headers.getSetCookie === 'function'
-            ? upstream.headers.getSetCookie()
-            : (upstream.headers.get('set-cookie') ? [upstream.headers.get('set-cookie')] : []);
-          for (const sc of setCookies) {
-            const pair = String(sc || '').split(';')[0].trim();
-            const eq = pair.indexOf('=');
-            if (eq > 0) {
-              redirectCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-            }
+        const hopSetCookies = extractSetCookies(upstream.headers);
+        for (const sc of hopSetCookies) {
+          if (collectedSetCookies.length < 16) collectedSetCookies.push(sc);
+          const pair = sc.split(';')[0].trim();
+          const eq = pair.indexOf('=');
+          if (eq > 0) {
+            redirectCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
           }
+        }
+        if ([301, 302, 303, 307, 308].includes(upstream.status)) {
           await upstream.body?.cancel?.().catch(() => {});
           const loc = upstream.headers.get('location');
           if (!loc) break;
@@ -1774,7 +1876,15 @@ async function handleAtlasProxyOrFetchGet(req, res) {
         if (textBody && ctypeLow.includes('html') && (rewriteMode || req.path.endsWith('/proxy'))) {
           textBody = rewriteAtlasHtmlAssets(textBody, curUrl, req.query.rewrite === 'proxy');
         }
-        return res.json({
+        const safeReqHeaders = {
+          'User-Agent': reqHeaders['User-Agent'],
+          'Accept': reqHeaders['Accept'],
+          'Accept-Language': reqHeaders['Accept-Language'],
+        };
+        if (reqHeaders['Cookie']) {
+          safeReqHeaders['Cookie'] = `(scoped, ${reqHeaders['Cookie'].length}B)`;
+        }
+        return sendCompressedJson(req, res, {
           ok: true,
           final_url: curUrl,
           finalUrl: curUrl,
@@ -1782,8 +1892,11 @@ async function handleAtlasProxyOrFetchGet(req, res) {
           contentType: ctype,
           elapsedMs: Date.now() - t0,
           bytes: buf.length,
+          redirects,
+          requestHeaders: safeReqHeaders,
+          responseHeaders: extractSafeInspectHeaders(upstream.headers),
+          setCookies: collectedSetCookies,
           html: textBody,
-          body: textBody,
           bodyBase64: !isText ? buf.toString('base64') : undefined,
         });
       } finally {
@@ -1826,6 +1939,7 @@ app.get('/api/v1/atlas/download', async (req, res) => {
     const dnsMod = await import('node:dns');
     let curUrl = rawUrl;
     let redirects = 0;
+    const dlCookies = new Map();
     armIdle();
     while (redirects < 6) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
@@ -1834,16 +1948,25 @@ app.get('/api/v1/atlas/download', async (req, res) => {
         return res.status(403).json(check);
       }
       const host = new URL(curUrl).hostname;
+      const dlHeaders = {
+        'User-Agent': /(^|\.)(wikimedia|wikipedia)\.org$/i.test(host) ? ATLAS_UA_WIKIMEDIA : ATLAS_UA,
+        'Accept': '*/*',
+      };
+      if (dlCookies.size > 0) {
+        dlHeaders['Cookie'] = [...dlCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+      }
       const upstream = await fetch(curUrl, {
         method: 'GET',
         redirect: 'manual',
         signal: ctrl.signal,
-        headers: {
-          'User-Agent': /(^|\.)(wikimedia|wikipedia)\.org$/i.test(host) ? ATLAS_UA_WIKIMEDIA : ATLAS_UA,
-          'Accept': '*/*',
-        },
+        headers: dlHeaders,
       });
       if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        for (const sc of extractSetCookies(upstream.headers)) {
+          const pair = sc.split(';')[0].trim();
+          const eq = pair.indexOf('=');
+          if (eq > 0) dlCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+        }
         await upstream.body?.cancel?.().catch(() => {});
         const loc = upstream.headers.get('location');
         if (!loc) break;
@@ -1926,21 +2049,24 @@ async function handleAtlasProxyOrFetchPost(req, res) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
     try {
+      const clientCookieRaw = sanitizeClientAtlasCookieHeader(req.headers['x-atlas-cookie']);
+      const postHeaders = {
+        'User-Agent': ATLAS_UA,
+        'Content-Type': reqCtype,
+        'Accept': 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
+        'Sec-GPC': '1',
+      };
+      if (clientCookieRaw) postHeaders['Cookie'] = clientCookieRaw;
       const upstream = await fetch(rawUrl, {
         method: 'POST',
         redirect: 'manual',
         signal: ctrl.signal,
-        headers: {
-          'User-Agent': ATLAS_UA,
-          'Content-Type': reqCtype,
-          'Accept': 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
-          'Sec-GPC': '1',
-        },
+        headers: postHeaders,
         body: payload,
       });
       const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
       const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
-      return res.json({
+      return sendCompressedJson(req, res, {
         ok: true,
         final_url: rawUrl,
         finalUrl: rawUrl,
@@ -1948,6 +2074,8 @@ async function handleAtlasProxyOrFetchPost(req, res) {
         contentType: ctype,
         elapsedMs: Date.now() - t0,
         bytes: buf.length,
+        responseHeaders: extractSafeInspectHeaders(upstream.headers),
+        setCookies: extractSetCookies(upstream.headers),
         html: decodeHtmlBufferCharset(buf, ctype),
       });
     } finally {
@@ -1976,6 +2104,7 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
     const dnsMod = await import('node:dns');
     let curUrl = rawUrl;
     let redirects = 0;
+    const assetCookies = new Map();
     while (redirects < 6) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
       if (!check.ok) {
@@ -1986,20 +2115,29 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
       try {
         const parsedAsset = new URL(curUrl);
         const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(parsedAsset.hostname);
+        const assetReqHeaders = {
+          'User-Agent': isWikimedia
+            ? 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)'
+            : ATLAS_UA,
+          'Accept': 'image/webp,image/png,image/svg+xml,image/jpeg,image/*,text/css,application/javascript,*/*;q=0.8',
+          'Referer': `${parsedAsset.origin}/`,
+          'Sec-GPC': '1',
+        };
+        if (assetCookies.size > 0) {
+          assetReqHeaders['Cookie'] = [...assetCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+        }
         const upstream = await fetch(curUrl, {
           method: 'GET',
           redirect: 'manual',
           signal: ctrl.signal,
-          headers: {
-            'User-Agent': isWikimedia
-              ? 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)'
-              : ATLAS_UA,
-            'Accept': 'image/webp,image/png,image/svg+xml,image/jpeg,image/*,text/css,application/javascript,*/*;q=0.8',
-            'Referer': `${parsedAsset.origin}/`,
-            'Sec-GPC': '1',
-          },
+          headers: assetReqHeaders,
         });
         if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+          for (const sc of extractSetCookies(upstream.headers)) {
+            const pair = sc.split(';')[0].trim();
+            const eq = pair.indexOf('=');
+            if (eq > 0) assetCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+          }
           await upstream.body?.cancel?.().catch(() => {});
           const loc = upstream.headers.get('location');
           if (!loc) break;
@@ -2018,12 +2156,16 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
           }
         }
         const isJs = ctype.startsWith('application/javascript') || ctype.startsWith('text/javascript') || ctype.startsWith('application/x-javascript');
-        res.setHeader('Content-Type', isJs ? 'text/plain; charset=utf-8' : ctype);
+        const outType = isJs ? 'text/plain; charset=utf-8' : ctype;
+        const safeHdrs = extractSafeInspectHeaders(upstream.headers);
+        res.setHeader('Content-Type', outType);
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Cache-Control', 'public, max-age=600');
         res.setHeader('X-Atlas-Asset-Bytes', String(buf.length));
-        return res.status(upstream.status).send(buf);
+        res.setHeader('X-Atlas-Upstream-Type', ctype.slice(0, 120));
+        res.setHeader('X-Atlas-Headers', encodeURIComponent(JSON.stringify(safeHdrs).slice(0, 768)));
+        return sendCompressedBuffer(req, res, buf, outType, upstream.status);
       } finally {
         clearTimeout(timer);
       }
@@ -2081,7 +2223,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
   const cacheKey = `${acceptLang.slice(0, 5)}:${q.toLowerCase()}`;
   const cached = atlasSearchCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 60_000) {
-    return res.json(cached.payload);
+    return sendCompressedJson(req, res, cached.payload);
   }
   const t0 = Date.now();
   try {
@@ -2178,7 +2320,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
       if (atlasSearchCache.size > 128) atlasSearchCache.clear();
       atlasSearchCache.set(cacheKey, { ts: Date.now(), payload });
     }
-    return res.json(payload);
+    return sendCompressedJson(req, res, payload);
   } catch (err) {
     return res.status(502).json({ ok: false, query: q, engine: 'DuckDuckGo', results: [], error: String(err?.message || err) });
   }
@@ -2361,9 +2503,43 @@ const corpHeaders = {
   },
 };
 
+// Pre-compressed `.wasm.br` / `.wasm.gz` negotiation for `/live/*.wasm` (sub-1.5MB wire size & WebAssembly.instantiateStreaming!).
+// Skips pre-compressed variants if client asks for HTTP Range (206) so partial reads stay byte-accurate.
+const livePublicDir = path.join(publicDir, 'live');
+app.use('/live', (req, res, next) => {
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || req.headers.range) {
+    return next();
+  }
+  const cleanRel = path.posix.normalize(req.path || '/').replace(/^\/+/, '');
+  if (!cleanRel.endsWith('.wasm') || cleanRel.includes('..') || cleanRel.includes('/')) {
+    return next();
+  }
+  const ae = String(req.headers['accept-encoding'] || '');
+  const basePath = path.join(livePublicDir, cleanRel);
+  const candidates = [];
+  if (ae.includes('br')) candidates.push({ ext: '.br', enc: 'br' });
+  if (ae.includes('gzip')) candidates.push({ ext: '.gz', enc: 'gzip' });
+  for (const cand of candidates) {
+    const compPath = `${basePath}${cand.ext}`;
+    if (fs.existsSync(compPath)) {
+      const hasVersion = Boolean(req.query && req.query.v);
+      res.setHeader('Content-Type', 'application/wasm');
+      res.setHeader('Content-Encoding', cand.enc);
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+      res.setHeader(
+        'Cache-Control',
+        hasVersion ? 'public, max-age=31536000, immutable' : 'public, max-age=3600'
+      );
+      return res.sendFile(compPath);
+    }
+  }
+  return next();
+});
+
 app.use(
   '/live',
-  express.static(path.join(publicDir, 'live'), {
+  express.static(livePublicDir, {
     maxAge: '1h',
     setHeaders(res, filePath) {
       if (filePath.endsWith('.wasm')) {
@@ -2371,6 +2547,7 @@ app.use(
       }
       res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
       res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('Cache-Control', 'public, max-age=3600');
     },
   })

@@ -87,11 +87,23 @@ impl FileKind {
         } else if low.ends_with(".pdf") {
             Self::Pdf
         } else if low.ends_with(".rs")
+            || low.ends_with(".aq")
             || low.ends_with(".toml")
             || low.ends_with(".json")
+            || low.ends_with(".js")
+            || low.ends_with(".jsx")
             || low.ends_with(".ts")
             || low.ends_with(".tsx")
             || low.ends_with(".py")
+            || low.ends_with(".sh")
+            || low.ends_with(".c")
+            || low.ends_with(".h")
+            || low.ends_with(".cpp")
+            || low.ends_with(".css")
+            || low.ends_with(".html")
+            || low.ends_with(".xml")
+            || low.ends_with(".yaml")
+            || low.ends_with(".yml")
             || low.ends_with(".cfg")
         {
             Self::Code
@@ -101,6 +113,7 @@ impl FileKind {
             Self::Font
         } else if low.ends_with(".zip")
             || low.ends_with(".rar")
+            || low.ends_with(".tar")
             || low.ends_with(".tar.zst")
             || low.ends_with(".7z")
             || low.ends_with(".tar.gz")
@@ -805,43 +818,58 @@ impl FilesEngine {
             false,
             0,
         );
+        let design_zip_bytes = crate::archive_studio::create_zip(
+            &[
+                crate::archive_studio::ArchiveInputFile {
+                    name: String::from("icons-mono.svg"),
+                    data: b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"9\" stroke=\"#38BDF8\" stroke-width=\"2\" fill=\"none\"/></svg>".to_vec(),
+                },
+                crate::archive_studio::ArchiveInputFile {
+                    name: String::from("palette-tokens.json"),
+                    data: b"{\n  \"theme\": \"Ammqr Liquid Glass\",\n  \"accent\": \"#0A84FF\",\n  \"surface\": \"#0F172A\"\n}\n".to_vec(),
+                },
+                crate::archive_studio::ArchiveInputFile {
+                    name: String::from("readme.md"),
+                    data: b"# Ammqr Design Assets\n\nReal Deflate-compressed archive created by `archive_studio::create_zip`.\n".to_vec(),
+                },
+            ],
+            false,
+        );
         let zip_id = eng.insert_file(
             eng.downloads_id,
             "Design-Assets.zip",
             FileKind::Archive,
-            b"PK\x03\x04AMMQR_DESIGN_ASSETS_ARCHIVE",
-            44_200_000,
+            &design_zip_bytes,
+            design_zip_bytes.len() as u64,
             "Yesterday",
             1015,
             false,
             0,
         );
-        if let Some(n) = eng.nodes.get_mut(&zip_id) {
-            n.archive_members = vec![
-                ("icons-mono.svg".into(), 18_420),
-                ("palette-tokens.json".into(), 4_210),
-                ("readme.md".into(), 6_180),
-                ("wallpaper-4k.webp".into(), 3_840_000),
-            ];
-        }
+        eng.populate_archive_members(zip_id);
+
+        let photos_rar_bytes = crate::archive_studio::create_rar5_store(&[
+            crate::archive_studio::ArchiveInputFile {
+                name: String::from("camera-notes.txt"),
+                data: b"Istanbul Bosphorus sunset - 35mm f/1.8, ISO 100, RAW + WebP.\n".to_vec(),
+            },
+            crate::archive_studio::ArchiveInputFile {
+                name: String::from("manifest.json"),
+                data: b"{\"album\":\"Photos 2026\",\"format\":\"RAR5-STORE\",\"verified\":true}\n".to_vec(),
+            },
+        ]);
         let rar_id = eng.insert_file(
             eng.downloads_id,
             "Photos-2026.rar",
             FileKind::Archive,
-            b"Rar!\x1A\x07\x01\x00AMMQR_PHOTOS_RAR5",
-            28_600_000,
+            &photos_rar_bytes,
+            photos_rar_bytes.len() as u64,
             "Nov 28",
             970,
             false,
             0,
         );
-        if let Some(n) = eng.nodes.get_mut(&rar_id) {
-            n.archive_members = vec![
-                ("istanbul-sunset.jpg".into(), 4_210_000),
-                ("desk-minimal.png".into(), 2_890_000),
-                ("camera-notes.txt".into(), 1_420),
-            ];
-        }
+        eng.populate_archive_members(rar_id);
 
         // Projects (deep tree for Miller Columns showcase!)
         let ammqr_proj = eng.insert_folder(Some(eng.projects_id), "Ammqr", false, 1 << 3);
@@ -2085,19 +2113,165 @@ impl FilesEngine {
         Some(new_id)
     }
 
-    /// Extracts a single member file out of a `.zip`/`.rar`/`.tar.zst`/`.7z` archive (`Space` Preview drag-out)!
+    /// Populates `archive_members` by inspecting the actual archive bytes (`.zip`, `.rar`, `.tar`, `.7z`).
+    pub fn populate_archive_members(&mut self, archive_id: NodeId) {
+        let Some((name, bytes)) = self
+            .nodes
+            .get(&archive_id)
+            .map(|n| (n.name.clone(), n.content.clone()))
+        else {
+            return;
+        };
+        let members = crate::archive_studio::inspect_any_archive(&name, &bytes);
+        if !members.is_empty()
+            && let Some(n) = self.nodes.get_mut(&archive_id)
+        {
+            n.archive_members = members;
+        }
+    }
+
+    fn collect_archive_inputs_rec(
+        &self,
+        nid: NodeId,
+        prefix: &str,
+        out: &mut Vec<crate::archive_studio::ArchiveInputFile>,
+        depth: u8,
+    ) {
+        if depth > 8 || out.len() >= 128 {
+            return;
+        }
+        let Some(n) = self.nodes.get(&nid) else {
+            return;
+        };
+        let rel = if prefix.is_empty() {
+            n.name.clone()
+        } else {
+            format!("{prefix}/{}", n.name)
+        };
+        if n.is_dir() {
+            let children: Vec<NodeId> = self
+                .nodes
+                .values()
+                .filter(|c| c.parent_id == Some(nid))
+                .map(|c| c.id)
+                .collect();
+            for cid in children {
+                self.collect_archive_inputs_rec(cid, &rel, out, depth + 1);
+            }
+        } else {
+            out.push(crate::archive_studio::ArchiveInputFile {
+                name: rel,
+                data: n.content.clone(),
+            });
+        }
+    }
+
+    /// Creates a REAL RFC-1951 Deflate `.zip` archive from one or more selected files/folders!
+    pub fn compress_nodes_to_zip(&mut self, ids: &[NodeId], parent_id: NodeId) -> Option<NodeId> {
+        if ids.is_empty() {
+            return None;
+        }
+        let mut inputs = Vec::new();
+        for &id in ids {
+            self.collect_archive_inputs_rec(id, "", &mut inputs, 0);
+        }
+        if inputs.is_empty() {
+            return None;
+        }
+        let base_name = if ids.len() == 1
+            && let Some(n) = self.nodes.get(&ids[0])
+        {
+            let (stem, _) = split_stem_ext(&n.name);
+            format!("{stem}.zip")
+        } else {
+            String::from("Archive.zip")
+        };
+        let zname = self.unique_name_in(parent_id, &base_name);
+        let zip_bytes = crate::archive_studio::create_zip(&inputs, false);
+        let new_id = self.insert_file(
+            parent_id,
+            &zname,
+            FileKind::Archive,
+            &zip_bytes,
+            zip_bytes.len() as u64,
+            "Today, Just now",
+            1162 + self.watch_seq,
+            false,
+            0,
+        );
+        self.populate_archive_members(new_id);
+        self.push_undo(UndoOp::CreateNodes {
+            created_ids: vec![new_id],
+            parent_id,
+        });
+        self.emit_watch(parent_id, "Archive", &format!("Created {zname} ({} files)", inputs.len()));
+        Some(new_id)
+    }
+
+    /// Extracts all real decompressed entries of a `.zip` / `.rar` / `.tar` archive into a new sibling folder!
+    pub fn extract_archive_node(&mut self, archive_id: NodeId) -> Result<(NodeId, usize), &'static str> {
+        let arch = self.nodes.get(&archive_id).ok_or("archive not found")?.clone();
+        let entries = crate::archive_studio::extract_any_archive_all(&arch.name, &arch.content)?;
+        let parent = arch.parent_id.unwrap_or(self.downloads_id);
+        let (stem, _) = split_stem_ext(&arch.name);
+        let folder_name = self.unique_name_in(parent, stem);
+        let dst_root = self.create_folder(parent, &folder_name);
+        let mut count = 0usize;
+        for (rel_path, data) in entries {
+            let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+            if segs.is_empty() {
+                continue;
+            }
+            let mut cur_dir = dst_root;
+            for dir_seg in &segs[..segs.len() - 1] {
+                if let Some(existing) = self
+                    .nodes
+                    .values()
+                    .find(|n| n.parent_id == Some(cur_dir) && n.is_dir() && n.name == *dir_seg)
+                    .map(|n| n.id)
+                {
+                    cur_dir = existing;
+                } else {
+                    cur_dir = self.insert_folder(Some(cur_dir), dir_seg, false, 0);
+                }
+            }
+            let fname = segs[segs.len() - 1];
+            let kind = FileKind::from_name(fname);
+            let final_name = self.unique_name_in(cur_dir, fname);
+            let nid = self.insert_file(
+                cur_dir,
+                &final_name,
+                kind,
+                &data,
+                data.len() as u64,
+                "Today, Just now",
+                1165 + self.watch_seq + count as u64,
+                false,
+                0,
+            );
+            if kind == FileKind::Archive {
+                self.populate_archive_members(nid);
+            }
+            count += 1;
+        }
+        self.emit_watch(parent, "Archive", &format!("Extracted {count} file(s) -> {folder_name}"));
+        Ok((dst_root, count))
+    }
+
+    /// Extracts a single real member file out of a `.zip`/`.rar`/`.tar` archive (`Space` Preview drag-out)!
     pub fn extract_archive_member(&mut self, archive_id: NodeId, member_idx: usize, dst_folder: NodeId) -> Option<NodeId> {
         let arch = self.nodes.get(&archive_id)?.clone();
-        let (mname, msize) = arch.archive_members.get(member_idx)?.clone();
-        let final_name = self.unique_name_in(dst_folder, &mname);
+        let (mname, _msize) = arch.archive_members.get(member_idx)?.clone();
+        let real_bytes = crate::archive_studio::extract_any_archive_entry(&arch.name, &arch.content, &mname).ok()?;
+        let base_leaf = mname.rsplit('/').next().unwrap_or(&mname);
+        let final_name = self.unique_name_in(dst_folder, base_leaf);
         let kind = FileKind::from_name(&final_name);
-        let body = format!("Extracted from {} -> {mname} ({msize} bytes)", arch.name);
         let new_id = self.insert_file(
             dst_folder,
             &final_name,
             kind,
-            body.as_bytes(),
-            msize.max(256),
+            &real_bytes,
+            real_bytes.len() as u64,
             "Today, Just now",
             1160 + self.watch_seq,
             false,

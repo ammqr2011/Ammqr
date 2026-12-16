@@ -272,8 +272,9 @@ pub struct FilesAppState {
     pub rename_ext: String,
     pub rename_select_all: bool,
     pub batch_rename_field: u8,
-    // Cached exact breadcrumb hitboxes & live slider drag
+    // Cached exact breadcrumb hitboxes, sidebar drop targets & live slider drag
     pub path_crumbs: std::cell::RefCell<Vec<(i32, i32, NodeId)>>,
+    pub sidebar_drop_rects: std::cell::RefCell<Vec<(i32, i32, NodeId)>>,
     pub dragging_icon_slider: bool,
     pub last_rename_box: std::cell::RefCell<Option<(i32, i32, i32, i32)>>,
     // Popovers & Overlays
@@ -325,6 +326,7 @@ impl FilesAppState {
             rename_select_all: false,
             batch_rename_field: 0,
             path_crumbs: std::cell::RefCell::new(Vec::new()),
+            sidebar_drop_rects: std::cell::RefCell::new(Vec::new()),
             dragging_icon_slider: false,
             last_rename_box: std::cell::RefCell::new(None),
             ctx_menu: FilesContextMenu {
@@ -1380,6 +1382,8 @@ impl FilesAppState {
         let min_y = wy + 46;
         let max_y = wy + wh - 10;
         let mut sy = wy + 52 - self.sidebar_scroll;
+        self.sidebar_drop_rects.borrow_mut().clear();
+        let drag_target = self.drag.as_ref().filter(|d| d.moved).and_then(|d| d.hover_target);
 
         let draw_sec_hdr = |fb: &mut [u8; FB_LEN], text: &mut TextEngine, y: i32, title: &str, open: bool, extra: Option<&str>| {
             if y < min_y || y + 16 > max_y {
@@ -1414,9 +1418,16 @@ impl FilesAppState {
             ];
             for (lbl, src, sym) in favs {
                 if sy >= min_y && sy + 26 <= max_y {
+                    if let PaneSource::Folder(fid) = src {
+                        self.sidebar_drop_rects.borrow_mut().push((sy, sy + 26, fid));
+                    }
                     let active = *active_src == src;
                     let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
-                    if active {
+                    let is_drop = matches!(src, PaneSource::Folder(fid) if drag_target == Some(fid));
+                    if is_drop {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent, 52);
+                        draw_rounded_border(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent, 240);
+                    } else if active {
                         fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
                     } else if hovered {
                         fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
@@ -1481,9 +1492,14 @@ impl FilesAppState {
         if self.loc_open {
             for loc in &self.engine.locations {
                 if sy >= min_y && sy + 26 <= max_y {
+                    self.sidebar_drop_rects.borrow_mut().push((sy, sy + 26, loc.root_node));
                     let active = *active_src == PaneSource::Folder(loc.root_node);
                     let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
-                    if active {
+                    let is_drop = drag_target == Some(loc.root_node);
+                    if is_drop {
+                        fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent, 52);
+                        draw_rounded_border(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent, 240);
+                    } else if active {
                         fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
                     } else if hovered {
                         fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
@@ -1530,10 +1546,15 @@ impl FilesAppState {
         }
         sy += 6;
         if sy >= min_y && sy + 26 <= max_y {
+            self.sidebar_drop_rects.borrow_mut().push((sy, sy + 26, self.engine.trash_id));
             let trash_src = PaneSource::Folder(self.engine.trash_id);
             let active = *active_src == trash_src;
             let hovered = (wx + 10..=wx + SIDEBAR_W - 10).contains(&self.mouse_x) && (sy..=sy + 26).contains(&self.mouse_y);
-            if active {
+            let is_drop = drag_target == Some(self.engine.trash_id);
+            if is_drop {
+                fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.status_red, 56);
+                draw_rounded_border(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.status_red, 240);
+            } else if active {
                 fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(16));
             } else if hovered {
                 fill_rounded_rect(fb, wx + 10, sy, SIDEBAR_W - 20, 26, 8.0, pal.card_hover, 210);
@@ -2028,7 +2049,12 @@ impl FilesAppState {
             let selected = pane.selected_ids.contains(&nid);
             let hovered = (cx + 6..=cx + actual_cell_w - 6).contains(&self.mouse_x)
                 && (cy - 4..=cy + cell_h - 12).contains(&self.mouse_y);
-            if selected {
+            let is_drop = node.is_dir()
+                && self.drag.as_ref().is_some_and(|d| d.moved && d.hover_target == Some(nid));
+            if is_drop {
+                fill_rounded_rect(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.accent, 52);
+                draw_rounded_border(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.accent, 245);
+            } else if selected {
                 if is_active {
                     fill_rounded_rect(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
                     draw_rounded_border(fb, cx + 6, cy - 4, actual_cell_w - 12, cell_h - 8, 10.0, pal.accent, if pal.is_light { 165 } else { 135 });
@@ -2219,7 +2245,12 @@ impl FilesAppState {
             let ry = py + 28 + (vi as i32) * row_h;
             let sel = pane.selected_ids.contains(&r.node_id);
             let hov = (px + 8..=px + pw - 12).contains(&self.mouse_x) && (ry..=ry + row_h - 2).contains(&self.mouse_y);
-            if sel {
+            let is_drop = r.is_dir
+                && self.drag.as_ref().is_some_and(|d| d.moved && d.hover_target == Some(r.node_id));
+            if is_drop {
+                fill_rounded_rect(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.accent, 54);
+                draw_rounded_border(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.accent, 245);
+            } else if sel {
                 if is_active {
                     fill_rounded_rect(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.accent_soft, pal.accent_soft_alpha.saturating_add(24));
                     draw_rounded_border(fb, px + 8, ry, pw - 20, row_h - 2, 7.0, pal.accent, if pal.is_light { 150 } else { 120 });
@@ -4149,13 +4180,17 @@ impl FilesAppState {
             self.last_click_node = Some(nid);
             self.last_click_ms = tick_ms;
             let sel = &mut self.cur_tab_mut().panes[pane_idx].selected_ids;
-            sel.clear();
-            sel.push(nid);
+            let already_multi = sel.len() > 1 && sel.contains(&nid);
+            if !already_multi || is_double {
+                sel.clear();
+                sel.push(nid);
+            }
+            let drag_ids = sel.clone();
             if is_double {
                 return self.activate_node(nid);
             }
             self.drag = Some(DragState {
-                node_ids: vec![nid],
+                node_ids: drag_ids,
                 origin_x: screen_x,
                 origin_y: screen_y,
                 moved: false,
@@ -4495,12 +4530,19 @@ impl FilesAppState {
                 return Some(act);
             } else if (118..=142).contains(&ry) {
                 self.ctx_menu.open = false;
+                let ids = if sel.is_empty() { vec![nid] } else { sel };
                 if let Some(n) = self.engine.nodes.get(&nid).cloned() {
                     let parent = n.parent_id.unwrap_or(self.engine.documents_id);
-                    let (stem, _) = split_stem_ext(&n.name);
-                    let zname = format!("{stem}.zip");
-                    let _ = self.engine.terminal_create_file(parent, &zname, b"PK\x03\x04AMMQR_ZIP");
-                    act.toast = Some(format!("Created “{zname}”"));
+                    if let Some(zid) = self.engine.compress_nodes_to_zip(&ids, parent)
+                        && let Some(zn) = self.engine.nodes.get(&zid)
+                    {
+                        act.toast = Some(format!(
+                            "Compressed {} item(s) -> “{}” ({})",
+                            ids.len(),
+                            zn.name,
+                            zn.format_size()
+                        ));
+                    }
                 }
                 return Some(act);
             } else if (144..=168).contains(&ry) {
@@ -4674,10 +4716,27 @@ impl FilesAppState {
                 }
             }
             FileKind::Archive => {
-                let (stem, _) = split_stem_ext(&node.name);
-                let parent = node.parent_id.unwrap_or(self.engine.downloads_id);
-                let _ = self.engine.create_folder(parent, stem);
-                act.toast = Some(format!("Extracted “{stem}”"));
+                match self.engine.extract_archive_node(nid) {
+                    Ok((folder_id, count)) => {
+                        let fname = self
+                            .engine
+                            .nodes
+                            .get(&folder_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| String::from("Extracted"));
+                        self.open_folder_direct(folder_id);
+                        act.toast = Some(format!("Extracted {count} file(s) -> “{fname}”"));
+                    }
+                    Err("7z_bottle_required") => {
+                        self.engine.populate_archive_members(nid);
+                        self.open_space_preview_for(nid);
+                        act.toast = Some(String::from("7z archive inspected — use 7-Zip File Manager (Bottles) for LZMA2 extraction"));
+                    }
+                    Err(e) => {
+                        self.open_space_preview_for(nid);
+                        act.toast = Some(format!("Archive inspect: {e}"));
+                    }
+                }
             }
             FileKind::Code => {
                 if let Some((mid, rpath)) = self.remote_node_map.get(&nid).cloned() {
@@ -5156,8 +5215,8 @@ impl FilesAppState {
             }
         }
 
-        // Spring-loaded tab hover tracking & 5px drag activation threshold
-        if let Some(ref mut dg) = self.drag {
+        // Spring-loaded tab hover tracking, 5px drag threshold, and real drop-target resolution (Sidebar / Breadcrumbs / Same-Pane Folders / Dual Pane!)
+        let drag_moved = if let Some(ref mut dg) = self.drag {
             if !dg.moved
                 && ((screen_x - dg.origin_x).abs() > 5 || (screen_y - dg.origin_y).abs() > 5)
             {
@@ -5178,6 +5237,69 @@ impl FilesAppState {
                     dg.hover_tab = None;
                 }
             }
+            dg.moved
+        } else {
+            false
+        };
+
+        if drag_moved {
+            let drag_ids = self.drag.as_ref().map(|d| d.node_ids.clone()).unwrap_or_default();
+            let rx = screen_x - wx;
+            let ry = screen_y - wy;
+            let main_w = ww - SIDEBAR_W - 2;
+            let mx = rx - (SIDEBAR_W + 1);
+            let mut resolved_target: Option<NodeId> = None;
+
+            // 1. Sidebar Favorites / Locations / Trash drop targets
+            if (8..=SIDEBAR_W - 8).contains(&rx) {
+                resolved_target = self
+                    .sidebar_drop_rects
+                    .borrow()
+                    .iter()
+                    .find(|(y0, y1, _)| screen_y >= *y0 && screen_y <= *y1)
+                    .map(|(_, _, fid)| *fid);
+            }
+            // 2. Specific Bottom Path Bar breadcrumb drop target
+            else if mx >= 0 && mx <= main_w && ry >= wh - PATHBAR_H && ry <= wh {
+                resolved_target = self
+                    .path_crumbs
+                    .borrow()
+                    .iter()
+                    .find(|(x0, x1, _)| (x0 - 4..=x1 + 4).contains(&mx))
+                    .map(|(_, _, cid)| *cid);
+            }
+            // 3. Same-pane hovered folder item OR opposite Dual-Pane folder
+            else if mx >= 0 && mx <= main_w && ry > self.content_top() && ry < wh - PATHBAR_H {
+                let y_cursor = self.content_top();
+                let stage_h = (wh - PATHBAR_H - y_cursor).max(80);
+                let (pane_idx, pane_x, pane_w, local_y_off) = if self.cur_tab().dual_pane {
+                    let half_w = (main_w - 1) / 2;
+                    if mx < half_w {
+                        (0, 0, half_w, 24)
+                    } else {
+                        (1, half_w + 1, main_w - half_w - 1, 24)
+                    }
+                } else {
+                    (self.cur_tab().active_pane, 0, main_w, 0)
+                };
+                let pmx = mx - pane_x;
+                let pmy = ry - y_cursor - local_y_off;
+                if let Some(hit_id) = self.hit_test_pane(pane_idx, pmx, pmy, pane_w, stage_h - local_y_off, 0)
+                    && !drag_ids.contains(&hit_id)
+                    && self.engine.nodes.get(&hit_id).is_some_and(|n| n.is_dir())
+                {
+                    resolved_target = Some(hit_id);
+                } else if self.cur_tab().dual_pane && pane_idx != self.cur_tab().active_pane {
+                    resolved_target = Some(self.active_folder_id(pane_idx));
+                }
+            }
+
+            if let Some(ref mut dg) = self.drag
+                && dg.hover_target != resolved_target
+            {
+                dg.hover_target = resolved_target;
+                dg.hover_ms = 0;
+            }
         }
     }
 
@@ -5187,7 +5309,7 @@ impl FilesAppState {
         self.marquee_start = None;
         self.marquee_cur = None;
 
-        // Complete drag-and-drop onto Dual Pane opposite side OR Bottom Path Bar ancestor (strictly inside window bounds!)
+        // Complete drag-and-drop onto Sidebar folder/Trash, Same-Pane subfolder, Path Bar breadcrumb, OR Dual Pane!
         if let Some(dg) = self.drag.take()
             && dg.moved
         {
@@ -5195,36 +5317,40 @@ impl FilesAppState {
             let ry = screen_y - wy;
             let main_w = ww - SIDEBAR_W - 2;
             let mx = rx - (SIDEBAR_W + 1);
-            if mx >= 0 && mx <= main_w && ry >= wh - PATHBAR_H && ry <= wh {
-                if let PaneSource::Folder(fid) = self.cur_tab().active().source {
-                    let chain = self.engine.path_chain(fid);
-                    if chain.len() >= 2 {
-                        let parent_id = chain[chain.len() - 2].0;
-                        let (ok, conf) = self.engine.transfer_items(&dg.node_ids, parent_id, true);
-                        if conf > 0 {
-                            self.close_popovers_for_modal();
-                            self.overlay = Some(FilesOverlay::ConflictDialog { apply_to_all: false });
-                        } else if ok > 0 {
-                            act.toast = Some(format!("Moved {ok} item(s) to parent folder"));
+            let mut drop_dst = dg.hover_target;
+            if drop_dst.is_none() && mx >= 0 && mx <= main_w && ry >= wh - PATHBAR_H && ry <= wh {
+                drop_dst = self
+                    .path_crumbs
+                    .borrow()
+                    .iter()
+                    .find(|(x0, x1, _)| (x0 - 4..=x1 + 4).contains(&mx))
+                    .map(|(_, _, cid)| *cid)
+                    .or_else(|| {
+                        if let PaneSource::Folder(fid) = self.cur_tab().active().source {
+                            let chain = self.engine.path_chain(fid);
+                            if chain.len() >= 2 { Some(chain[chain.len() - 2].0) } else { None }
+                        } else {
+                            None
                         }
-                    }
-                }
-            } else if self.cur_tab().dual_pane
-                && mx >= 0
-                && mx <= main_w
-                && ry > self.content_top()
-                && ry < wh - PATHBAR_H
-            {
-                let half_w = (main_w - 1) / 2;
-                let dst_pane = if mx < half_w { 0 } else { 1 };
-                if dst_pane != self.cur_tab().active_pane {
-                    let dst_fid = self.active_folder_id(dst_pane);
-                    let (ok, conf) = self.engine.transfer_items(&dg.node_ids, dst_fid, true);
+                    });
+            }
+            if let Some(dst_id) = drop_dst {
+                if dst_id == self.engine.trash_id {
+                    self.engine.move_to_trash(&dg.node_ids);
+                    act.toast = Some(format!("Moved {} item(s) to Trash", dg.node_ids.len()));
+                } else if !dg.node_ids.contains(&dst_id) {
+                    let dst_name = self
+                        .engine
+                        .nodes
+                        .get(&dst_id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| String::from("folder"));
+                    let (ok, conf) = self.engine.transfer_items(&dg.node_ids, dst_id, true);
                     if conf > 0 {
                         self.close_popovers_for_modal();
                         self.overlay = Some(FilesOverlay::ConflictDialog { apply_to_all: false });
                     } else if ok > 0 {
-                        act.toast = Some(format!("Moved {ok} item(s) across panes"));
+                        act.toast = Some(format!("Moved {ok} item(s) -> “{dst_name}”"));
                     }
                 }
             }

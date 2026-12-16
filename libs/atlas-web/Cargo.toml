@@ -9,14 +9,18 @@ description = "Standards HTML5 (html5ever), CSS3 (cssparser), W3C Flex/Grid/Bloc
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["native-raster"]
+native-raster = ["dep:tiny-skia", "dep:resvg", "dep:image"]
+
 [dependencies]
 taffy = { version = "0.7", default-features = false, features = ["alloc", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
-tiny-skia = { version = "0.11", default-features = false, features = ["no-std-float", "simd"] }
+tiny-skia = { version = "0.11", optional = true, default-features = false, features = ["no-std-float", "simd"] }
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 html5ever = "0.29"
 markup5ever = "0.14"
 tendril = "0.4"
 cssparser = "0.34"
-resvg = { version = "0.45", default-features = false, features = ["text", "raster-images"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+resvg = { version = "0.45", optional = true, default-features = false, features = ["raster-images"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }

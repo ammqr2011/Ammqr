@@ -38,6 +38,16 @@ static ESSENTIAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECLAIMABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static TEMPORARY_BYTES: AtomicU64 = AtomicU64::new(0);
 static COMPRESSED_BYTES: AtomicU64 = AtomicU64::new(0);
+static FB_BACKBUF_PHYS: AtomicU64 = AtomicU64::new(0);
+static FB_BACKBUF_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the AMA-PMM reserved contiguous physical shadow backbuffer `(phys, bytes)`
+/// sized to hold the active UEFI GOP framebuffer (up to 4K 3840x2160) outside the 4 MiB heap.
+pub fn fb_backbuffer_region() -> Option<(u64, usize)> {
+    let p = FB_BACKBUF_PHYS.load(Ordering::Acquire);
+    let len = FB_BACKBUF_LEN.load(Ordering::Acquire) as usize;
+    if p != 0 && len >= 4096 { Some((p, len)) } else { None }
+}
 
 /// Initializes AMA physical frame allocator and 4 MiB kernel slab/heap arena.
 pub fn init(boot: &BootInfo) {
@@ -56,13 +66,56 @@ pub fn init(boot: &BootInfo) {
     }
     min_usable &= !0xFFF;
 
+    // Carve an exclusive contiguous physical shadow backbuffer directly from the Limine
+    // memory map (outside the 4 MiB kernel heap!) so 1280x800 / 1080p / 4K GOP never OOM panics.
+    let want_fb_bytes = boot
+        .framebuffer
+        .map(|fb| {
+            let raw = (fb.width as u64)
+                .saturating_mul(fb.height as u64)
+                .saturating_mul(4);
+            let aligned = raw.div_ceil(4096).saturating_mul(4096);
+            aligned.min(64 * 1024 * 1024)
+        })
+        .unwrap_or(0);
+    let mut reserved_fb: Option<(u64, u64)> = None;
+    if want_fb_bytes > 0 {
+        for r in boot.memory_map() {
+            if r.kind == MemoryKind::Usable {
+                let start = r.base.max(min_usable).div_ceil(4096).saturating_mul(4096);
+                let end = r.base.saturating_add(r.length) & !0xFFF;
+                if end > start && (end - start) >= want_fb_bytes.saturating_add(16 * 1024 * 1024) {
+                    let bb_start = end - want_fb_bytes;
+                    reserved_fb = Some((bb_start, want_fb_bytes));
+                    FB_BACKBUF_PHYS.store(bb_start, Ordering::Release);
+                    FB_BACKBUF_LEN.store(want_fb_bytes, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    }
+
     {
         let mut pmm = PMM.lock_checked();
         pmm.init(min_usable, boot.total_ram_bytes.max(64 * 1024 * 1024));
         for r in boot.memory_map() {
             if r.kind == MemoryKind::Usable {
                 let start = r.base.max(min_usable);
-                let end = r.base.saturating_add(r.length);
+                let mut end = r.base.saturating_add(r.length);
+                if let Some((bb_start, bb_len)) = reserved_fb {
+                    let bb_end = bb_start.saturating_add(bb_len);
+                    if bb_start >= start && bb_end <= end {
+                        if bb_start > start {
+                            pmm.add_usable_region(start, bb_start - start);
+                        }
+                        if end > bb_end {
+                            pmm.add_usable_region(bb_end, end - bb_end);
+                        }
+                        continue;
+                    } else if bb_start < end && bb_end > start {
+                        end = bb_start.min(end);
+                    }
+                }
                 if end > start {
                     pmm.add_usable_region(start, end - start);
                 }

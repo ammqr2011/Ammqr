@@ -198,16 +198,44 @@ pub struct SyntaxHighlighter;
 
 impl SyntaxHighlighter {
     pub fn tokenize_line(line: &str) -> Vec<(String, TokenKind)> {
+        Self::tokenize_line_for("main.rs", line)
+    }
+
+    /// Language-aware syntax tokenizer supporting Rust (`.rs`), Ammqr (`.aq`), JS/TS (`.js/.ts/.tsx`),
+    /// Python (`.py`), JSON (`.json`), TOML (`.toml`), Shell (`.sh`), and Markdown (`.md`).
+    pub fn tokenize_line_for(filename: &str, line: &str) -> Vec<(String, TokenKind)> {
+        let low = filename.to_ascii_lowercase();
+        let is_py = low.ends_with(".py");
+        let is_sh = low.ends_with(".sh");
+        let is_js = low.ends_with(".js") || low.ends_with(".jsx") || low.ends_with(".ts") || low.ends_with(".tsx");
+        let is_json = low.ends_with(".json");
+        let is_toml = low.ends_with(".toml") || low.ends_with(".cfg");
+        let is_md = low.ends_with(".md");
+        let hash_comment = is_py || is_sh || is_toml;
+
         let trimmed = line.trim_start();
-        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        if is_md {
+            if trimmed.starts_with('#') {
+                return vec![(line.to_string(), TokenKind::Keyword)];
+            }
+            if trimmed.starts_with("```") {
+                return vec![(line.to_string(), TokenKind::Accent)];
+            }
+        }
+        if trimmed.starts_with("//") || (hash_comment && trimmed.starts_with('#')) {
             return vec![(line.to_string(), TokenKind::Comment)];
         }
+        if is_toml && trimmed.starts_with('[') && trimmed.ends_with(']') {
+            return vec![(line.to_string(), TokenKind::TypeName)];
+        }
+
         let mut out = Vec::new();
         let bytes = line.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            if b == b'"' {
+            if b == b'"' || b == b'\'' || (is_js && b == b'`') {
+                let q = b;
                 let start = i;
                 i += 1;
                 while i < bytes.len() {
@@ -215,14 +243,31 @@ impl SyntaxHighlighter {
                         i += 2;
                         continue;
                     }
-                    if bytes[i] == b'"' {
+                    if bytes[i] == q {
                         i += 1;
                         break;
                     }
                     i += 1;
                 }
-                out.push((line[start..i].to_string(), TokenKind::StringLit));
+                let tok = &line[start..i];
+                let kind = if is_json && line[i..].trim_start().starts_with(':') {
+                    TokenKind::TypeName
+                } else {
+                    TokenKind::StringLit
+                };
+                out.push((tok.to_string(), kind));
             } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out.push((line[i..].to_string(), TokenKind::Comment));
+                break;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                let start = i;
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.push((line[start..i].to_string(), TokenKind::Comment));
+            } else if hash_comment && b == b'#' {
                 out.push((line[i..].to_string(), TokenKind::Comment));
                 break;
             } else if b.is_ascii_alphabetic() || b == b'_' {
@@ -233,17 +278,47 @@ impl SyntaxHighlighter {
                     i += 1;
                 }
                 let word = &line[start..i];
-                let kind = if matches!(
-                    word,
-                    "fn" | "pub" | "let" | "mut" | "struct" | "enum" | "impl" | "match" | "if"
-                        | "else" | "for" | "in" | "use" | "const" | "return" | "true" | "false"
-                        | "mod" | "while" | "unsafe" | "forbid"
-                ) {
+                let is_kw = if is_py {
+                    matches!(
+                        word,
+                        "def" | "class" | "import" | "from" | "as" | "if" | "elif" | "else"
+                            | "for" | "in" | "while" | "return" | "try" | "except" | "with"
+                            | "True" | "False" | "None" | "and" | "or" | "not" | "pass" | "yield" | "async" | "await"
+                    )
+                } else if is_js {
+                    matches!(
+                        word,
+                        "function" | "const" | "let" | "var" | "return" | "if" | "else" | "for"
+                            | "while" | "try" | "catch" | "throw" | "class" | "new" | "import"
+                            | "export" | "default" | "async" | "await" | "true" | "false" | "null"
+                            | "undefined" | "typeof" | "interface" | "type"
+                    )
+                } else if is_sh {
+                    matches!(
+                        word,
+                        "if" | "then" | "else" | "fi" | "for" | "in" | "do" | "done" | "while"
+                            | "case" | "esac" | "export" | "local" | "echo" | "cd" | "ls" | "cat"
+                    )
+                } else if is_json || is_toml {
+                    matches!(word, "true" | "false" | "null")
+                } else {
+                    matches!(
+                        word,
+                        "fn" | "pub" | "let" | "mut" | "struct" | "enum" | "impl" | "match" | "if"
+                            | "else" | "for" | "in" | "use" | "const" | "return" | "true" | "false"
+                            | "mod" | "while" | "unsafe" | "forbid" | "loop" | "break" | "continue"
+                            | "trait" | "where" | "async" | "await" | "type" | "static"
+                    )
+                };
+                let kind = if is_kw {
                     TokenKind::Keyword
                 } else if word.ends_with('!') {
                     TokenKind::Accent
                 } else if word.as_bytes()[0].is_ascii_uppercase()
-                    || matches!(word, "u8" | "u16" | "u32" | "u64" | "i32" | "i64" | "usize" | "bool" | "str")
+                    || matches!(
+                        word,
+                        "u8" | "u16" | "u32" | "u64" | "i32" | "i64" | "f32" | "f64" | "usize" | "bool" | "str" | "int" | "float" | "string" | "number" | "boolean"
+                    )
                 {
                     TokenKind::TypeName
                 } else {
@@ -265,7 +340,10 @@ impl SyntaxHighlighter {
                     && !bytes[i].is_ascii_alphanumeric()
                     && bytes[i] != b'_'
                     && bytes[i] != b'"'
-                    && !(bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+                    && bytes[i] != b'\''
+                    && !(is_js && bytes[i] == b'`')
+                    && !(hash_comment && bytes[i] == b'#')
+                    && !(bytes[i] == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'))
                 {
                     i += 1;
                 }

@@ -8,9 +8,11 @@ mod iso;
 
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ammqr_core::crypto::Sha256;
@@ -559,6 +561,7 @@ fn build_qemu_ci_cmd(
                 "-device", "e1000,netdev=net1,mac=52:54:00:aa:bb:10",
                 "-device", "qemu-xhci,id=xhci",
                 "-device", "virtio-gpu-pci",
+                "-device", "virtio-keyboard-pci",
                 "-device", "virtio-tablet-pci",
                 "-device", "intel-hda",
             ]);
@@ -593,6 +596,7 @@ fn build_qemu_ci_cmd(
                 "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:02",
                 "-device", "qemu-xhci,id=xhci",
                 "-device", "virtio-gpu-pci",
+                "-device", "virtio-keyboard-pci",
                 "-device", "virtio-tablet-pci",
                 "-device", "intel-hda",
             ]);
@@ -664,15 +668,163 @@ fn test_qemu_boot(root: &Path, arch: Arch, release: bool) {
     println!("[qemu:{}] REAL 2-REBOOT NVME PERSISTENCE (AQFS3 + SYSCONF + SHADOW) VERIFIED!", arch.name());
 }
 
-fn test_qemu_iso(arch: Arch, iso_path: &Path) {
+fn create_protected_mbr_dummy_disk(root: &Path, arch: Arch) -> (PathBuf, Vec<u8>) {
+    let p = root
+        .join("target")
+        .join(format!("ammqr-mbr-protect-{}.img", arch.name()));
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    buf[0..24].copy_from_slice(b"PROTECT_ME_USER_MBR_DISK");
+    buf[446 + 4] = 0x07; // Simulated NTFS / user partition
+    buf[510] = 0x55;
+    buf[511] = 0xAA;
+    buf[512..520].copy_from_slice(b"EFI PART");
+    fs::write(&p, &buf).expect("write protected MBR dummy disk");
+    (p, buf)
+}
+
+fn verify_desktop_boot_and_optional_screendump(
+    mut cmd: Command,
+    label: &str,
+    monitor_port: Option<u16>,
+    screendump_ppm: Option<&Path>,
+    expect_safe_ramdisk: bool,
+) -> String {
+    println!("[qemu:{label}] Booting Hybrid ISO Desktop...");
+    let start = Instant::now();
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("failed to spawn qemu for {label}: {e}"));
+    let mut stdout = child.stdout.take().expect("capture qemu stdout");
+
+    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let log_clone = Arc::clone(&log_buf);
+    let reader_handle = std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut g) = log_clone.lock() {
+                g.extend_from_slice(&chunk[..n]);
+            }
+        }
+    });
+
+    let timeout = Duration::from_secs(90);
+    let mut desktop_ready = false;
+    let wait_marker = if screendump_ppm.is_some() {
+        "AMMQR_V11_FAST_DESKTOP_PAINTED"
+    } else {
+        "AMMQR_V11_FAST_DESKTOP_READY"
+    };
+    while start.elapsed() < timeout {
+        if let Ok(g) = log_buf.lock() {
+            let text = String::from_utf8_lossy(&g);
+            if text.contains(wait_marker) {
+                desktop_ready = true;
+                break;
+            }
+            if text.contains("[PANIC]") || text.contains("[FATAL]") {
+                break;
+            }
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    if desktop_ready {
+        // Allow initial bare-metal desktop frame to finish painting into UEFI GOP VRAM
+        std::thread::sleep(Duration::from_millis(1200));
+        if let (Some(port), Some(ppm_path)) = (monitor_port, screendump_ppm) {
+            if let Some(parent) = ppm_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let ppm_str = ppm_path.to_string_lossy().replace('\\', "/");
+            if let Ok(mut sock) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = writeln!(sock, "screendump {ppm_str}");
+                let _ = sock.flush();
+                std::thread::sleep(Duration::from_millis(700));
+                let _ = writeln!(sock, "quit");
+                let _ = sock.flush();
+            }
+        }
+    }
+
+    // Give QEMU up to 2s to exit cleanly after monitor quit, otherwise terminate
+    let quit_t0 = Instant::now();
+    while quit_t0.elapsed() < Duration::from_secs(2) {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader_handle.join();
+
+    let text = {
+        let g = log_buf.lock().unwrap();
+        String::from_utf8_lossy(&g).into_owned()
+    };
+    let elapsed = start.elapsed();
+
+    assert!(
+        !text.contains("[PANIC]") && !text.contains("[FATAL]"),
+        "[qemu:{label}] Kernel panicked/faulted during ISO desktop boot!\n--- SERIAL ---\n{text}"
+    );
+    assert!(
+        desktop_ready,
+        "[qemu:{label}] Did not reach AMMQR_V11_FAST_DESKTOP_READY within {}s!\n--- SERIAL ---\n{text}",
+        timeout.as_secs()
+    );
+    if expect_safe_ramdisk {
+        assert!(
+            text.contains("LIVE_ISO_SAFE_RAMDISK"),
+            "[qemu:{label}] Missing LIVE_ISO_SAFE_RAMDISK non-destructive protection marker!\n--- SERIAL ---\n{text}"
+        );
+    }
+    if let Some(ppm_path) = screendump_ppm {
+        let raw = fs::read(ppm_path)
+            .unwrap_or_else(|e| panic!("[qemu:{label}] Screendump {} missing: {e}", ppm_path.display()));
+        assert!(raw.starts_with(b"P6\n"), "[qemu:{label}] Screendump is not valid binary PPM");
+        let non_zero = raw.iter().skip(20).filter(|&&b| b != 0).count();
+        assert!(
+            non_zero > 5000,
+            "[qemu:{label}] Screendump appears blank/black ({non_zero} non-zero bytes)!"
+        );
+        println!(
+            "[qemu:{label}] PASS DESKTOP BOOT + SCREENDUMP ({} KiB, {:.2}s)",
+            raw.len() / 1024,
+            elapsed.as_secs_f32()
+        );
+    } else {
+        println!("[qemu:{label}] PASS DESKTOP BOOT ({:.2}s)", elapsed.as_secs_f32());
+    }
+    text
+}
+
+fn test_qemu_iso(root: &Path, arch: Arch, iso_path: &Path) {
     let qemu = find_qemu(arch.qemu_bin());
     let fw = find_edk2(arch.edk2_code());
     let iso_str = iso_path.to_string_lossy().replace('\\', "/");
+    let (mbr_disk, mbr_before) = create_protected_mbr_dummy_disk(root, arch);
+    let mbr_str = mbr_disk.to_string_lossy().replace('\\', "/");
+    let mon_port: u16 = match arch {
+        Arch::X86_64 => 45411,
+        Arch::AArch64 => 45412,
+    };
+    let ppm_path = root
+        .join("target")
+        .join("release-artifacts")
+        .join(format!("qemu-desktop-{}.ppm", arch.release_arch_tag()));
 
-    let mut cmd = Command::new(&qemu);
+    // 1. Optical CD-ROM UEFI Boot + Protected MBR Disk Safety + Screendump Proof
+    let mut cd_cmd = Command::new(&qemu);
     match arch {
         Arch::X86_64 => {
-            cmd.args([
+            cd_cmd.args([
                 "-M", "q35",
                 "-cpu", "qemu64,+pcid,+invpcid,+smep,+smap,+umip",
                 "-m", "512M",
@@ -680,17 +832,20 @@ fn test_qemu_iso(arch: Arch, iso_path: &Path) {
                 "-display", "none",
                 "-serial", "stdio",
                 "-no-reboot",
-                "-no-shutdown",
-                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
                 "-netdev", "user,id=net0",
                 "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:01",
+                "-device", "virtio-tablet-pci",
             ]);
-            cmd.arg("-drive")
+            cd_cmd.arg("-monitor").arg(format!("tcp:127.0.0.1:{mon_port},server,nowait"));
+            cd_cmd.arg("-drive")
                 .arg(format!("if=pflash,format=raw,readonly=on,file={}", fw.display()));
-            cmd.arg("-cdrom").arg(&iso_str);
+            cd_cmd.arg("-cdrom").arg(&iso_str);
+            cd_cmd.arg("-drive")
+                .arg(format!("if=none,id=prot0,format=raw,file={mbr_str}"));
+            cd_cmd.args(["-device", "nvme,drive=prot0,serial=PROTECT-MBR"]);
         }
         Arch::AArch64 => {
-            cmd.args([
+            cd_cmd.args([
                 "-M", "virt",
                 "-cpu", "cortex-a72",
                 "-m", "512M",
@@ -698,17 +853,86 @@ fn test_qemu_iso(arch: Arch, iso_path: &Path) {
                 "-display", "none",
                 "-serial", "stdio",
                 "-no-reboot",
+                "-device", "ramfb",
+                "-device", "virtio-scsi-pci,id=scsi0",
+                "-device", "virtio-keyboard-pci",
+                "-device", "virtio-tablet-pci",
+                "-netdev", "user,id=net0",
+                "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:02",
+            ]);
+            cd_cmd.arg("-monitor").arg(format!("tcp:127.0.0.1:{mon_port},server,nowait"));
+            cd_cmd.arg("-bios").arg(&fw);
+            cd_cmd.arg("-drive")
+                .arg(format!("if=none,id=cd0,media=cdrom,readonly=on,file={iso_str}"));
+            cd_cmd.args(["-device", "scsi-cd,bus=scsi0.0,drive=cd0"]);
+            cd_cmd.arg("-drive")
+                .arg(format!("if=none,id=prot0,format=raw,file={mbr_str}"));
+            cd_cmd.args(["-device", "nvme,drive=prot0,serial=PROTECT-MBR"]);
+        }
+    }
+    let _ = verify_desktop_boot_and_optional_screendump(
+        cd_cmd,
+        &format!("{}-iso-cdrom", arch.name()),
+        Some(mon_port),
+        Some(&ppm_path),
+        true,
+    );
+    let mbr_after = fs::read(&mbr_disk).expect("read protected MBR disk after live boot");
+    assert_eq!(
+        mbr_before, mbr_after,
+        "[qemu:{}-iso-cdrom] FATAL: Live ISO modified a non-AQFS MBR/GPT disk!",
+        arch.name()
+    );
+    println!("[qemu:{}-iso-cdrom] NON-DESTRUCTIVE MBR/GPT DISK PROTECTION VERIFIED (0 bytes touched)!", arch.name());
+
+    // 2. Raw USB Hybrid GPT UEFI Boot Proof (`-drive format=raw` simulating `dd` USB flash drive!)
+    let mut usb_cmd = Command::new(&qemu);
+    match arch {
+        Arch::X86_64 => {
+            usb_cmd.args([
+                "-M", "q35",
+                "-cpu", "qemu64,+pcid,+invpcid,+smep,+smap,+umip",
+                "-m", "512M",
+                "-smp", "2",
+                "-display", "none",
+                "-serial", "stdio",
+                "-no-reboot",
+                "-netdev", "user,id=net0",
+                "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:01",
+            ]);
+            usb_cmd.arg("-drive")
+                .arg(format!("if=pflash,format=raw,readonly=on,file={}", fw.display()));
+            usb_cmd.arg("-drive")
+                .arg(format!("if=none,id=usbiso,format=raw,readonly=on,file={iso_str}"));
+            usb_cmd.args(["-device", "virtio-blk-pci,drive=usbiso"]);
+        }
+        Arch::AArch64 => {
+            usb_cmd.args([
+                "-M", "virt",
+                "-cpu", "cortex-a72",
+                "-m", "512M",
+                "-smp", "2",
+                "-display", "none",
+                "-serial", "stdio",
+                "-no-reboot",
+                "-device", "ramfb",
                 "-device", "virtio-scsi-pci,id=scsi0",
                 "-netdev", "user,id=net0",
                 "-device", "virtio-net-pci,netdev=net0,mac=52:54:00:aa:bb:02",
             ]);
-            cmd.arg("-bios").arg(&fw);
-            cmd.arg("-drive")
-                .arg(format!("if=none,id=cd0,media=cdrom,readonly=on,file={iso_str}"));
-            cmd.args(["-device", "scsi-cd,bus=scsi0.0,drive=cd0"]);
+            usb_cmd.arg("-bios").arg(&fw);
+            usb_cmd.arg("-drive")
+                .arg(format!("if=none,id=usbiso,format=raw,readonly=on,file={iso_str}"));
+            usb_cmd.args(["-device", "scsi-hd,bus=scsi0.0,drive=usbiso"]);
         }
     }
-    let _ = verify_qemu_serial(cmd, &format!("{}-iso", arch.name()));
+    let _ = verify_desktop_boot_and_optional_screendump(
+        usb_cmd,
+        &format!("{}-iso-raw-usb", arch.name()),
+        None,
+        None,
+        false,
+    );
 }
 
 fn write_aqp2_package(out_path: &Path, slug: &str, version: &str, arch: &str, perms: &str, payload: &[u8]) -> (String, u64) {
@@ -729,7 +953,7 @@ fn write_aqp2_package(out_path: &Path, slug: &str, version: &str, arch: &str, pe
     sha256_file(out_path)
 }
 
-fn build_release_bundle(root: &Path) {
+fn build_release_bundle(root: &Path, sync_web: bool) {
     check_no_unsafe_in_kernel(root);
     let out_root = root.join("target").join("release-artifacts");
     let rel_dir = out_root.join("releases");
@@ -763,8 +987,8 @@ fn build_release_bundle(root: &Path) {
         let vol_id = format!("AMMQR_V1_{}", tag.to_ascii_uppercase());
         iso::build_uefi_iso(&iso_dst, &limine_efi, arch.limine_efi(), &kernel_elf, &vol_id);
 
-        // 3. Boot-verify the actual ISO in QEMU UEFI (72/72 dual-arch gates)!
-        test_qemu_iso(arch, &iso_dst);
+        // 3. Boot-verify the actual Hybrid ISO in QEMU UEFI (Optical CD-ROM + Safe MBR + Screendump + Raw USB GPT)!
+        test_qemu_iso(root, arch, &iso_dst);
 
         let compat_iso = rel_dir.join(format!("ammqr-v11-{tag}.iso"));
         let _ = fs::copy(&iso_dst, &compat_iso);
@@ -812,7 +1036,34 @@ fn build_release_bundle(root: &Path) {
         entries_json.join(",\n")
     );
     fs::write(out_root.join("release-manifest.json"), manifest_json).expect("write release-manifest.json");
-    println!("[xtask:release] ALL RELEASE ISOs (BOOT-VERIFIED), OTA KERNELS & .aqp v2 PACKAGES READY!");
+    if sync_web {
+        let web_storage = root.join("web-ammqr-org").join("storage");
+        let web_rel = web_storage.join("releases");
+        let web_ota = web_storage.join("ota");
+        let web_pkg = web_storage.join("packages");
+        let _ = fs::create_dir_all(&web_rel);
+        let _ = fs::create_dir_all(&web_ota);
+        let _ = fs::create_dir_all(&web_pkg);
+        for arch in [Arch::X86_64, Arch::AArch64] {
+            let tag = arch.release_arch_tag();
+            let iso_name = format!("ammqr-v1-{tag}.iso");
+            let _ = fs::copy(rel_dir.join(&iso_name), web_rel.join(&iso_name));
+            let ota_name = format!("ammqr-kernel-{tag}");
+            let _ = fs::copy(ota_dir.join(&ota_name), web_ota.join(&ota_name));
+        }
+        let _ = fs::copy(out_root.join("SHA256SUMS.txt"), web_rel.join("SHA256SUMS.txt"));
+        if let Ok(entries) = fs::read_dir(&pkg_dir) {
+            for ent in entries.flatten() {
+                if let Some(name) = ent.file_name().to_str()
+                    && name.ends_with(".aqp")
+                {
+                    let _ = fs::copy(ent.path(), web_pkg.join(name));
+                }
+            }
+        }
+        println!("[xtask:release] Synced ISOs, OTA kernels, SHA256SUMS & .aqp packages -> {}", web_storage.display());
+    }
+    println!("[xtask:release] ALL HYBRID RELEASE ISOs (CD+USB BOOT-VERIFIED), OTA KERNELS & .aqp v2 PACKAGES READY!");
 }
 
 fn gc_artifacts(root: &Path) {
@@ -886,6 +1137,7 @@ fn run_qemu_gui(root: &Path, arch: Arch, release: bool) {
                 "-device", "qemu-xhci,id=xhci",
                 "-device", "usb-kbd",
                 "-device", "usb-tablet",
+                "-device", "virtio-keyboard-pci",
                 "-device", "virtio-tablet-pci",
                 "-device", "intel-hda",
             ]);
@@ -912,6 +1164,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("test");
     let release = args.iter().any(|a| a == "--release");
+    let sync_web = args.iter().any(|a| a == "--sync-web");
     let want_arm64 = args.iter().any(|a| a == "aarch64" || a == "arm64");
 
     match cmd {
@@ -940,7 +1193,7 @@ fn main() {
             let arch = if want_arm64 { Arch::AArch64 } else { Arch::X86_64 };
             run_qemu_gui(&root, arch, release);
         }
-        "release" | "iso" => build_release_bundle(&root),
+        "release" | "iso" => build_release_bundle(&root, sync_web),
         "gc" => gc_artifacts(&root),
         other => {
             eprintln!("Usage: cargo run -p xtask -- [build|clippy|test|run|release|iso|gc] [--release] [--gui] [--arch x86_64|aarch64]");

@@ -12,8 +12,9 @@ const FR_RXFE: u32 = 1 << 4;
 
 static UART_BASE: AtomicUsize = AtomicUsize::new(0);
 
-pub fn init(hhdm_offset: u64) {
-    let base = hhdm_offset.wrapping_add(QEMU_VIRT_PL011_PHYS) as usize;
+pub fn init(hhdm_offset: u64, pl011_phys: Option<u64>) {
+    let phys = pl011_phys.unwrap_or(QEMU_VIRT_PL011_PHYS);
+    let base = hhdm_offset.wrapping_add(phys) as usize;
     UART_BASE.store(base, Ordering::Release);
 }
 

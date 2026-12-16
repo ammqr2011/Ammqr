@@ -233,7 +233,7 @@ pub fn paint_boot_splash(boot: &BootInfo, pct: u8, stage: &str) {
     gop.fill_rounded(cx.saturating_sub(6), cy + 15, 12, 12, 6, accent, 255);
 
     draw_text(&mut gop, cx.saturating_sub(84), cy + 52, "AMMQR OS 1.0", fg, 2);
-    draw_text(&mut gop, cx.saturating_sub(148), cy + 78, "V7.0.0 GLACIER APEX | 0 UNSAFE RUST | 0B TELEMETRY", muted, 1);
+    draw_text(&mut gop, cx.saturating_sub(124), cy + 78, "V1.0.0 GA | 0 UNSAFE RUST | 0B TELEMETRY", muted, 1);
 
     let bar_w = 360usize.min(w.saturating_sub(64));
     let bar_x = cx.saturating_sub(bar_w / 2);
@@ -245,7 +245,7 @@ pub fn paint_boot_splash(boot: &BootInfo, pct: u8, stage: &str) {
     }
 
     draw_text(&mut gop, bar_x, bar_y + 18, stage, muted, 1);
-    draw_text(&mut gop, bar_x, bar_y + 34, "GLACIER SAPPHIRE UEFI | 49/49 GATES | PBKDF2", accent, 1);
+    draw_text(&mut gop, bar_x, bar_y + 34, "HYBRID UEFI GOP | 72/72 GATES | AQFS3 COW", accent, 1);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -396,7 +396,7 @@ fn render_desktop_frame(
     let cap_lbl = capsule
         .active()
         .map(|a| a.label.as_str())
-        .unwrap_or("Ammqr OS 1.0 · v7.0.0 Glacier Apex · 0 unsafe");
+        .unwrap_or("Ammqr OS 1.0 · Zero-Unsafe Framekernel");
     let cap_w = cap_lbl.len() * 6;
     let cap_x = surf.width.saturating_sub(cap_w) / 2;
     draw_ui_text(surf, &mut aa, cap_x, 7, cap_lbl, cap_col, 12, true);
@@ -1291,7 +1291,7 @@ pub fn enter_fast_baremetal_desktop(boot: &BootInfo) -> ! {
         None => (1024, 768),
     };
     let mut gop = DirectGopCanvas::new(w, h);
-    let mut backbuf = alloc::vec![0u32; w.saturating_mul(h)];
+    let (bb_phys, bb_len) = crate::mm::fb_backbuffer_region().unwrap_or((0, 0));
     let mut aa_text = font_aa::KernelTextEngine::new();
     let mut apps = baremetal_apps::BareMetalDesktopApps::new(w.saturating_sub(104) as i32);
     let mut kbd = KeyboardState { turkish_q: apps.turkish_q, ..KeyboardState::default() };
@@ -1303,12 +1303,19 @@ pub fn enter_fast_baremetal_desktop(boot: &BootInfo) -> ! {
         LogLevel::Info,
         "DESKTOP",
         format_args!(
-            "AMMQR_V11_FAST_DESKTOP_READY {w}x{h} | DoubleBuf=ON | 6 Persistent Apps | Shift+Arrows+TR-Q Active"
+            "AMMQR_V11_FAST_DESKTOP_READY {w}x{h} | DoubleBuf={} ({} KiB PMM) | 6 Persistent Apps | Shift+Arrows+TR-Q Active",
+            if bb_phys != 0 { "ON" } else { "DIRECT" },
+            bb_len / 1024
         ),
     );
-    ammqr_hal::fb_with_backbuffer(&mut backbuf, w, h, || {
+    ammqr_hal::fb_with_phys_backbuffer(bb_phys, bb_len, w, h, || {
         apps.render(&mut gop, &mut aa_text, cursor_x, cursor_y);
     });
+    diag::logger::log(
+        LogLevel::Info,
+        "DESKTOP",
+        format_args!("AMMQR_V11_FAST_DESKTOP_PAINTED {w}x{h}"),
+    );
 
     let mut net_tick: u32 = 0;
     loop {
@@ -1352,7 +1359,7 @@ pub fn enter_fast_baremetal_desktop(boot: &BootInfo) -> ! {
             }
         }
         if dirty {
-            ammqr_hal::fb_with_backbuffer(&mut backbuf, w, h, || {
+            ammqr_hal::fb_with_phys_backbuffer(bb_phys, bb_len, w, h, || {
                 apps.render(&mut gop, &mut aa_text, cursor_x, cursor_y);
             });
         } else {

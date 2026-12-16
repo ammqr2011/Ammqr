@@ -8,21 +8,21 @@ use alloc::vec::Vec;
 
 use crate::css::Rgba;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 use std::collections::BTreeMap;
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 type SvgCacheMap = BTreeMap<(u64, u32, u32), (u32, u32, Vec<u8>)>;
 
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 fn svg_cache() -> &'static Mutex<SvgCacheMap> {
     static CACHE: OnceLock<Mutex<SvgCacheMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -69,6 +69,7 @@ pub fn normalize_svg_xml(svg_markup: &str) -> String {
 }
 
 /// Converts `tiny-skia` premultiplied RGBA pixels into straight RGBA pixels.
+#[cfg(feature = "native-raster")]
 pub fn unpremultiply_pixmap_rgba(pm: &tiny_skia::Pixmap) -> Vec<u8> {
     let src = pm.data();
     let mut out = Vec::with_capacity(src.len());
@@ -90,7 +91,7 @@ pub fn unpremultiply_pixmap_rgba(pm: &tiny_skia::Pixmap) -> Vec<u8> {
 }
 
 /// Rasterizes an `<svg>` XML fragment to straight RGBA pixels via `resvg` + `tiny-skia`.
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 pub fn rasterize_svg_rgba(svg_markup: &str, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
     let tw = max_w.clamp(1, 1024);
     let th = max_h.clamp(1, 1024);
@@ -127,13 +128,13 @@ pub fn rasterize_svg_rgba(svg_markup: &str, max_w: u32, max_h: u32) -> Option<(u
     Some(res)
 }
 
-#[cfg(target_os = "none")]
+#[cfg(not(all(feature = "native-raster", not(target_os = "none"))))]
 pub fn rasterize_svg_rgba(_svg_markup: &str, _max_w: u32, _max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
     None
 }
 
 /// Decodes raw SVG, PNG, JPEG, WebP, GIF, BMP, or ICO bytes into straight `(w, h, rgba)` pixels.
-#[cfg(not(target_os = "none"))]
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 pub fn decode_image_rgba(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.is_empty() {
         return None;
@@ -167,12 +168,13 @@ pub fn decode_image_rgba(bytes: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8
     Some((w, h, rgba8.into_raw()))
 }
 
-#[cfg(target_os = "none")]
+#[cfg(not(all(feature = "native-raster", not(target_os = "none"))))]
 pub fn decode_image_rgba(_bytes: &[u8], _max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
     None
 }
 
 /// Decodes `data:image/...` URIs (both `;base64,` and percent/UTF-8 SVG data URIs) into RGBA pixels.
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 pub fn decode_data_uri_rgba(data_uri: &str, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
     let rest = data_uri.trim().strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
@@ -186,6 +188,12 @@ pub fn decode_data_uri_rgba(data_uri: &str, max_dim: u32) -> Option<(u32, u32, V
     }
 }
 
+#[cfg(not(all(feature = "native-raster", not(target_os = "none"))))]
+pub fn decode_data_uri_rgba(_data_uri: &str, _max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -205,6 +213,7 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
     out
 }
 
+#[cfg(all(feature = "native-raster", not(target_os = "none")))]
 fn decode_base64_clean(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf = 0u32;
@@ -235,6 +244,7 @@ fn decode_base64_clean(input: &str) -> Option<Vec<u8>> {
 }
 
 /// Anti-aliased 2D vector rounded box + linear gradient + border stroke rendered via `tiny-skia`.
+#[cfg(feature = "native-raster")]
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_aa_rounded_box(
     w: u32,
@@ -299,6 +309,21 @@ pub fn rasterize_aa_rounded_box(
     Some(unpremultiply_pixmap_rgba(&pm))
 }
 
+#[cfg(not(feature = "native-raster"))]
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_aa_rounded_box(
+    _w: u32,
+    _h: u32,
+    _radius: f32,
+    _fill: Option<Rgba>,
+    _gradient: Option<(Rgba, Rgba, bool)>,
+    _border_w: f32,
+    _border_col: Option<Rgba>,
+) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(feature = "native-raster")]
 fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let rad = r.clamp(0.0, (w.min(h) * 0.5).max(0.0));
     let mut pb = tiny_skia::PathBuilder::new();
