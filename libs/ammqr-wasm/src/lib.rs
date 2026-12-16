@@ -3647,7 +3647,7 @@ impl Desktop {
                     let (src_label, encoded_src) = aq_raw.split_once('|').unwrap_or(("code.aq", aq_raw));
                     let src_code = encoded_src.replace("\\n", "\n");
                     if src_label.ends_with(".aq") {
-                        match ammqr_core::aqc::compile(&src_code, src_label, ammqr_core::aqc::TargetArch::X86_64) {
+                        match ammqr_core::aqc::compile(src_label, &src_code, ammqr_core::aqc::TargetArch::X86_64) {
                             Ok(out) => {
                                 lines.push((
                                     format!("[aqc] compiled '{src_label}' -> ELF64 x86_64 ({} bytes · 0 unsafe)", out.elf.len()),
@@ -3679,7 +3679,7 @@ impl Desktop {
                     } else {
                         (String::from("<expr.aq>"), format!("fn main() {{ println({aq_arg}); return 0; }}"))
                     };
-                    match ammqr_core::aqc::compile(&src_code, &src_label, ammqr_core::aqc::TargetArch::X86_64) {
+                    match ammqr_core::aqc::compile(&src_label, &src_code, ammqr_core::aqc::TargetArch::X86_64) {
                         Ok(out) => {
                             lines.push((
                                 format!("[aqc] compiled '{src_label}' -> ELF64 x86_64 ({} bytes · 0 unsafe)", out.elf.len()),
@@ -3905,9 +3905,15 @@ impl Desktop {
         tab.hist_idx = None;
         tab.scroll_offset = 0;
         tab.cursor_char_idx = 0;
+        let display_cmd = if let Some(rest) = full_cmd.strip_prefix("aqc_code ") {
+            let lbl = rest.split_once('|').map(|(n, _)| n).unwrap_or("code.aq");
+            format!("aqc {lbl}")
+        } else {
+            full_cmd.to_string()
+        };
         tab.blocks.push(ShellBlock {
             cwd: tab.cwd.clone(),
-            cmd: full_cmd.to_string(),
+            cmd: display_cmd,
             dur_ms,
             lines,
         });
