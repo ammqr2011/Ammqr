@@ -55,6 +55,9 @@ pub struct NetworkLogEntry {
     pub status: u16,
     pub bytes: usize,
     pub protocol: String,
+    pub resource_type: String,
+    pub duration_ms: u32,
+    pub start_ms: u32,
     pub blocked: bool,
 }
 
@@ -1771,7 +1774,10 @@ impl AtlasTab {
             url: url.to_string(),
             status: 200,
             bytes: html.len(),
-            protocol: if self.tls_secure { String::from("HTTP/2 TLS 1.3") } else { String::from("HTTP/1.1") },
+            protocol: if self.tls_secure { String::from("h2") } else { String::from("http/1.1") },
+            resource_type: String::from("Doc"),
+            duration_ms: 1,
+            start_ms: 0,
             blocked: false,
         });
 
@@ -1794,7 +1800,10 @@ impl AtlasTab {
                     url: src.to_string(),
                     status: 0,
                     bytes: 0,
-                    protocol: String::from("Shield Blocked"),
+                    protocol: String::from("Shield"),
+                    resource_type: String::from("JS"),
+                    duration_ms: 0,
+                    start_ms: 0,
                     blocked: true,
                 });
             }
@@ -2258,8 +2267,54 @@ impl AtlasBrowserEngine {
             status: 0,
             bytes: 0,
             protocol: reason.to_string(),
+            resource_type: infer_resource_type(asset_url),
+            duration_ms: 0,
+            start_ms: 0,
             blocked: true,
         });
+    }
+
+    /// Updates or records real HTTP status, wire bytes, elapsed duration & waterfall offset for DevTools Network!
+    pub fn record_network_timing(
+        &mut self,
+        url: &str,
+        status: u16,
+        wire_bytes: usize,
+        duration_ms: u32,
+        start_ms: u32,
+        resource_type: &str,
+    ) {
+        let idx = self.target_tab_index();
+        let tab = &mut self.tabs[idx];
+        let blocked = status == 0 || status >= 400;
+        if let Some(existing) = tab.net_log.iter_mut().rev().find(|e| e.url == url) {
+            existing.status = status;
+            if wire_bytes > 0 {
+                existing.bytes = wire_bytes;
+            }
+            existing.duration_ms = duration_ms.max(1);
+            existing.start_ms = start_ms;
+            if !resource_type.is_empty() {
+                existing.resource_type = resource_type.to_string();
+            }
+            existing.blocked = blocked;
+        } else if tab.net_log.len() < 128 {
+            tab.net_log.push(NetworkLogEntry {
+                method: String::from("GET"),
+                url: url.to_string(),
+                status,
+                bytes: wire_bytes,
+                protocol: if url.starts_with("https://") { String::from("h2") } else { String::from("http/1.1") },
+                resource_type: if resource_type.is_empty() {
+                    infer_resource_type(url)
+                } else {
+                    resource_type.to_string()
+                },
+                duration_ms: duration_ms.max(1),
+                start_ms,
+                blocked,
+            });
+        }
     }
 
     pub fn deliver_live_css(&mut self, css_url: &str, css_text: &str) {
@@ -2275,7 +2330,10 @@ impl AtlasBrowserEngine {
                 url: css_url.to_string(),
                 status: 200,
                 bytes: css_text.len(),
-                protocol: String::from("CSS3 Asset"),
+                protocol: String::from("h2"),
+                resource_type: String::from("CSS"),
+                duration_ms: 1,
+                start_ms: 0,
                 blocked: false,
             });
             tab.relayout(vw);
@@ -2297,7 +2355,10 @@ impl AtlasBrowserEngine {
             url: img_url.to_string(),
             status: 200,
             bytes: byte_len,
-            protocol: String::from("Image RGBA"),
+            protocol: if img_url.starts_with("svg://") { String::from("inline") } else { String::from("h2") },
+            resource_type: String::from("Img"),
+            duration_ms: 1,
+            start_ms: 0,
             blocked: false,
         });
         tab.relayout(vw);
@@ -2314,7 +2375,10 @@ impl AtlasBrowserEngine {
                 url: script_url.to_string(),
                 status: 200,
                 bytes: js_text.len(),
-                protocol: String::from("JS Data Asset"),
+                protocol: String::from("h2"),
+                resource_type: String::from("JS"),
+                duration_ms: 1,
+                start_ms: 0,
                 blocked: false,
             });
             // Generic hydration for catalog/program data scripts (`"programs": [...]` + empty grid target)
@@ -2398,6 +2462,36 @@ impl AtlasBrowserEngine {
                 .iter()
                 .filter(|b| b.text.to_lowercase().contains(&q))
                 .count()
+    }
+}
+
+fn infer_resource_type(url: &str) -> String {
+    let low = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if low.ends_with(".css") {
+        String::from("CSS")
+    } else if low.ends_with(".js") || low.ends_with(".mjs") {
+        String::from("JS")
+    } else if low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".svg")
+        || low.ends_with(".ico")
+        || low.ends_with(".gif")
+        || low.starts_with("svg://")
+        || low.starts_with("data:image/")
+    {
+        String::from("Img")
+    } else if low.ends_with(".exe")
+        || low.ends_with(".msi")
+        || low.ends_with(".zip")
+        || low.ends_with(".7z")
+        || low.ends_with(".gz")
+        || low.ends_with(".bin")
+    {
+        String::from("Bin")
+    } else {
+        String::from("Doc")
     }
 }
 

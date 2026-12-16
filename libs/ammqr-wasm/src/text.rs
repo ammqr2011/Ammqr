@@ -35,6 +35,8 @@ pub enum FontKind {
     SansRegular,
     SansMedium,
     SansSemiBold,
+    WebSansRegular,
+    WebSansBold,
     MonoRegular,
     MonoMedium,
 }
@@ -442,8 +444,12 @@ impl TextEngine {
 
     #[inline]
     fn effective_px(&self, kind: FontKind, size_px: u16) -> u16 {
-        // Keep Mono / large Display headings exact; apply subtle UI legibility scale to small sans labels
-        if matches!(kind, FontKind::MonoRegular | FontKind::MonoMedium) || size_px >= 28 {
+        // Keep Web fonts (Inter CSS px), Mono & large Display headings exact 1:1 with layout!
+        if matches!(
+            kind,
+            FontKind::WebSansRegular | FontKind::WebSansBold | FontKind::MonoRegular | FontKind::MonoMedium
+        ) || size_px >= 28
+        {
             return size_px.max(9);
         }
         let mult = match self.scale_mode {
@@ -462,6 +468,8 @@ impl TextEngine {
 
     fn font(&self, kind: FontKind) -> &Font {
         match (self.family, kind) {
+            (_, FontKind::WebSansRegular) => &self.inter_reg,
+            (_, FontKind::WebSansBold) => &self.inter_semi,
             (FontFamily::PlusJakartaSans, FontKind::SansRegular) => &self.jakarta_reg,
             (FontFamily::PlusJakartaSans, FontKind::SansMedium) => &self.jakarta_med,
             (FontFamily::PlusJakartaSans, FontKind::SansSemiBold) => &self.jakarta_semi,
@@ -475,6 +483,8 @@ impl TextEngine {
 
     fn gpos(&self, kind: FontKind) -> Option<&GposKernTable> {
         match (self.family, kind) {
+            (_, FontKind::WebSansRegular) => Some(&self.gpos_inter_reg),
+            (_, FontKind::WebSansBold) => Some(&self.gpos_inter_semi),
             (FontFamily::PlusJakartaSans, FontKind::SansRegular) => Some(&self.gpos_jakarta_reg),
             (FontFamily::PlusJakartaSans, FontKind::SansMedium) => Some(&self.gpos_jakarta_med),
             (FontFamily::PlusJakartaSans, FontKind::SansSemiBold) => Some(&self.gpos_jakarta_semi),
@@ -590,19 +600,22 @@ impl TextEngine {
         }
         // Fallback 1: Plus Jakarta Sans (full Turkish + Latin-Ext + arrows; match Inter Regular weight on SansMedium!)
         let jakarta_fb = match kind {
-            FontKind::SansSemiBold => &self.jakarta_semi,
+            FontKind::SansSemiBold | FontKind::WebSansBold => &self.jakarta_semi,
             FontKind::SansMedium if self.family == FontFamily::Inter => &self.jakarta_reg,
             FontKind::SansMedium => &self.jakarta_med,
             FontKind::MonoRegular => &self.mono_reg,
             FontKind::MonoMedium => &self.mono_med,
-            FontKind::SansRegular => &self.jakarta_reg,
+            FontKind::SansRegular | FontKind::WebSansRegular => &self.jakarta_reg,
         };
         if jakarta_fb.lookup_glyph_index(ch) != 0 {
             let (metrics, bitmap) = jakarta_fb.rasterize(ch, eff_px as f32);
             return CachedGlyph { metrics, bitmap, healed_reason: None };
         }
         // Fallback 2: JetBrains Mono (1,372 glyphs — natively includes ✓, ✕, Cyrillic, Greek, math, arrows!)
-        let mono_fb = if matches!(kind, FontKind::SansSemiBold | FontKind::SansMedium | FontKind::MonoMedium) {
+        let mono_fb = if matches!(
+            kind,
+            FontKind::SansSemiBold | FontKind::WebSansBold | FontKind::SansMedium | FontKind::MonoMedium
+        ) {
             &self.mono_med
         } else {
             &self.mono_reg

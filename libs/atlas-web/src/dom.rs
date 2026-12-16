@@ -599,7 +599,87 @@ impl DomTree {
         }
         mutated
     }
+}
 
+/// Structured DOM row for Atlas DevTools `Elements` inspector tree (clickable & syntax-colored!).
+#[derive(Clone, Debug)]
+pub struct DevToolsDomRow {
+    pub node_id: usize,
+    pub depth: u8,
+    pub tag: String,
+    pub id_attr: String,
+    pub classes: String,
+    pub text_snippet: String,
+    pub is_text: bool,
+}
+
+impl DomTree {
+    /// Returns up to `max_rows` structured DOM rows for interactive DevTools `Elements` inspection.
+    pub fn devtools_dom_rows(&self, max_rows: usize) -> Vec<DevToolsDomRow> {
+        let mut out = Vec::new();
+        self.collect_devtools_rows(0, 0, max_rows, &mut out);
+        out
+    }
+
+    fn collect_devtools_rows(&self, nid: usize, depth: u8, max_rows: usize, out: &mut Vec<DevToolsDomRow>) {
+        if out.len() >= max_rows {
+            return;
+        }
+        let Some(node) = self.nodes.get(nid) else { return };
+        match &node.kind {
+            NodeKind::Document => {
+                for &cid in &node.children {
+                    self.collect_devtools_rows(cid, 0, max_rows, out);
+                }
+            }
+            NodeKind::Element { tag, attrs, classes } => {
+                if matches!(tag.as_str(), "script" | "style" | "meta" | "link" | "noscript") {
+                    return;
+                }
+                let id_attr = attrs.get("id").cloned().unwrap_or_default();
+                let cls_str = classes.iter().take(3).cloned().collect::<Vec<_>>().join(" ");
+                // Capture direct short inline text snippet if element has a single text child
+                let direct_txt: String = if node.children.len() == 1 {
+                    match self.nodes.get(node.children[0]).map(|c| &c.kind) {
+                        Some(NodeKind::Text(t)) => t.trim().chars().take(38).collect(),
+                        _ => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                out.push(DevToolsDomRow {
+                    node_id: nid,
+                    depth: depth.min(8),
+                    tag: tag.clone(),
+                    id_attr,
+                    classes: cls_str,
+                    text_snippet: direct_txt.clone(),
+                    is_text: false,
+                });
+                if !direct_txt.is_empty() && node.children.len() == 1 {
+                    return;
+                }
+                for &cid in &node.children {
+                    self.collect_devtools_rows(cid, depth.saturating_add(1), max_rows, out);
+                }
+            }
+            NodeKind::Text(t) => {
+                let tr = t.trim();
+                if !tr.is_empty() {
+                    let snippet: String = tr.chars().take(48).collect();
+                    out.push(DevToolsDomRow {
+                        node_id: nid,
+                        depth: depth.min(8),
+                        tag: String::new(),
+                        id_attr: String::new(),
+                        classes: String::new(),
+                        text_snippet: snippet,
+                        is_text: true,
+                    });
+                }
+            }
+        }
+    }
     /// Formats a clean live DOM tree preview for Atlas DevTools `Elements` tab!
     pub fn format_devtools_tree(&self, max_lines: usize) -> Vec<String> {
         let mut out = Vec::new();

@@ -6761,6 +6761,10 @@ impl Desktop {
 
                 // v4.3 Brand-New Safari Sequoia + Arc `Atlas` Browser Window
                 if w.app == AppId::NavisBrowser {
+                    if button == 2 {
+                        self.atlas_app.on_right_click(x, y, w.x, w.y, w.w, w.h);
+                        return;
+                    }
                     if button == 0 && self.atlas_app.is_toolbar_draggable_area(rx, ry, w.w) {
                         if self.last_title_click_win == Some(idx)
                             && self.tick_ms.saturating_sub(self.last_title_click_ms) <= 420
@@ -6777,6 +6781,9 @@ impl Desktop {
                         return;
                     }
                     let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
+                    if let Some(clip) = act.copy_text {
+                        self.clipboard_out = clip;
+                    }
                     if let Some(exe) = act.launch_wine_exe {
                         let _ = self.launch_win_program_by_query(&exe);
                     }
@@ -13409,6 +13416,38 @@ pub extern "C" fn wasm_atlas_record_asset_error(url_len: usize, err_len: usize) 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_log_net_timing(
+    url_len: usize,
+    status: u32,
+    wire_bytes: u32,
+    duration_ms: u32,
+    start_ms: u32,
+    kind_code: u32,
+) {
+    with_desktop(|d| {
+        if url_len > 0 && url_len <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            let rtype = match kind_code {
+                0 => "Doc",
+                1 => "CSS",
+                2 => "Img",
+                3 => "JS",
+                4 => "Bin",
+                _ => "Doc",
+            };
+            d.atlas_app.engine.record_network_timing(
+                &url,
+                status.min(999) as u16,
+                wire_bytes as usize,
+                duration_ms,
+                start_ms,
+                rtype,
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn wasm_atlas_next_svg_xml_len() -> usize {
     with_desktop(|d| {
         if !d.atlas_app.eco.settings.native_svg_webp {
@@ -13973,7 +14012,21 @@ pub extern "C" fn wasm_atlas_download_progress(name_len: usize, received: u32, t
         if let Some(tab) = d.atlas_app.engine.tabs.get_mut(d.atlas_app.engine.active_tab) {
             tab.is_loading = false;
             tab.load_progress = 1.0;
-            if let Some(prev) = tab.history_back.pop() {
+            // ONLY restore previous page URL once when `tab.url` is actually the binary download URL
+            // (never pop `history_back` repeatedly on every progress tick back to `atlas://start`!)
+            let ul = tab.url.to_ascii_lowercase();
+            let looks_binary_url = ul.ends_with(".exe")
+                || ul.ends_with(".msi")
+                || ul.ends_with(".zip")
+                || ul.ends_with(".7z")
+                || ul.ends_with(".gz")
+                || ul.ends_with(".bin")
+                || ul.ends_with(".dmg")
+                || ul.ends_with(".deb")
+                || ul.contains(&low);
+            if looks_binary_url
+                && let Some(prev) = tab.history_back.pop()
+            {
                 tab.url = prev;
             }
         }

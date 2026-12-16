@@ -43,6 +43,7 @@ interface WasmExports {
   wasm_atlas_deliver_error?: (urlLen: number, errLen: number) => void;
   wasm_atlas_deliver_search?: (urlLen: number, jsonLen: number) => void;
   wasm_atlas_record_asset_error?: (urlLen: number, errLen: number) => void;
+  wasm_atlas_log_net_timing?: (urlLen: number, status: number, wireBytes: number, durationMs: number, startMs: number, kindCode: number) => void;
   wasm_atlas_next_asset_kind?: () => number;
   wasm_atlas_next_asset_url_ptr?: () => number;
   wasm_atlas_next_asset_url_len?: () => number;
@@ -305,7 +306,7 @@ export const TryLivePage: React.FC = () => {
     let frameCount = 0;
     let fpsWindowStart = performance.now();
 
-    fetch('/live/ammqr-web-live.wasm?v=15.2.0', { headers: { Range: 'bytes=0-63' } })
+    fetch('/live/ammqr-web-live.wasm?v=15.3.0', { headers: { Range: 'bytes=0-63' } })
       .then((r) => {
         if (alive) setRangeOk(r.status === 206);
       })
@@ -327,7 +328,7 @@ export const TryLivePage: React.FC = () => {
     async function boot() {
       const t0 = performance.now();
       try {
-        const resp = await fetch('/live/ammqr-web-live.wasm?v=15.2.0');
+        const resp = await fetch('/live/ammqr-web-live.wasm?v=15.3.0');
         if (!resp.ok) throw new Error('WASM fetch failed');
         const bytes = await resp.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
@@ -409,6 +410,26 @@ export const TryLivePage: React.FC = () => {
             if (langRef.current === 'de') return 'de-DE';
           }
           return 'en-US';
+        };
+
+        let atlasNavStartMs = performance.now();
+
+        const reportNetTiming = (
+          reqUrl: string,
+          status: number,
+          wireBytes: number,
+          t0: number,
+          kindCode: number,
+        ) => {
+          if (!alive || !ex.wasm_atlas_alloc_rx || !ex.wasm_atlas_log_net_timing) return;
+          const enc = new TextEncoder();
+          const ub = enc.encode(reqUrl.slice(0, 1024));
+          const rxPtr = ex.wasm_atlas_alloc_rx(ub.length);
+          if (!rxPtr) return;
+          new Uint8Array(ex.memory.buffer, rxPtr, ub.length).set(ub);
+          const dur = Math.max(1, Math.round(performance.now() - t0));
+          const startOff = Math.max(0, Math.round(t0 - atlasNavStartMs));
+          ex.wasm_atlas_log_net_timing(ub.length, status, Math.max(0, wireBytes | 0), dur, startOff, kindCode);
         };
 
         const reportAssetErr = (assetUrl: string, reason: string) => {
@@ -605,13 +626,15 @@ export const TryLivePage: React.FC = () => {
               atlasAssetCtrl = new AbortController();
               const ctrl = new AbortController();
               atlasFetchCtrl = ctrl;
+              const reqT0 = performance.now();
               if (targetUrl.startsWith('atlas://search?') && ex.wasm_atlas_deliver_search) {
+                atlasNavStartMs = reqT0;
                 const qs = targetUrl.slice('atlas://search?'.length);
                 const params = new URLSearchParams(qs);
                 const q = params.get('q') || '';
                 fetch(`/api/v1/atlas/search?q=${encodeURIComponent(q)}&lang=${encodeURIComponent(reqLang)}`, { signal: ctrl.signal })
-                  .then((r) => r.text())
-                  .then((jsonText) => {
+                  .then(async (r) => ({ status: r.status, jsonText: await r.text() }))
+                  .then(({ status, jsonText }) => {
                     if (!alive || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
                     const enc = new TextEncoder();
                     const ub = enc.encode(targetUrl);
@@ -623,6 +646,7 @@ export const TryLivePage: React.FC = () => {
                     dst.set(ub, 0);
                     dst.set(jb, ub.length);
                     ex.wasm_atlas_deliver_search!(ub.length, jb.length);
+                    reportNetTiming(targetUrl, status, jb.length, reqT0, 0);
                   })
                   .catch((err) => {
                     if (!alive || ctrl.signal.aborted || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen) || !ex.wasm_atlas_deliver_error) return;
@@ -635,11 +659,16 @@ export const TryLivePage: React.FC = () => {
                     dst.set(ub, 0);
                     dst.set(eb, ub.length);
                     ex.wasm_atlas_deliver_error(ub.length, eb.length);
+                    reportNetTiming(targetUrl, 0, 0, reqT0, 0);
                   });
               } else {
+                const isLikelyDownload = /\.(exe|msi|zip|7z|gz|dmg|deb|bin)(\?|$)/i.test(targetUrl);
+                if (!isLikelyDownload) {
+                  atlasNavStartMs = reqT0;
+                }
                 fetch(`/api/v1/atlas/fetch?url=${encodeURIComponent(targetUrl)}&lang=${encodeURIComponent(reqLang)}`, { signal: ctrl.signal })
-                  .then((r) => r.json())
-                  .then(async (data) => {
+                  .then(async (r) => ({ httpStatus: r.status, data: await r.json() }))
+                  .then(async ({ httpStatus, data }) => {
                     if (!alive || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen)) return;
                     if (data?.download && data?.downloadUrl && ex.wasm_import_host_file_alloc && ex.wasm_atlas_download_finish) {
                       const dlName = String(data.filename || 'download.bin').slice(0, 120);
@@ -693,6 +722,7 @@ export const TryLivePage: React.FC = () => {
                         dst.set(bodySlice, nameB.length);
                         ex.wasm_atlas_download_finish(nameB.length, bodySlice.byteLength);
                       }
+                      reportNetTiming(targetUrl, dlRes.status, merged.byteLength, reqT0, 4);
                       return;
                     }
                     const enc = new TextEncoder();
@@ -709,6 +739,7 @@ export const TryLivePage: React.FC = () => {
                     dst.set(fb, 0);
                     dst.set(hb, fb.length);
                     ex.wasm_atlas_deliver_html!(fb.length, hb.length);
+                    reportNetTiming(finalUrl, Number(data?.status) || (data?.ok ? httpStatus : 502), hb.length, reqT0, 0);
                   })
                   .catch((err) => {
                     if (!alive || ctrl.signal.aborted || (ex.wasm_atlas_nav_gen && ex.wasm_atlas_nav_gen() !== reqGen) || !ex.wasm_atlas_deliver_error) return;
@@ -721,6 +752,7 @@ export const TryLivePage: React.FC = () => {
                     dst.set(ub, 0);
                     dst.set(eb, ub.length);
                     ex.wasm_atlas_deliver_error(ub.length, eb.length);
+                    reportNetTiming(targetUrl, 0, 0, reqT0, 0);
                   });
               }
             }
@@ -764,11 +796,13 @@ export const TryLivePage: React.FC = () => {
                 }
                 if (!atlasAssetCtrl) atlasAssetCtrl = new AbortController();
                 const assetSignal = atlasAssetCtrl.signal;
+                const assetT0 = performance.now();
                 fetch(`/api/v1/atlas/asset?url=${encodeURIComponent(assetUrl)}`, { signal: assetSignal })
                   .then(async (r) => {
                     if (!stillFresh()) return;
                     if (!r.ok) {
                       reportAssetErr(assetUrl, `HTTP ${r.status}`);
+                      reportNetTiming(assetUrl, r.status, 0, assetT0, kind);
                       return;
                     }
                     const enc = new TextEncoder();
@@ -784,6 +818,7 @@ export const TryLivePage: React.FC = () => {
                       dst.set(ub, 0);
                       dst.set(cb, ub.length);
                       ex.wasm_atlas_deliver_css(ub.length, cb.length);
+                      reportNetTiming(assetUrl, r.status, cb.length, assetT0, 1);
                     } else if (kind === 2 && ex.wasm_atlas_deliver_image) {
                       const blob = await r.blob();
                       if (!stillFresh()) return;
@@ -794,9 +829,11 @@ export const TryLivePage: React.FC = () => {
                       if (!stillFresh()) return;
                       if (!dec) {
                         reportAssetErr(assetUrl, 'image rasterization failed');
+                        reportNetTiming(assetUrl, r.status, blob.size, assetT0, 2);
                         return;
                       }
                       deliverRgbaToWasm(assetUrl, dec.w, dec.h, dec.rgba);
+                      reportNetTiming(assetUrl, r.status, blob.size, assetT0, 2);
                     } else if (kind === 3 && ex.wasm_atlas_deliver_script) {
                       const jsText = (await r.text()).slice(0, 256 * 1024);
                       if (!stillFresh()) return;
@@ -808,10 +845,14 @@ export const TryLivePage: React.FC = () => {
                       dst.set(ub, 0);
                       dst.set(jb, ub.length);
                       ex.wasm_atlas_deliver_script(ub.length, jb.length);
+                      reportNetTiming(assetUrl, r.status, jb.length, assetT0, 3);
                     }
                   })
                   .catch(() => {
-                    if (stillFresh()) reportAssetErr(assetUrl, 'network fetch failed');
+                    if (stillFresh()) {
+                      reportAssetErr(assetUrl, 'network fetch failed');
+                      reportNetTiming(assetUrl, 0, 0, assetT0, kind);
+                    }
                   })
                   .finally(() => {
                     assetInFlightCount = Math.max(0, assetInFlightCount - 1);

@@ -167,6 +167,7 @@ pub struct ComputedStyle {
     pub border_r: i32,
     pub border_b: i32,
     pub border_l: i32,
+    pub border_none: bool,
     pub border_color: Option<Rgba>,
     pub border_l_color: Option<Rgba>,
     pub border_radius: i32,
@@ -263,6 +264,7 @@ impl ComputedStyle {
             border_r: 0,
             border_b: 0,
             border_l: 0,
+            border_none: false,
             border_color: None,
             border_l_color: None,
             border_radius: 0,
@@ -741,6 +743,7 @@ impl StyleContext {
         nid: usize,
         parent_style: Option<&ComputedStyle>,
     ) -> ComputedStyle {
+        let parent_fs = parent_style.map(|p| p.font_size).unwrap_or(16);
         let mut st = ComputedStyle::inherit_from(parent_style);
         let Some(node) = dom.nodes.get(nid) else { return st };
         let Some(tag) = node.tag() else { return st };
@@ -788,7 +791,7 @@ impl StyleContext {
                     important_decls.push((k.as_str(), v.as_str()));
                 } else {
                     let resolved = self.resolve_vars_with_local(v, &st.local_vars);
-                    apply_css_decl(&mut st, k, &resolved);
+                    apply_css_decl(&mut st, k, &resolved, parent_fs, tag);
                 }
             }
         }
@@ -811,14 +814,14 @@ impl StyleContext {
                     continue;
                 }
                 let resolved = self.resolve_vars_with_local(&v, &st.local_vars);
-                apply_css_decl(&mut st, &k, &resolved);
+                apply_css_decl(&mut st, &k, &resolved, parent_fs, tag);
             }
         }
 
         // 5. Apply `!important` declarations last per W3C cascade!
         for (k, v) in important_decls {
             let resolved = self.resolve_vars_with_local(v, &st.local_vars);
-            apply_css_decl(&mut st, k, &resolved);
+            apply_css_decl(&mut st, k, &resolved, parent_fs, tag);
         }
         for cls in important_tw {
             self.apply_tailwind_class(&mut st, cls);
@@ -1800,18 +1803,34 @@ fn apply_ua_defaults(st: &mut ComputedStyle, tag: &str, node: &DomNode) {
                 st.display = Display::None;
                 return;
             }
+            let is_btn_input = tag == "input"
+                && node.attr("type").is_some_and(|t| {
+                    t.eq_ignore_ascii_case("submit")
+                        || t.eq_ignore_ascii_case("button")
+                        || t.eq_ignore_ascii_case("reset")
+                });
             st.display = Display::InlineBlock;
-            st.pad_t = 8;
-            st.pad_b = 8;
-            st.pad_l = 12;
-            st.pad_r = 12;
+            if is_btn_input {
+                st.pad_t = 4;
+                st.pad_b = 4;
+                st.pad_l = 12;
+                st.pad_r = 12;
+                st.border_radius = 4;
+                st.bg = Some(Rgba::rgb(0xF3F5F6));
+                st.border_color = Some(Rgba::rgb(0xD2D2D2));
+            } else {
+                st.pad_t = 8;
+                st.pad_b = 8;
+                st.pad_l = 12;
+                st.pad_r = 12;
+                st.border_radius = 8;
+                st.bg = Some(Rgba::WHITE);
+                st.border_color = Some(Rgba::rgb(0xCBD5E1));
+            }
             st.border_t = 1;
             st.border_r = 1;
             st.border_b = 1;
             st.border_l = 1;
-            st.border_color = Some(Rgba::rgb(0xCBD5E1));
-            st.border_radius = 8;
-            st.bg = Some(Rgba::WHITE);
             st.color = Rgba::rgb(0x0F172A);
         }
         "h1" => {
@@ -1899,7 +1918,7 @@ fn strip_important_suffix(val: &str) -> &str {
     t
 }
 
-fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
+fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str, parent_fs: u16, tag: &str) {
     let v = strip_important_suffix(val);
     match key {
         "display" => match v {
@@ -2054,10 +2073,14 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             }
         }
         "background" | "background-color" => {
-            if let Some(u) = extract_css_url(v) {
-                st.bg_image_url = Some(u);
-            }
-            if v.contains("linear-gradient") {
+            let v_low = v.to_ascii_lowercase();
+            if v_low == "none" || v_low == "transparent" {
+                st.bg = None;
+                st.bg_gradient = None;
+                if key == "background" {
+                    st.bg_image_url = None;
+                }
+            } else if v.contains("linear-gradient") {
                 if let Some(grad) = parse_linear_gradient(v) {
                     st.bg_gradient = Some(grad);
                     st.bg = Some(grad.0);
@@ -2066,12 +2089,29 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
                 st.bg = Some(c);
                 st.bg_gradient = None;
             } else {
-                // Shorthand like `background: #fff url(...) no-repeat`
+                // Shorthand like `background: #fff url(...) no-repeat` or sprite `url(...) 0 -261px repeat-x`
+                let is_sprite = v_low.contains("repeat-x")
+                    || v_low.contains("repeat-y")
+                    || v_low.contains(" -");
+                if !is_sprite
+                    && let Some(u) = extract_css_url(v)
+                {
+                    st.bg_image_url = Some(u);
+                }
+                let mut found_col = None;
                 for tok in v.split_whitespace() {
                     if let Some(c) = parse_color(tok) {
-                        st.bg = Some(c);
+                        found_col = Some(c);
                         break;
                     }
+                }
+                if let Some(c) = found_col {
+                    st.bg = Some(c);
+                    st.bg_gradient = None;
+                } else if key == "background" && is_sprite {
+                    // Sprite-only background shorthand clears default UA fill so parent surface shines through
+                    st.bg = None;
+                    st.bg_gradient = None;
                 }
             }
         }
@@ -2108,12 +2148,28 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
         }
         "font-size" => {
             if let Some(pct) = v.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
-                let base = (st.font_size as f32).max(12.0);
+                // Per W3C CSS spec, `%` font-size scales from the PARENT's computed font-size
+                // (never multiplying an `<h1>`'s 32px UA default by 140% into a giant 45px title!).
+                // In HTML4 quirks-mode nested tables (`BODY { font-size: 80% }` + `TD { font-size: 80% }`),
+                // keep table/body cells legible at a 12px floor and headings crisp at >= 15px base.
+                let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+                let base = if is_heading {
+                    (parent_fs as f32).max(15.0)
+                } else if matches!(tag, "body" | "td" | "th") && pct <= 90.0 {
+                    16.0
+                } else {
+                    (parent_fs as f32).max(12.0)
+                };
                 let scaled = (base * pct / 100.0 + 0.5) as i32;
-                st.font_size = scaled.clamp(11, 48) as u16;
+                let floor = if matches!(tag, "td" | "th" | "body" | "p") { 12 } else { 11 };
+                st.font_size = scaled.clamp(floor, 48) as u16;
             } else if let Some(px) = parse_length_px(v) {
                 st.font_size = px.clamp(10, 48) as u16;
             }
+        }
+        "white-space" => {
+            let low = v.to_ascii_lowercase();
+            st.nowrap = matches!(low.as_str(), "nowrap" | "pre");
         }
         "font-weight" => {
             st.font_weight = match v {
@@ -2286,13 +2342,21 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             }
         }
         "border" => {
-            if v == "none" || v == "0" {
+            let v_low = v.to_ascii_lowercase();
+            if v_low == "none" || v_low == "0" || v_low.starts_with("0px") || v_low.starts_with("0 ") {
+                st.border_none = true;
                 st.border_t = 0;
                 st.border_r = 0;
                 st.border_b = 0;
                 st.border_l = 0;
+                st.border_color = None;
             } else {
-                let bw = v.split_whitespace().next().and_then(parse_length_px).unwrap_or(1).clamp(1, 6);
+                st.border_none = false;
+                let bw = v
+                    .split_whitespace()
+                    .find_map(parse_length_px)
+                    .unwrap_or(1)
+                    .clamp(1, 6);
                 st.border_t = bw;
                 st.border_r = bw;
                 st.border_b = bw;
@@ -2321,7 +2385,7 @@ fn apply_css_decl(st: &mut ComputedStyle, key: &str, val: &str) {
             }
         }
         "border-color" => {
-            if let Some(c) = parse_color(v) {
+            if let Some(c) = parse_color(v).or_else(|| v.split_whitespace().find_map(parse_color)) {
                 st.border_color = Some(c);
             }
         }

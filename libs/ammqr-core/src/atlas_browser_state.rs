@@ -98,12 +98,12 @@ pub enum DevToolsTab {
 
 impl DevToolsTab {
     pub const ALL: [Self; 6] = [
-        Self::Doctor,
         Self::Elements,
-        Self::Console,
         Self::Network,
-        Self::Settings,
+        Self::Console,
+        Self::Doctor,
         Self::Security,
+        Self::Settings,
     ];
 
     pub fn label(self) -> &'static str {
@@ -465,7 +465,7 @@ impl AtlasEcosystemV2 {
             ],
             downloads_v2: Vec::new(),
             active_drawer: AtlasDrawerPanel::None,
-            devtools_tab: DevToolsTab::Doctor,
+            devtools_tab: DevToolsTab::Elements,
             console_input: String::new(),
             console_focused: false,
             js_v2: AtlasJsV2::new(),

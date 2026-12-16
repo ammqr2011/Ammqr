@@ -39,54 +39,92 @@ pub struct HitTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct InspectBox {
+    pub node_id: usize,
+    pub tag: String,
+    pub dom_id: Option<String>,
+    pub class_preview: String,
+    pub href_or_src: Option<String>,
+    pub text_preview: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub display: Display,
+    pub font_size: u16,
+    pub font_weight: u16,
+    pub color: Rgba,
+    pub bg: Option<Rgba>,
+    pub pad: [i32; 4], // top, right, bottom, left
+    pub mar: [i32; 4], // top, right, bottom, left
+    pub border_radius: i32,
+}
+
+#[derive(Clone, Debug)]
 pub struct LayoutResult {
     pub page_bg: Rgba,
     pub content_height: i32,
     pub paint_ops: Vec<PaintOp>,
     pub hit_targets: Vec<HitTarget>,
+    pub inspect_boxes: Vec<InspectBox>,
     pub anchor_offsets: BTreeMap<String, i32>,
     pub inline_svgs: Vec<(String, String)>,
     pub rasterized_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
     pub diagnostics: Vec<RenderDiagnostic>,
 }
 
-/// Fast `#![no_std]` proportional text width estimator calibrated to `TextEngine` (`PlusJakartaSans` at `1.05×` Balanced scale).
+/// Exact ASCII (`0x20..=0x7E`) advance widths in thousandths of em extracted directly from
+/// embedded `Inter-Regular.ttf` (weight 400) so `estimate_text_width` matches `TextEngine` within ±1px!
+const INTER_REG_ADV: [u16; 95] = [
+    281, 288, 466, 633, 642, 982, 644, 300, 365, 365, 501, 662, 288, 460, 288, 360,
+    631, 407, 610, 618, 646, 593, 620, 566, 619, 620, 288, 302, 662, 662, 662, 511,
+    966, 690, 654, 730, 722, 601, 590, 746, 743, 269, 571, 672, 565, 903, 753, 765,
+    639, 765, 644, 642, 646, 744, 690, 985, 682, 679, 629, 365, 360, 365, 471, 456,
+    323, 562, 612, 571, 612, 583, 370, 613, 591, 242, 242, 549, 242, 876, 591, 600,
+    612, 612, 376, 528, 327, 591, 562, 818, 546, 562, 552, 426, 333, 426, 662,
+];
+
+/// Exact ASCII (`0x20..=0x7E`) advance widths in thousandths of em extracted directly from
+/// embedded `Inter-SemiBold.ttf` (weight 600).
+const INTER_SEMI_ADV: [u16; 95] = [
+    252, 321, 523, 644, 650, 1004, 663, 326, 373, 373, 540, 673, 319, 465, 319, 379,
+    660, 423, 623, 636, 666, 612, 640, 576, 640, 640, 319, 329, 673, 673, 673, 543,
+    999, 728, 659, 737, 722, 605, 588, 749, 746, 277, 580, 703, 565, 922, 759, 769,
+    645, 773, 652, 650, 660, 736, 728, 1020, 720, 713, 652, 373, 379, 373, 481, 469,
+    351, 574, 624, 583, 624, 591, 389, 625, 612, 262, 262, 569, 262, 900, 612, 609,
+    624, 624, 397, 549, 353, 612, 587, 839, 569, 588, 566, 455, 359, 455, 673,
+];
+
+/// Fast `#![no_std]` proportional text width estimator calibrated 1:1 to embedded `Inter` web fonts.
 pub fn estimate_text_width(text: &str, font_size: u16, bold: bool, mono: bool) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let fs = if mono || font_size >= 28 {
-        font_size as f32
-    } else {
-        let scaled = (font_size as f32) * 1.05;
-        let rounded = (scaled + 0.5) as i32;
-        (if font_size <= 10 { rounded.max(11) } else { rounded.max(9) }) as f32
-    };
-    let scale = if mono {
-        0.64
-    } else if bold {
-        0.66
-    } else {
-        0.63
-    };
-    let mut units = 0.0f32;
+    let fs = (font_size.max(9)) as f32;
+    if mono {
+        let count = text.chars().count() as f32;
+        return ((count * fs * 0.60) + 0.99) as i32;
+    }
+    let table = if bold { &INTER_SEMI_ADV } else { &INTER_REG_ADV };
+    let mut milli_em = 0u32;
     for ch in text.chars() {
-        if mono {
-            units += 1.0;
+        let cp = ch as u32;
+        if (32..=126).contains(&cp) {
+            let adv = table[(cp - 32) as usize];
+            // Match TextEngine space minimum (`0.28em`)
+            milli_em += if cp == 32 { adv.max(280) } else { adv } as u32;
         } else {
-            units += match ch {
-                'i' | 'l' | 'I' | 'İ' | 'ı' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.46,
-                'f' | 'j' | 'r' | 't' | '(' | ')' | '[' | ']' | '-' => 0.66,
-                ' ' => 0.48,
-                '0'..='9' => 1.15,
-                'm' | 'w' | 'M' | 'W' => 1.36,
-                'G' | 'O' | 'Q' | 'Ö' | 'Ü' | 'D' | 'H' | 'N' | 'U' => 1.20,
-                'A'..='Z' | 'Ç' | 'Ğ' | 'Ş' => 1.08,
-                _ => 0.98,
+            milli_em += match ch {
+                'ı' | 'İ' => 260,
+                'ç' | 'ğ' | 'ö' | 'ş' | 'ü' => 590,
+                'Ç' | 'Ğ' | 'Ö' | 'Ş' | 'Ü' => 730,
+                '\u{00A0}' => 280,
+                _ => 610,
             };
         }
     }
-    ((units * fs * scale) as i32 + 4).max(1)
+    let px = (milli_em as f32) * fs / 1000.0;
+    ((px + 0.99) as i32).max(1)
 }
 
 /// Wraps text into crisp lines fitting `max_w`, returning `(lines, total_height)`.
@@ -141,6 +179,7 @@ struct LayoutCtx<'a> {
     base_url: &'a str,
     paint: PaintList,
     hits: Vec<HitTarget>,
+    inspect_boxes: Vec<InspectBox>,
     anchor_offsets: BTreeMap<String, i32>,
     inline_svgs: Vec<(String, String)>,
     rasterized_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
@@ -178,6 +217,7 @@ pub fn layout_and_paint(
         base_url,
         paint: PaintList::new(),
         hits: Vec::new(),
+        inspect_boxes: Vec::new(),
         anchor_offsets: BTreeMap::new(),
         inline_svgs: Vec::new(),
         rasterized_images: BTreeMap::new(),
@@ -214,6 +254,7 @@ pub fn layout_and_paint(
         content_height,
         paint_ops: ctx.paint.ops,
         hit_targets: ctx.hits,
+        inspect_boxes: ctx.inspect_boxes,
         anchor_offsets: ctx.anchor_offsets,
         inline_svgs: ctx.inline_svgs,
         rasterized_images: ctx.rasterized_images,
@@ -397,25 +438,62 @@ impl<'a> LayoutCtx<'a> {
                     }
                     return sum.min(st.max_width_px.unwrap_or(max_w)).min(max_w);
                 }
-                // Check if children contain form controls/images/wrappers (e.g. Google's `.ds > .lsbb > input[type=submit]` or `.a4bIc > textarea`)
+                // Sum consecutive inline-level siblings (e.g. Google's `Gmail` + `Images` `.gb_ea` inline-blocks
+                // or `[9-dots] + [Sign in]` inside `.gb_1d`), while taking max across stacked block children!
                 let mut child_max = 0i32;
-                let mut has_block_child = false;
+                let mut cur_inline_w = 0i32;
+                let mut inline_items = 0i32;
+                let mut has_el_child = false;
+                let child_avail = (max_w - pad_x).max(40);
                 for &cid in &kids {
-                    if matches!(self.dom.nodes[cid].kind, NodeKind::Element { .. }) {
-                        let ctag = self.dom.nodes[cid].tag().unwrap_or("");
-                        if matches!(
-                            ctag,
-                            "input" | "textarea" | "select" | "img" | "picture" | "svg" | "div" | "form" | "span" | "label" | "button"
-                        ) {
-                            has_block_child = true;
-                            let cw = self.measure_intrinsic_width(cid, &st, (max_w - pad_x).max(40));
-                            child_max = child_max.max(cw);
+                    match &self.dom.nodes[cid].kind {
+                        NodeKind::Text(t) => {
+                            let clean = collapse_whitespace(t);
+                            if !clean.is_empty() {
+                                let tw_c = estimate_text_width(&clean, st.font_size, st.font_weight >= 600, st.monospace);
+                                if inline_items > 0 {
+                                    cur_inline_w += 4;
+                                }
+                                cur_inline_w += tw_c;
+                                inline_items += 1;
+                            }
                         }
+                        NodeKind::Element { tag: ctag, .. } => {
+                            if ctag == "br" {
+                                child_max = child_max.max(cur_inline_w);
+                                cur_inline_w = 0;
+                                inline_items = 0;
+                                continue;
+                            }
+                            let cst = self.styles.compute_style(self.dom, cid, Some(&st));
+                            if cst.display == Display::None || cst.visibility_hidden || cst.opacity < 3
+                                || matches!(cst.position, Position::Absolute | Position::Fixed)
+                            {
+                                continue;
+                            }
+                            has_el_child = true;
+                            let cw = self.measure_intrinsic_width(cid, &st, child_avail);
+                            if cst.is_inline_level() {
+                                if inline_items > 0 && cw > 0 {
+                                    cur_inline_w += 6;
+                                }
+                                cur_inline_w += cw + cst.mar_l + cst.mar_r;
+                                if cw > 0 {
+                                    inline_items += 1;
+                                }
+                            } else {
+                                child_max = child_max.max(cur_inline_w);
+                                cur_inline_w = 0;
+                                inline_items = 0;
+                                child_max = child_max.max(cw + cst.mar_l + cst.mar_r);
+                            }
+                        }
+                        NodeKind::Document => {}
                     }
                 }
+                child_max = child_max.max(cur_inline_w);
                 let txt = self.dom.text_content(nid);
                 let disp = if st.text_upper { txt.to_uppercase() } else { txt };
-                // Account for bold child spans (`<span class="font-semibold">...</span>`) inside inline text containers!
                 let has_bold_child = st.font_weight >= 600
                     || kids.iter().any(|&c| {
                         matches!(self.dom.nodes[c].kind, NodeKind::Element { .. })
@@ -427,12 +505,12 @@ impl<'a> LayoutCtx<'a> {
                         || matches!(self.dom.nodes[c].tag(), Some("img" | "svg" | "picture"))
                 });
                 let icon_extra = if has_icon && tw > 0 { 22 } else { 0 };
-                let content_w = if has_block_child {
+                let content_w = if has_el_child {
                     child_max.max(tw + icon_extra)
                 } else {
                     tw + icon_extra
                 };
-                (content_w + pad_x + 6)
+                (content_w + pad_x + 4)
                     .min(st.max_width_px.unwrap_or(max_w))
                     .min(max_w)
             }
@@ -455,7 +533,14 @@ impl<'a> LayoutCtx<'a> {
         if st.min_width_px == Some(0) || st.overflow_hidden {
             return false;
         }
-        if st.flex_shrink == 0.0 || st.nowrap || matches!(node.tag(), Some("button" | "input" | "textarea")) {
+        let is_styled_pill_link = node.tag() == Some("a")
+            && st.bg.is_some_and(|c| c.a > 0)
+            && (st.pad_l + st.pad_r >= 16);
+        if st.flex_shrink == 0.0
+            || st.nowrap
+            || is_styled_pill_link
+            || matches!(node.tag(), Some("button" | "input" | "textarea"))
+        {
             return true;
         }
         node.children.iter().any(|&c| self.has_non_shrinking_descendant(c, &st, depth + 1))
@@ -802,6 +887,7 @@ impl<'a> LayoutCtx<'a> {
         // side-by-side in the SAME line box without boxing nested `<span><a>` into fixed rectangles!
         let mut line_op_start = self.paint.ops.len();
         let mut line_hit_start = self.hits.len();
+        let mut line_box_start = self.inspect_boxes.len();
         let mut cur_x = x;
         let mut line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(18);
         let max_x = x + w;
@@ -817,6 +903,7 @@ impl<'a> LayoutCtx<'a> {
             &mut line_h,
             &mut line_op_start,
             &mut line_hit_start,
+            &mut line_box_start,
             inherited_href,
             0,
         );
@@ -829,6 +916,9 @@ impl<'a> LayoutCtx<'a> {
                 shift_paint_ops_x(&mut self.paint.ops[line_op_start..], dx);
                 for h in &mut self.hits[line_hit_start..] {
                     h.x += dx;
+                }
+                for b in &mut self.inspect_boxes[line_box_start..] {
+                    b.x += dx;
                 }
             }
         }
@@ -848,6 +938,7 @@ impl<'a> LayoutCtx<'a> {
         line_h: &mut i32,
         line_op_start: &mut usize,
         line_hit_start: &mut usize,
+        line_box_start: &mut usize,
         inherited_href: Option<&str>,
         depth: u8,
     ) {
@@ -877,6 +968,7 @@ impl<'a> LayoutCtx<'a> {
                             if dx > 2 {
                                 shift_paint_ops_x(&mut self.paint.ops[*line_op_start..], dx);
                                 for h in &mut self.hits[*line_hit_start..] { h.x += dx; }
+                                for b in &mut self.inspect_boxes[*line_box_start..] { b.x += dx; }
                             }
                         }
                         *y += *line_h + 3;
@@ -884,6 +976,7 @@ impl<'a> LayoutCtx<'a> {
                         *line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(18);
                         *line_op_start = self.paint.ops.len();
                         *line_hit_start = self.hits.len();
+                        *line_box_start = self.inspect_boxes.len();
                     }
                     let first_avail = (max_x - *cur_x).max(40);
                     let (lines, th) = wrap_text_lines_two_widths(
@@ -944,6 +1037,7 @@ impl<'a> LayoutCtx<'a> {
                         *line_h = lh;
                         *line_op_start = self.paint.ops.len();
                         *line_hit_start = self.hits.len();
+                        *line_box_start = self.inspect_boxes.len();
                     }
                 }
                 NodeKind::Element { tag, .. } => {
@@ -953,6 +1047,7 @@ impl<'a> LayoutCtx<'a> {
                             if dx > 2 {
                                 shift_paint_ops_x(&mut self.paint.ops[*line_op_start..], dx);
                                 for h in &mut self.hits[*line_hit_start..] { h.x += dx; }
+                                for b in &mut self.inspect_boxes[*line_box_start..] { b.x += dx; }
                             }
                         }
                         if *cur_x > x {
@@ -964,6 +1059,7 @@ impl<'a> LayoutCtx<'a> {
                         *line_h = (((parent_st.font_size as i32) * (parent_st.line_height_x10.max(12) as i32)) / 10).max(16);
                         *line_op_start = self.paint.ops.len();
                         *line_hit_start = self.hits.len();
+                        *line_box_start = self.inspect_boxes.len();
                         continue;
                     }
                     let st = self.styles.compute_style(self.dom, cid, Some(parent_st));
@@ -1040,6 +1136,7 @@ impl<'a> LayoutCtx<'a> {
                             line_h,
                             line_op_start,
                             line_hit_start,
+                            line_box_start,
                             child_href.as_deref(),
                             depth + 1,
                         );
@@ -1057,6 +1154,7 @@ impl<'a> LayoutCtx<'a> {
                             if dx > 2 {
                                 shift_paint_ops_x(&mut self.paint.ops[*line_op_start..], dx);
                                 for h in &mut self.hits[*line_hit_start..] { h.x += dx; }
+                                for b in &mut self.inspect_boxes[*line_box_start..] { b.x += dx; }
                             }
                         }
                         *y += *line_h + 6;
@@ -1064,6 +1162,7 @@ impl<'a> LayoutCtx<'a> {
                         *line_h = 18;
                         *line_op_start = self.paint.ops.len();
                         *line_hit_start = self.hits.len();
+                        *line_box_start = self.inspect_boxes.len();
                     }
                     let mut item_y = *y;
                     self.layout_node(cid, parent_st, *cur_x, &mut item_y, item_w, inherited_href);
@@ -1120,6 +1219,7 @@ impl<'a> LayoutCtx<'a> {
         {
             self.rasterized_images.insert(resolved.clone(), dec);
         }
+        self.record_inspect_box(nid, st, x, y, w, h, inherited_href.or(if !resolved.is_empty() { Some(resolved.as_str()) } else { None }));
         self.paint.push(PaintOp::DrawImage {
             x,
             y,
@@ -1155,12 +1255,14 @@ impl<'a> LayoutCtx<'a> {
         self.dry_run = true;
         let op_len = self.paint.ops.len();
         let hit_len = self.hits.len();
+        let box_len = self.inspect_boxes.len();
         let svg_len = self.inline_svgs.len();
         let diag_len = self.diagnostics.len();
         let mut dummy_y = 0i32;
         self.layout_node_with_box(cid, parent_st, 0, &mut dummy_y, clamped_w, None, Some((0, clamped_w, None)));
         self.paint.ops.truncate(op_len);
         self.hits.truncate(hit_len);
+        self.inspect_boxes.truncate(box_len);
         self.inline_svgs.truncate(svg_len);
         self.diagnostics.truncate(diag_len);
         self.dry_run = saved_dry;
@@ -1169,6 +1271,47 @@ impl<'a> LayoutCtx<'a> {
             self.measure_cache.insert((cid, clamped_w), h);
         }
         h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_inspect_box(
+        &mut self,
+        nid: usize,
+        st: &ComputedStyle,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        href_or_src: Option<&str>,
+    ) {
+        if self.dry_run || w <= 0 || h <= 0 || self.inspect_boxes.len() >= 512 {
+            return;
+        }
+        let Some(node) = self.dom.nodes.get(nid) else { return };
+        let Some(tag) = node.tag() else { return };
+        let class_preview = node.classes().iter().take(3).cloned().collect::<Vec<_>>().join(".");
+        let txt_raw = self.dom.text_content(nid);
+        let text_preview: String = collapse_whitespace(&txt_raw).chars().take(40).collect();
+        self.inspect_boxes.push(InspectBox {
+            node_id: nid,
+            tag: tag.to_string(),
+            dom_id: node.dom_id().map(ToString::to_string),
+            class_preview,
+            href_or_src: href_or_src.map(ToString::to_string),
+            text_preview,
+            x,
+            y,
+            w,
+            h,
+            display: st.display,
+            font_size: st.font_size,
+            font_weight: st.font_weight,
+            color: st.color,
+            bg: st.bg,
+            pad: [st.pad_t, st.pad_r, st.pad_b, st.pad_l],
+            mar: [st.mar_t, st.mar_r, st.mar_b, st.mar_l],
+            border_radius: st.border_radius,
+        });
     }
 
     fn layout_node(
@@ -1908,51 +2051,61 @@ impl<'a> LayoutCtx<'a> {
                     if itype == "hidden" {
                         return;
                     }
-                    // Render `<input type="submit" value="Google Search">` cleanly as a button!
-                    if itype == "submit" || itype == "button" {
+                    // Render `<input type="submit" value="Google Search">` cleanly without double-boxing parent `.lsbb`!
+                    if itype == "submit" || itype == "button" || itype == "reset" {
                         let lbl = node.attr("value").unwrap_or("Submit");
+                        let fsz = st.font_size.clamp(12, 15);
                         let max_bw = if taffy_box.is_some() { box_w.max(1) } else { avail_w.max(1) };
                         let bw = if taffy_box.is_some() {
                             box_w
                         } else {
-                            (estimate_text_width(lbl, st.font_size, false, false) + 28).clamp(72.min(max_bw), max_bw)
+                            (estimate_text_width(lbl, fsz, st.font_weight >= 600, false) + st.pad_l.max(12) + st.pad_r.max(12))
+                                .clamp(68.min(max_bw), max_bw)
                         };
-                        let bh = st.height_px.unwrap_or(34).clamp(26, 44);
+                        let bh = st.height_px.unwrap_or(32).clamp(24, 44);
                         let bxx = if taffy_box.is_none() && parent_st.text_align == TextAlign::Center && bw < avail_w {
                             x + (avail_w - bw) / 2
                         } else {
                             bx
                         };
                         *y += mar_t_eff;
-                        self.paint.push(PaintOp::FillRoundedRect {
-                            x: bxx,
-                            y: *y,
-                            w: bw,
-                            h: bh,
-                            radius: st.border_radius.max(6),
-                            color: st.bg.unwrap_or(Rgba::rgb(0xF1F5F9)),
-                        });
-                        self.paint.push(PaintOp::StrokeRoundedBorder {
-                            x: bxx,
-                            y: *y,
-                            w: bw,
-                            h: bh,
-                            radius: st.border_radius.max(6),
-                            width: 1,
-                            color: st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1)),
-                        });
+                        let rad = st.border_radius.clamp(0, 12);
+                        if st.border_none {
+                            // CSS explicitly set `border: none` (e.g. Google's `.lsbb > input.lsb`):
+                            // only paint fill if explicitly set; let parent `.lsbb` provide the single clean button frame!
+                            if let Some(bg) = st.bg.filter(|c| c.a > 0) {
+                                if rad > 0 {
+                                    self.paint.push(PaintOp::FillRoundedRect { x: bxx, y: *y, w: bw, h: bh, radius: rad, color: bg });
+                                } else {
+                                    self.paint.push(PaintOp::FillRect { x: bxx, y: *y, w: bw, h: bh, color: bg });
+                                }
+                            }
+                        } else {
+                            let bg = st.bg.unwrap_or(Rgba::rgb(0xF3F5F6));
+                            self.paint.push(PaintOp::FillRoundedRect { x: bxx, y: *y, w: bw, h: bh, radius: rad, color: bg });
+                            self.paint.push(PaintOp::StrokeRoundedBorder {
+                                x: bxx,
+                                y: *y,
+                                w: bw,
+                                h: bh,
+                                radius: rad,
+                                width: 1,
+                                color: st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1)),
+                            });
+                        }
                         self.paint.push(PaintOp::DrawText {
                             x: bxx,
-                            y: *y + (bh - 14) / 2,
+                            y: *y + ((bh - (fsz as i32)) / 2).max(1),
                             max_w: bw,
                             text: lbl.to_string(),
                             color: st.color,
-                            font_size: st.font_size.clamp(12, 15),
-                            bold: false,
+                            font_size: fsz,
+                            bold: st.font_weight >= 600,
                             monospace: false,
                             underline: false,
                             align: TextAlign::Center,
                         });
+                        self.record_inspect_box(nid, &st, bxx, *y, bw, bh, None);
                         let form_act = find_enclosing_form_action(self.dom, nid, self.base_url);
                         self.hits.push(HitTarget {
                             kind: HitKind::Button,
@@ -1993,6 +2146,7 @@ impl<'a> LayoutCtx<'a> {
                     } else {
                         st.border_color.unwrap_or(Rgba::rgb(0xCBD5E1))
                     };
+                    self.record_inspect_box(nid, &st, bx, *y, box_w, ih, None);
                     self.paint.push(PaintOp::DrawInput {
                         x: bx,
                         y: *y,
@@ -2264,6 +2418,8 @@ impl<'a> LayoutCtx<'a> {
                     );
                     self.paint.push(PaintOp::PopClip);
                 }
+                // Record inspectable layout box for DevTools Element Inspector & right-click Inspect Element!
+                self.record_inspect_box(nid, &st, bx, start_y, box_w, total_h, link_href.as_deref());
                 // Register hit targets for `<a>` and `<button>` (including `onclick` & enclosing `<form action>`)
                 let onclick_attr = node.attr("onclick").map(ToString::to_string);
                 let form_action = if tag == "button" {

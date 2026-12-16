@@ -2507,7 +2507,7 @@ mod tests {
             .expect("7z2409-x64.exe must yield real .rsrc RT_GROUP_ICON/RT_ICON RGBA");
         assert!(sz_icon.0 >= 16 && sz_icon.1 >= 16);
         assert!(
-            sz_icon.2.chunks_exact(4).any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
+            sz_icon.2.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
             "7-Zip icon must contain non-empty visible pixels"
         );
 
@@ -2532,7 +2532,7 @@ mod tests {
         let scaled_48 = scale_icon_rgba_max(pt_icon, 48);
         assert!(scaled_48.0 <= 48 && scaled_48.1 <= 48);
         assert!(
-            scaled_48.2.chunks_exact(4).any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
+            scaled_48.2.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0)),
             "PuTTY scaled 48px icon must contain visible pixels"
         );
     }

@@ -26,8 +26,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub use css::{ComputedStyle, CssRule, Display, Rgba, StyleContext, TextAlign};
-pub use dom::{DomNode, DomTree, NodeKind, decode_html_entities, parse_html5};
-pub use layout::{HitKind, HitTarget, LayoutResult};
+pub use dom::{DevToolsDomRow, DomNode, DomTree, NodeKind, decode_html_entities, parse_html5};
+pub use layout::{HitKind, HitTarget, InspectBox, LayoutResult};
 pub use paint::{PaintList, PaintOp, RenderDiagnostic};
 pub use raster::{decode_data_uri_rgba, decode_image_rgba, rasterize_aa_rounded_box, rasterize_svg_rgba};
 pub use search::{SearchResultItem, build_search_page_html, build_search_page_html_localized, parse_search_json};
@@ -41,6 +41,7 @@ pub struct WebRenderOutput {
     pub content_height: i32,
     pub paint_ops: Vec<PaintOp>,
     pub hit_targets: Vec<HitTarget>,
+    pub inspect_boxes: Vec<InspectBox>,
     pub anchor_offsets: BTreeMap<String, i32>,
     pub inline_svgs: Vec<(String, String)>,
     pub rasterized_images: BTreeMap<String, (u32, u32, Vec<u8>)>,
@@ -205,6 +206,7 @@ pub fn render_dom_tree(
         content_height: layout_res.content_height,
         paint_ops: layout_res.paint_ops,
         hit_targets: layout_res.hit_targets,
+        inspect_boxes: layout_res.inspect_boxes,
         anchor_offsets: layout_res.anchor_offsets,
         inline_svgs: layout_res.inline_svgs,
         rasterized_images: layout_res.rasterized_images,
@@ -605,5 +607,78 @@ mod tests {
             _ => None,
         }).expect("64-bit x64 cell missing");
         assert_eq!(win_hdr_x, win_cell_x, "Multi-row table column solver must align header and data cells on identical X!");
+    }
+
+    #[test]
+    fn google_buttons_header_and_7zip_typography_and_inspect_boxes() {
+        // 1. Google real button (.ds > .lsbb > input.lsb) & top-right header (Gmail, Images, 9-dots, Sign in pill)
+        let google_html = r##"<!doctype html><html><head><style>
+            .gb_oe { height: 48px; display: flex; align-items: center; justify-content: flex-end; white-space: nowrap; }
+            .gb_R { padding-right: 15px; }
+            .gb_ea { display: inline-block; padding-left: 15px; }
+            .gb_1d { float: right; }
+            .gb_Hd { display: inline; padding-left: 4px; }
+            a.gb_bb { border-radius: 100px; background: #0b57d0; color: #fff; display: inline-block; font-size: 14px; font-weight: 500; min-height: 40px; padding: 10px 24px; text-align: center; white-space: normal; }
+            .ds { display: inline-block; margin: 3px 0 4px; margin-left: 4px; }
+            .lsbb { background: #f3f5f6; border: solid 1px; border-color: #d2d2d2 #70757a #70757a #d2d2d2; height: 30px; display: block; }
+            .lsb { background: url(/images/nav_logo229.png) 0 -261px repeat-x; color: #1f1f1f; border: none; height: 30px; margin: 0; font: 15px sans-serif; }
+        </style></head><body>
+            <div class="gb_oe">
+              <div><div class="gb_R"><div class="gb_ea"><a href="https://mail.google.com">Gmail</a></div><div class="gb_ea"><a href="https://www.google.com/imghp">Images</a></div></div></div>
+              <div class="gb_1d"><div class="gb_Hd"><svg width="24" height="24" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="#5f6368"/></svg></div><a class="gb_bb" href="/login"><span>Sign in</span></a></div>
+            </div>
+            <center>
+              <span class="ds"><span class="lsbb"><input class="lsb" value="Google Search" type="submit"></span></span>
+              <span class="ds"><span class="lsbb"><input class="lsb" value="I'm Feeling Lucky" type="submit"></span></span>
+            </center>
+        </body></html>"##;
+        let (_, gout) = render_html_document(google_html, &[], &BTreeMap::new(), "https://www.google.com/", 1024);
+
+        // Gmail and Images must sit side-by-side horizontally (same row, Images to right of Gmail)
+        let (gx, gy) = gout.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, y, text, .. } if text == "Gmail" => Some((*x, *y)),
+            _ => None,
+        }).expect("Gmail missing");
+        let (ix, iy) = gout.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, y, text, .. } if text == "Images" => Some((*x, *y)),
+            _ => None,
+        }).expect("Images missing");
+        assert!(ix > gx + 20 && (iy - gy).abs() <= 4, "Gmail ({gx},{gy}) and Images ({ix},{iy}) must be horizontal!");
+
+        // "Sign in" must stay on ONE single line inside a wide pill (NOT wrapped into "Sign" + "in" blue circle!)
+        let has_single_signin = gout.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text == "Sign in"));
+        assert!(has_single_signin, "Google Sign in pill must stay single-line!");
+        let signin_box = gout.inspect_boxes.iter().find(|b| b.tag == "a" && b.class_preview.contains("gb_bb")).expect("Sign in InspectBox missing");
+        assert!(signin_box.w >= 85 && signin_box.h <= 46, "Sign in pill must be horizontal pill, got {}x{}", signin_box.w, signin_box.h);
+
+        // Two `.lsbb > input.lsb` buttons must emit ONLY 2 total borders (one per .lsbb, ZERO duplicate inner input borders!)
+        let border_cnt = gout.paint_ops.iter().filter(|op| matches!(op, PaintOp::StrokeRoundedBorder { .. })).count();
+        assert_eq!(border_cnt, 2, "Google .lsbb > input.lsb must NOT double-box buttons (got {border_cnt} borders)");
+
+        // 2. 7-Zip real CSS percentage typography + tight inline <b> spacing!
+        let sz_css = "BODY { color: black; background-color: white; font-family: Verdana, Arial, Helvetica; font-size: 80% } \
+                      TD { font-size: 80% } H1 { text-align: center; font-size: 140% } H2 { text-align: center; font-size: 120% }";
+        let sz_html = "<!DOCTYPE HTML><html><body><table><tr><td><table><tr><td>\
+                       <h1>7-Zip</h1>\
+                       <p><b>7-Zip</b> is a file archiver with a high compression ratio.</p>\
+                       <p><b>Download 7-Zip 26.06 (2026-11-06) for Windows x64 (64-bit)</b>:</p>\
+                       </td></tr></table></td></tr></table></body></html>";
+        let (_, zout) = render_html_document(sz_html, &[String::from(sz_css)], &BTreeMap::new(), "https://www.7-zip.org/", 960);
+        let h1_op = zout.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { text, font_size, bold, .. } if text == "7-Zip" && *font_size >= 18 => Some((*font_size, *bold)),
+            _ => None,
+        }).expect("7-Zip H1 missing");
+        assert!((20..=26).contains(&h1_op.0) && h1_op.1, "7-Zip H1 must be crisp bold 20..26px (got {:?})", h1_op);
+
+        let b_x = zout.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, bold, .. } if text == "7-Zip" && *bold => Some(*x),
+            _ => None,
+        }).expect("bold 7-Zip missing");
+        let after_x = zout.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { x, text, .. } if text.starts_with("is a file archiver") => Some(*x),
+            _ => None,
+        }).expect("body text after <b>7-Zip</b> missing");
+        assert!(after_x - b_x <= 46, "Gap after <b>7-Zip</b> must be tight Inter width (delta={})", after_x - b_x);
+        assert!(!zout.inspect_boxes.is_empty(), "InspectBox list must be populated for DevTools!");
     }
 }
