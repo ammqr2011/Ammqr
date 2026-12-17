@@ -8,7 +8,7 @@
 //! magic bytes (`MZ+PE` / `CFB MSI`) or registered Bottle `installed_win_path` metadata, and
 //! preserve their real extracted `.rsrc` RGBA icons.
 
-use crate::gfx::{HEIGHT, WIDTH};
+
 use ammqr_core::files_engine::{FileKind, FilesEngine, SortColumn};
 use ammqr_core::pe_loader::identify_binary;
 
@@ -335,7 +335,7 @@ impl DesktopWorkspace {
                 {
                     let (cw, ch) = self.icon_size.cell_dims();
                     (
-                        (ax - cw / 2).clamp(16, WIDTH as i32 - cw - 8) as f32,
+                        (ax - cw / 2).clamp(16, crate::gfx::view_w() as i32 - cw - 8) as f32,
                         (ay - ch / 2).clamp(38, GRID_MAX_Y - 64) as f32,
                     )
                 } else {
@@ -421,7 +421,7 @@ impl DesktopWorkspace {
         let rows = self.rows_per_col();
         let col = slot_idx / rows;
         let row = slot_idx % rows;
-        let x = (GRID_ORIGIN_X + (col as i32) * cw).clamp(16, WIDTH as i32 - cw - 8);
+        let x = (GRID_ORIGIN_X + (col as i32) * cw).clamp(16, crate::gfx::view_w() as i32 - cw - 8);
         let y = (GRID_ORIGIN_Y + (row as i32) * ch).clamp(38, GRID_MAX_Y - 64);
         (x as f32, y as f32)
     }
@@ -480,7 +480,7 @@ impl DesktopWorkspace {
         let (cw, ch) = self.icon_size.cell_dims();
         let cur_x = self.items[pos].x;
         let cur_y = self.items[pos].y;
-        let max_col = ((WIDTH as i32 - GRID_ORIGIN_X - 8) / cw - 1).max(0);
+        let max_col = ((crate::gfx::view_w() as i32 - GRID_ORIGIN_X - 8) / cw - 1).max(0);
         let col = (((cur_x - GRID_ORIGIN_X as f32) / cw as f32).round() as i32).clamp(0, max_col);
         let rows = self.rows_per_col() as i32;
         let row = (((cur_y - GRID_ORIGIN_Y as f32) / ch as f32).round() as i32).clamp(0, rows - 1);
@@ -503,8 +503,8 @@ impl DesktopWorkspace {
                 }
             }
         }
-        let clamped_ty = best_ty.clamp(42.0, (HEIGHT as i32 - 96 - ch).max(42) as f32);
-        self.items[pos].target_x = best_tx.clamp(16.0, (WIDTH as i32 - cw - 8) as f32);
+        let clamped_ty = best_ty.clamp(42.0, (crate::gfx::view_h() as i32 - 96 - ch).max(42) as f32);
+        self.items[pos].target_x = best_tx.clamp(16.0, (crate::gfx::view_w() as i32 - cw - 8) as f32);
         self.items[pos].target_y_val = clamped_ty;
         self.items[pos].target_y = clamped_ty;
     }
@@ -545,7 +545,7 @@ impl DesktopWorkspace {
         {
             let (cw, ch) = self.icon_size.cell_dims();
             (
-                (ax - cw / 2).clamp(16, WIDTH as i32 - cw - 8) as f32,
+                (ax - cw / 2).clamp(16, crate::gfx::view_w() as i32 - cw - 8) as f32,
                 (ay - ch / 2).clamp(38, GRID_MAX_Y - 64) as f32,
             )
         } else {

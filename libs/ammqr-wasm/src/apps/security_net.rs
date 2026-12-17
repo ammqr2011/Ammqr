@@ -8,10 +8,7 @@
 use ammqr_core::apps_core::KeyringVault;
 
 use crate::app_registry::AppId;
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, blit_squircle_icon, draw_icon_lock, draw_icon_shield_sm,
-    draw_icon_wifi, draw_rounded_border, fill_rect_alpha, fill_rounded_rect,
-};
+use crate::gfx::{ICON_ATLAS_LEN, blit_squircle_icon, draw_icon_lock, draw_icon_shield_sm, draw_icon_wifi, draw_rounded_border, fill_rect_alpha, fill_rounded_rect};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{
@@ -80,7 +77,7 @@ impl SecurityNetState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_keyring(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -165,7 +162,7 @@ impl SecurityNetState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_packetscope(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -219,7 +216,7 @@ impl SecurityNetState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_aegis_guard(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,

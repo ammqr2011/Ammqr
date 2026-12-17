@@ -4,13 +4,18 @@ import { WebSocketServer } from 'ws';
 import { validateUpload, parseArgs, safeDisplayName } from './validate.mjs';
 import { WindowLimiter, ConcurrencyCounter, ipBucket, clientIp } from './ratelimit.mjs';
 import { BrokerError } from './sessions.mjs';
+import { CompatManager } from './compat.mjs';
 
 const ID_RE = /^\/sessions\/([0-9a-f]{24})(\/[a-z-]+(?:\/[a-z-]+)?)?$/;
+const COMPAT_ID_RE = /^\/compat\/sessions\/([0-9a-f]{24})$/;
 const API_PREFIX = '/api/v1/bottle';
+const COMPAT_API_PREFIX = '/api/v1/atlas/compat';
 
 function stripApiPrefix(pathname) {
   if (pathname === API_PREFIX) return '/';
   if (pathname.startsWith(API_PREFIX + '/')) return pathname.slice(API_PREFIX.length);
+  if (pathname === COMPAT_API_PREFIX) return '/compat';
+  if (pathname.startsWith(COMPAT_API_PREFIX + '/')) return '/compat' + pathname.slice(COMPAT_API_PREFIX.length);
   return pathname;
 }
 
@@ -18,18 +23,26 @@ function matchWsUpgrade(rawUrl) {
   const u = new URL(rawUrl, 'http://x');
   const p = stripApiPrefix(u.pathname);
   const mStream = /^\/sessions\/([0-9a-f]{24})\/stream$/.exec(p);
-  if (mStream) return { matched: true, id: mStream[1] };
+  if (mStream) return { matched: true, kind: 'bottle', id: mStream[1] };
   const mBottleId = /^\/ws\/bottle\/([0-9a-f]{24})$/.exec(u.pathname);
-  if (mBottleId) return { matched: true, id: mBottleId[1] };
+  if (mBottleId) return { matched: true, kind: 'bottle', id: mBottleId[1] };
   if (u.pathname === '/ws/bottle' || u.pathname === '/ws/bottle/') {
     const qId = u.searchParams.get('session') || u.searchParams.get('id') || '';
-    if (qId && !/^[0-9a-f]{24}$/.test(qId)) return { matched: false, id: null };
-    return { matched: true, id: qId || null };
+    if (qId && !/^[0-9a-f]{24}$/.test(qId)) return { matched: false, kind: null, id: null };
+    return { matched: true, kind: 'bottle', id: qId || null };
   }
-  return { matched: false, id: null };
+  const mCompatId = /^\/ws\/compat\/([0-9a-f]{24})$/.exec(u.pathname);
+  if (mCompatId) return { matched: true, kind: 'compat', id: mCompatId[1] };
+  if (u.pathname === '/ws/compat' || u.pathname === '/ws/compat/') {
+    const qId = u.searchParams.get('session') || u.searchParams.get('id') || '';
+    if (qId && !/^[0-9a-f]{24}$/.test(qId)) return { matched: false, kind: null, id: null };
+    return { matched: true, kind: 'compat', id: qId || null };
+  }
+  return { matched: false, kind: null, id: null };
 }
 
-export function createServer({ cfg, manager, log = console }) {
+export function createServer({ cfg, manager, compatManager = null, log = console }) {
+  const compat = compatManager ?? new CompatManager({ cfg, log });
   const limReq = new WindowLimiter({ windowMs: 60_000, max: cfg.rateRequestsPerMin });
   const limCreateMin = new WindowLimiter({ windowMs: 60_000, max: cfg.rateCreatePerMin });
   const limCreateHour = new WindowLimiter({ windowMs: 3_600_000, max: cfg.rateCreatePerHour });
@@ -73,12 +86,18 @@ export function createServer({ cfg, manager, log = console }) {
     return h.startsWith('Bearer ') ? h.slice(7).trim() : '';
   }
 
-  async function readBody(req, max, timeoutMs) {
+  async function readBody(req, max, idleTimeoutMs) {
     return new Promise((resolve, reject) => {
       const chunks = []; let n = 0; let done = false;
+      let timer = null;
       const fin = (fn, v) => { if (!done) { done = true; clearTimeout(timer); fn(v); } };
-      const timer = setTimeout(() => { fin(reject, new BrokerError(408, 'upload_timeout', 'Upload took too long.')); req.destroy(); }, timeoutMs);
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { fin(reject, new BrokerError(408, 'upload_timeout', 'Upload timed out.')); req.destroy(); }, idleTimeoutMs);
+      };
+      arm();
       req.on('data', (c) => {
+        arm();
         n += c.length;
         if (n > max) { fin(reject, new BrokerError(413, 'too_large', `Upload exceeds ${max} bytes.`)); req.pause(); return; }
         chunks.push(c);
@@ -87,6 +106,21 @@ export function createServer({ cfg, manager, log = console }) {
       req.on('error', (e) => fin(reject, e));
       req.on('aborted', () => fin(reject, new BrokerError(400, 'aborted', 'Upload aborted.')));
     });
+  }
+
+  async function readJsonBody(req, maxBytes = 8192, timeoutMs = 10_000) {
+    const raw = await readBody(req, maxBytes, timeoutMs);
+    if (!raw.length) return {};
+    try {
+      const parsed = JSON.parse(raw.toString('utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new BrokerError(400, 'bad_json', 'JSON object expected.');
+      }
+      return parsed;
+    } catch (e) {
+      if (e instanceof BrokerError) throw e;
+      throw new BrokerError(400, 'bad_json', 'Invalid JSON body.');
+    }
   }
 
   async function handle(req, res) {
@@ -103,14 +137,51 @@ export function createServer({ cfg, manager, log = console }) {
 
     if (req.method === 'GET' && (path === '/healthz' || path === '/health')) {
       const v = await manager.rt.ping().catch(() => null);
-      return json(res, v ? 200 : 503, { ok: !!v, docker: v, image: cfg.image, ...manager.stats() });
+      return json(res, v ? 200 : 503, {
+        ok: !!v,
+        docker: v,
+        image: cfg.image,
+        ...manager.stats(),
+        compat: compat.stats(),
+      });
     }
 
+    // --- Isolated Chromium Compat-Tab routes (/compat/* and /api/v1/atlas/compat/*) ---
+    if (req.method === 'GET' && (path === '/compat/health' || path === '/compat/status')) {
+      return json(res, 200, { ok: true, ...compat.stats() });
+    }
+    if (req.method === 'POST' && path === '/compat/sessions') {
+      const a = limCreateMin.take(ip);
+      if (!a.ok) return err(res, 429, 'rate_limited', 'Too many session requests; slow down.', { retryAfterSec: a.retryAfterSec });
+      const body = await readJsonBody(req, 8192, 10_000);
+      const created = await compat.create({
+        url: body.url,
+        width: body.width,
+        height: body.height,
+        lang: body.lang,
+        ip,
+      });
+      return json(res, 201, created);
+    }
+    const cm = COMPAT_ID_RE.exec(path);
+    if (cm) {
+      const cs = compat.authenticate(cm[1], bearer(req));
+      if (!cs) return err(res, 401, 'unauthorized', 'Unknown Compat-Tab session or bad token.');
+      if (req.method === 'DELETE') {
+        await compat.destroy(cs.id, 'ended');
+        return json(res, 200, { ok: true });
+      }
+      return err(res, 405, 'method_not_allowed', 'Method not allowed.');
+    }
+
+    // --- Live Wine Bottle routes (/sessions/* and /api/v1/bottle/sessions/*) ---
     if (req.method === 'POST' && path === '/sessions') return createSession(req, res, ip);
+    if (req.method === 'POST' && path === '/sessions/from-url') return createSessionFromUrlRoute(req, res, ip);
 
     const m = ID_RE.exec(path);
     if (!m) return err(res, 404, 'not_found', 'Not found.');
-    const s = manager.authenticate(m[1], bearer(req));
+    const tok = bearer(req);
+    const s = manager.authenticate(m[1], tok);
     if (!s) return err(res, 401, 'unauthorized', 'Unknown session or bad token.');
     const sub = m[2] ?? '';
 
@@ -120,14 +191,15 @@ export function createServer({ cfg, manager, log = console }) {
       return json(res, 200, { ok: true, programs: s.installedPrograms });
     }
     if (req.method === 'POST' && sub === '/launch') {
-      const raw = await readBody(req, 2048, 5000);
-      let payload;
-      try { payload = JSON.parse(raw.toString('utf8')); } catch { return err(res, 400, 'bad_json', 'Invalid JSON body.'); }
+      const payload = await readJsonBody(req, 2048, 5000);
       const launched = await manager.launchInstalled(s, payload?.winPath);
       return json(res, 200, { ok: true, ...launched });
     }
     if (req.method === 'POST' && sub === '/run-exe') {
       return runExtraExe(req, res, ip, s);
+    }
+    if (req.method === 'POST' && sub === '/run-url') {
+      return runUrlInSessionRoute(req, res, ip, s, tok);
     }
     if (req.method === 'POST' && sub === '/files/upload') {
       const body = await readBody(req, 16 * 1024 * 1024, 30_000);
@@ -208,6 +280,55 @@ export function createServer({ cfg, manager, log = console }) {
     });
   }
 
+  async function createSessionFromUrlRoute(req, res, ip) {
+    const a = limCreateMin.take(ip);
+    if (!a.ok) return err(res, 429, 'rate_limited', 'Too many session creation attempts; slow down.', { retryAfterSec: a.retryAfterSec });
+
+    const body = await readJsonBody(req, 8192, 10_000);
+    const targetUrl = String(body.url || '').trim();
+    if (!targetUrl) return err(res, 400, 'bad_url', 'Missing url field.');
+
+    const rawArgs = typeof body.args === 'string' ? body.args : (typeof req.headers['x-run-args'] === 'string' ? req.headers['x-run-args'] : '');
+    const parsed = parseArgs(rawArgs);
+    if (!parsed.ok) return err(res, 400, 'bad_args', 'Run arguments rejected.');
+    if (parsed.args.length && !cfg.allowArgs) return err(res, 400, 'args_disabled', 'Run arguments are disabled on this broker.');
+
+    const h = limCreateHour.take(ip);
+    if (!h.ok) return err(res, 429, 'rate_limited', 'Hourly sandbox quota reached.', { retryAfterSec: h.retryAfterSec });
+
+    if (uploads >= cfg.maxConcurrentUploads) return err(res, 503, 'busy', 'Too many transfers in progress.', { retryAfterSec: 5 });
+
+    uploads++;
+    let created;
+    try {
+      created = await manager.createSessionFromUrl({
+        url: targetUrl,
+        filename: body.filename ? String(body.filename) : undefined,
+        clientIp: ip,
+        mode: typeof body.mode === 'string' ? body.mode.slice(0, 24) : 'gui',
+        args: parsed.args,
+        denySha,
+      });
+    } finally { uploads--; }
+
+    limBytes.take(ip, created.totalBytes || 0);
+    const { s, id, token, wsPath, filename, totalBytes, arch, kind, sha256 } = created;
+    return json(res, 201, {
+      ok: true,
+      id,
+      token,
+      stream: `/sessions/${id}/stream`,
+      wsPath,
+      filename,
+      totalBytes,
+      arch,
+      kind,
+      sha256,
+      ...(s ? manager.publicInfo(s) : {}),
+      limits: { memoryMb: cfg.memoryMb, cpus: cfg.cpus, pids: cfg.pidsLimit, network: cfg.network, ttlSec: cfg.sessionTtlSec },
+    });
+  }
+
   async function runExtraExe(req, res, ip, s) {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > cfg.maxUploadBytes) {
@@ -242,6 +363,33 @@ export function createServer({ cfg, manager, log = console }) {
     return json(res, 200, { ok: true, warmReuse: true, ...updated });
   }
 
+  async function runUrlInSessionRoute(req, res, ip, s, tok) {
+    const body = await readJsonBody(req, 8192, 10_000);
+    const targetUrl = String(body.url || '').trim();
+    if (!targetUrl) return err(res, 400, 'bad_url', 'Missing url field.');
+
+    const rawArgs = typeof body.args === 'string' ? body.args : (typeof req.headers['x-run-args'] === 'string' ? req.headers['x-run-args'] : '');
+    const parsed = parseArgs(rawArgs);
+    if (!parsed.ok) return err(res, 400, 'bad_args', 'Run arguments rejected.');
+    if (parsed.args.length && !cfg.allowArgs) return err(res, 400, 'args_disabled', 'Run arguments are disabled on this broker.');
+
+    if (uploads >= cfg.maxConcurrentUploads) return err(res, 503, 'busy', 'Too many transfers in progress.', { retryAfterSec: 5 });
+
+    uploads++;
+    let updated;
+    try {
+      updated = await manager.runUrlInSession(s.id, tok, {
+        url: targetUrl,
+        filename: body.filename ? String(body.filename) : undefined,
+        args: parsed.args,
+        denySha,
+      });
+    } finally { uploads--; }
+
+    limBytes.take(ip, updated.totalBytes || 0);
+    return json(res, 200, { ok: true, warmReuse: true, ...updated });
+  }
+
   const server = http.createServer((req, res) => {
     handle(req, res).catch((e) => {
       if (e instanceof BrokerError) {
@@ -253,7 +401,8 @@ export function createServer({ cfg, manager, log = console }) {
     });
   });
   server.headersTimeout = 15_000;
-  server.requestTimeout = cfg.uploadTimeoutMs + 5000;
+  // Rely on per-stream idle timeouts instead of a rigid total request cap so 250-512 MiB transfers succeed cleanly.
+  server.requestTimeout = 0;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 65536, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
@@ -268,10 +417,10 @@ export function createServer({ cfg, manager, log = console }) {
     let released = false;
     const release = () => { if (!released) { released = true; wsPerIp.dec(ip); } };
     socket.on('close', release);
-    wss.handleUpgrade(req, socket, head, (ws) => onSocket(ws, up.id, ip));
+    wss.handleUpgrade(req, socket, head, (ws) => onSocket(ws, up.kind, up.id, ip));
   });
 
-  function onSocket(ws, urlSessionId, ip) {
+  function onSocket(ws, wsKind, urlSessionId, ip) {
     // Authentication: the first message must be {"t":"hello","v":1,"token":...} within 5 s.
     const timer = setTimeout(() => ws.close(4401, 'hello timeout'), 5000);
     ws.once('message', (data, isBinary) => {
@@ -284,7 +433,17 @@ export function createServer({ cfg, manager, log = console }) {
         ws.close(4401, 'session mismatch');
         return;
       }
-      const s = kind === 'hello' && msg?.v === 1 && targetId ? manager.authenticate(targetId, msg.token) : null;
+      if (kind !== 'hello' || msg?.v !== 1 || !targetId) {
+        ws.close(4401, 'unauthorized');
+        return;
+      }
+      if (wsKind === 'compat') {
+        const cs = compat.authenticate(targetId, msg.token);
+        if (!cs) { ws.close(4401, 'unauthorized'); return; }
+        compat.attach(cs, ws, ip);
+        return;
+      }
+      const s = manager.authenticate(targetId, msg.token);
       if (!s) { ws.close(4401, 'unauthorized'); return; }
       manager.attach(s, ws, ip);
     });
@@ -297,7 +456,7 @@ export function createServer({ cfg, manager, log = console }) {
     try { JSON.parse(t); return t; } catch { return ''; }
   }
 
-  return { server, close: () => { clearInterval(purge); wss.close(); server.close(); } };
+  return { server, compat, close: () => { clearInterval(purge); wss.close(); server.close(); } };
 }
 
 function loadDeny(file, log) {

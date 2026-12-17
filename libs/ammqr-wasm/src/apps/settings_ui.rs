@@ -18,16 +18,7 @@ use ammqr_core::ecosystem::{
     search_settings,
 };
 
-use crate::gfx::{
-    FB_LEN, draw_aa_line, draw_icon_lock, draw_rounded_border, draw_rounded_border_y_clip,
-    draw_soft_shadow, draw_software_update_emblem_themed, draw_sym_bluetooth, draw_sym_bolt,
-    draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_diamond,
-    draw_sym_display, draw_sym_general, draw_sym_keyboard, draw_sym_palette, draw_sym_refresh,
-    draw_sym_search_sm, draw_sym_server, draw_sym_shield, draw_sym_signet_seal_themed,
-    draw_sym_sound, draw_sym_user, draw_sym_wifi, draw_theme_swatch_gradient, fill_aa_circle_y_clip,
-    fill_rect_alpha, fill_rounded_rect, fill_rounded_rect_y_clip, fill_vibrancy_glass,
-    fill_vibrancy_glass_left_rounded,
-};
+use crate::gfx::{draw_aa_line, draw_icon_lock, draw_rounded_border, draw_rounded_border_y_clip, draw_soft_shadow, draw_software_update_emblem_themed, draw_sym_bluetooth, draw_sym_bolt, draw_sym_chevron_down, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_diamond, draw_sym_display, draw_sym_general, draw_sym_keyboard, draw_sym_palette, draw_sym_refresh, draw_sym_search_sm, draw_sym_server, draw_sym_shield, draw_sym_signet_seal_themed, draw_sym_sound, draw_sym_user, draw_sym_wifi, draw_theme_swatch_gradient, fill_aa_circle_y_clip, fill_rect_alpha, fill_rounded_rect, fill_rounded_rect_y_clip, fill_vibrancy_glass, fill_vibrancy_glass_left_rounded};
 use crate::text::{FontFamily, FontKind, TextEngine};
 use crate::theme::{
     ACCENTS, DockStyle, OS_THEMES, ThemeMode, ThemePalette, TopBarStyle, UiDesignConfig,
@@ -658,8 +649,8 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         wx: i32,
         wy: i32,
@@ -737,7 +728,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_sidebar(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         wx: i32,
         wy: i32,
@@ -949,7 +940,7 @@ impl SettingsAppState {
         text.clear_clip_y();
     }
 
-    fn draw_category_icon(fb: &mut [u8; FB_LEN], cat: SettingsCategory, cx: f32, cy: f32, rgb: u32, a: u8) {
+    fn draw_category_icon(fb: &mut [u8], cat: SettingsCategory, cx: f32, cy: f32, rgb: u32, a: u8) {
         match cat {
             SettingsCategory::Account => draw_sym_user(fb, cx, cy, rgb, a),
             SettingsCategory::Wifi => draw_sym_wifi(fb, cx, cy, rgb, a),
@@ -969,7 +960,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_stage_header(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         sx: i32,
         wy: i32,
@@ -1080,19 +1071,19 @@ impl SettingsAppState {
     // --- Clipped Semantic Bento Primitives ---
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_card(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, h: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_card(fb: &mut [u8], x: i32, y: i32, w: i32, h: i32, y0: i32, y1: i32, pal: &ThemePalette) {
         fill_rounded_rect_y_clip(fb, x, y, w, h, pal.card_radius, pal.card_bg, pal.card_alpha, y0, y1);
         draw_rounded_border_y_clip(fb, x, y, w, h, pal.card_radius, pal.card_border, pal.card_border_alpha, y0, y1);
     }
 
-    fn draw_divider(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_divider(fb: &mut [u8], x: i32, y: i32, w: i32, y0: i32, y1: i32, pal: &ThemePalette) {
         if y >= y0 && y < y1 {
             fill_rect_alpha(fb, x + 16, y, w - 32, 1, pal.divider, pal.divider_alpha);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_row_highlight(&self, fb: &mut [u8; FB_LEN], row_id: &str, x: i32, y: i32, w: i32, h: i32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_row_highlight(&self, fb: &mut [u8], row_id: &str, x: i32, y: i32, w: i32, h: i32, y0: i32, y1: i32, pal: &ThemePalette) {
         if self.highlight_row == Some(row_id) && self.highlight_ttl_ms > 0 {
             let a = ((self.highlight_ttl_ms.min(900) * 65) / 900) as u8;
             let hr = (pal.card_radius - 2.0).max(6.0);
@@ -1101,7 +1092,7 @@ impl SettingsAppState {
         }
     }
 
-    fn draw_toggle(fb: &mut [u8; FB_LEN], x: i32, y: i32, on: bool, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_toggle(fb: &mut [u8], x: i32, y: i32, on: bool, y0: i32, y1: i32, pal: &ThemePalette) {
         if y + 22 <= y0 || y >= y1 {
             return;
         }
@@ -1125,7 +1116,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_toggle_row(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         x: i32,
         y: i32,
@@ -1156,7 +1147,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_nav_row(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         x: i32,
         y: i32,
@@ -1195,7 +1186,7 @@ impl SettingsAppState {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_pill_btn(
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         x: i32,
         y: i32,
@@ -1223,7 +1214,7 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_slider(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, pct: f32, y0: i32, y1: i32, pal: &ThemePalette) {
+    fn draw_slider(fb: &mut [u8], x: i32, y: i32, w: i32, pct: f32, y0: i32, y1: i32, pal: &ThemePalette) {
         if y + 20 <= y0 || y >= y1 {
             return;
         }
@@ -1260,7 +1251,7 @@ impl SettingsAppState {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_segmented(
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         x: i32,
         y: i32,
@@ -1311,7 +1302,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_appearance_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         cy: i32,
@@ -1677,7 +1668,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_account_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         cy: i32,
@@ -1809,7 +1800,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_seals_summary_block(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         y: i32,
@@ -1892,7 +1883,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_seals_gallery_subpage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         cy: i32,
@@ -2001,7 +1992,7 @@ impl SettingsAppState {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_wifi_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_wifi_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         if self.subpage == SettingsSubpage::WifiDetails {
             Self::draw_card(fb, cx, cy, cw, 196, y0, y1, pal);
             text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 16, if tr { "IPv4 Yapılandır" } else { "Configure IPv4" }, pal.ink_primary, 252);
@@ -2079,7 +2070,7 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_network_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_network_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 184, y0, y1, pal);
         let wifi_s = match (self.store.wifi_enabled, tr) {
             (true, false) => "Connected",
@@ -2103,7 +2094,7 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_bluetooth_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_bluetooth_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 52, y0, y1, pal);
         let sub = if self.store.bluetooth_enabled {
             if tr {
@@ -2157,7 +2148,7 @@ impl SettingsAppState {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_general_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_general_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         match self.subpage {
             SettingsSubpage::GeneralAbout => {
                 Self::draw_card(fb, cx, cy, cw, 276, y0, y1, pal);
@@ -2362,7 +2353,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_displays_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         cy: i32,
@@ -2513,7 +2504,7 @@ impl SettingsAppState {
     // =========================================================================
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_sound_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_sound_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 224, y0, y1, pal);
         self.draw_row_highlight(fb, "sound", cx, cy, cw, 64, y0, y1, pal);
         text.draw(fb, FontKind::SansMedium, 13, cx + 16, cy + 12, if tr { "Çıkış Ses Düzeyi" } else { "Output Volume" }, pal.ink_primary, 252);
@@ -2544,7 +2535,7 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_keyboard_mouse_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, design: &UiDesignConfig, tr: bool) {
+    fn draw_keyboard_mouse_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, design: &UiDesignConfig, tr: bool) {
         if self.subpage == SettingsSubpage::KeyboardShortcuts {
             let items = if tr {
                 [
@@ -2652,7 +2643,7 @@ impl SettingsAppState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_power_stage(&self, fb: &mut [u8; FB_LEN], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
+    fn draw_power_stage(&self, fb: &mut [u8], text: &mut TextEngine, cx: i32, cy: i32, cw: i32, y0: i32, y1: i32, pal: &ThemePalette, tr: bool) {
         Self::draw_card(fb, cx, cy, cw, 134, y0, y1, pal);
         self.draw_row_highlight(fb, "power", cx, cy, cw, 134, y0, y1, pal);
         let pct_txt = format!("{}%", self.store.battery_pct);
@@ -2719,7 +2710,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_privacy_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         cy: i32,
@@ -2871,7 +2862,7 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     fn draw_software_update_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         cx: i32,
         cy: i32,
@@ -2982,8 +2973,8 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_overlays(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         wx: i32,
         wy: i32,
@@ -2996,7 +2987,7 @@ impl SettingsAppState {
             return;
         };
         let tr = self.last_locale.get() == 1;
-        let max_y = crate::gfx::HEIGHT as i32;
+        let max_y = crate::gfx::view_h() as i32;
         fill_rounded_rect(fb, wx, wy, ww, wh, pal.radius, if pal.is_light { 0x0F172A } else { 0x040508 }, 120);
 
         match ov {
@@ -3117,8 +3108,8 @@ impl SettingsAppState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_seal_toast(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         right_x: i32,
         top_y: i32,

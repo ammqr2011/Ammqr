@@ -22,7 +22,13 @@ const {
   db,
   getClientIp,
   isPrivateOrLoopbackIp,
+  assertPublicAtlasUrl,
+  ScopedCookieJar,
   ATLAS_ASSET_ALLOWED_MIME,
+  ATLAS_DOWNLOAD_MAX_BYTES,
+  ATLAS_UA,
+  neutralizeAssetContentType,
+  sanitizeAtlasReferer,
 } = srvMod;
 
 let server;
@@ -122,15 +128,111 @@ describe('ammqr.org API & security contracts', () => {
     assert.equal(isPrivateOrLoopbackIp('93.184.216.34'), false);
   });
 
-  it('atlas/asset allowlist forbids executable JS MIME types and getClientIp ignores spoofed XFF', () => {
-    assert.ok(!ATLAS_ASSET_ALLOWED_MIME.includes('application/javascript'));
-    assert.ok(!ATLAS_ASSET_ALLOWED_MIME.includes('text/javascript'));
+  it('atlas/asset allows fonts, neutralizes JS MIME types to text/plain, and getClientIp ignores spoofed XFF', () => {
+    for (const fontMime of [
+      'font/woff2',
+      'font/woff',
+      'font/ttf',
+      'font/otf',
+      'application/font-woff',
+      'application/font-woff2',
+    ]) {
+      assert.ok(ATLAS_ASSET_ALLOWED_MIME.includes(fontMime), `expected font MIME ${fontMime} in allowlist`);
+    }
+    assert.ok(!ATLAS_ASSET_ALLOWED_MIME.includes('text/html'));
+    assert.equal(neutralizeAssetContentType('application/javascript; charset=utf-8'), 'text/plain; charset=utf-8');
+    assert.equal(neutralizeAssetContentType('text/javascript'), 'text/plain; charset=utf-8');
+    assert.equal(neutralizeAssetContentType('application/x-javascript'), 'text/plain; charset=utf-8');
+    assert.equal(neutralizeAssetContentType('font/woff2'), 'font/woff2');
+    assert.equal(sanitizeAtlasReferer('https://code.visualstudio.com/download#win', 'https://cdn.example.com'), 'https://code.visualstudio.com/download');
+    assert.equal(sanitizeAtlasReferer('http://127.0.0.1/secret', 'https://cdn.example.com'), 'https://cdn.example.com/');
 
     const fakeReq = {
       headers: { 'x-forwarded-for': '1.2.3.4' },
       socket: { remoteAddress: '127.0.0.1' },
     };
     assert.equal(getClientIp(fakeReq), '127.0.0.1');
+  });
+
+  it('supports 512 MiB downloads, desktop Chrome/Atlas UA, SSRF port allowlist & DNS pinning, and domain-scoped cookies', async () => {
+    assert.equal(ATLAS_DOWNLOAD_MAX_BYTES, 512 * 1024 * 1024);
+    assert.ok(ATLAS_UA.includes('Chrome/131.0.0.0') && ATLAS_UA.includes('AmmqrAtlas/4.0'));
+
+    // SSRF port allowlist blocks non-80/443 ports and pins validated DNS IP
+    const fakeDns = { promises: { lookup: async () => [{ address: '93.184.216.34', family: 4 }] } };
+    const portBlocked = await assertPublicAtlasUrl('https://example.com:8443/app.exe', fakeDns);
+    assert.equal(portBlocked.ok, false);
+    assert.equal(portBlocked.blocked, 'port');
+    const portOk = await assertPublicAtlasUrl('https://example.com:443/app.exe', fakeDns);
+    assert.equal(portOk.ok, true);
+    assert.equal(portOk.pinned.address, '93.184.216.34');
+    assert.equal(typeof portOk.lookup, 'function');
+
+    // ScopedCookieJar isolates cookies strictly by host/domain (zero cross-origin CDN leaks!)
+    const jar = new ScopedCookieJar();
+    jar.setFromHeaders('https://auth.example.com/login', [
+      'sid=secret123; HttpOnly; Secure',
+      'shared=ok; Domain=example.com; Path=/',
+      'hijack=bad; Domain=otherdomain.net',
+    ]);
+    assert.ok(jar.getCookieHeader('https://auth.example.com/app').includes('sid=secret123'));
+    assert.ok(jar.getCookieHeader('https://auth.example.com/app').includes('shared=ok'));
+    assert.equal(jar.getCookieHeader('http://auth.example.com/app').includes('sid=secret123'), false, 'Secure cookie must not leak over HTTP');
+    assert.equal(jar.getCookieHeader('https://sub.example.com/app').includes('sid=secret123'), false, 'host-only cookie must not leak to sibling subdomain');
+    assert.ok(jar.getCookieHeader('https://sub.example.com/app').includes('shared=ok'));
+    assert.equal(jar.getCookieHeader('https://cdn.otherdomain.net/VSCodeSetup.exe'), '', 'cookies must never leak to cross-origin CDN');
+  });
+
+  it('GET /api/v1/atlas/search defaults to Google (Compat-Tab directive when no API key) and never defaults to DuckDuckGo', async () => {
+    const prevKey = process.env.GOOGLE_CSE_KEY;
+    const prevCx = process.env.GOOGLE_CSE_CX;
+    const prevSerper = process.env.SERPER_API_KEY;
+    delete process.env.GOOGLE_CSE_KEY;
+    delete process.env.GOOGLE_CSE_CX;
+    delete process.env.SERPER_API_KEY;
+    try {
+      const r = await fetch(`${baseUrl}/api/v1/atlas/search?q=${encodeURIComponent('vscode download')}&lang=en`);
+      assert.equal(r.status, 200);
+      const data = await r.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.engine, 'Google');
+      assert.equal(data.useCompatTab, true);
+      assert.equal(data.compatUrl, 'https://www.google.com/search?q=vscode%20download&hl=en');
+      assert.ok(Array.isArray(data.results));
+
+      const rTr = await fetch(`${baseUrl}/api/v1/atlas/search?q=ammqr&engine=google&lang=tr`);
+      assert.equal(rTr.status, 200);
+      const dataTr = await rTr.json();
+      assert.equal(dataTr.engine, 'Google');
+      assert.equal(dataTr.useCompatTab, true);
+      assert.equal(dataTr.compatUrl, 'https://www.google.com/search?q=ammqr&hl=tr');
+    } finally {
+      if (prevKey !== undefined) process.env.GOOGLE_CSE_KEY = prevKey;
+      if (prevCx !== undefined) process.env.GOOGLE_CSE_CX = prevCx;
+      if (prevSerper !== undefined) process.env.SERPER_API_KEY = prevSerper;
+    }
+  });
+
+  it('wires /api/v1/atlas/compat/* and /api/v1/bottle/sessions/from-url routes cleanly (never 404)', async () => {
+    const compatRes = await fetch(`${baseUrl}/api/v1/atlas/compat/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://code.visualstudio.com/' }),
+    });
+    // When broker is offline in unit test env, proxy returns clean 503 compat_unavailable (or 201/503 if broker is up)
+    assert.notEqual(compatRes.status, 404, '/api/v1/atlas/compat/sessions must be wired');
+    const compatJson = await compatRes.json();
+    assert.equal(typeof compatJson.ok, 'boolean');
+    if (compatRes.status === 503) {
+      assert.equal(compatJson.code, 'compat_unavailable');
+    }
+
+    const fromUrlRes = await fetch(`${baseUrl}/api/v1/bottle/sessions/from-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'http://127.0.0.1/blocked.exe' }),
+    });
+    assert.notEqual(fromUrlRes.status, 404, '/api/v1/bottle/sessions/from-url must be wired');
   });
 
   it('returns clean JSON 404 for unknown /api/* and 400 for malformed JSON body', async () => {

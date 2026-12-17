@@ -1799,8 +1799,14 @@ impl AtlasTab {
         });
 
         // 1. Atlas v3 Ladybird-modeled `atlas-web` render (CSS3 + Tailwind JIT + BFC/IFC/Flex/Grid)
-        let (web_dom, web_render) =
-            atlas_web::render_html_document(html, &[], &BTreeMap::new(), url, viewport_w);
+        let (web_dom, web_render) = atlas_web::render_html_document_with_viewport(
+            html,
+            &[],
+            &BTreeMap::new(),
+            url,
+            viewport_w,
+            620,
+        );
 
         // 2. Legacy DOM + JS VM retained for backward compatibility with DevTools / Reader / tests
         let mut dom = parse_html5(html);
@@ -1848,6 +1854,11 @@ impl AtlasTab {
             dom.title()
         };
         let (layout, _legacy_ch) = compute_layout(&dom, &rules, viewport_w);
+        for (key, (iw, ih, rgba)) in &web_render.rasterized_images {
+            if *iw > 0 && *ih > 0 && rgba.len() >= (*iw as usize) * (*ih as usize) * 4 {
+                self.loaded_images.insert(key.clone(), (*iw, *ih, rgba.clone()));
+            }
+        }
         self.dom = dom;
         self.css_rules = rules;
         self.js_vm = vm;
@@ -1858,13 +1869,18 @@ impl AtlasTab {
     }
 
     pub fn relayout(&mut self, viewport_w: i32) {
+        self.relayout_with_viewport(viewport_w, 620);
+    }
+
+    pub fn relayout_with_viewport(&mut self, viewport_w: i32, viewport_h: i32) {
         let dims = self.image_dims_map();
-        let web_render = atlas_web::render_dom_tree(
+        let web_render = atlas_web::render_dom_tree_with_dims_and_viewport(
             &self.web_dom,
             &self.extra_css,
             &dims,
             &self.url,
             viewport_w,
+            viewport_h.max(240),
         );
         self.content_height = web_render.content_height;
         self.web_render = web_render;
@@ -1969,7 +1985,7 @@ pub fn resolve_omnibox_url(raw_input: &str) -> String {
             return format!("https://{trimmed}/");
         }
     }
-    format!("atlas://search?q={}", percent_encode_query(trimmed))
+    format!("atlas://search?q={}&engine=google", percent_encode_query(trimmed))
 }
 
 #[derive(Clone, Debug)]
@@ -1994,6 +2010,7 @@ pub struct AtlasBrowserEngine {
     pub nav_gen: u64,
     pub active_fetch_tab_id: u32,
     pub last_viewport_w: i32,
+    pub last_viewport_h: i32,
     next_tab_id: u32,
 }
 
@@ -2024,6 +2041,7 @@ impl AtlasBrowserEngine {
             nav_gen: 1,
             active_fetch_tab_id: 1,
             last_viewport_w: 760,
+            last_viewport_h: 580,
             next_tab_id: 2,
         }
     }
@@ -2145,21 +2163,13 @@ impl AtlasBrowserEngine {
             .unwrap_or(self.active_tab.min(self.tabs.len() - 1));
         self.tabs[target_idx].load_html(final_url, html, vw);
         // Queue real external CSS stylesheets, `<img>`/`<picture>`/`data:image` images, inline `<svg>`s & same-origin data scripts!
-        let mut css_urls: Vec<String> = self.tabs[target_idx].web_render.external_stylesheets.clone();
-        let mut img_urls: Vec<String> = self.tabs[target_idx].web_render.external_images.clone();
+        // Uses `web_render`'s html5ever-decoded URLs directly (eliminating legacy double-parse broken `&#x3D;` duplicates!).
+        let css_urls: Vec<String> = self.tabs[target_idx].web_render.external_stylesheets.clone();
+        let img_urls: Vec<String> = self.tabs[target_idx].web_render.external_images.clone();
         let script_urls: Vec<String> = self.tabs[target_idx].web_render.external_scripts.clone();
         let inline_svgs = self.tabs[target_idx].web_render.inline_svgs.clone();
 
-        let mut shield = crate::atlas_net::AtlasPrivacyEngine::new();
-        let (subs, _blocked) = crate::atlas_net::collect_subresources(&self.tabs[target_idx].dom, final_url, &mut shield);
-        for s in subs {
-            match s.kind {
-                crate::atlas_net::SubresourceKind::Stylesheet if !css_urls.contains(&s.url) => css_urls.push(s.url),
-                crate::atlas_net::SubresourceKind::Image if !img_urls.contains(&s.url) => img_urls.push(s.url),
-                _ => {}
-            }
-        }
-        for u in css_urls.into_iter().take(36) {
+        for u in css_urls.into_iter().take(48) {
             if self.tabs[target_idx].requested_assets.insert(u.clone()) {
                 self.pending_assets.push((0, u));
             }
@@ -2423,7 +2433,7 @@ impl AtlasBrowserEngine {
                 response_preview: css_text.chars().take(1500).collect(),
                 from_cache: false,
             });
-            tab.relayout(vw);
+            tab.relayout_with_viewport(vw, self.last_viewport_h);
         }
         self.enqueue_missing_assets_for_tab(idx);
     }
@@ -2458,7 +2468,7 @@ impl AtlasBrowserEngine {
             from_cache: false,
         });
         if !is_favicon_only {
-            tab.relayout(vw);
+            tab.relayout_with_viewport(vw, self.last_viewport_h);
         }
     }
 
@@ -2495,7 +2505,7 @@ impl AtlasBrowserEngine {
                         .or_else(|| tab.web_dom.get_element_by_id("programsGrid"))
                 {
                     tab.web_dom.set_inner_html(grid_id, &cards);
-                    tab.relayout(vw);
+                    tab.relayout_with_viewport(vw, self.last_viewport_h);
                     hydrated = true;
                 }
             }
@@ -2708,14 +2718,14 @@ mod tests {
 
     #[test]
     fn atlas_html5_css_grid_js_reader_shield_end_to_end() {
-        // 1. Live Atlas Search omnibox routing (zero Google bot-block!)
+        // 1. Live Google Search default omnibox routing
         assert_eq!(
             resolve_omnibox_url("ammqr os"),
-            "atlas://search?q=ammqr%20os"
+            "atlas://search?q=ammqr%20os&engine=google"
         );
         assert_eq!(
             resolve_omnibox_url("operating system kernel"),
-            "atlas://search?q=operating%20system%20kernel"
+            "atlas://search?q=operating%20system%20kernel&engine=google"
         );
         assert_eq!(resolve_omnibox_url("mbaai.com.tr"), "https://mbaai.com.tr/");
         assert_eq!(resolve_omnibox_url("google.com"), "https://google.com/");

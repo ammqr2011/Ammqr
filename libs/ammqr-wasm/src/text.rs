@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Flagship Anti-Aliased TrueType Vector Font Engine for Ammqr OS:
-//! - Full Unicode + Turkish (`ğĞşŞıİçÇöÖüÜ`) + Arrows (`→←↑↓‹›·…—`) geometric UI sans
-//!   (**Plus Jakarta Sans** Regular/Medium/SemiBold) & **JetBrains Mono** (Regular/Medium),
-//!   plus optional **Inter** alternate UI family selectable live in Appearance Settings.
-//! - Real OpenType **`GPOS` PairPos (Format 1 & Format 2)** kerning engine (`fontdue` only
-//!   reads legacy `kern`, so we parse real `GPOS` kerning adjustments directly from the TTF).
-//! - **Linear-Light Gamma Blending LUT (`γ = 1.9`)** with subtle adaptive stem darkening for
-//!   razor-sharp CoreText/FreeType-grade text on both Light (`Day`) and Dark (`Night`/`Midnight`).
-//! - Real `horizontal_line_metrics` baselines, global UI typography scale, and Y-axis scissor clipping.
+//! Flagship Hinted & Subpixel TrueType Vector Font Engine (`swash`) for Ammqr OS:
+//! - Full Unicode + Turkish (`ğĞşŞıİçÇöÖüÜ₺`) geometric UI sans (**Plus Jakarta Sans**
+//!   Regular/Medium/SemiBold), full Latin-Extended **Inter v4.0** (Regular/Medium/SemiBold —
+//!   zero missing Turkish glyphs!), and **JetBrains Mono** (Regular/Medium).
+//! - Native TrueType bytecode hinting (`fpgm`/`prep`/`cvt`/`gasp`) via `swash::scale::Scaler`.
+//! - **HiDPI Physical-Pixel Rasterization** (`eff_px * dpr`) + **4-Phase Horizontal Subpixel
+//!   Positioning (`0.00 / 0.25 / 0.50 / 0.75`)** + **LCD RGB Subpixel AA** at `1×` DPI!
+//! - Real OpenType **`GPOS` PairPos (Format 1 & Format 2)** kerning engine.
+//! - Asymmetric CoreText/DirectWrite gamma + stem-darkening calibration (`γ = 1.45` zero-bloom
+//!   light-on-dark; `γ = 1.9` + `+14%` stem-darkening dark-on-light).
+//! - O(1) flat ASCII glyph cache (`[Option<CachedGlyph>; 128]`) with bounded eviction.
 
 use std::collections::HashMap;
 
-use fontdue::{Font, FontSettings, Metrics};
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Format, Vector};
+use swash::FontRef;
 
-use crate::gfx::{FB_LEN, HEIGHT, WIDTH};
+use crate::gfx::{div255, dpr, phys_h, phys_w, view_h, view_w};
 
 static JAKARTA_REG: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Regular.ttf");
 static JAKARTA_MED: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Medium.ttf");
 static JAKARTA_SEMI: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf");
 static INTER_REG: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+static INTER_MED: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 static INTER_SEMI: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 static JBMONO_REG: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 static JBMONO_MED: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf");
@@ -41,10 +46,28 @@ pub enum FontKind {
     MonoMedium,
 }
 
+#[derive(Clone)]
 struct CachedGlyph {
-    metrics: Metrics,
+    width: usize,
+    height: usize,
+    left: i32,
+    top: i32,
+    advance_logical: f32,
+    is_subpixel: bool,
     bitmap: Vec<u8>,
     healed_reason: Option<&'static str>,
+}
+
+struct AsciiBucket {
+    glyphs: Box<[Option<CachedGlyph>; 128]>,
+}
+
+impl AsciiBucket {
+    fn new() -> Self {
+        Self {
+            glyphs: Box::new(std::array::from_fn(|_| None)),
+        }
+    }
 }
 
 // =============================================================================
@@ -54,7 +77,7 @@ struct CachedGlyph {
 struct GposKernTable {
     bytes: &'static [u8],
     gpos_off: usize,
-    subtables: Vec<(usize, u16)>, // (absolute offset of PairPos subtable, format 1 or 2)
+    subtables: Vec<(usize, u16)>,
     upem: f32,
 }
 
@@ -250,7 +273,6 @@ impl GposKernTable {
         }
     }
 
-    /// Returns horizontal kerning delta in pixels for `(g1, g2)` at `size_px`.
     fn kern_px(&self, g1: u16, g2: u16, size_px: f32) -> f32 {
         if self.gpos_off == 0 || g1 == 0 || g2 == 0 {
             return 0.0;
@@ -316,46 +338,52 @@ impl GposKernTable {
 }
 
 // =============================================================================
-// LINEAR-LIGHT GAMMA LUT (γ = 1.9) FOR RAZOR-SHARP GLYPH BLENDING
+// ASYMMETRIC GAMMA LUTS (DARK-ON-LIGHT γ=1.9 vs LIGHT-ON-DARK γ=1.45)
 // =============================================================================
 
-struct GammaLut {
-    srgb_to_lin: [u16; 256], // 0..=4095
-    lin_to_srgb: [u8; 4096], // 0..=255
+struct GammaLuts {
+    // Dark-on-light (Day theme): linear-light γ = 1.9 + stem darkening -> crisp rich dark stems
+    dol_s2l: [u16; 256],
+    dol_l2s: [u8; 4096],
+    // Light-on-dark (Night / Midnight): gentler γ = 1.45, zero bloat -> razor-sharp white glyphs!
+    lod_s2l: [u16; 256],
+    lod_l2s: [u8; 4096],
 }
 
-impl GammaLut {
+impl GammaLuts {
     fn new() -> Self {
-        let mut srgb_to_lin = [0u16; 256];
-        let mut lin_to_srgb = [0u8; 4096];
-        for (i, slot) in srgb_to_lin.iter_mut().enumerate() {
+        let mut dol_s2l = [0u16; 256];
+        let mut dol_l2s = [0u8; 4096];
+        let mut lod_s2l = [0u16; 256];
+        let mut lod_l2s = [0u8; 4096];
+        for i in 0..256 {
             let x = (i as f32) / 255.0;
-            *slot = (x.powf(1.9) * 4095.0 + 0.5).clamp(0.0, 4095.0) as u16;
+            dol_s2l[i] = (x.powf(1.9) * 4095.0 + 0.5).clamp(0.0, 4095.0) as u16;
+            lod_s2l[i] = (x.powf(1.45) * 4095.0 + 0.5).clamp(0.0, 4095.0) as u16;
         }
-        for (i, slot) in lin_to_srgb.iter_mut().enumerate() {
+        for i in 0..4096 {
             let x = (i as f32) / 4095.0;
-            *slot = (x.powf(1.0 / 1.9) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dol_l2s[i] = (x.powf(1.0 / 1.9) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            lod_l2s[i] = (x.powf(1.0 / 1.45) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
-        Self { srgb_to_lin, lin_to_srgb }
+        Self { dol_s2l, dol_l2s, lod_s2l, lod_l2s }
     }
 }
 
+type BucketKey = (FontFamily, FontKind, u16, u8, bool); // (family, kind, phys_px_x4, phase 0..3, subpixel)
+
 pub struct TextEngine {
-    jakarta_reg: Font,
-    jakarta_med: Font,
-    jakarta_semi: Font,
-    inter_reg: Font,
-    inter_semi: Font,
-    mono_reg: Font,
-    mono_med: Font,
+    scaler_ctx: ScaleContext,
     gpos_jakarta_reg: GposKernTable,
     gpos_jakarta_med: GposKernTable,
     gpos_jakarta_semi: GposKernTable,
     gpos_inter_reg: GposKernTable,
+    gpos_inter_med: GposKernTable,
     gpos_inter_semi: GposKernTable,
-    lut: GammaLut,
+    #[allow(dead_code)]
+    lut: GammaLuts,
     pub family: FontFamily,
-    pub scale_mode: u8, // 0 = Compact (0.96x), 1 = Balanced (1.06x), 2 = Large (1.16x)
+    pub scale_mode: u8, // 0 = Compact (0.96x), 1 = Balanced (1.05x), 2 = Large (1.13x)
     pub auto_heal_glyphs: bool,
     pub healed_glyph_count: u32,
     pub healed_glyph_samples: Vec<(u32, &'static str)>,
@@ -364,7 +392,8 @@ pub struct TextEngine {
     pub viewport_healed_samples: Vec<(u32, &'static str)>,
     clip_y_min: i32,
     clip_y_max: i32,
-    cache: HashMap<(FontFamily, FontKind, u16, char), CachedGlyph>,
+    ascii_cache: HashMap<BucketKey, AsciiBucket>,
+    unicode_cache: HashMap<(BucketKey, char), CachedGlyph>,
     kern_cache: HashMap<(FontFamily, FontKind, u16, char, char), f32>,
 }
 
@@ -375,41 +404,30 @@ impl Default for TextEngine {
 }
 
 impl TextEngine {
-    pub fn new() -> Self {
-        let settings = FontSettings {
-            scale: 44.0,
-            ..FontSettings::default()
-        };
-        let jakarta_reg = Font::from_bytes(JAKARTA_REG, settings).expect("PlusJakartaSans Regular");
-        let jakarta_med = Font::from_bytes(JAKARTA_MED, settings).expect("PlusJakartaSans Medium");
-        let jakarta_semi = Font::from_bytes(JAKARTA_SEMI, settings).expect("PlusJakartaSans SemiBold");
-        let inter_reg = Font::from_bytes(INTER_REG, settings).expect("Inter Regular");
-        let inter_semi = Font::from_bytes(INTER_SEMI, settings).expect("Inter SemiBold");
-        let mono_reg = Font::from_bytes(JBMONO_REG, settings).expect("JetBrains Mono Regular");
-        let mono_med = Font::from_bytes(JBMONO_MED, settings).expect("JetBrains Mono Medium");
+    #[inline]
+    fn font_ref(bytes: &'static [u8]) -> FontRef<'static> {
+        FontRef::from_index(bytes, 0).expect("valid embedded TTF")
+    }
 
-        let gpos_jakarta_reg = GposKernTable::parse(JAKARTA_REG, jakarta_reg.units_per_em());
-        let gpos_jakarta_med = GposKernTable::parse(JAKARTA_MED, jakarta_med.units_per_em());
-        let gpos_jakarta_semi = GposKernTable::parse(JAKARTA_SEMI, jakarta_semi.units_per_em());
-        let gpos_inter_reg = GposKernTable::parse(INTER_REG, inter_reg.units_per_em());
-        let gpos_inter_semi = GposKernTable::parse(INTER_SEMI, inter_semi.units_per_em());
+    pub fn new() -> Self {
+        let gpos_jakarta_reg = GposKernTable::parse(JAKARTA_REG, Self::font_ref(JAKARTA_REG).metrics(&[]).units_per_em as f32);
+        let gpos_jakarta_med = GposKernTable::parse(JAKARTA_MED, Self::font_ref(JAKARTA_MED).metrics(&[]).units_per_em as f32);
+        let gpos_jakarta_semi = GposKernTable::parse(JAKARTA_SEMI, Self::font_ref(JAKARTA_SEMI).metrics(&[]).units_per_em as f32);
+        let gpos_inter_reg = GposKernTable::parse(INTER_REG, Self::font_ref(INTER_REG).metrics(&[]).units_per_em as f32);
+        let gpos_inter_med = GposKernTable::parse(INTER_MED, Self::font_ref(INTER_MED).metrics(&[]).units_per_em as f32);
+        let gpos_inter_semi = GposKernTable::parse(INTER_SEMI, Self::font_ref(INTER_SEMI).metrics(&[]).units_per_em as f32);
 
         Self {
-            jakarta_reg,
-            jakarta_med,
-            jakarta_semi,
-            inter_reg,
-            inter_semi,
-            mono_reg,
-            mono_med,
+            scaler_ctx: ScaleContext::new(),
             gpos_jakarta_reg,
             gpos_jakarta_med,
             gpos_jakarta_semi,
             gpos_inter_reg,
+            gpos_inter_med,
             gpos_inter_semi,
-            lut: GammaLut::new(),
+            lut: GammaLuts::new(),
             family: FontFamily::PlusJakartaSans,
-            scale_mode: 1, // Balanced crisp modern OS scale
+            scale_mode: 1,
             auto_heal_glyphs: true,
             healed_glyph_count: 0,
             healed_glyph_samples: Vec::new(),
@@ -417,8 +435,9 @@ impl TextEngine {
             viewport_healed_count: 0,
             viewport_healed_samples: Vec::new(),
             clip_y_min: 0,
-            clip_y_max: HEIGHT as i32,
-            cache: HashMap::with_capacity(1024),
+            clip_y_max: view_h() as i32,
+            ascii_cache: HashMap::with_capacity(48),
+            unicode_cache: HashMap::with_capacity(512),
             kern_cache: HashMap::with_capacity(512),
         }
     }
@@ -431,26 +450,31 @@ impl TextEngine {
         self.scale_mode = mode.min(2);
     }
 
-    /// Constrains vertical text drawing to `[y_min, y_max)` for scrollable cards & panels.
+    pub fn clear_caches(&mut self) {
+        self.ascii_cache.clear();
+        self.unicode_cache.clear();
+    }
+
+    /// Constrains vertical text drawing to logical `[y_min, y_max)` for scrollable cards & panels.
     pub fn set_clip_y(&mut self, y_min: i32, y_max: i32) {
-        self.clip_y_min = y_min.clamp(0, HEIGHT as i32);
-        self.clip_y_max = y_max.clamp(self.clip_y_min, HEIGHT as i32);
+        let vh = view_h() as i32;
+        self.clip_y_min = y_min.clamp(0, vh);
+        self.clip_y_max = y_max.clamp(self.clip_y_min, vh);
     }
 
     pub fn clear_clip_y(&mut self) {
         self.clip_y_min = 0;
-        self.clip_y_max = HEIGHT as i32;
+        self.clip_y_max = view_h() as i32;
     }
 
     #[inline]
     fn effective_px(&self, kind: FontKind, size_px: u16) -> u16 {
-        // Keep Web fonts (Inter CSS px), Mono & large Display headings exact 1:1 with layout!
         if matches!(
             kind,
             FontKind::WebSansRegular | FontKind::WebSansBold | FontKind::MonoRegular | FontKind::MonoMedium
         ) || size_px >= 28
         {
-            return size_px.max(9);
+            return size_px.max(10);
         }
         let mult = match self.scale_mode {
             0 => 0.96f32,
@@ -458,29 +482,30 @@ impl TextEngine {
             _ => 1.05f32,
         };
         let scaled = ((size_px as f32) * mult).round() as u16;
-        // Lift cramped legacy 9-10px micro text gently to legible 11px floor on Balanced/Large
-        if self.scale_mode >= 1 && size_px <= 10 {
+        if self.scale_mode >= 1 && size_px <= 11 {
             scaled.max(11)
         } else {
-            scaled.max(9)
+            scaled.max(10)
         }
     }
 
-    fn font(&self, kind: FontKind) -> &Font {
+    #[inline]
+    fn font_bytes(&self, kind: FontKind) -> &'static [u8] {
         match (self.family, kind) {
-            (_, FontKind::WebSansRegular) => &self.inter_reg,
-            (_, FontKind::WebSansBold) => &self.inter_semi,
-            (FontFamily::PlusJakartaSans, FontKind::SansRegular) => &self.jakarta_reg,
-            (FontFamily::PlusJakartaSans, FontKind::SansMedium) => &self.jakarta_med,
-            (FontFamily::PlusJakartaSans, FontKind::SansSemiBold) => &self.jakarta_semi,
-            (FontFamily::Inter, FontKind::SansRegular) => &self.inter_reg,
-            (FontFamily::Inter, FontKind::SansMedium) => &self.inter_reg,
-            (FontFamily::Inter, FontKind::SansSemiBold) => &self.inter_semi,
-            (_, FontKind::MonoRegular) => &self.mono_reg,
-            (_, FontKind::MonoMedium) => &self.mono_med,
+            (_, FontKind::WebSansRegular) => INTER_REG,
+            (_, FontKind::WebSansBold) => INTER_SEMI,
+            (FontFamily::PlusJakartaSans, FontKind::SansRegular) => JAKARTA_REG,
+            (FontFamily::PlusJakartaSans, FontKind::SansMedium) => JAKARTA_MED,
+            (FontFamily::PlusJakartaSans, FontKind::SansSemiBold) => JAKARTA_SEMI,
+            (FontFamily::Inter, FontKind::SansRegular) => INTER_REG,
+            (FontFamily::Inter, FontKind::SansMedium) => INTER_MED,
+            (FontFamily::Inter, FontKind::SansSemiBold) => INTER_SEMI,
+            (_, FontKind::MonoRegular) => JBMONO_REG,
+            (_, FontKind::MonoMedium) => JBMONO_MED,
         }
     }
 
+    #[inline]
     fn gpos(&self, kind: FontKind) -> Option<&GposKernTable> {
         match (self.family, kind) {
             (_, FontKind::WebSansRegular) => Some(&self.gpos_inter_reg),
@@ -489,7 +514,7 @@ impl TextEngine {
             (FontFamily::PlusJakartaSans, FontKind::SansMedium) => Some(&self.gpos_jakarta_med),
             (FontFamily::PlusJakartaSans, FontKind::SansSemiBold) => Some(&self.gpos_jakarta_semi),
             (FontFamily::Inter, FontKind::SansRegular) => Some(&self.gpos_inter_reg),
-            (FontFamily::Inter, FontKind::SansMedium) => Some(&self.gpos_inter_reg),
+            (FontFamily::Inter, FontKind::SansMedium) => Some(&self.gpos_inter_med),
             (FontFamily::Inter, FontKind::SansSemiBold) => Some(&self.gpos_inter_semi),
             _ => None,
         }
@@ -503,15 +528,15 @@ impl TextEngine {
         if let Some(&k) = self.kern_cache.get(&key) {
             return k;
         }
-        let font = self.font(kind);
-        let mut k = font.horizontal_kern(prev, cur, eff_px as f32).unwrap_or(0.0);
-        if k == 0.0
-            && let Some(gpos) = self.gpos(kind)
-        {
-            let g1 = font.lookup_glyph_index(prev);
-            let g2 = font.lookup_glyph_index(cur);
-            k = gpos.kern_px(g1, g2, eff_px as f32);
-        }
+        let fref = Self::font_ref(self.font_bytes(kind));
+        let cm = fref.charmap();
+        let g1 = cm.map(prev);
+        let g2 = cm.map(cur);
+        let k = if let Some(gpos) = self.gpos(kind) {
+            gpos.kern_px(g1, g2, eff_px as f32)
+        } else {
+            0.0
+        };
         if self.kern_cache.len() < 4096 {
             self.kern_cache.insert(key, k);
         }
@@ -521,7 +546,7 @@ impl TextEngine {
     pub fn set_auto_heal_glyphs(&mut self, on: bool) {
         if self.auto_heal_glyphs != on {
             self.auto_heal_glyphs = on;
-            self.cache.clear();
+            self.clear_caches();
             self.reset_glyph_diagnostics();
         }
     }
@@ -533,7 +558,6 @@ impl TextEngine {
         self.viewport_healed_samples.clear();
     }
 
-    /// Starts a clean per-viewport glyph heal audit pass (prevents stale cross-site counts in Render Doctor!).
     pub fn begin_viewport_glyph_audit(&mut self) {
         self.audit_active = true;
         self.viewport_healed_count = 0;
@@ -561,11 +585,9 @@ impl TextEngine {
         }
     }
 
-    /// Normalizes invisible format codepoints / typographic punctuation / emojis so `.notdef` `?` boxes NEVER appear.
     #[inline]
     fn normalize_char(ch: char) -> Option<char> {
         let cp = ch as u32;
-        // Strip zero-width, BOM, soft hyphen, bidi controls, and emoji variation selectors cleanly
         if matches!(
             cp,
             0x00AD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F | 0xFEFF
@@ -592,40 +614,36 @@ impl TextEngine {
         })
     }
 
-    fn rasterize_glyph(&mut self, kind: FontKind, eff_px: u16, ch: char) -> CachedGlyph {
-        let font = self.font(kind);
-        if font.lookup_glyph_index(ch) != 0 {
-            let (metrics, bitmap) = font.rasterize(ch, eff_px as f32);
-            return CachedGlyph { metrics, bitmap, healed_reason: None };
+    fn resolve_font_and_gid(&mut self, kind: FontKind, ch: char) -> (&'static [u8], u16, Option<&'static str>) {
+        let primary = self.font_bytes(kind);
+        let gid = Self::font_ref(primary).charmap().map(ch);
+        if gid != 0 {
+            return (primary, gid, None);
         }
-        // Fallback 1: Plus Jakarta Sans (full Turkish + Latin-Ext + arrows; match Inter Regular weight on SansMedium!)
         let jakarta_fb = match kind {
-            FontKind::SansSemiBold | FontKind::WebSansBold => &self.jakarta_semi,
-            FontKind::SansMedium if self.family == FontFamily::Inter => &self.jakarta_reg,
-            FontKind::SansMedium => &self.jakarta_med,
-            FontKind::MonoRegular => &self.mono_reg,
-            FontKind::MonoMedium => &self.mono_med,
-            FontKind::SansRegular | FontKind::WebSansRegular => &self.jakarta_reg,
+            FontKind::SansSemiBold | FontKind::WebSansBold => JAKARTA_SEMI,
+            FontKind::SansMedium => JAKARTA_MED,
+            FontKind::MonoRegular => JBMONO_REG,
+            FontKind::MonoMedium => JBMONO_MED,
+            FontKind::SansRegular | FontKind::WebSansRegular => JAKARTA_REG,
         };
-        if jakarta_fb.lookup_glyph_index(ch) != 0 {
-            let (metrics, bitmap) = jakarta_fb.rasterize(ch, eff_px as f32);
-            return CachedGlyph { metrics, bitmap, healed_reason: None };
+        let jgid = Self::font_ref(jakarta_fb).charmap().map(ch);
+        if jgid != 0 {
+            return (jakarta_fb, jgid, None);
         }
-        // Fallback 2: JetBrains Mono (1,372 glyphs — natively includes ✓, ✕, Cyrillic, Greek, math, arrows!)
         let mono_fb = if matches!(
             kind,
             FontKind::SansSemiBold | FontKind::WebSansBold | FontKind::SansMedium | FontKind::MonoMedium
         ) {
-            &self.mono_med
+            JBMONO_MED
         } else {
-            &self.mono_reg
+            JBMONO_REG
         };
-        if mono_fb.lookup_glyph_index(ch) != 0 {
-            let (metrics, bitmap) = mono_fb.rasterize(ch, eff_px as f32);
+        let mgid = Self::font_ref(mono_fb).charmap().map(ch);
+        if mgid != 0 {
             self.record_healed_glyph(ch as u32, "JetBrainsMono fallback");
-            return CachedGlyph { metrics, bitmap, healed_reason: Some("JetBrainsMono fallback") };
+            return (mono_fb, mgid, Some("JetBrainsMono fallback"));
         }
-        // Fallback 3: Auto-Heal unmapped symbols/emojis cleanly (NEVER draw ugly `.notdef` `?` boxes!)
         if self.auto_heal_glyphs {
             let healed = match ch as u32 {
                 0x1F50D | 0x1F50E => Some(('○', "Search icon heal")),
@@ -640,29 +658,110 @@ impl TextEngine {
             };
             if let Some((rep, why)) = healed {
                 self.record_healed_glyph(ch as u32, why);
-                if self.mono_reg.lookup_glyph_index(rep) != 0 {
-                    let (metrics, bitmap) = self.mono_reg.rasterize(rep, eff_px as f32);
-                    return CachedGlyph { metrics, bitmap, healed_reason: Some(why) };
+                let rg = Self::font_ref(JBMONO_REG).charmap().map(rep);
+                if rg != 0 {
+                    return (JBMONO_REG, rg, Some(why));
                 }
-                let (metrics, bitmap) = self.jakarta_reg.rasterize('·', eff_px as f32);
-                return CachedGlyph { metrics, bitmap, healed_reason: Some(why) };
+                return (JAKARTA_REG, Self::font_ref(JAKARTA_REG).charmap().map('·'), Some(why));
             }
-            // Any remaining unknown script glyph -> subtle clean middle-dot rather than `.notdef` `?`
             self.record_healed_glyph(ch as u32, "Safe glyph heal");
-            let (metrics, bitmap) = self.jakarta_reg.rasterize('·', eff_px as f32);
-            return CachedGlyph { metrics, bitmap, healed_reason: Some("Safe glyph heal") };
+            return (JAKARTA_REG, Self::font_ref(JAKARTA_REG).charmap().map('·'), Some("Safe glyph heal"));
         }
-        let (metrics, bitmap) = self.font(kind).rasterize(ch, eff_px as f32);
-        CachedGlyph { metrics, bitmap, healed_reason: None }
+        (primary, 0, None)
     }
 
-    fn get_or_rasterize(&mut self, kind: FontKind, eff_px: u16, ch: char) -> &CachedGlyph {
-        let key = (self.family, kind, eff_px, ch);
-        if !self.cache.contains_key(&key) {
-            let g = self.rasterize_glyph(kind, eff_px, ch);
-            self.cache.insert(key, g);
+    fn rasterize_glyph(
+        &mut self,
+        kind: FontKind,
+        eff_px: u16,
+        phys_px: f32,
+        phase: u8,
+        subpixel: bool,
+        ch: char,
+    ) -> CachedGlyph {
+        let (bytes, gid, healed_reason) = self.resolve_font_and_gid(kind, ch);
+        let fref = Self::font_ref(bytes);
+        let advance_logical = fref.glyph_metrics(&[]).scale(eff_px as f32).advance_width(gid);
+
+        let sub_x = (phase as f32) * 0.25;
+        let mut scaler = self
+            .scaler_ctx
+            .builder(fref)
+            .size(phys_px)
+            .hint(true)
+            .build();
+
+        let fmt = if subpixel { Format::Subpixel } else { Format::Alpha };
+        let img_opt = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ])
+        .format(fmt)
+        .offset(Vector::new(sub_x, 0.0))
+        .render(&mut scaler, gid);
+
+        if let Some(img) = img_opt {
+            CachedGlyph {
+                width: img.placement.width as usize,
+                height: img.placement.height as usize,
+                left: img.placement.left,
+                top: img.placement.top,
+                advance_logical,
+                is_subpixel: subpixel && img.content == swash::scale::image::Content::SubpixelMask,
+                bitmap: img.data,
+                healed_reason,
+            }
+        } else {
+            CachedGlyph {
+                width: 0,
+                height: 0,
+                left: 0,
+                top: 0,
+                advance_logical,
+                is_subpixel: false,
+                bitmap: Vec::new(),
+                healed_reason,
+            }
         }
-        self.cache.get(&key).expect("glyph cached")
+    }
+
+    fn get_or_rasterize(
+        &mut self,
+        kind: FontKind,
+        eff_px: u16,
+        phys_px: f32,
+        phase: u8,
+        subpixel: bool,
+        ch: char,
+    ) -> &CachedGlyph {
+        let phys_x4 = (phys_px * 4.0).round().clamp(16.0, 4096.0) as u16;
+        let bkey: BucketKey = (self.family, kind, phys_x4, phase, subpixel);
+        let cp = ch as usize;
+        if cp < 128 {
+            if self.ascii_cache.len() > 64 && !self.ascii_cache.contains_key(&bkey) {
+                self.ascii_cache.clear();
+            }
+            let needs_insert = self
+                .ascii_cache
+                .get(&bkey)
+                .and_then(|b| b.glyphs[cp].as_ref())
+                .is_none();
+            if needs_insert {
+                let g = self.rasterize_glyph(kind, eff_px, phys_px, phase, subpixel, ch);
+                self.ascii_cache.entry(bkey).or_insert_with(AsciiBucket::new).glyphs[cp] = Some(g);
+            }
+            return self.ascii_cache.get(&bkey).unwrap().glyphs[cp].as_ref().unwrap();
+        }
+        if self.unicode_cache.len() > 2048 && !self.unicode_cache.contains_key(&(bkey, ch)) {
+            self.unicode_cache.clear();
+        }
+        let ukey = (bkey, ch);
+        if !self.unicode_cache.contains_key(&ukey) {
+            let g = self.rasterize_glyph(kind, eff_px, phys_px, phase, subpixel, ch);
+            self.unicode_cache.insert(ukey, g);
+        }
+        self.unicode_cache.get(&ukey).expect("glyph cached")
     }
 
     pub fn measure(&mut self, kind: FontKind, size_px: u16, text: &str) -> i32 {
@@ -676,23 +775,80 @@ impl TextEngine {
             if let Some(p) = prev {
                 w += self.kern_pair(kind, eff_px, p, ch);
             }
-            let raw_adv = self.get_or_rasterize(kind, eff_px, ch).metrics.advance_width;
-            let adv = if ch == ' ' && !matches!(kind, FontKind::MonoRegular | FontKind::MonoMedium) {
-                raw_adv.max((eff_px as f32) * 0.28)
-            } else {
-                raw_adv
-            };
-            w += adv;
+            let raw_adv = self.measure_char_advance(kind, eff_px, ch);
+            w += raw_adv;
             prev = Some(ch);
         }
         w.ceil().max(0.0) as i32
     }
 
-    /// Draws crisp gamma-correct anti-aliased text where `y` is the top edge of the line box.
+    /// Returns logical byte offset closest to horizontal offset `target_x` inside `text` (for mouse-click caret & selection!).
+    #[allow(dead_code)]
+    pub fn byte_index_at_x(&mut self, kind: FontKind, size_px: u16, text: &str, target_x: i32) -> usize {
+        if target_x <= 0 || text.is_empty() {
+            return 0;
+        }
+        let eff_px = self.effective_px(kind, size_px);
+        let target = target_x as f32;
+        let mut w = 0.0f32;
+        let mut prev: Option<char> = None;
+        for (bi, raw_ch) in text.char_indices() {
+            let Some(ch) = Self::normalize_char(raw_ch) else {
+                continue;
+            };
+            if let Some(p) = prev {
+                w += self.kern_pair(kind, eff_px, p, ch);
+            }
+            let adv = self.measure_char_advance(kind, eff_px, ch);
+            if target < w + adv * 0.5 {
+                return bi;
+            }
+            w += adv;
+            prev = Some(ch);
+        }
+        text.len()
+    }
+
+    #[inline]
+    fn measure_char_advance(&self, kind: FontKind, eff_px: u16, ch: char) -> f32 {
+        let primary = self.font_bytes(kind);
+        let fref = Self::font_ref(primary);
+        let mut gid = fref.charmap().map(ch);
+        let adv = if gid != 0 {
+            fref.glyph_metrics(&[]).scale(eff_px as f32).advance_width(gid)
+        } else {
+            let jf = Self::font_ref(match kind {
+                FontKind::SansSemiBold | FontKind::WebSansBold => JAKARTA_SEMI,
+                FontKind::SansMedium => JAKARTA_MED,
+                FontKind::MonoRegular => JBMONO_REG,
+                FontKind::MonoMedium => JBMONO_MED,
+                FontKind::SansRegular | FontKind::WebSansRegular => JAKARTA_REG,
+            });
+            gid = jf.charmap().map(ch);
+            if gid != 0 {
+                jf.glyph_metrics(&[]).scale(eff_px as f32).advance_width(gid)
+            } else {
+                let mf = Self::font_ref(JBMONO_REG);
+                let mg = mf.charmap().map(ch);
+                if mg != 0 {
+                    mf.glyph_metrics(&[]).scale(eff_px as f32).advance_width(mg)
+                } else {
+                    (eff_px as f32) * 0.55
+                }
+            }
+        };
+        if ch == ' ' && !matches!(kind, FontKind::MonoRegular | FontKind::MonoMedium) {
+            adv.max((eff_px as f32) * 0.28)
+        } else {
+            adv
+        }
+    }
+
+    /// Draws crisp hinted & subpixel anti-aliased text where `y` is the top edge of the line box (logical pixels).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         kind: FontKind,
         size_px: u16,
         x: i32,
@@ -701,14 +857,14 @@ impl TextEngine {
         rgb: u32,
         alpha: u8,
     ) {
-        self.draw_clipped(fb, kind, size_px, x, y, WIDTH as i32, text, rgb, alpha);
+        self.draw_clipped(fb, kind, size_px, x, y, view_w() as i32, text, rgb, alpha);
     }
 
-    /// Draws crisp gamma-correct anti-aliased text clipped strictly to `max_x` and active `clip_y`.
+    /// Draws crisp hinted & subpixel anti-aliased text clipped strictly to logical `max_x` and active `clip_y`.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_clipped(
         &mut self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         kind: FontKind,
         size_px: u16,
         x: i32,
@@ -718,33 +874,33 @@ impl TextEngine {
         rgb: u32,
         alpha: u8,
     ) {
-        if alpha == 0 || text.is_empty() {
+        if alpha == 0 || text.is_empty() || x >= max_x {
             return;
         }
+        let d = dpr();
+        let pw = phys_w();
+        let ph = phys_h();
         let eff_px = self.effective_px(kind, size_px);
+        let phys_px = (eff_px as f32) * d;
+        // LCD RGB subpixel AA on 1x displays for crisp stems; pure HiDPI hinted alpha on Retina (dpr > 1.15)
+        let use_subpixel = d <= 1.15 && eff_px <= 24;
+
         let sr = ((rgb >> 16) & 0xFF) as usize;
         let sg = ((rgb >> 8) & 0xFF) as usize;
         let sb = (rgb & 0xFF) as usize;
-
-        // Precompute source linear channels + subtle stem-darkening factor for crisp small-size legibility
-        let sl_r = self.lut.srgb_to_lin[sr] as u32;
-        let sl_g = self.lut.srgb_to_lin[sg] as u32;
-        let sl_b = self.lut.srgb_to_lin[sb] as u32;
         let is_light_ink = (sr * 77 + sg * 150 + sb * 29) > 135 * 256;
 
-        // Real font ascent baseline (aligned cleanly to original line box height!)
-        let ascent = self
-            .font(kind)
-            .horizontal_line_metrics(eff_px as f32)
-            .map(|lm| lm.ascent)
-            .unwrap_or((eff_px as f32) * 0.80);
-        let baseline = y + (ascent * 0.94).round() as i32;
-        let mut pen_x = x as f32;
+        let fref = Self::font_ref(self.font_bytes(kind));
+        let ascent_logical = fref.metrics(&[]).scale(eff_px as f32).ascent;
+        let baseline_phys = ((y as f32 + ascent_logical * 0.96) * d).round() as i32;
 
+        let max_x_phys = ((max_x as f32) * d).round().min(pw as f32) as i32;
+        let y_min_phys = ((self.clip_y_min as f32) * d).floor().max(0.0) as i32;
+        let y_max_phys = ((self.clip_y_max as f32) * d).ceil().min(ph as f32) as i32;
+
+        let mut pen_x = x as f32;
         let cell_w = ((eff_px as f32) * 0.60).round().max(6.0) as i32;
         let cell_h = eff_px as i32;
-        let y_min = self.clip_y_min;
-        let y_max = self.clip_y_max;
         let mut prev_ch: Option<char> = None;
 
         for raw_ch in text.chars() {
@@ -753,12 +909,24 @@ impl TextEngine {
             };
             let cp = ch as u32;
             if (0x2800..=0x28FF).contains(&cp) || (0x2500..=0x259F).contains(&cp) {
-                let cx = pen_x.round() as i32;
-                if cx >= max_x {
+                let cx_l = pen_x.round() as i32;
+                if cx_l >= max_x {
                     break;
                 }
                 draw_procedural_tui_glyph(
-                    fb, cx, y, cell_w, cell_h, max_x, y_min, y_max, cp, sr as u32, sg as u32, sb as u32, alpha,
+                    fb,
+                    cx_l,
+                    y,
+                    cell_w,
+                    cell_h,
+                    max_x,
+                    self.clip_y_min,
+                    self.clip_y_max,
+                    cp,
+                    sr as u32,
+                    sg as u32,
+                    sb as u32,
+                    alpha,
                 );
                 pen_x += cell_w as f32;
                 prev_ch = None;
@@ -769,103 +937,142 @@ impl TextEngine {
             }
             prev_ch = Some(ch);
 
-            let key = (self.family, kind, eff_px, ch);
-            if !self.cache.contains_key(&key) {
-                let g = self.rasterize_glyph(kind, eff_px, ch);
-                self.cache.insert(key, g);
-            }
-            if let Some(reason) = self.cache.get(&key).and_then(|g| g.healed_reason) {
+            let pen_phys = pen_x * d;
+            let pen_floor = pen_phys.floor();
+            let phase = (((pen_phys - pen_floor) * 4.0) as u8).min(3);
+
+            let (healed_opt, adv_logical) = {
+                let g = self.get_or_rasterize(kind, eff_px, phys_px, phase, use_subpixel, ch);
+                (g.healed_reason, g.advance_logical)
+            };
+            if let Some(reason) = healed_opt {
                 self.record_viewport_heal(ch as u32, reason);
             }
-            let glyph = self.cache.get(&key).expect("glyph cached");
-            let gx = pen_x.round() as i32 + glyph.metrics.xmin;
-            let gy = baseline - (glyph.metrics.height as i32) - glyph.metrics.ymin;
+            let glyph = self.get_or_rasterize(kind, eff_px, phys_px, phase, use_subpixel, ch);
+            let gx = (pen_floor as i32) + glyph.left;
+            let gy = baseline_phys - glyph.top;
 
-            if gx >= max_x {
+            if gx >= max_x_phys {
                 break;
             }
 
-            let gw = glyph.metrics.width;
-            let gh = glyph.metrics.height;
+            let gw = glyph.width;
+            let gh = glyph.height;
             if gw > 0 && gh > 0 {
-                let s2l = &self.lut.srgb_to_lin;
-                let l2s = &self.lut.lin_to_srgb;
-                for row in 0..gh {
-                    let py = gy + row as i32;
-                    if py < y_min || py >= y_max {
-                        continue;
+                // Borrow `glyph` bitmap & flags cleanly without conflicting with `&mut self`!
+                static SHARED_LUT: std::sync::OnceLock<GammaLuts> = std::sync::OnceLock::new();
+                let lut = SHARED_LUT.get_or_init(GammaLuts::new);
+                let (s2l, l2s) = if is_light_ink {
+                    (&lut.lod_s2l, &lut.lod_l2s)
+                } else {
+                    (&lut.dol_s2l, &lut.dol_l2s)
+                };
+                let sl_r = s2l[sr] as u32;
+                let sl_g = s2l[sg] as u32;
+                let sl_b = s2l[sb] as u32;
+                let alpha_u32 = alpha as u32;
+                // Asymmetric stem darkening: +14% for dark-on-light (Day), 0% for light-on-dark (Night/Midnight zero halo!)
+                let darken_dol = !is_light_ink && eff_px <= 18;
+
+                if glyph.is_subpixel && glyph.bitmap.len() >= gw * gh * 4 {
+                    for row in 0..gh {
+                        let py = gy + row as i32;
+                        if py < y_min_phys || py >= y_max_phys {
+                            continue;
+                        }
+                        let row_off = row * gw * 4;
+                        let fb_row = (py as usize) * pw * 4;
+                        for col in 0..gw {
+                            let px = gx + col as i32;
+                            if px < 0 || px >= max_x_phys {
+                                continue;
+                            }
+                            let bo = row_off + col * 4;
+                            let mut cr = glyph.bitmap[bo] as u32;
+                            let mut cg = glyph.bitmap[bo + 1] as u32;
+                            let mut cb = glyph.bitmap[bo + 2] as u32;
+                            if (cr | cg | cb) == 0 {
+                                continue;
+                            }
+                            if darken_dol {
+                                cr = (cr + div255(div255((255 - cr) * cr) * 38)).min(255);
+                                cg = (cg + div255(div255((255 - cg) * cg) * 38)).min(255);
+                                cb = (cb + div255(div255((255 - cb) * cb) * 38)).min(255);
+                            }
+                            let ar = if alpha == 255 { cr } else { div255(cr * alpha_u32) };
+                            let ag = if alpha == 255 { cg } else { div255(cg * alpha_u32) };
+                            let ab = if alpha == 255 { cb } else { div255(cb * alpha_u32) };
+                            let off = fb_row + (px as usize) * 4;
+                            if off + 3 >= fb.len() {
+                                continue;
+                            }
+                            let dl_r = s2l[fb[off] as usize] as u32;
+                            let dl_g = s2l[fb[off + 1] as usize] as u32;
+                            let dl_b = s2l[fb[off + 2] as usize] as u32;
+                            let out_r = div255(sl_r * ar + dl_r * (255 - ar)).min(4095) as usize;
+                            let out_g = div255(sl_g * ag + dl_g * (255 - ag)).min(4095) as usize;
+                            let out_b = div255(sl_b * ab + dl_b * (255 - ab)).min(4095) as usize;
+                            fb[off] = l2s[out_r];
+                            fb[off + 1] = l2s[out_g];
+                            fb[off + 2] = l2s[out_b];
+                            fb[off + 3] = 255;
+                        }
                     }
-                    let row_off = row * gw;
-                    let fb_row = (py as usize) * WIDTH * 4;
-                    for col in 0..gw {
-                        let px = gx + col as i32;
-                        if px < 0 || px >= max_x || px >= WIDTH as i32 {
+                } else if glyph.bitmap.len() >= gw * gh {
+                    for row in 0..gh {
+                        let py = gy + row as i32;
+                        if py < y_min_phys || py >= y_max_phys {
                             continue;
                         }
-                        let raw_cov = glyph.bitmap[row_off + col] as u32;
-                        if raw_cov == 0 {
-                            continue;
+                        let row_off = row * gw;
+                        let fb_row = (py as usize) * pw * 4;
+                        for col in 0..gw {
+                            let px = gx + col as i32;
+                            if px < 0 || px >= max_x_phys {
+                                continue;
+                            }
+                            let raw_cov = glyph.bitmap[row_off + col] as u32;
+                            if raw_cov == 0 {
+                                continue;
+                            }
+                            let boosted = if darken_dol {
+                                (raw_cov + div255(div255((255 - raw_cov) * raw_cov) * 38)).min(255)
+                            } else {
+                                raw_cov
+                            };
+                            let a = if alpha == 255 { boosted } else { div255(boosted * alpha_u32) };
+                            let inv = 255 - a;
+                            let off = fb_row + (px as usize) * 4;
+                            if off + 3 >= fb.len() {
+                                continue;
+                            }
+                            let dl_r = s2l[fb[off] as usize] as u32;
+                            let dl_g = s2l[fb[off + 1] as usize] as u32;
+                            let dl_b = s2l[fb[off + 2] as usize] as u32;
+                            let out_r = div255(sl_r * a + dl_r * inv).min(4095) as usize;
+                            let out_g = div255(sl_g * a + dl_g * inv).min(4095) as usize;
+                            let out_b = div255(sl_b * a + dl_b * inv).min(4095) as usize;
+                            fb[off] = l2s[out_r];
+                            fb[off + 1] = l2s[out_g];
+                            fb[off + 2] = l2s[out_b];
+                            fb[off + 3] = 255;
                         }
-                        // Subtle stem darkening (+9% mid-tone weight for dark-on-light, +6% for light-on-dark)
-                        let boosted = if eff_px <= 16 {
-                            let boost = if is_light_ink { 18u32 } else { 26u32 };
-                            (raw_cov + ((255 - raw_cov) * raw_cov * boost) / (255 * 255)).min(255)
-                        } else {
-                            raw_cov
-                        };
-                        let a = (boosted * (alpha as u32)) / 255;
-                        let inv = 255 - a;
-                        let off = fb_row + (px as usize) * 4;
-                        let dl_r = s2l[fb[off] as usize] as u32;
-                        let dl_g = s2l[fb[off + 1] as usize] as u32;
-                        let dl_b = s2l[fb[off + 2] as usize] as u32;
-                        let out_r = ((sl_r * a + dl_r * inv) / 255).min(4095) as usize;
-                        let out_g = ((sl_g * a + dl_g * inv) / 255).min(4095) as usize;
-                        let out_b = ((sl_b * a + dl_b * inv) / 255).min(4095) as usize;
-                        fb[off] = l2s[out_r];
-                        fb[off + 1] = l2s[out_g];
-                        fb[off + 2] = l2s[out_b];
-                        fb[off + 3] = 255;
                     }
                 }
             }
-            let raw_adv = glyph.metrics.advance_width;
+
             pen_x += if ch == ' ' && !matches!(kind, FontKind::MonoRegular | FontKind::MonoMedium) {
-                raw_adv.max((eff_px as f32) * 0.28)
+                adv_logical.max((eff_px as f32) * 0.28)
             } else {
-                raw_adv
+                adv_logical
             };
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blend_px(
-    fb: &mut [u8; FB_LEN],
-    x: i32,
-    y: i32,
-    max_x: i32,
-    y_min: i32,
-    y_max: i32,
-    sr: u32,
-    sg: u32,
-    sb: u32,
-    alpha: u32,
-) {
-    if x < 0 || x >= max_x || x >= WIDTH as i32 || y < y_min || y >= y_max || alpha == 0 {
-        return;
-    }
-    let inv = 255 - alpha;
-    let off = ((y as usize) * WIDTH + (x as usize)) * 4;
-    fb[off] = ((sr * alpha + (fb[off] as u32) * inv) / 255) as u8;
-    fb[off + 1] = ((sg * alpha + (fb[off + 1] as u32) * inv) / 255) as u8;
-    fb[off + 2] = ((sb * alpha + (fb[off + 2] as u32) * inv) / 255) as u8;
-    fb[off + 3] = 255;
-}
-
-#[allow(clippy::too_many_arguments)]
 fn fill_tui_box(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x0: i32,
     y0: i32,
     w: i32,
@@ -878,18 +1085,22 @@ fn fill_tui_box(
     sb: u32,
     a: u32,
 ) {
-    for py in y0..y0 + h {
-        for px in x0..x0 + w {
-            blend_px(fb, px, py, max_x, y_min, y_max, sr, sg, sb, a);
-        }
+    let cx0 = x0.max(0);
+    let cy0 = y0.max(y_min).max(0);
+    let cx1 = (x0 + w).min(max_x);
+    let cy1 = (y0 + h).min(y_max);
+    if cx1 <= cx0 || cy1 <= cy0 || a == 0 {
+        return;
     }
+    let rgb = (sr << 16) | (sg << 8) | sb;
+    crate::gfx::fill_rect_alpha(fb, cx0, cy0, cx1 - cx0, cy1 - cy0, rgb, a.min(255) as u8);
 }
 
 /// Pixel-crisp procedural vector renderer for Unicode Braille Patterns (`U+2800`–`U+28FF`),
-/// Box Drawing (`U+2500`–`U+257F`), and Block Elements (`U+2580`–`U+259F`) used by `btop`.
+/// Box Drawing (`U+2500`–`U+257F`), and Block Elements (`U+2580`–`U+259F`).
 #[allow(clippy::too_many_arguments)]
 fn draw_procedural_tui_glyph(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: i32,
     cy: i32,
     cw: i32,
@@ -922,24 +1133,20 @@ fn draw_procedural_tui_glyph(
         ];
         for (mask, col, row) in MAP {
             if (bits & mask) != 0 {
-                fill_tui_box(fb, cx + col * dx + 1, cy + row * dy + 1, dot_w, dot_h, max_x, y_min, y_max, sr, sg, sb, a);
+                fill_tui_box(fb, cx + col * dx, cy + row * dy, dot_w, dot_h, max_x, y_min, y_max, sr, sg, sb, a);
             }
         }
         return;
     }
-
     if (0x2580..=0x259F).contains(&cp) {
         match cp {
+            0x2588 => fill_tui_box(fb, cx, cy, cw, ch, max_x, y_min, y_max, sr, sg, sb, a),
             0x2580 => fill_tui_box(fb, cx, cy, cw, ch / 2, max_x, y_min, y_max, sr, sg, sb, a),
-            0x2581..=0x2588 => {
+            0x2584 => fill_tui_box(fb, cx, cy + ch / 2, cw, ch - ch / 2, max_x, y_min, y_max, sr, sg, sb, a),
+            0x2581..=0x2587 => {
                 let frac = (cp - 0x2580) as i32;
                 let bh = ((ch * frac) / 8).max(1);
                 fill_tui_box(fb, cx, cy + ch - bh, cw, bh, max_x, y_min, y_max, sr, sg, sb, a);
-            }
-            0x2589..=0x258F => {
-                let frac = (0x2590 - cp) as i32;
-                let bw = ((cw * frac) / 8).max(1);
-                fill_tui_box(fb, cx, cy, bw, ch, max_x, y_min, y_max, sr, sg, sb, a);
             }
             0x2591 => fill_tui_box(fb, cx, cy, cw, ch, max_x, y_min, y_max, sr, sg, sb, a / 4),
             0x2592 => fill_tui_box(fb, cx, cy, cw, ch, max_x, y_min, y_max, sr, sg, sb, a / 2),
@@ -948,10 +1155,11 @@ fn draw_procedural_tui_glyph(
         }
         return;
     }
-
+    // Box Drawing (U+2500..=U+257F)
     let mx = cx + cw / 2;
     let my = cy + ch / 2;
-    let (left, right, up, down) = match cp {
+    let th = 1;
+    let (l, r, u, d) = match cp {
         0x2500 | 0x2501 | 0x2550 => (true, true, false, false),
         0x2502 | 0x2503 | 0x2551 => (false, false, true, true),
         0x250C | 0x250F | 0x2554 | 0x256D => (false, true, false, true),
@@ -965,16 +1173,16 @@ fn draw_procedural_tui_glyph(
         0x253C | 0x254B | 0x256C => (true, true, true, true),
         _ => (true, true, false, false),
     };
-    if left {
-        fill_tui_box(fb, cx, my, cw / 2 + 1, 1, max_x, y_min, y_max, sr, sg, sb, a);
+    if l {
+        fill_tui_box(fb, cx, my, mx - cx + th, th, max_x, y_min, y_max, sr, sg, sb, a);
     }
-    if right {
-        fill_tui_box(fb, mx, my, cw - cw / 2, 1, max_x, y_min, y_max, sr, sg, sb, a);
+    if r {
+        fill_tui_box(fb, mx, my, cx + cw - mx, th, max_x, y_min, y_max, sr, sg, sb, a);
     }
-    if up {
-        fill_tui_box(fb, mx, cy, 1, ch / 2 + 1, max_x, y_min, y_max, sr, sg, sb, a);
+    if u {
+        fill_tui_box(fb, mx, cy, th, my - cy + th, max_x, y_min, y_max, sr, sg, sb, a);
     }
-    if down {
-        fill_tui_box(fb, mx, my, 1, ch - ch / 2, max_x, y_min, y_max, sr, sg, sb, a);
+    if d {
+        fill_tui_box(fb, mx, my, th, cy + ch - my, max_x, y_min, y_max, sr, sg, sb, a);
     }
 }

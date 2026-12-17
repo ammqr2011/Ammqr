@@ -89,14 +89,30 @@ export class DockerRuntime {
   }
 
   /** Run a command inside the container and collect output. */
-  async execIn(id, argv, { input = null, timeoutMs = 15_000, maxBytes = 8 * 1024 * 1024 } = {}) {
-    const args = ['exec', ...(input ? ['-i'] : []), this.name(id), ...argv];
+  async execIn(id, argv, { input = null, timeoutMs = 15_000, maxBytes = 8 * 1024 * 1024, env = null } = {}) {
+    const envArgs = [];
+    if (env && typeof env === 'object') {
+      for (const [k, v] of Object.entries(env)) {
+        if (/^[A-Z0-9_]{1,48}$/.test(k) && typeof v === 'string') {
+          envArgs.push('-e', `${k}=${v.slice(0, 128)}`);
+        }
+      }
+    }
+    const args = ['exec', ...(input ? ['-i'] : []), ...envArgs, this.name(id), ...argv];
     return this.exec_(args, { input, timeoutMs, maxBytes });
   }
 
-  /** Long-lived exec (ffmpeg / input agent / scanner). Returns the ChildProcess of the local docker client. */
-  spawnIn(id, argv, { stdin = false } = {}) {
-    const args = ['exec', ...(stdin ? ['-i'] : []), this.name(id), ...argv];
+  /** Long-lived exec (ffmpeg / input agent / scanner / streaming receive-and-run). Returns the ChildProcess of the local docker client. */
+  spawnIn(id, argv, { stdin = false, env = null } = {}) {
+    const envArgs = [];
+    if (env && typeof env === 'object') {
+      for (const [k, v] of Object.entries(env)) {
+        if (/^[A-Z0-9_]{1,48}$/.test(k) && typeof v === 'string') {
+          envArgs.push('-e', `${k}=${v.slice(0, 128)}`);
+        }
+      }
+    }
+    const args = ['exec', ...(stdin ? ['-i'] : []), ...envArgs, this.name(id), ...argv];
     return spawn(this.bin, args, { stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
   }
 

@@ -15,10 +15,10 @@ pub struct SearchResultItem {
 }
 
 /// Minimal zero-dependency JSON parser for `/api/v1/atlas/search` response:
-/// `{"ok":true,"query":"...","engine":"DuckDuckGo","results":[{"title":"...","url":"...","domain":"...","snippet":"..."}]}`
+/// `{"ok":true,"query":"...","engine":"Google","results":[{"title":"...","url":"...","domain":"...","snippet":"..."}]}`
 pub fn parse_search_json(json: &str) -> (String, String, Vec<SearchResultItem>) {
     let query = extract_json_str(json, "query").unwrap_or_default();
-    let engine = extract_json_str(json, "engine").unwrap_or_else(|| String::from("DuckDuckGo"));
+    let engine = extract_json_str(json, "engine").unwrap_or_else(|| String::from("Google"));
     let mut items = Vec::new();
 
     if let Some(arr_start) = json.find("\"results\"")

@@ -10,11 +10,7 @@ use ammqr_core::http::build_http_get;
 use ammqr_core::tls13::Tls13Client;
 
 use crate::app_registry::AppId;
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, draw_aa_line, draw_rounded_border, fill_aa_circle,
-    fill_bottom_rounded_rect, fill_rect_alpha, fill_rounded_rect,
-    fill_vibrancy_glass_left_rounded,
-};
+use crate::gfx::{ICON_ATLAS_LEN, draw_aa_line, draw_rounded_border, fill_aa_circle, fill_bottom_rounded_rect, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass_left_rounded};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{
@@ -37,10 +33,12 @@ pub struct CodeDocument {
     pub dirty: bool,
     pub cursor_byte: usize,
     pub undo_stack: Vec<(String, usize)>,
+    pub redo_stack: Vec<(String, usize)>,
+    pub select_all: bool,
 }
 
 impl CodeDocument {
-    fn clamp_cursor(&mut self) {
+    pub fn clamp_cursor(&mut self) {
         let mut c = self.cursor_byte.min(self.content.len());
         while c > 0 && !self.content.is_char_boundary(c) {
             c -= 1;
@@ -48,11 +46,12 @@ impl CodeDocument {
         self.cursor_byte = c;
     }
 
-    fn push_undo(&mut self) {
-        if self.undo_stack.len() >= 32 {
+    pub fn push_undo(&mut self) {
+        if self.undo_stack.len() >= 48 {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push((self.content.clone(), self.cursor_byte));
+        self.redo_stack.clear();
     }
 
     fn cursor_line_col(&self) -> (usize, usize) {
@@ -109,6 +108,9 @@ pub struct DeveloperState {
     pub code_sidebar_scroll: usize,
     pub find_open: bool,
     pub find_query: String,
+    pub replace_open: bool,
+    pub replace_query: String,
+    pub replace_focus: bool,
     pub next_untitled_seq: u32,
     // Internal Inspector States
     pub hex_kind: usize,
@@ -148,6 +150,8 @@ impl DeveloperState {
                     remote_path: None,
                     dirty: false,
                     undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
                 },
                 CodeDocument {
                     name: "main.rs".into(),
@@ -159,6 +163,8 @@ impl DeveloperState {
                     remote_path: None,
                     dirty: false,
                     undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
                 },
                 CodeDocument {
                     name: "demo.js".into(),
@@ -170,6 +176,8 @@ impl DeveloperState {
                     remote_path: None,
                     dirty: false,
                     undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
                 },
                 CodeDocument {
                     name: "Cargo.toml".into(),
@@ -181,6 +189,8 @@ impl DeveloperState {
                     remote_path: None,
                     dirty: false,
                     undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
                 },
                 CodeDocument {
                     name: "config.json".into(),
@@ -192,6 +202,8 @@ impl DeveloperState {
                     remote_path: None,
                     dirty: false,
                     undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
                 },
             ],
             active_file: 0,
@@ -200,6 +212,9 @@ impl DeveloperState {
             code_sidebar_scroll: 0,
             find_open: false,
             find_query: String::new(),
+            replace_open: false,
+            replace_query: String::new(),
+            replace_focus: false,
             next_untitled_seq: 1,
             hex_kind: 0,
             hex_scroll: 0,
@@ -244,6 +259,8 @@ impl DeveloperState {
             dirty: false,
             cursor_byte: len,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
         });
         self.active_file = self.forge_files.len() - 1;
     }
@@ -263,6 +280,8 @@ impl DeveloperState {
             dirty: true,
             cursor_byte: len,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
         });
         self.code_tab = 0;
         self.active_file = self.forge_files.len() - 1;
@@ -301,6 +320,8 @@ impl DeveloperState {
             dirty: false,
             cursor_byte: len,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            select_all: false,
         });
         self.active_file = self.forge_files.len() - 1;
     }
@@ -316,8 +337,8 @@ impl DeveloperState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_forge_ide(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -506,19 +527,45 @@ impl DeveloperState {
                 }
             }
 
-            // Optional `Ctrl+F` inline Find bar at top of editor canvas
+            // Optional `Ctrl+F` / `Ctrl+H` inline Find & Replace bar at top of editor canvas
             let find_h = if self.find_open { 32 } else { 0 };
             if self.find_open {
                 fill_rect_alpha(fb, rx, wy + 42, rw, 31, pal.card_bg, 246);
                 fill_rect_alpha(fb, rx, wy + 73, rw, 1, pal.divider, pal.divider_alpha);
-                fill_rounded_rect(fb, rx + 12, wy + 47, (rw - 120).max(120), 22, 6.0, pal.input_bg, 255);
-                draw_rounded_border(fb, rx + 12, wy + 47, (rw - 120).max(120), 22, 6.0, pal.accent, 210);
-                let fq_lbl = if self.find_query.is_empty() {
-                    String::from("Find in file... (Esc to close)")
+                if self.replace_open {
+                    let box_w = ((rw - 128) / 2).max(80);
+                    fill_rounded_rect(fb, rx + 12, wy + 47, box_w, 22, 6.0, pal.input_bg, 255);
+                    draw_rounded_border(fb, rx + 12, wy + 47, box_w, 22, 6.0, if !self.replace_focus { pal.accent } else { pal.card_border }, 215);
+                    let fq_lbl = if self.find_query.is_empty() {
+                        String::from("Find...")
+                    } else if !self.replace_focus {
+                        format!("{}|", self.find_query)
+                    } else {
+                        self.find_query.clone()
+                    };
+                    text.draw_clipped(fb, FontKind::MonoRegular, 11, rx + 18, wy + 52, rx + 10 + box_w, &fq_lbl, pal.ink_primary, 248);
+
+                    let rx2 = rx + 18 + box_w;
+                    fill_rounded_rect(fb, rx2, wy + 47, box_w, 22, 6.0, pal.input_bg, 255);
+                    draw_rounded_border(fb, rx2, wy + 47, box_w, 22, 6.0, if self.replace_focus { pal.accent } else { pal.card_border }, 215);
+                    let rq_lbl = if self.replace_query.is_empty() {
+                        String::from("Replace... (Enter)")
+                    } else if self.replace_focus {
+                        format!("{}|", self.replace_query)
+                    } else {
+                        self.replace_query.clone()
+                    };
+                    text.draw_clipped(fb, FontKind::MonoRegular, 11, rx2 + 6, wy + 52, rx2 + box_w - 4, &rq_lbl, pal.ink_primary, 248);
                 } else {
-                    format!("{}|", self.find_query)
-                };
-                text.draw_clipped(fb, FontKind::MonoRegular, 11, rx + 20, wy + 52, rx + rw - 114, &fq_lbl, pal.ink_primary, 248);
+                    fill_rounded_rect(fb, rx + 12, wy + 47, (rw - 120).max(120), 22, 6.0, pal.input_bg, 255);
+                    draw_rounded_border(fb, rx + 12, wy + 47, (rw - 120).max(120), 22, 6.0, pal.accent, 210);
+                    let fq_lbl = if self.find_query.is_empty() {
+                        String::from("Find in file... (Enter next, Ctrl+H replace, Esc close)")
+                    } else {
+                        format!("{}|", self.find_query)
+                    };
+                    text.draw_clipped(fb, FontKind::MonoRegular, 11, rx + 20, wy + 52, rx + rw - 114, &fq_lbl, pal.ink_primary, 248);
+                }
                 let matches = if self.find_query.is_empty() {
                     0
                 } else {
@@ -672,7 +719,7 @@ impl DeveloperState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_hexlab(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -715,7 +762,7 @@ impl DeveloperState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_apibench(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -765,7 +812,7 @@ impl DeveloperState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_sqlvault(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -1023,45 +1070,191 @@ impl DeveloperState {
         }
     }
 
+    pub fn paste_at_cursor(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if let Some(doc) = self.forge_files.get_mut(self.active_file) {
+            doc.clamp_cursor();
+            doc.push_undo();
+            if doc.select_all {
+                doc.content.clear();
+                doc.cursor_byte = 0;
+                doc.select_all = false;
+            }
+            let room = 65536usize.saturating_sub(doc.content.len());
+            if room == 0 {
+                return false;
+            }
+            let mut take_bytes = 0usize;
+            for (bi, ch) in text.char_indices() {
+                if bi + ch.len_utf8() > room {
+                    break;
+                }
+                take_bytes = bi + ch.len_utf8();
+            }
+            let slice = &text[..take_bytes];
+            doc.content.insert_str(doc.cursor_byte, slice);
+            doc.cursor_byte += slice.len();
+            doc.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn cut_active_line_or_all(&mut self) -> String {
+        let Some(doc) = self.forge_files.get_mut(self.active_file) else {
+            return String::new();
+        };
+        doc.clamp_cursor();
+        doc.push_undo();
+        if doc.select_all {
+            doc.select_all = false;
+            doc.cursor_byte = 0;
+            doc.dirty = true;
+            return std::mem::take(&mut doc.content);
+        }
+        let start = doc.content[..doc.cursor_byte].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let end = doc.content[doc.cursor_byte..]
+            .find('\n')
+            .map(|r| doc.cursor_byte + r + 1)
+            .unwrap_or(doc.content.len());
+        let cut = doc.content[start..end].to_string();
+        doc.content.drain(start..end);
+        doc.cursor_byte = start.min(doc.content.len());
+        doc.dirty = true;
+        cut
+    }
+
+    fn jump_next_find_match(&mut self) -> bool {
+        if self.find_query.is_empty() {
+            return false;
+        }
+        let Some(doc) = self.forge_files.get_mut(self.active_file) else {
+            return false;
+        };
+        let ql = self.find_query.to_ascii_lowercase();
+        let hay = doc.content.to_ascii_lowercase();
+        let search_from = (doc.cursor_byte + 1).min(hay.len());
+        let found = hay[search_from..]
+            .find(&ql)
+            .map(|rel| search_from + rel)
+            .or_else(|| hay.find(&ql));
+        if let Some(byte_pos) = found {
+            doc.cursor_byte = byte_pos;
+            doc.clamp_cursor();
+            let (line, _) = doc.cursor_line_col();
+            self.code_scroll = line.saturating_sub(4);
+            return true;
+        }
+        false
+    }
+
     pub fn on_key_char(&mut self, app: AppId, ch: u32) -> bool {
         match app {
             AppId::ForgeIde => {
                 // `Ctrl+F` toggles Find-in-File bar
                 if ch == 0xE023 {
                     self.find_open = !self.find_open;
+                    self.replace_open = false;
+                    self.replace_focus = false;
                     if !self.find_open {
                         self.find_query.clear();
                     }
                     return true;
                 }
-                if self.find_open {
-                    if ch == 27 || ch == 13 {
+                // `Ctrl+H` toggles Find & Replace bar
+                if ch == 0xE03B {
+                    if self.find_open && self.replace_open {
                         self.find_open = false;
+                        self.replace_open = false;
+                        self.replace_focus = false;
+                    } else {
+                        self.find_open = true;
+                        self.replace_open = true;
+                        self.replace_focus = !self.find_query.is_empty();
+                    }
+                    return true;
+                }
+                if self.find_open {
+                    if ch == 27 {
+                        self.find_open = false;
+                        self.replace_open = false;
+                        self.replace_focus = false;
+                        return true;
+                    } else if ch == 9 && self.replace_open {
+                        self.replace_focus = !self.replace_focus;
+                        return true;
+                    } else if ch == 13 {
+                        if self.replace_open && self.replace_focus && !self.find_query.is_empty() {
+                            if let Some(doc) = self.forge_files.get_mut(self.active_file)
+                                && doc.content.contains(&self.find_query)
+                            {
+                                doc.push_undo();
+                                doc.content = doc.content.replacen(&self.find_query, &self.replace_query, 1);
+                                doc.clamp_cursor();
+                                doc.dirty = true;
+                            }
+                            let _ = self.jump_next_find_match();
+                        } else {
+                            let _ = self.jump_next_find_match();
+                        }
                         return true;
                     } else if ch == 8 {
-                        self.find_query.pop();
+                        if self.replace_open && self.replace_focus {
+                            self.replace_query.pop();
+                        } else {
+                            self.find_query.pop();
+                        }
                         return true;
                     } else if is_printable_unicode(ch)
-                        && self.find_query.chars().count() < 48
                         && let Some(c) = char::from_u32(ch)
                     {
-                        self.find_query.push(c);
+                        if self.replace_open && self.replace_focus {
+                            if self.replace_query.chars().count() < 48 {
+                                self.replace_query.push(c);
+                            }
+                        } else if self.find_query.chars().count() < 48 {
+                            self.find_query.push(c);
+                        }
                         return true;
                     }
                     return true;
                 }
                 if let Some(doc) = self.forge_files.get_mut(self.active_file) {
                     doc.clamp_cursor();
+                    if ch == 0xE03A {
+                        doc.select_all = true;
+                        return true;
+                    }
                     // `Ctrl+Z` Undo
                     if ch == 0xE017 {
                         if let Some((prev_content, prev_cur)) = doc.undo_stack.pop() {
+                            doc.redo_stack.push((doc.content.clone(), doc.cursor_byte));
                             doc.content = prev_content;
                             doc.cursor_byte = prev_cur;
+                            doc.select_all = false;
                             doc.clamp_cursor();
                             doc.dirty = true;
                             return true;
                         }
                         return false;
+                    }
+                    // `Ctrl+Y` / `Ctrl+Shift+Z` Redo
+                    if ch == 0xE018 {
+                        if let Some((next_content, next_cur)) = doc.redo_stack.pop() {
+                            doc.undo_stack.push((doc.content.clone(), doc.cursor_byte));
+                            doc.content = next_content;
+                            doc.cursor_byte = next_cur;
+                            doc.select_all = false;
+                            doc.clamp_cursor();
+                            doc.dirty = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                    if matches!(ch, 16..=19 | 0xE02D..=0xE030) {
+                        doc.select_all = false;
                     }
                     // Cursor navigation: Up(16), Down(17), Left(18), Right(19), Home(0xE02F), End(0xE030), PgUp(0xE02D), PgDn(0xE02E)
                     if ch == 18 {
@@ -1118,7 +1311,13 @@ impl DeveloperState {
                         doc.set_cursor_line_col((l + 10).min(total.saturating_sub(1)), c);
                         return true;
                     } else if ch == 8 {
-                        if doc.cursor_byte > 0 {
+                        if doc.select_all {
+                            doc.push_undo();
+                            doc.content.clear();
+                            doc.cursor_byte = 0;
+                            doc.select_all = false;
+                            doc.dirty = true;
+                        } else if doc.cursor_byte > 0 {
                             doc.push_undo();
                             let mut prev = doc.cursor_byte - 1;
                             while prev > 0 && !doc.content.is_char_boundary(prev) {
@@ -1130,7 +1329,13 @@ impl DeveloperState {
                         }
                         return true;
                     } else if ch == 0xE01C {
-                        if doc.cursor_byte < doc.content.len() {
+                        if doc.select_all {
+                            doc.push_undo();
+                            doc.content.clear();
+                            doc.cursor_byte = 0;
+                            doc.select_all = false;
+                            doc.dirty = true;
+                        } else if doc.cursor_byte < doc.content.len() {
                             doc.push_undo();
                             let step = doc.content[doc.cursor_byte..].chars().next().map(char::len_utf8).unwrap_or(1);
                             doc.content.drain(doc.cursor_byte..doc.cursor_byte + step);
@@ -1140,6 +1345,11 @@ impl DeveloperState {
                     } else if ch == 9 {
                         if doc.content.len() < 65536 {
                             doc.push_undo();
+                            if doc.select_all {
+                                doc.content.clear();
+                                doc.cursor_byte = 0;
+                                doc.select_all = false;
+                            }
                             doc.content.insert_str(doc.cursor_byte, "    ");
                             doc.cursor_byte += 4;
                             doc.dirty = true;
@@ -1148,6 +1358,11 @@ impl DeveloperState {
                     } else if ch == 13 {
                         if doc.content.len() < 65536 {
                             doc.push_undo();
+                            if doc.select_all {
+                                doc.content.clear();
+                                doc.cursor_byte = 0;
+                                doc.select_all = false;
+                            }
                             let before = &doc.content[..doc.cursor_byte];
                             let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
                             let indent: String = before[line_start..].chars().take_while(|&c| c == ' ').collect();
@@ -1162,6 +1377,11 @@ impl DeveloperState {
                         && let Some(c) = if ch == 0xE020 { Some(' ') } else { char::from_u32(ch) }
                     {
                         doc.push_undo();
+                        if doc.select_all {
+                            doc.content.clear();
+                            doc.cursor_byte = 0;
+                            doc.select_all = false;
+                        }
                         doc.content.insert(doc.cursor_byte, c);
                         doc.cursor_byte += c.len_utf8();
                         doc.dirty = true;

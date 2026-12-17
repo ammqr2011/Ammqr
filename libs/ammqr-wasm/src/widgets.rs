@@ -2,10 +2,7 @@
 
 //! Reusable macOS Sequoia + Windows 11 Fluent PrismUI Widgets shared across all 26 Ammqr OS apps.
 
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, blit_squircle_icon, draw_rounded_border, fill_aa_circle,
-    fill_rect_alpha, fill_rounded_rect,
-};
+use crate::gfx::{ICON_ATLAS_LEN, blit_squircle_icon, draw_rounded_border, fill_aa_circle, fill_rect_alpha, fill_rounded_rect};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 
@@ -37,7 +34,7 @@ pub fn accent_fg(accent: u32) -> u32 {
 /// Calm macOS Sequoia window titlebar (`42px`): matte icon + clean title + `1px` subtle hairline.
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_app_header(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     atlas: &[u8; ICON_ATLAS_LEN],
     atlas_ready: bool,
@@ -68,7 +65,7 @@ pub fn draw_app_header(
 /// Native Tri-Mode window header (`42px`): matte app icon + crisp title + semantic `1px` divider.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_app_header_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     atlas: &[u8; ICON_ATLAS_LEN],
     atlas_ready: bool,
@@ -97,7 +94,7 @@ pub fn draw_app_header_themed(
 /// Crisp interactive pill button (`radius=8px`) with centered medium label.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_pill_btn(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     x: i32,
     y: i32,
@@ -129,7 +126,7 @@ pub fn draw_pill_btn(
 /// Calm neutral translucent button (secondary action — preserves Single Primary Button rule).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_neutral_btn(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     x: i32,
     y: i32,
@@ -166,7 +163,7 @@ pub fn draw_neutral_btn(
 /// Theme-aware calm secondary button — renders crisply across Day, Night, and Midnight palettes.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_neutral_btn_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     pal: &ThemePalette,
     x: i32,
@@ -202,7 +199,7 @@ pub fn draw_neutral_btn_themed(
 /// Clean macOS Sequoia segmented tab track (neutral capsule track + subtle elevated active segment).
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_tab_pills(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     x: i32,
     y: i32,
@@ -240,7 +237,7 @@ pub fn draw_tab_pills(
 /// Native Tri-Mode segmented tab control with hover feedback and elevated active capsule.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tab_pills_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     text: &mut TextEngine,
     pal: &ThemePalette,
     x: i32,
@@ -282,7 +279,7 @@ pub fn draw_tab_pills_themed(
 
 /// Authentic macOS Sequoia toggle switch pill (`38x22`) with crisp pure-white circular thumb.
 #[allow(dead_code)]
-pub fn draw_toggle(fb: &mut [u8; FB_LEN], x: i32, y: i32, on: bool, accent: u32) {
+pub fn draw_toggle(fb: &mut [u8], x: i32, y: i32, on: bool, accent: u32) {
     fill_rounded_rect(
         fb,
         x,
@@ -309,7 +306,7 @@ pub fn draw_toggle(fb: &mut [u8; FB_LEN], x: i32, y: i32, on: bool, accent: u32)
 }
 
 /// Native Tri-Mode toggle switch pill (`38x22`) with calibrated Day/Night/Midnight off-track contrast.
-pub fn draw_toggle_themed(fb: &mut [u8; FB_LEN], pal: &ThemePalette, x: i32, y: i32, on: bool, on_color: u32) {
+pub fn draw_toggle_themed(fb: &mut [u8], pal: &ThemePalette, x: i32, y: i32, on: bool, on_color: u32) {
     fill_rounded_rect(
         fb,
         x,

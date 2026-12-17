@@ -6,11 +6,7 @@
 //! - `Music`: Shared 4-track ambient player with live spectrum, tactile volume slider & track sync
 
 use crate::app_registry::AppId;
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, blit_rgba_canvas_clipped, blit_squircle_icon, draw_bar_spectrum_themed,
-    draw_rounded_border, draw_tactile_slider, fill_aa_circle, fill_rounded_rect,
-    slider_pct_for_track,
-};
+use crate::gfx::{ICON_ATLAS_LEN, blit_rgba_canvas_clipped, blit_squircle_icon, draw_bar_spectrum_themed, draw_rounded_border, draw_tactile_slider, fill_aa_circle, fill_rounded_rect, slider_pct_for_track};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{
@@ -176,7 +172,7 @@ impl MediaCreativeState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_prism_gallery(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -254,7 +250,7 @@ impl MediaCreativeState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_canvas_studio(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -342,7 +338,7 @@ impl MediaCreativeState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_sonata_audio(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,

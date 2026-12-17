@@ -6,9 +6,113 @@
 //! obsidian-gold silk wallpaper so every frosted window, `Vault` vibrancy sidebar,
 //! `Pulse` palette, and floating `Deck` dock composites true backdrop glass at 60 FPS!
 
-pub const WIDTH: usize = 1280;
-pub const HEIGHT: usize = 720;
-pub const FB_LEN: usize = WIDTH * HEIGHT * 4;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub const DEFAULT_WIDTH: usize = 1280;
+pub const DEFAULT_HEIGHT: usize = 720;
+pub const MAX_PHYS_PIXELS: usize = 2560 * 1440;
+
+static LOGICAL_W: AtomicUsize = AtomicUsize::new(DEFAULT_WIDTH);
+static LOGICAL_H: AtomicUsize = AtomicUsize::new(DEFAULT_HEIGHT);
+static PHYS_W: AtomicUsize = AtomicUsize::new(DEFAULT_WIDTH);
+static PHYS_H: AtomicUsize = AtomicUsize::new(DEFAULT_HEIGHT);
+static DPR_X100: AtomicUsize = AtomicUsize::new(100);
+
+#[inline]
+pub fn view_w() -> usize {
+    LOGICAL_W.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn view_h() -> usize {
+    LOGICAL_H.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn phys_w() -> usize {
+    PHYS_W.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn phys_h() -> usize {
+    PHYS_H.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn fb_len() -> usize {
+    phys_w() * phys_h() * 4
+}
+
+#[inline]
+pub fn dpr() -> f32 {
+    (DPR_X100.load(Ordering::Relaxed) as f32) * 0.01
+}
+
+/// Updates logical viewport size (`960..=2560` × `540..=1440`) and physical HiDPI backing scale (`1.0..=2.0`,
+/// capped at `2560×1440` total pixels for locked 60 FPS). Returns `(phys_w, phys_h)`.
+pub fn set_viewport(logical_w: u32, logical_h: u32, dpr_x100: u32) -> (usize, usize) {
+    let lw = (logical_w.clamp(960, 2560) & !1) as usize;
+    let lh = (logical_h.clamp(540, 1440) & !1) as usize;
+    let mut eff_dpr = (dpr_x100.clamp(100, 200) as f32) * 0.01;
+    let mut pw = ((lw as f32) * eff_dpr).round() as usize;
+    let mut ph = ((lh as f32) * eff_dpr).round() as usize;
+    if pw.saturating_mul(ph) > MAX_PHYS_PIXELS {
+        let scale = ((MAX_PHYS_PIXELS as f32) / ((lw * lh).max(1) as f32)).sqrt().clamp(1.0, 2.0);
+        eff_dpr = scale;
+        pw = (((lw as f32) * eff_dpr).round() as usize).max(lw);
+        ph = (((lh as f32) * eff_dpr).round() as usize).max(lh);
+    }
+    LOGICAL_W.store(lw, Ordering::Relaxed);
+    LOGICAL_H.store(lh, Ordering::Relaxed);
+    PHYS_W.store(pw, Ordering::Relaxed);
+    PHYS_H.store(ph, Ordering::Relaxed);
+    DPR_X100.store((eff_dpr * 100.0).round().clamp(100.0, 200.0) as usize, Ordering::Relaxed);
+    clear_gfx_caches();
+    (pw, ph)
+}
+
+type SwatchCacheMap = HashMap<(u32, u32, u32, i32, i32), Vec<u8>>;
+thread_local! {
+    static SWATCH_CACHE: RefCell<SwatchCacheMap> = RefCell::new(HashMap::new());
+    static WALL_THUMB_CACHE: RefCell<HashMap<(usize, i32, i32), Vec<u8>>> = RefCell::new(HashMap::new());
+}
+
+pub fn clear_gfx_caches() {
+    SWATCH_CACHE.with(|c| c.borrow_mut().clear());
+    WALL_THUMB_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Exact integer division by 255 for `v` in `0..=65025` (zero hardware/software division!).
+#[inline(always)]
+pub fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+fn sp_i(v: i32, d: f32) -> i32 {
+    if d <= 1.001 { v } else { ((v as f32) * d).round() as i32 }
+}
+
+#[inline(always)]
+fn sp_f(v: f32, d: f32) -> f32 {
+    if d <= 1.001 { v } else { v * d }
+}
+
+/// Edge-to-edge DPR rectangle scaling: guarantees zero 1px hairline seams between adjacent panels at 1.25x/1.5x DPR!
+#[inline(always)]
+fn sp_rect(x: i32, y: i32, w: i32, h: i32, d: f32) -> (i32, i32, i32, i32) {
+    if d <= 1.001 {
+        return (x, y, w, h);
+    }
+    let x0 = ((x as f32) * d).round() as i32;
+    let y0 = ((y as f32) * d).round() as i32;
+    let x1 = (((x + w) as f32) * d).round() as i32;
+    let y1 = (((y + h) as f32) * d).round() as i32;
+    (x0, y0, (x1 - x0).max(if w > 0 { 1 } else { 0 }), (y1 - y0).max(if h > 0 { 1 } else { 0 }))
+}
 
 /// 27 sculpted 64x64 RGBA app icons packed into a `576x192` (`9x3`) sprite atlas:
 /// `[0..6: Core 6 Apps, 6: Atrium Launcher, 7..27: 20 Sovereign First-Party Apps]`.
@@ -22,21 +126,25 @@ pub const ICON_ATLAS_LEN: usize = ICON_ATLAS_W * ICON_ATLAS_H * 4;
 
 /// Analytical serene macOS Sequoia / Windows 11 Fluent Midnight Slate & Cobalt-Silver Silk wallpaper.
 #[allow(dead_code)]
-pub fn synthesize_silk_wallpaper(dst: &mut [u8; FB_LEN]) {
-    let mut x_sin = [0.0f32; WIDTH];
-    let mut x_cos = [0.0f32; WIDTH];
-    for x in 0..WIDTH {
-        let xf = (x as f32) / (WIDTH as f32);
+pub fn synthesize_silk_wallpaper(dst: &mut [u8]) {
+    let pw = phys_w();
+    let ph = phys_h();
+    if dst.len() < pw * ph * 4 {
+        return;
+    }
+    let mut x_sin = vec![0.0f32; pw];
+    let mut x_cos = vec![0.0f32; pw];
+    for x in 0..pw {
+        let xf = (x as f32) / (pw as f32);
         x_sin[x] = (xf * 4.4 - 0.6).sin();
         x_cos[x] = (xf * 2.8 + 0.9).cos();
     }
 
-    for y in 0..HEIGHT {
-        let yf = (y as f32) / (HEIGHT as f32);
-        let row_off = y * WIDTH * 4;
-        for x in 0..WIDTH {
-            let xf = (x as f32) / (WIDTH as f32);
-            // Calm sweeping dark-slate & midnight-sapphire Fluent Bloom ribbons
+    for y in 0..ph {
+        let yf = (y as f32) / (ph as f32);
+        let row_off = y * pw * 4;
+        for x in 0..pw {
+            let xf = (x as f32) / (pw as f32);
             let wave1 = 0.54 + 0.18 * x_sin[x] - 0.10 * xf;
             let wave2 = 0.30 - 0.14 * x_cos[x] + 0.14 * xf;
 
@@ -61,34 +169,40 @@ pub fn synthesize_silk_wallpaper(dst: &mut [u8; FB_LEN]) {
     }
 }
 
-/// Computes a smooth 2-pass separable box blur (radius 12) for real backdrop vibrancy glass.
-pub fn compute_blurred_backdrop(src: &[u8; FB_LEN], dst: &mut [u8; FB_LEN]) {
-    const R: usize = 12;
-    const WIN: u32 = (2 * R + 1) as u32;
-    let mut tmp = vec![0u8; FB_LEN];
+/// Computes a smooth 2-pass separable box blur (scaled cleanly with DPR) for real backdrop vibrancy glass.
+pub fn compute_blurred_backdrop(src: &[u8], dst: &mut [u8]) {
+    let pw = phys_w();
+    let ph = phys_h();
+    let need = pw * ph * 4;
+    if src.len() < need || dst.len() < need || pw < 4 || ph < 4 {
+        return;
+    }
+    let rad: usize = ((12.0 * dpr()).round() as usize).clamp(8, 24).min(pw / 4).min(ph / 4);
+    let win: u32 = (2 * rad + 1) as u32;
+    let mut tmp = vec![0u8; need];
 
     // Horizontal pass
-    for y in 0..HEIGHT {
-        let row = y * WIDTH * 4;
+    for y in 0..ph {
+        let row = y * pw * 4;
         let mut sr = 0u32;
         let mut sg = 0u32;
         let mut sb = 0u32;
-        for dx in 0..=R {
+        for dx in 0..=rad {
             let off = row + dx * 4;
-            let weight = if dx == 0 { (R + 1) as u32 } else { 1 };
+            let weight = if dx == 0 { (rad + 1) as u32 } else { 1 };
             sr += (src[off] as u32) * weight;
             sg += (src[off + 1] as u32) * weight;
             sb += (src[off + 2] as u32) * weight;
         }
-        for x in 0..WIDTH {
+        for x in 0..pw {
             let out = row + x * 4;
-            tmp[out] = (sr / WIN) as u8;
-            tmp[out + 1] = (sg / WIN) as u8;
-            tmp[out + 2] = (sb / WIN) as u8;
+            tmp[out] = (sr / win) as u8;
+            tmp[out + 1] = (sg / win) as u8;
+            tmp[out + 2] = (sb / win) as u8;
             tmp[out + 3] = 255;
 
-            let left_x = x.saturating_sub(R);
-            let right_x = (x + R + 1).min(WIDTH - 1);
+            let left_x = x.saturating_sub(rad);
+            let right_x = (x + rad + 1).min(pw - 1);
             let lo = row + left_x * 4;
             let ro = row + right_x * 4;
             sr = (sr + (src[ro] as u32)).saturating_sub(src[lo] as u32);
@@ -98,29 +212,29 @@ pub fn compute_blurred_backdrop(src: &[u8; FB_LEN], dst: &mut [u8; FB_LEN]) {
     }
 
     // Vertical pass
-    for x in 0..WIDTH {
+    for x in 0..pw {
         let col = x * 4;
         let mut sr = 0u32;
         let mut sg = 0u32;
         let mut sb = 0u32;
-        for dy in 0..=R {
-            let off = dy * WIDTH * 4 + col;
-            let weight = if dy == 0 { (R + 1) as u32 } else { 1 };
+        for dy in 0..=rad {
+            let off = dy * pw * 4 + col;
+            let weight = if dy == 0 { (rad + 1) as u32 } else { 1 };
             sr += (tmp[off] as u32) * weight;
             sg += (tmp[off + 1] as u32) * weight;
             sb += (tmp[off + 2] as u32) * weight;
         }
-        for y in 0..HEIGHT {
-            let out = y * WIDTH * 4 + col;
-            dst[out] = (sr / WIN) as u8;
-            dst[out + 1] = (sg / WIN) as u8;
-            dst[out + 2] = (sb / WIN) as u8;
+        for y in 0..ph {
+            let out = y * pw * 4 + col;
+            dst[out] = (sr / win) as u8;
+            dst[out + 1] = (sg / win) as u8;
+            dst[out + 2] = (sb / win) as u8;
             dst[out + 3] = 255;
 
-            let top_y = y.saturating_sub(R);
-            let bot_y = (y + R + 1).min(HEIGHT - 1);
-            let to = top_y * WIDTH * 4 + col;
-            let bo = bot_y * WIDTH * 4 + col;
+            let top_y = y.saturating_sub(rad);
+            let bot_y = (y + rad + 1).min(ph - 1);
+            let to = top_y * pw * 4 + col;
+            let bo = bot_y * pw * 4 + col;
             sr = (sr + (tmp[bo] as u32)).saturating_sub(tmp[to] as u32);
             sg = (sg + (tmp[bo + 1] as u32)).saturating_sub(tmp[to + 1] as u32);
             sb = (sb + (tmp[bo + 2] as u32)).saturating_sub(tmp[to + 2] as u32);
@@ -129,7 +243,7 @@ pub fn compute_blurred_backdrop(src: &[u8; FB_LEN], dst: &mut [u8; FB_LEN]) {
 }
 
 /// Signed distance to a rounded rectangle centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
-#[inline]
+#[inline(always)]
 fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
@@ -138,9 +252,9 @@ fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-#[inline]
-fn blend_px(fb: &mut [u8; FB_LEN], off: usize, sr: u32, sg: u32, sb: u32, alpha: u32) {
-    if alpha == 0 {
+#[inline(always)]
+fn blend_px(fb: &mut [u8], off: usize, sr: u32, sg: u32, sb: u32, alpha: u32) {
+    if alpha == 0 || off + 3 >= fb.len() {
         return;
     }
     if alpha >= 255 {
@@ -151,76 +265,163 @@ fn blend_px(fb: &mut [u8; FB_LEN], off: usize, sr: u32, sg: u32, sb: u32, alpha:
         return;
     }
     let inv = 255 - alpha;
-    fb[off] = ((sr * alpha + (fb[off] as u32) * inv) / 255) as u8;
-    fb[off + 1] = ((sg * alpha + (fb[off + 1] as u32) * inv) / 255) as u8;
-    fb[off + 2] = ((sb * alpha + (fb[off + 2] as u32) * inv) / 255) as u8;
+    fb[off] = div255(sr * alpha + (fb[off] as u32) * inv) as u8;
+    fb[off + 1] = div255(sg * alpha + (fb[off + 1] as u32) * inv) as u8;
+    fb[off + 2] = div255(sb * alpha + (fb[off + 2] as u32) * inv) as u8;
     fb[off + 3] = 255;
 }
 
-pub fn fill_rect_alpha(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: u8) {
+/// Fast opaque span fill (`alpha == 255`) writing packed 4-byte RGBA pixels in a tight slice loop.
+#[inline(always)]
+fn fill_span_opaque(fb: &mut [u8], off: usize, count: usize, sr: u8, sg: u8, sb: u8) {
+    let end = off + count * 4;
+    if count == 0 || end > fb.len() {
+        return;
+    }
+    let rgba = [sr, sg, sb, 255u8];
+    for chunk in fb[off..end].as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&rgba);
+    }
+}
+
+pub fn fill_rect_alpha(fb: &mut [u8], x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: u8) {
+    if alpha == 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let a = alpha as u32;
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    if alpha == 255 {
+        let count = x1 - x0;
+        let (r8, g8, b8) = (sr as u8, sg as u8, sb as u8);
+        for py in y0..y1 {
+            fill_span_opaque(fb, (py * pw + x0) * 4, count, r8, g8, b8);
+        }
+        return;
+    }
+    let inv = 255 - a;
+    let sr_a = sr * a;
+    let sg_a = sg * a;
+    let sb_a = sb * a;
     for py in y0..y1 {
-        let row = py * WIDTH * 4;
-        for px in x0..x1 {
-            blend_px(fb, row + px * 4, sr, sg, sb, a);
+        let start = (py * pw + x0) * 4;
+        let end = (py * pw + x1) * 4;
+        if end > fb.len() {
+            break;
+        }
+        for px in fb[start..end].as_chunks_mut::<4>().0 {
+            px[0] = div255(sr_a + (px[0] as u32) * inv) as u8;
+            px[1] = div255(sg_a + (px[1] as u32) * inv) as u8;
+            px[2] = div255(sb_a + (px[2] as u32) * inv) as u8;
+            px[3] = 255;
+        }
+    }
+}
+
+/// Blends the pre-blurred backdrop with a tinted scrim over a logical rectangle (HiDPI-safe, zero `/ 255`).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_blur_scrim_rect(fb: &mut [u8], blur: &[u8], x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: u8) {
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let sr = ((rgb >> 16) & 0xFF) * (alpha as u32);
+    let sg = ((rgb >> 8) & 0xFF) * (alpha as u32);
+    let sb = (rgb & 0xFF) * (alpha as u32);
+    let inv = 255u32.saturating_sub(alpha as u32);
+    for py in y0..y1 {
+        let start = (py * pw + x0) * 4;
+        let end = (py * pw + x1) * 4;
+        if end > fb.len() || end > blur.len() {
+            break;
+        }
+        let dst = &mut fb[start..end];
+        let src = &blur[start..end];
+        for (dp, sp) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+            dp[0] = div255(sr + (sp[0] as u32) * inv) as u8;
+            dp[1] = div255(sg + (sp[1] as u32) * inv) as u8;
+            dp[2] = div255(sb + (sp[2] as u32) * inv) as u8;
+            dp[3] = 255;
         }
     }
 }
 
 /// Draws a soft multi-step ambient drop shadow beneath a floating rounded surface.
-pub fn draw_soft_shadow(fb: &mut [u8; FB_LEN], x: i32, y: i32, w: i32, h: i32, radius: f32) {
-    let spread = 24i32;
-    let sy = y + 12;
-    let x0 = (x - spread).max(0) as usize;
+pub fn draw_soft_shadow(fb: &mut [u8], x: i32, y: i32, w: i32, h: i32, radius: f32) {
+    let d = dpr();
+    let (sx, sy0, sw, sh) = sp_rect(x, y, w, h, d);
+    let spread = sp_i(24, d).max(2);
+    let sy = sy0 + sp_i(12, d);
+    let r = sp_f(radius, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
+    let x0 = (sx - spread).max(0) as usize;
     let y0 = (sy - spread).max(0) as usize;
-    let x1 = (x + w + spread).min(WIDTH as i32).max(0) as usize;
-    let y1 = (sy + h + spread).min(HEIGHT as i32).max(0) as usize;
+    let x1 = (sx + sw + spread).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh + spread).min(ph as i32).max(0) as usize;
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = sy as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let sp_f_v = spread as f32;
+    let inv_sp = 1.0 / sp_f_v;
 
-    let ix0 = (x + 14).max(0) as usize;
-    let iy0 = (y + 14).max(0) as usize;
-    let ix1 = (x + w - 14).max(0) as usize;
-    let iy1 = (y + h - 14).max(0) as usize;
+    let inset = sp_i(14, d).max(2);
+    let ix0 = (sx + inset).max(0) as usize;
+    let iy0 = (sy0 + inset).max(0) as usize;
+    let ix1 = (sx + sw - inset).max(0) as usize;
+    let iy1 = (sy0 + sh - inset).max(0) as usize;
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
+        let row = py * pw * 4;
         let in_y = py >= iy0 && py < iy1;
         for px in x0..x1 {
             if in_y && px >= ix0 && px < ix1 {
                 continue;
             }
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, radius);
-            if d < 24.0 {
-                let norm = (1.0 - (d.max(0.0) / 24.0)).powi(2);
-                let a = (norm * 135.0) as u32;
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if dist < sp_f_v {
+                let norm = 1.0 - (dist.max(0.0) * inv_sp);
+                let a = (norm * norm * 135.0) as u32;
                 if a > 0 {
                     let off = row + px * 4;
                     let inv = 255 - a;
-                    fb[off] = ((fb[off] as u32 * inv) / 255) as u8;
-                    fb[off + 1] = ((fb[off + 1] as u32 * inv) / 255) as u8;
-                    fb[off + 2] = ((fb[off + 2] as u32 * inv) / 255) as u8;
+                    fb[off] = div255(fb[off] as u32 * inv) as u8;
+                    fb[off + 1] = div255(fb[off + 1] as u32 * inv) as u8;
+                    fb[off + 2] = div255(fb[off + 2] as u32 * inv) as u8;
                 }
             }
         }
     }
 }
 
-/// Draws a compact calibrated drop shadow beneath small floating pills, tooltips & widgets.
+/// Draws a compact calibrated drop shadow beneath small floating pills, unfocused windows & widgets.
+/// Uses exact interior-skip optimization (eliminating ~547,000 wasted `sqrt()` calls per unfocused window!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_subtle_shadow(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -230,33 +431,51 @@ pub fn draw_subtle_shadow(
     dy: i32,
     max_alpha: f32,
 ) {
-    let sp = spread.max(2);
-    let sy = y + dy;
-    let x0 = (x - sp).max(0) as usize;
-    let y0 = (sy - sp).max(0) as usize;
-    let x1 = (x + w + sp).min(WIDTH as i32).max(0) as usize;
-    let y1 = (sy + h + sp).min(HEIGHT as i32).max(0) as usize;
+    let d = dpr();
+    let (sx, sy0, sw, sh) = sp_rect(x, y, w, h, d);
+    let sp = sp_i(spread.max(2), d).max(2);
+    let sy = sy0 + sp_i(dy, d);
+    let r = sp_f(radius, d);
+    let pw = phys_w();
+    let ph = phys_h();
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = sy as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let sp_f = sp as f32;
+    let x0 = (sx - sp).max(0) as usize;
+    let y0 = (sy - sp).max(0) as usize;
+    let x1 = (sx + sw + sp).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh + sp).min(ph as i32).max(0) as usize;
+
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let sp_fv = sp as f32;
+    let inv_sp = 1.0 / sp_fv;
+
+    // Skip opaque interior of the casting surface (covered immediately after by window/card fill!)
+    let pad = (r.ceil() as i32) + 2;
+    let ix0 = (sx + pad).max(0) as usize;
+    let iy0 = (sy0 + pad).max(0) as usize;
+    let ix1 = (sx + sw - pad).max(0) as usize;
+    let iy1 = (sy0 + sh - pad).max(0) as usize;
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
+        let row = py * pw * 4;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
         for px in x0..x1 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, radius);
-            if d < sp_f {
-                let norm = (1.0 - (d.max(0.0) / sp_f)).powi(2);
-                let a = (norm * max_alpha) as u32;
+            if in_y && px >= ix0 && px < ix1 {
+                continue;
+            }
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if dist < sp_fv {
+                let norm = 1.0 - (dist.max(0.0) * inv_sp);
+                let a = (norm * norm * max_alpha) as u32;
                 if a > 0 {
                     let off = row + px * 4;
                     let inv = 255 - a.min(255);
-                    fb[off] = ((fb[off] as u32 * inv) / 255) as u8;
-                    fb[off + 1] = ((fb[off + 1] as u32 * inv) / 255) as u8;
-                    fb[off + 2] = ((fb[off + 2] as u32 * inv) / 255) as u8;
+                    fb[off] = div255(fb[off] as u32 * inv) as u8;
+                    fb[off + 1] = div255(fb[off + 1] as u32 * inv) as u8;
+                    fb[off + 2] = div255(fb[off + 2] as u32 * inv) as u8;
                 }
             }
         }
@@ -266,7 +485,7 @@ pub fn draw_subtle_shadow(
 /// Canonical OS tactile slider (`8px` recessed track + inner rim + glossed accent fill + shadowed elevated white thumb with accent pip).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tactile_slider(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -320,7 +539,7 @@ pub fn slider_pct_for_track(lx: i32, track_x: i32, track_w: i32) -> f32 {
 /// Draws an anti-aliased rounded rectangle filled with `rgb` at `alpha`.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_rounded_rect(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -329,21 +548,31 @@ pub fn fill_rounded_rect(
     rgb: u32,
     alpha: u8,
 ) {
+    if alpha == 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
 
     let pad = (r.ceil() as usize) + 2;
     let ix0 = x0.saturating_add(pad).min(x1);
@@ -353,26 +582,53 @@ pub fn fill_rounded_rect(
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
-        let in_y = py >= iy0 && py < iy1;
-        for px in x0..x1 {
-            if in_y && px >= ix0 && px < ix1 {
-                blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
-                continue;
+        let row = py * pw * 4;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
+        if in_y {
+            for px in x0..ix0 {
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+                }
             }
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let a = (cov * base_a) as u32;
-                blend_px(fb, row + px * 4, sr, sg, sb, a);
+            if alpha == 255 {
+                fill_span_opaque(fb, row + ix0 * 4, ix1 - ix0, sr as u8, sg as u8, sb as u8);
+            } else {
+                let a = alpha as u32;
+                let inv = 255 - a;
+                let (sra, sga, sba) = (sr * a, sg * a, sb * a);
+                let s = row + ix0 * 4;
+                let e = row + ix1 * 4;
+                if e <= fb.len() {
+                    for p in fb[s..e].as_chunks_mut::<4>().0 {
+                        p[0] = div255(sra + (p[0] as u32) * inv) as u8;
+                        p[1] = div255(sga + (p[1] as u32) * inv) as u8;
+                        p[2] = div255(sba + (p[2] as u32) * inv) as u8;
+                        p[3] = 255;
+                    }
+                }
+            }
+            for px in ix1..x1 {
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+                }
+            }
+        } else {
+            for px in x0..x1 {
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+                }
             }
         }
     }
 }
 
-/// Stack-allocated backdrop snapshot for the bottom-left and bottom-right rounded corner patches
-/// of a window (`24×24` max corner radius). Restoring after drawing full-bleed canvases guarantees
-/// ZERO square 90° pixel bleed outside rounded window frames (e.g. Atlas viewport & DevTools!).
+/// Backdrop snapshot for the bottom-left and bottom-right rounded corner patches of a window (HiDPI-safe).
 pub struct BottomCornerBackdrop {
     wx: i32,
     wy: i32,
@@ -380,45 +636,56 @@ pub struct BottomCornerBackdrop {
     wh: i32,
     rad: f32,
     patch: usize,
-    bl: [u8; 24 * 24 * 4],
-    br: [u8; 24 * 24 * 4],
+    bl: Vec<u8>,
+    br: Vec<u8>,
 }
 
 impl BottomCornerBackdrop {
-    pub fn capture(fb: &[u8; FB_LEN], wx: i32, wy: i32, ww: i32, wh: i32, radius: f32) -> Self {
-        let patch = ((radius.ceil() as usize) + 2).min(24);
-        let mut bl = [0u8; 24 * 24 * 4];
-        let mut br = [0u8; 24 * 24 * 4];
-        let y0 = wy + wh - (patch as i32);
-        let rx0 = wx + ww - (patch as i32);
+    pub fn capture(fb: &[u8], wx: i32, wy: i32, ww: i32, wh: i32, radius: f32) -> Self {
+        let d = dpr();
+        let (sx, sy, sw, sh) = sp_rect(wx, wy, ww, wh, d);
+        let srad = sp_f(radius.clamp(0.0, 22.0), d);
+        let patch = ((srad.ceil() as usize) + 2).min(48);
+        let mut bl = vec![0u8; patch * patch * 4];
+        let mut br = vec![0u8; patch * patch * 4];
+        let pw = phys_w();
+        let ph = phys_h();
+        let y0 = sy + sh - (patch as i32);
+        let rx0 = sx + sw - (patch as i32);
         for row in 0..patch {
             let py = y0 + (row as i32);
-            if py < 0 || py >= HEIGHT as i32 {
+            if py < 0 || py >= ph as i32 {
                 continue;
             }
-            let fb_row = (py as usize) * WIDTH * 4;
+            let fb_row = (py as usize) * pw * 4;
             for col in 0..patch {
-                let lpx = wx + (col as i32);
-                if lpx >= 0 && lpx < WIDTH as i32 {
+                let lpx = sx + (col as i32);
+                if lpx >= 0 && lpx < pw as i32 {
                     let s = fb_row + (lpx as usize) * 4;
-                    let d = (row * 24 + col) * 4;
-                    bl[d..d + 4].copy_from_slice(&fb[s..s + 4]);
+                    let dst = (row * patch + col) * 4;
+                    if s + 4 <= fb.len() {
+                        bl[dst..dst + 4].copy_from_slice(&fb[s..s + 4]);
+                    }
                 }
                 let rpx = rx0 + (col as i32);
-                if rpx >= 0 && rpx < WIDTH as i32 {
+                if rpx >= 0 && rpx < pw as i32 {
                     let s = fb_row + (rpx as usize) * 4;
-                    let d = (row * 24 + col) * 4;
-                    br[d..d + 4].copy_from_slice(&fb[s..s + 4]);
+                    let dst = (row * patch + col) * 4;
+                    if s + 4 <= fb.len() {
+                        br[dst..dst + 4].copy_from_slice(&fb[s..s + 4]);
+                    }
                 }
             }
         }
-        Self { wx, wy, ww, wh, rad: radius.clamp(0.0, 22.0), patch, bl, br }
+        Self { wx: sx, wy: sy, ww: sw, wh: sh, rad: srad, patch, bl, br }
     }
 
-    pub fn restore_mask(&self, fb: &mut [u8; FB_LEN]) {
-        if self.rad < 0.5 {
+    pub fn restore_mask(&self, fb: &mut [u8]) {
+        if self.rad < 0.5 || self.patch == 0 {
             return;
         }
+        let pw = phys_w();
+        let ph = phys_h();
         let cx = self.wx as f32 + self.ww as f32 * 0.5;
         let cy = self.wy as f32 + self.wh as f32 * 0.5;
         let hx = self.ww as f32 * 0.5;
@@ -428,31 +695,34 @@ impl BottomCornerBackdrop {
         let rx0 = self.wx + self.ww - (self.patch as i32);
         for row in 0..self.patch {
             let py = y0 + (row as i32);
-            if py < 0 || py >= HEIGHT as i32 {
+            if py < 0 || py >= ph as i32 {
                 continue;
             }
             let pf_y = py as f32 + 0.5;
-            let fb_row = (py as usize) * WIDTH * 4;
+            let fb_row = (py as usize) * pw * 4;
             for col in 0..self.patch {
                 for &(px, is_left) in &[(self.wx + (col as i32), true), (rx0 + (col as i32), false)] {
-                    if px < 0 || px >= WIDTH as i32 {
+                    if px < 0 || px >= pw as i32 {
                         continue;
                     }
-                    let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-                    if d > -0.5 {
-                        let cov_in = (0.5 - d).clamp(0.0, 1.0);
+                    let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                    if dist > -0.5 {
+                        let cov_in = (0.5 - dist).clamp(0.0, 1.0);
                         let bg_a = ((1.0 - cov_in) * 255.0) as u32;
                         if bg_a > 0 {
-                            let s = (row * 24 + col) * 4;
+                            let s = (row * self.patch + col) * 4;
                             let src = if is_left { &self.bl[s..s + 4] } else { &self.br[s..s + 4] };
                             let off = fb_row + (px as usize) * 4;
+                            if off + 4 > fb.len() {
+                                continue;
+                            }
                             if bg_a >= 254 {
                                 fb[off..off + 4].copy_from_slice(src);
                             } else {
                                 let inv = 255 - bg_a;
-                                fb[off] = ((src[0] as u32 * bg_a + fb[off] as u32 * inv) / 255) as u8;
-                                fb[off + 1] = ((src[1] as u32 * bg_a + fb[off + 1] as u32 * inv) / 255) as u8;
-                                fb[off + 2] = ((src[2] as u32 * bg_a + fb[off + 2] as u32 * inv) / 255) as u8;
+                                fb[off] = div255(src[0] as u32 * bg_a + fb[off] as u32 * inv) as u8;
+                                fb[off + 1] = div255(src[1] as u32 * bg_a + fb[off + 1] as u32 * inv) as u8;
+                                fb[off + 2] = div255(src[2] as u32 * bg_a + fb[off + 2] as u32 * inv) as u8;
                                 fb[off + 3] = 255;
                             }
                         }
@@ -464,10 +734,9 @@ impl BottomCornerBackdrop {
 }
 
 /// Draws a single-pass rectangle with square top corners and anti-aliased bottom rounded corners.
-/// Prevents double-alpha seam bands when filling full-bleed canvases below a header bar (e.g. Terminal).
 #[allow(clippy::too_many_arguments)]
 pub fn fill_bottom_rounded_rect(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -479,50 +748,77 @@ pub fn fill_bottom_rounded_rect(
     if w <= 0 || h <= 0 || alpha == 0 {
         return;
     }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.max(0.0).min(hx).min(hy);
-    let corner_y_start = ((y + h) as f32 - r - 2.0).max(y as f32) as usize;
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius.max(0.0), d).min(hx).min(hy);
+    let corner_y_start = ((sy + sh) as f32 - r - 2.0).max(sy as f32).max(0.0) as usize;
+    let pad = (r.ceil() as usize) + 2;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let ix1 = x1.saturating_sub(pad).max(ix0);
 
     for py in y0..y1 {
-        let row = py * WIDTH * 4;
+        let row = py * pw * 4;
         if py < corner_y_start || r < 0.5 {
-            for px in x0..x1 {
-                blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
+            if alpha == 255 {
+                fill_span_opaque(fb, row + x0 * 4, x1 - x0, sr as u8, sg as u8, sb as u8);
+            } else {
+                for px in x0..x1 {
+                    blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
+                }
             }
             continue;
         }
         let pf_y = py as f32 + 0.5;
-        for px in x0..x1 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let a = (cov * base_a) as u32;
-                blend_px(fb, row + px * 4, sr, sg, sb, a);
+        for px in x0..ix0 {
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
+            }
+        }
+        if ix1 > ix0 {
+            if alpha == 255 {
+                fill_span_opaque(fb, row + ix0 * 4, ix1 - ix0, sr as u8, sg as u8, sb as u8);
+            } else {
+                for px in ix0..ix1 {
+                    blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
+                }
+            }
+        }
+        for px in ix1..x1 {
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
         }
     }
 }
 
-/// Draws a genuine frosted glass rounded surface (`Slate × Canvas × Forest × HitOS`):
-/// composites the pre-blurred backdrop with the caller's exact semantic `tint_rgb` and `tint_alpha`,
-/// subtle vertical sheen + ordered 2x2 Bayer dithering + crisp `1px` specular top hairline.
+/// Draws a genuine frosted glass rounded surface (`Slate × Canvas × Forest × HitOS`).
 #[allow(clippy::too_many_arguments)]
 pub fn fill_vibrancy_glass(
-    fb: &mut [u8; FB_LEN],
-    blur_bg: &[u8; FB_LEN],
+    fb: &mut [u8],
+    blur_bg: &[u8],
     x: i32,
     y: i32,
     w: i32,
@@ -533,29 +829,22 @@ pub fn fill_vibrancy_glass(
     rim_rgb: u32,
     rim_alpha: u8,
 ) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let raw_r = ((tint_rgb >> 16) & 0xFF) as i32;
     let raw_g = ((tint_rgb >> 8) & 0xFF) as i32;
     let raw_b = (tint_rgb & 0xFF) as i32;
     let is_light_tint = (raw_r + raw_g + raw_b) > 380;
-    // Ultra-subtle ambient glass gradient (top slightly brighter for natural skylight refraction)
     let (top_r, top_g, top_b, bot_r, bot_g, bot_b) = if is_light_tint {
-        (
-            (raw_r + 4).min(255),
-            (raw_g + 4).min(255),
-            (raw_b + 4).min(255),
-            (raw_r - 6).max(0),
-            (raw_g - 5).max(0),
-            (raw_b - 3).max(0),
-        )
+        ((raw_r + 4).min(255), (raw_g + 4).min(255), (raw_b + 4).min(255), (raw_r - 6).max(0), (raw_g - 5).max(0), (raw_b - 3).max(0))
     } else {
-        (
-            (raw_r + 5).min(255),
-            (raw_g + 6).min(255),
-            (raw_b + 8).min(255),
-            (raw_r - 3).max(0),
-            (raw_g - 3).max(0),
-            (raw_b - 2).max(0),
-        )
+        ((raw_r + 5).min(255), (raw_g + 6).min(255), (raw_b + 8).min(255), (raw_r - 3).max(0), (raw_g - 3).max(0), (raw_b - 2).max(0))
     };
     let ta = tint_alpha as u32;
     let inv_t = 255 - ta;
@@ -565,17 +854,21 @@ pub fn fill_vibrancy_glass(
     let rb_in = rim_rgb & 0xFF;
     let ra_base = rim_alpha as u32;
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
-    let h_div = (h - 1).max(1) as f32;
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
+    let h_div = (sh - 1).max(1) as f32;
+    let top_edge_lim = sp_i(2, d).max(1);
 
     let pad = (r.ceil() as usize) + 3;
     let ix0 = x0.saturating_add(pad).min(x1);
@@ -585,60 +878,96 @@ pub fn fill_vibrancy_glass(
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
-        let ly = (py as i32 - y).max(0);
+        let row = py * pw * 4;
+        let ly = (py as i32 - sy).max(0);
         let ty = (ly as f32 / h_div).clamp(0.0, 1.0);
-        let gr_base = top_r + ((bot_r - top_r) as f32 * ty) as i32;
-        let gg_base = top_g + ((bot_g - top_g) as f32 * ty) as i32;
-        let gb_base = top_b + ((bot_b - top_b) as f32 * ty) as i32;
-        let is_top_edge = ly <= 1;
-        let in_y = py >= iy0 && py < iy1;
+        let gr_base = (top_r + ((bot_r - top_r) as f32 * ty) as i32).clamp(0, 255) as u32;
+        let gg_base = (top_g + ((bot_g - top_g) as f32 * ty) as i32).clamp(0, 255) as u32;
+        let gb_base = (top_b + ((bot_b - top_b) as f32 * ty) as i32).clamp(0, 255) as u32;
+        let gr_ta = gr_base * ta;
+        let gg_ta = gg_base * ta;
+        let gb_ta = gb_base * ta;
+        let is_top_edge = ly <= top_edge_lim;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
 
-        for px in x0..x1 {
-            let off = row + px * 4;
-            let dither = (((px & 1) + ((py & 1) << 1)) as i32 - 1) >> 1;
-            let tr = (gr_base + dither).clamp(0, 255) as u32;
-            let tg = (gg_base + dither).clamp(0, 255) as u32;
-            let tb = (gb_base + dither).clamp(0, 255) as u32;
-
-            if in_y && px >= ix0 && px < ix1 {
-                fb[off] = ((tr * ta + (blur_bg[off] as u32) * inv_t) / 255) as u8;
-                fb[off + 1] = ((tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255) as u8;
-                fb[off + 2] = ((tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255) as u8;
-                fb[off + 3] = 255;
-                continue;
-            }
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let mut gr = (tr * ta + (blur_bg[off] as u32) * inv_t) / 255;
-                let mut gg = (tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255;
-                let mut gb = (tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255;
-
-                // Subtle 1px specular glass border (slightly brighter along top bevel)
-                if d > -1.25 && ra_base > 0 {
-                    let rim_a = if is_top_edge {
-                        (ra_base * 135 / 100).min(230)
-                    } else {
-                        ra_base
-                    };
-                    let inv_r = 255 - rim_a;
-                    gr = (rr_in * rim_a + gr * inv_r) / 255;
-                    gg = (rg_in * rim_a + gg * inv_r) / 255;
-                    gb = (rb_in * rim_a + gb * inv_r) / 255;
+        if in_y {
+            // Left rounded edge
+            for px in x0..ix0 {
+                let off = row + px * 4;
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 && off + 3 < blur_bg.len() {
+                    let mut gr = div255(gr_ta + (blur_bg[off] as u32) * inv_t);
+                    let mut gg = div255(gg_ta + (blur_bg[off + 1] as u32) * inv_t);
+                    let mut gb = div255(gb_ta + (blur_bg[off + 2] as u32) * inv_t);
+                    if dist > -1.25 && ra_base > 0 {
+                        let rim_a = if is_top_edge { (ra_base * 135 / 100).min(230) } else { ra_base };
+                        let inv_r = 255 - rim_a;
+                        gr = div255(rr_in * rim_a + gr * inv_r);
+                        gg = div255(rg_in * rim_a + gg * inv_r);
+                        gb = div255(rb_in * rim_a + gb * inv_r);
+                    }
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
                 }
-
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+            }
+            // Fast interior span (zero SDF, zero / 255, tight slice loop!)
+            let s = row + ix0 * 4;
+            let e = row + ix1 * 4;
+            if e <= fb.len() && e <= blur_bg.len() {
+                for (dp, bp) in fb[s..e].as_chunks_mut::<4>().0.iter_mut().zip(blur_bg[s..e].as_chunks::<4>().0) {
+                    dp[0] = div255(gr_ta + (bp[0] as u32) * inv_t) as u8;
+                    dp[1] = div255(gg_ta + (bp[1] as u32) * inv_t) as u8;
+                    dp[2] = div255(gb_ta + (bp[2] as u32) * inv_t) as u8;
+                    dp[3] = 255;
+                }
+            }
+            // Right rounded edge
+            for px in ix1..x1 {
+                let off = row + px * 4;
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 && off + 3 < blur_bg.len() {
+                    let mut gr = div255(gr_ta + (blur_bg[off] as u32) * inv_t);
+                    let mut gg = div255(gg_ta + (blur_bg[off + 1] as u32) * inv_t);
+                    let mut gb = div255(gb_ta + (blur_bg[off + 2] as u32) * inv_t);
+                    if dist > -1.25 && ra_base > 0 {
+                        let rim_a = if is_top_edge { (ra_base * 135 / 100).min(230) } else { ra_base };
+                        let inv_r = 255 - rim_a;
+                        gr = div255(rr_in * rim_a + gr * inv_r);
+                        gg = div255(rg_in * rim_a + gg * inv_r);
+                        gb = div255(rb_in * rim_a + gb * inv_r);
+                    }
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+                }
+            }
+        } else {
+            for px in x0..x1 {
+                let off = row + px * 4;
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 && off + 3 < blur_bg.len() {
+                    let mut gr = div255(gr_ta + (blur_bg[off] as u32) * inv_t);
+                    let mut gg = div255(gg_ta + (blur_bg[off + 1] as u32) * inv_t);
+                    let mut gb = div255(gb_ta + (blur_bg[off + 2] as u32) * inv_t);
+                    if dist > -1.25 && ra_base > 0 {
+                        let rim_a = if is_top_edge { (ra_base * 135 / 100).min(230) } else { ra_base };
+                        let inv_r = 255 - rim_a;
+                        gr = div255(rr_in * rim_a + gr * inv_r);
+                        gg = div255(rg_in * rim_a + gg * inv_r);
+                        gb = div255(rb_in * rim_a + gb * inv_r);
+                    }
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+                }
             }
         }
     }
 }
 
-/// Single-pass left-rounded frosted vibrancy panel (`[r, 0, 0, r]`) — zero double-alpha right seam stripe and zero `22px` Fluid corner notch!
+/// Single-pass left-rounded frosted vibrancy panel (`[r, 0, 0, r]`).
 #[allow(clippy::too_many_arguments)]
 pub fn fill_vibrancy_glass_left_rounded(
-    fb: &mut [u8; FB_LEN],
-    blur_bg: &[u8; FB_LEN],
+    fb: &mut [u8],
+    blur_bg: &[u8],
     x: i32,
     y: i32,
     w: i32,
@@ -650,24 +979,30 @@ pub fn fill_vibrancy_glass_left_rounded(
     if w <= 0 || h <= 0 {
         return;
     }
-    let tr = (tint_rgb >> 16) & 0xFF;
-    let tg = (tint_rgb >> 8) & 0xFF;
-    let tb = tint_rgb & 0xFF;
-    let ta = tint_alpha as u32;
-    let inv_t = 255 - ta;
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let tr_ta = ((tint_rgb >> 16) & 0xFF) * (tint_alpha as u32);
+    let tg_ta = ((tint_rgb >> 8) & 0xFF) * (tint_alpha as u32);
+    let tb_ta = (tint_rgb & 0xFF) * (tint_alpha as u32);
+    let inv_t = 255 - (tint_alpha as u32);
 
-    // Extend virtual SDF right edge by `+r` so only left corners are rounded and right seam at `x + w` is razor-straight!
-    let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
-    let virt_w = w as f32 + r + 2.0;
-    let cx = x as f32 + virt_w * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let r = sp_f(radius, d).min(sw as f32 * 0.5).min(sh as f32 * 0.5);
+    let virt_w = sw as f32 + r + 2.0;
+    let cx = sx as f32 + virt_w * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
     let hx = virt_w * 0.5;
-    let hy = h as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
     let pad = (r.ceil() as usize) + 2;
     let ix0 = x0.saturating_add(pad).min(x1);
     let iy0 = y0.saturating_add(pad).min(y1);
@@ -675,33 +1010,37 @@ pub fn fill_vibrancy_glass_left_rounded(
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
+        let row = py * pw * 4;
         let in_y = py >= iy0 && py < iy1;
-        for px in x0..x1 {
+        let fast_start = if in_y { x0 } else { ix0 };
+        for px in x0..fast_start {
             let off = row + px * 4;
-            let gr = (tr * ta + (blur_bg[off] as u32) * inv_t) / 255;
-            let gg = (tg * ta + (blur_bg[off + 1] as u32) * inv_t) / 255;
-            let gb = (tb * ta + (blur_bg[off + 2] as u32) * inv_t) / 255;
-            if in_y || px >= ix0 {
-                fb[off] = gr as u8;
-                fb[off + 1] = gg as u8;
-                fb[off + 2] = gb as u8;
-                fb[off + 3] = 255;
-                continue;
-            }
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if dist < 0.75 && off + 3 < blur_bg.len() {
+                let gr = div255(tr_ta + (blur_bg[off] as u32) * inv_t);
+                let gg = div255(tg_ta + (blur_bg[off + 1] as u32) * inv_t);
+                let gb = div255(tb_ta + (blur_bg[off + 2] as u32) * inv_t);
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
                 blend_px(fb, off, gr, gg, gb, (cov * 255.0) as u32);
+            }
+        }
+        let s = row + fast_start * 4;
+        let e = row + x1 * 4;
+        if e > s && e <= fb.len() && e <= blur_bg.len() {
+            for (dp, bp) in fb[s..e].as_chunks_mut::<4>().0.iter_mut().zip(blur_bg[s..e].as_chunks::<4>().0) {
+                dp[0] = div255(tr_ta + (bp[0] as u32) * inv_t) as u8;
+                dp[1] = div255(tg_ta + (bp[1] as u32) * inv_t) as u8;
+                dp[2] = div255(tb_ta + (bp[2] as u32) * inv_t) as u8;
+                dp[3] = 255;
             }
         }
     }
 }
 
-/// Anti-aliased filled circle strictly clipped vertically to `[clip_y0, clip_y1)` (prevents header bleed-through on scroll!).
+/// Anti-aliased filled circle strictly clipped vertically to `[clip_y0, clip_y1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_aa_circle_y_clip(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -710,24 +1049,33 @@ pub fn fill_aa_circle_y_clip(
     clip_y0: i32,
     clip_y1: i32,
 ) {
+    let d = dpr();
+    let scx = sp_f(cx, d);
+    let scy = sp_f(cy, d);
+    let sr_f = sp_f(r, d);
+    let cy0 = sp_i(clip_y0, d).max(0);
+    let cy1 = sp_i(clip_y1, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
-    let x0 = ((cx - r - 1.5).floor() as i32).max(0) as usize;
-    let y0 = ((cy - r - 1.5).floor() as i32).max(clip_y0.max(0)) as usize;
-    let x1 = ((cx + r + 1.5).ceil() as i32).min(WIDTH as i32).max(0) as usize;
-    let y1 = ((cy + r + 1.5).ceil() as i32).min(clip_y1.min(HEIGHT as i32)).max(0) as usize;
+    let x0 = ((scx - sr_f - 1.5).floor() as i32).max(0) as usize;
+    let y0 = ((scy - sr_f - 1.5).floor() as i32).max(cy0) as usize;
+    let x1 = ((scx + sr_f + 1.5).ceil() as i32).min(pw as i32).max(0) as usize;
+    let y1 = ((scy + sr_f + 1.5).ceil() as i32).min(cy1.min(ph as i32)).max(0) as usize;
     if y1 <= y0 || x1 <= x0 {
         return;
     }
     for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        let row = py * WIDTH * 4;
+        let dy = py as f32 + 0.5 - scy;
+        let row = py * pw * 4;
         for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
+            let dx = px as f32 + 0.5 - scx;
             let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            let cov = (sr_f + 0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
                 blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
@@ -738,7 +1086,7 @@ pub fn fill_aa_circle_y_clip(
 /// Draws a crisp anti-aliased `1px` rounded outline ring.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_border(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -747,23 +1095,34 @@ pub fn draw_rounded_border(
     rgb: u32,
     alpha: u8,
 ) {
+    if alpha == 0 || w <= 1 || h <= 1 {
+        return;
+    }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
+    let stroke = (1.0f32).max(d * 0.75);
 
-    let pad = (r.ceil() as usize) + 2;
+    let pad = (r.ceil() as usize) + 3;
     let ix0 = x0.saturating_add(pad).min(x1);
     let ix1 = x1.saturating_sub(pad).max(ix0);
     let iy0 = y0.saturating_add(pad).min(y1);
@@ -771,14 +1130,14 @@ pub fn draw_rounded_border(
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
-        let in_y = py >= iy0 && py < iy1;
+        let row = py * pw * 4;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
         for px in x0..x1 {
             if in_y && px >= ix0 && px < ix1 {
                 continue;
             }
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            let ring = 1.0 - (d + 0.5).abs();
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            let ring = (stroke - (dist + stroke * 0.5).abs()).clamp(0.0, 1.0);
             if ring > 0.0 {
                 blend_px(fb, row + px * 4, sr, sg, sb, (ring * base_a) as u32);
             }
@@ -787,25 +1146,32 @@ pub fn draw_rounded_border(
 }
 
 /// Draws a smooth anti-aliased circle (used for macOS traffic lights, avatars, badges).
-pub fn fill_aa_circle(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, radius: f32, rgb: u32, alpha: u8) {
+pub fn fill_aa_circle(fb: &mut [u8], cx: f32, cy: f32, radius: f32, rgb: u32, alpha: u8) {
+    let d = dpr();
+    let scx = sp_f(cx, d);
+    let scy = sp_f(cy, d);
+    let sr_f = sp_f(radius, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
 
-    let x0 = ((cx - radius - 2.0).floor() as i32).max(0) as usize;
-    let y0 = ((cy - radius - 2.0).floor() as i32).max(0) as usize;
-    let x1 = ((cx + radius + 2.0).ceil() as i32).min(WIDTH as i32).max(0) as usize;
-    let y1 = ((cy + radius + 2.0).ceil() as i32).min(HEIGHT as i32).max(0) as usize;
+    let x0 = ((scx - sr_f - 2.0).floor() as i32).max(0) as usize;
+    let y0 = ((scy - sr_f - 2.0).floor() as i32).max(0) as usize;
+    let x1 = ((scx + sr_f + 2.0).ceil() as i32).min(pw as i32).max(0) as usize;
+    let y1 = ((scy + sr_f + 2.0).ceil() as i32).min(ph as i32).max(0) as usize;
 
     for py in y0..y1 {
-        let dy = (py as f32 + 0.5) - cy;
-        let row = py * WIDTH * 4;
+        let dy = (py as f32 + 0.5) - scy;
+        let row = py * pw * 4;
         for px in x0..x1 {
-            let dx = (px as f32 + 0.5) - cx;
-            let d = (dx * dx + dy * dy).sqrt() - radius;
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
+            let dx = (px as f32 + 0.5) - scx;
+            let dist = (dx * dx + dy * dy).sqrt() - sr_f;
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
                 blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
         }
@@ -813,25 +1179,31 @@ pub fn fill_aa_circle(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, radius: f32, rgb:
 }
 
 /// Draws the minimalist engraved geometric Ammqr diamond mark (`◈`) cleanly with anti-aliasing.
-pub fn draw_ammqr_diamond(fb: &mut [u8; FB_LEN], cx: i32, cy: i32, r: i32, rgb: u32) {
+pub fn draw_ammqr_diamond(fb: &mut [u8], cx: i32, cy: i32, r: i32, rgb: u32) {
+    let d = dpr();
+    let scx = sp_i(cx, d);
+    let scy = sp_i(cy, d);
+    let sr_i = sp_i(r, d).max(2);
+    let pw = phys_w();
+    let ph = phys_h();
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
-    let rf = r as f32;
-    for dy in -r - 1..=r + 1 {
-        let py = cy + dy;
-        if py < 0 || py >= HEIGHT as i32 {
+    let rf = sr_i as f32;
+    let ring_w = 1.35 * d.max(1.0);
+    for dy in -sr_i - 2..=sr_i + 2 {
+        let py = scy + dy;
+        if py < 0 || py >= ph as i32 {
             continue;
         }
-        let row = (py as usize) * WIDTH * 4;
-        for dx in -r - 1..=r + 1 {
-            let px = cx + dx;
-            if px < 0 || px >= WIDTH as i32 {
+        let row = (py as usize) * pw * 4;
+        for dx in -sr_i - 2..=sr_i + 2 {
+            let px = scx + dx;
+            if px < 0 || px >= pw as i32 {
                 continue;
             }
             let manhattan = (dx.abs() + dy.abs()) as f32;
-            // Outer diamond stroke + inner solid core
-            let outer_ring = (1.35 - (manhattan - rf).abs()).clamp(0.0, 1.0);
+            let outer_ring = (ring_w - (manhattan - rf).abs()).clamp(0.0, 1.0);
             let inner_core = (rf * 0.36 - manhattan).clamp(0.0, 1.0);
             let cov = outer_ring.max(inner_core);
             if cov > 0.0 {
@@ -842,18 +1214,18 @@ pub fn draw_ammqr_diamond(fb: &mut [u8; FB_LEN], cx: i32, cy: i32, r: i32, rgb: 
 }
 
 /// Draws a luminous Glacier Blue (`#0A84FF` / `#38BDF8`) folder with frosted Crystal White (`#F8FAFC`) glass pocket.
-pub fn draw_folder_icon(fb: &mut [u8; FB_LEN], x: i32, y: i32, silver: bool) {
+pub fn draw_folder_icon(fb: &mut [u8], x: i32, y: i32, silver: bool) {
     draw_folder_icon_scaled(fb, x, y, 64, silver);
 }
 
 /// Draws a crisp high-contrast dark-glass document sheet icon with Crystal White (`#F8FAFC`) accent lines.
-pub fn draw_file_icon(fb: &mut [u8; FB_LEN], x: i32, y: i32, accent: u32) {
+pub fn draw_file_icon(fb: &mut [u8], x: i32, y: i32, accent: u32) {
     draw_file_icon_scaled(fb, x, y, 64, accent);
 }
 
 /// Draws a scalable macOS/Fluent folder icon:
 /// `silver = true` renders brushed titanium-platinum (`Games`), `silver = false` renders rich Glacier Blue (`Projects`).
-pub fn draw_folder_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, silver: bool) {
+pub fn draw_folder_icon_scaled(fb: &mut [u8], x: i32, y: i32, sz: i32, silver: bool) {
     let (back_top, back_mid, pocket, sheen, rim, border) = if silver {
         (0x94A3B8u32, 0x64748Bu32, 0xE2E8F0u32, 0xFFFFFFu32, 0xFFFFFFu32, 0x94A3B8u32)
     } else {
@@ -880,23 +1252,12 @@ pub fn draw_folder_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, s
 
 /// Helper: paints a folded triangular dog-ear crease in the top-right corner of a document icon.
 #[allow(clippy::too_many_arguments)]
-fn draw_doc_folded_ear(fb: &mut [u8; FB_LEN], fx: i32, fy: i32, fw: i32, ear: i32, fold_bg: u32, crease_col: u32) {
+fn draw_doc_folded_ear(fb: &mut [u8], fx: i32, fy: i32, fw: i32, ear: i32, fold_bg: u32, crease_col: u32) {
     let ex0 = fx + fw - ear;
     let ey0 = fy;
-    // Triangle fold (lower-left half of ear square)
     for dy in 0..ear {
-        let py = ey0 + dy;
-        if py < 0 || py >= HEIGHT as i32 {
-            continue;
-        }
         let span = (dy + 1).min(ear);
-        for dx in 0..span {
-            let px = ex0 + dx;
-            if px >= 0 && px < WIDTH as i32 {
-                let di = (py as usize * WIDTH + px as usize) * 4;
-                blend_px(fb, di, (fold_bg >> 16) & 0xFF, (fold_bg >> 8) & 0xFF, fold_bg & 0xFF, 235);
-            }
-        }
+        fill_rect_alpha(fb, ex0, ey0 + dy, span, 1, fold_bg, 235);
     }
     draw_aa_line(fb, ex0 as f32, ey0 as f32, (ex0 + ear - 1) as f32, (ey0 + ear - 1) as f32, 0.75, crease_col, 215);
     draw_aa_line(fb, ex0 as f32, ey0 as f32, ex0 as f32, (ey0 + ear - 1) as f32, 0.7, crease_col, 175);
@@ -904,7 +1265,7 @@ fn draw_doc_folded_ear(fb: &mut [u8; FB_LEN], fx: i32, fy: i32, fw: i32, ear: i3
 }
 
 /// Draws a scalable Tri-Mode folded-corner document icon (`Day` crisp porcelain sheet / `Night` frosted slate).
-pub fn draw_file_icon_scaled_themed(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32, is_light: bool) {
+pub fn draw_file_icon_scaled_themed(fb: &mut [u8], x: i32, y: i32, sz: i32, accent: u32, is_light: bool) {
     let s = (sz as f32) / 64.0;
     let sc = |v: f32| (v * s).round() as i32;
     let fw = sc(46.0).max(26);
@@ -930,7 +1291,7 @@ pub fn draw_file_icon_scaled_themed(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i
 }
 
 /// Draws a scalable frosted-slate folded-corner document icon (`Design Notes.md`, code files).
-pub fn draw_file_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, accent: u32) {
+pub fn draw_file_icon_scaled(fb: &mut [u8], x: i32, y: i32, sz: i32, accent: u32) {
     let s = (sz as f32) / 64.0;
     let sc = |v: f32| (v * s).round() as i32;
     let fw = sc(46.0).max(26);
@@ -953,7 +1314,7 @@ pub fn draw_file_icon_scaled(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32, acc
 }
 
 /// Draws a sleek translucent frosted circular shortcut badge tucked cleanly in the bottom-left corner.
-pub fn draw_shortcut_arrow_badge(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32) {
+pub fn draw_shortcut_arrow_badge(fb: &mut [u8], x: i32, y: i32, sz: i32) {
     let rad = ((sz as f32) * 0.135).clamp(5.8, 8.2);
     let cx = x as f32 + rad + 1.5;
     let cy = (y + sz) as f32 - rad - 1.5;
@@ -968,7 +1329,7 @@ pub fn draw_shortcut_arrow_badge(fb: &mut [u8; FB_LEN], x: i32, y: i32, sz: i32)
 
 /// Draws a bespoke 86%-scale WinRAR / Windows `.exe` belted 3-band archive package icon!
 pub fn draw_win_exe_icon(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     sz: i32,
@@ -1018,7 +1379,7 @@ pub fn draw_win_exe_icon(
 /// Draws a crisp Tri-Mode (`Day` / `Night` / `Midnight`) rounded checkbox (`16x16`) with WCAG checkmark.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_checkbox_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     checked: bool,
@@ -1055,7 +1416,7 @@ pub fn draw_checkbox_themed(
 
 /// Draws a crisp macOS Sequoia rounded checkbox (`16x16`) with checkmark when `checked`.
 #[allow(dead_code)]
-pub fn draw_checkbox(fb: &mut [u8; FB_LEN], x: i32, y: i32, checked: bool, accent: u32) {
+pub fn draw_checkbox(fb: &mut [u8], x: i32, y: i32, checked: bool, accent: u32) {
     fill_rounded_rect(
         fb,
         x,
@@ -1084,7 +1445,7 @@ pub fn draw_checkbox(fb: &mut [u8; FB_LEN], x: i32, y: i32, checked: bool, accen
 /// Draws an anti-aliased capsule line segment from `(x0, y0)` to `(x1, y1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_aa_line(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x0: f32,
     y0: f32,
     x1: f32,
@@ -1093,36 +1454,48 @@ pub fn draw_aa_line(
     rgb: u32,
     alpha: u8,
 ) {
+    if alpha == 0 {
+        return;
+    }
+    let d = dpr();
+    let sx0 = sp_f(x0, d);
+    let sy0 = sp_f(y0, d);
+    let sx1 = sp_f(x1, d);
+    let sy1 = sp_f(y1, d);
+    let srad = sp_f(radius, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
 
-    let pad = radius + 2.0;
-    let min_x = (x0.min(x1) - pad).floor().max(0.0) as usize;
-    let max_x = (x0.max(x1) + pad).ceil().min(WIDTH as f32) as usize;
-    let min_y = (y0.min(y1) - pad).floor().max(0.0) as usize;
-    let max_y = (y0.max(y1) + pad).ceil().min(HEIGHT as f32) as usize;
+    let pad = srad + 2.0;
+    let min_x = (sx0.min(sx1) - pad).floor().max(0.0) as usize;
+    let max_x = (sx0.max(sx1) + pad).ceil().min(pw as f32) as usize;
+    let min_y = (sy0.min(sy1) - pad).floor().max(0.0) as usize;
+    let max_y = (sy0.max(sy1) + pad).ceil().min(ph as f32) as usize;
 
-    let vx = x1 - x0;
-    let vy = y1 - y0;
+    let vx = sx1 - sx0;
+    let vy = sy1 - sy0;
     let len_sq = vx * vx + vy * vy;
 
     for py in min_y..max_y {
         let pfy = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
+        let row = py * pw * 4;
         for px in min_x..max_x {
             let pfx = px as f32 + 0.5;
             let t = if len_sq > 1e-4 {
-                (((pfx - x0) * vx + (pfy - y0) * vy) / len_sq).clamp(0.0, 1.0)
+                (((pfx - sx0) * vx + (pfy - sy0) * vy) / len_sq).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let cx = x0 + t * vx;
-            let cy = y0 + t * vy;
-            let d = ((pfx - cx) * (pfx - cx) + (pfy - cy) * (pfy - cy)).sqrt() - radius;
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
+            let cx = sx0 + t * vx;
+            let cy = sy0 + t * vy;
+            let dist = ((pfx - cx) * (pfx - cx) + (pfy - cy) * (pfy - cy)).sqrt() - srad;
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
                 blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
         }
@@ -1141,7 +1514,7 @@ pub fn draw_aa_line(
 ///   `#0EA5E9`, `#06B6D4`, `#2DD4BF`) + frosted acrylic glass (`rgba(240,249,255,0.72)`) vector silhouettes!
 #[allow(clippy::too_many_arguments)]
 pub fn blit_squircle_icon(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     dst_x: i32,
     dst_y: i32,
     dst_sz: i32,
@@ -1156,24 +1529,27 @@ pub fn blit_squircle_icon(
         return;
     }
 
-    let x0 = dst_x.max(0) as usize;
-    let y0 = dst_y.max(0) as usize;
-    let x1 = (dst_x + dst_sz).min(WIDTH as i32).max(0) as usize;
-    let y1 = (dst_y + dst_sz).min(HEIGHT as i32).max(0) as usize;
+    let d = dpr();
+    let (psx, psy, psw, psh) = sp_rect(dst_x, dst_y, dst_sz, dst_sz, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let x0 = psx.max(0) as usize;
+    let y0 = psy.max(0) as usize;
+    let x1 = (psx + psw).min(pw as i32).max(0) as usize;
+    let y1 = (psy + psh).min(ph as i32).max(0) as usize;
 
     let szf = dst_sz as f32;
+    let pszf_x = (psw.max(1)) as f32;
+    let pszf_y = (psh.max(1)) as f32;
     let cx = dst_x as f32 + szf * 0.5;
     let cy = dst_y as f32 + szf * 0.5;
 
-    // 0. Always render our signature 4x MSAA Fluent Terminal (`cmd`) icon directly matching the launch film:
-    //    midnight-sapphire plate + bright electric-cyan -> azure (`#00E5FF -> #0A84FF`) header bar
-    //    with `- □ ×` micro controls + glowing turquoise `>_` prompt!
     if icon_idx == 0 {
         draw_terminal_fluent_icon(fb, dst_x, dst_y, dst_sz);
         return;
     }
 
-    // 1. Freeform Windows 11 Fluent v4 RGBA Atlas (multi-point alpha probe handles open-center icons like `Code`!)
+    // 1. Freeform Windows 11 Fluent v4 RGBA Atlas
     if atlas_ready {
         let tile_col = icon_idx % ICON_COLS;
         let tile_row = icon_idx / ICON_COLS;
@@ -1192,12 +1568,11 @@ pub fn blit_squircle_icon(
         .any(|&(px, py)| atlas[((ty0 + py) * ICON_ATLAS_W + (tx0 + px)) * 4 + 3] > 80);
 
         if populated {
-            // NOTE: Atlas PNGs already carry soft drop shadows; avoid double-dark halo mud!
             let max_s = (ICON_TILE - 1) as f32;
             for py in y0..y1 {
                 let pfy = py as f32 + 0.5;
-                let row = py * WIDTH * 4;
-                let v = (((pfy - dst_y as f32) / szf).clamp(0.0, 1.0)) * max_s;
+                let row = py * pw * 4;
+                let v = (((pfy - psy as f32) / pszf_y).clamp(0.0, 1.0)) * max_s;
                 let sy0 = (v.floor() as usize).min(ICON_TILE - 1);
                 let sy1 = (sy0 + 1).min(ICON_TILE - 1);
                 let fy = v - sy0 as f32;
@@ -1206,7 +1581,7 @@ pub fn blit_squircle_icon(
 
                 for px in x0..x1 {
                     let pfx = px as f32 + 0.5;
-                    let u = (((pfx - dst_x as f32) / szf).clamp(0.0, 1.0)) * max_s;
+                    let u = (((pfx - psx as f32) / pszf_x).clamp(0.0, 1.0)) * max_s;
                     let sx0 = (u.floor() as usize).min(ICON_TILE - 1);
                     let sx1 = (sx0 + 1).min(ICON_TILE - 1);
                     let fx = u - sx0 as f32;
@@ -1561,7 +1936,7 @@ pub fn blit_squircle_icon(
 // ============================================================================
 
 /// Clean `1.4px` SF-Symbol 3-arc Wi-Fi glyph (`11px` tall, optically centered on `cy`).
-pub fn draw_sym_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_wifi(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     let base_y = cy + 4.4;
     fill_aa_circle(fb, cx, base_y, 1.3, rgb, alpha);
     for (rad, a) in [
@@ -1583,13 +1958,13 @@ pub fn draw_sym_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u
 }
 
 /// Clean `1.4px` monochrome Wi-Fi Off symbol with diagonal slash.
-pub fn draw_sym_wifi_off(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_wifi_off(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_wifi(fb, cx, cy, rgb, (alpha as u32 * 45 / 100) as u8);
     draw_aa_line(fb, cx - 6.0, cy - 5.0, cx + 6.0, cy + 5.0, 0.82, rgb, alpha);
 }
 
 /// Clean `1.4px` SF-Symbol filled speaker + smooth curved sound arcs (zero jagged `<` chevrons!).
-pub fn draw_sym_sound(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_sound(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     // Solid crisp speaker silhouette
     fill_rounded_rect(fb, (cx - 6.2).round() as i32, (cy - 2.2).round() as i32, 4, 5, 1.0, rgb, alpha);
     for dy in -5i32..=5 {
@@ -1613,7 +1988,7 @@ pub fn draw_sym_sound(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: 
 }
 
 /// Clean `1.5px` monochrome muted speaker symbol with crisp `x` / slash.
-pub fn draw_sym_sound_muted(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_sound_muted(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     let dim_a = (alpha as u32 * 60 / 100) as u8;
     draw_aa_line(fb, cx - 6.0, cy - 2.0, cx - 3.2, cy - 2.0, 0.78, rgb, dim_a);
     draw_aa_line(fb, cx - 6.0, cy + 2.0, cx - 3.2, cy + 2.0, 0.78, rgb, dim_a);
@@ -1626,21 +2001,21 @@ pub fn draw_sym_sound_muted(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, a
 }
 
 /// Clean compact media playback symbols (`prev`, `next`, `play`, `pause`).
-pub fn draw_sym_media_prev(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_media_prev(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 0.85, rgb, alpha);
     draw_aa_line(fb, cx + 3.5, cy - 4.0, cx - 2.0, cy, 0.85, rgb, alpha);
     draw_aa_line(fb, cx - 2.0, cy, cx + 3.5, cy + 4.0, 0.85, rgb, alpha);
     draw_aa_line(fb, cx + 3.5, cy - 4.0, cx + 3.5, cy + 4.0, 0.85, rgb, alpha);
 }
 
-pub fn draw_sym_media_next(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_media_next(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx + 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 0.85, rgb, alpha);
     draw_aa_line(fb, cx - 3.5, cy - 4.0, cx + 2.0, cy, 0.85, rgb, alpha);
     draw_aa_line(fb, cx + 2.0, cy, cx - 3.5, cy + 4.0, 0.85, rgb, alpha);
     draw_aa_line(fb, cx - 3.5, cy - 4.0, cx - 3.5, cy + 4.0, 0.85, rgb, alpha);
 }
 
-pub fn draw_sym_media_play(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_media_play(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     for dy in -5i32..=5 {
         let frac = 1.0 - (dy.abs() as f32) / 5.2;
         let x1 = cx - 3.0 + (frac * 7.5);
@@ -1648,13 +2023,13 @@ pub fn draw_sym_media_play(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, al
     }
 }
 
-pub fn draw_sym_media_pause(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_media_pause(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     fill_rounded_rect(fb, (cx - 4.0) as i32, (cy - 5.0) as i32, 3, 10, 1.0, rgb, alpha);
     fill_rounded_rect(fb, (cx + 1.5) as i32, (cy - 5.0) as i32, 3, 10, 1.0, rgb, alpha);
 }
 
 /// Clean `1.4px` SF-Symbol battery with rounded cap & semantic low-charge warning colors.
-pub fn draw_sym_battery(fb: &mut [u8; FB_LEN], x: i32, y: i32, pct: u8, rgb: u32, alpha: u8) {
+pub fn draw_sym_battery(fb: &mut [u8], x: i32, y: i32, pct: u8, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, x, y, 21, 11, 3.0, rgb, (alpha as u32 * 86 / 100) as u8);
     fill_rounded_rect(fb, x + 21, y + 3, 2, 5, 1.0, rgb, (alpha as u32 * 78 / 100) as u8);
     let fill_w = (((15 * (pct.min(100) as i32)) + 50) / 100).clamp(2, 15);
@@ -1669,7 +2044,7 @@ pub fn draw_sym_battery(fb: &mut [u8; FB_LEN], x: i32, y: i32, pct: u8, rgb: u32
 }
 
 /// Razor-sharp `1.3px` dual-rail Control Center sliders glyph (zero muddy 1x-DPI blobs!).
-pub fn draw_sym_sliders(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+pub fn draw_sym_sliders(fb: &mut [u8], x: i32, y: i32, rgb: u32, alpha: u8) {
     let xf = x as f32;
     let y1 = y as f32 + 3.5;
     let y2 = y as f32 + 10.0;
@@ -1680,25 +2055,25 @@ pub fn draw_sym_sliders(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: 
 }
 
 /// Clean `1.5px` monochrome left chevron `<`.
-pub fn draw_sym_chevron_left(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_chevron_left(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx + 2.5, cy - 4.5, cx - 2.5, cy, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 2.5, cy, cx + 2.5, cy + 4.5, 0.78, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome right chevron `>`.
-pub fn draw_sym_chevron_right(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_chevron_right(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 2.5, cy - 4.5, cx + 2.5, cy, 0.78, rgb, alpha);
     draw_aa_line(fb, cx + 2.5, cy, cx - 2.5, cy + 4.5, 0.78, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome down chevron `v` (for dropdown pills).
-pub fn draw_sym_chevron_down(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_chevron_down(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 3.6, cy - 1.8, cx, cy + 2.0, 0.78, rgb, alpha);
     draw_aa_line(fb, cx, cy + 2.0, cx + 3.6, cy - 1.8, 0.78, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome 2x2 grid icon.
-pub fn draw_sym_grid(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+pub fn draw_sym_grid(fb: &mut [u8], x: i32, y: i32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, x, y, 5, 5, 1.2, rgb, alpha);
     draw_rounded_border(fb, x + 7, y, 5, 5, 1.2, rgb, alpha);
     draw_rounded_border(fb, x, y + 7, 5, 5, 1.2, rgb, alpha);
@@ -1706,33 +2081,33 @@ pub fn draw_sym_grid(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8)
 }
 
 /// Clean `1.5px` monochrome list lines icon.
-pub fn draw_sym_list(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+pub fn draw_sym_list(fb: &mut [u8], x: i32, y: i32, rgb: u32, alpha: u8) {
     for row in [2, 6, 10] {
         draw_aa_line(fb, (x + 1) as f32, (y + row) as f32, (x + 12) as f32, (y + row) as f32, 0.78, rgb, alpha);
     }
 }
 
 /// Clean `1.5px` monochrome Applications (`square.grid.2x2`) symbol.
-pub fn draw_sym_apps(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_apps(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_grid(fb, (cx - 6.0) as i32, (cy - 6.0) as i32, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome Desktop (`display`) symbol.
-pub fn draw_sym_desktop(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_desktop(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 7.0) as i32, (cy - 5.5) as i32, 14, 10, 2.0, rgb, alpha);
     draw_aa_line(fb, cx - 3.5, cy + 6.5, cx + 3.5, cy + 6.5, 0.78, rgb, alpha);
     draw_aa_line(fb, cx, cy + 4.5, cx, cy + 6.5, 0.78, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome Document outline symbol.
-pub fn draw_sym_doc(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_doc(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 5.5) as i32, (cy - 7.0) as i32, 11, 14, 2.0, rgb, alpha);
     draw_aa_line(fb, cx - 2.8, cy - 2.0, cx + 2.8, cy - 2.0, 0.72, rgb, alpha);
     draw_aa_line(fb, cx - 2.8, cy + 1.8, cx + 2.2, cy + 1.8, 0.72, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome Downloads (`arrow.down.circle`) symbol.
-pub fn draw_sym_download(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_download(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 6.5) as i32, (cy - 6.5) as i32, 13, 13, 6.5, rgb, alpha);
     draw_aa_line(fb, cx, cy - 3.5, cx, cy + 3.2, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 2.8, cy + 0.6, cx, cy + 3.4, 0.78, rgb, alpha);
@@ -1742,7 +2117,7 @@ pub fn draw_sym_download(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alph
 /// Clean scalable monochrome Trash can symbol (with optional full-paper indicator!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sym_trash_scaled(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     scale: f32,
@@ -1784,7 +2159,7 @@ pub fn draw_sym_trash_scaled(
 }
 
 /// Sculpted macOS-grade frosted-titanium Dock Trash basket (replaces sterile 1px wireframe!).
-pub fn draw_dock_trash_icon(fb: &mut [u8; FB_LEN], ix: i32, iy: i32, sz: i32, has_items: bool, is_light: bool) {
+pub fn draw_dock_trash_icon(fb: &mut [u8], ix: i32, iy: i32, sz: i32, has_items: bool, is_light: bool) {
     let szf = sz as f32;
     let cx = ix as f32 + szf * 0.5;
     let cy = iy as f32 + szf * 0.5;
@@ -1820,7 +2195,7 @@ pub fn draw_dock_trash_icon(fb: &mut [u8; FB_LEN], ix: i32, iy: i32, sz: i32, ha
         (0x94A3B8u32, 0xE2E8F0u32, 0xCBD5E1u32)
     };
     for py in top_y..=bot_y {
-        if py < 0 || py >= HEIGHT as i32 {
+        if py < 0 || py >= view_h() as i32 {
             continue;
         }
         let t = (py - top_y) as f32 / span_y;
@@ -1860,12 +2235,12 @@ pub fn draw_dock_trash_icon(fb: &mut [u8; FB_LEN], ix: i32, iy: i32, sz: i32, ha
 }
 
 /// Clean `1.5px` monochrome Trash can outline symbol.
-pub fn draw_sym_trash(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_trash(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_trash_scaled(fb, cx, cy, 1.0, rgb, rgb, alpha, false);
 }
 
 /// Clean `1.5px` monochrome Apple Notes `square.and.pencil` symbol.
-pub fn draw_sym_new_note(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_new_note(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 6.0, cy - 5.0, cx + 0.5, cy - 5.0, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 6.0, cy - 5.0, cx - 6.0, cy + 6.0, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 6.0, cy + 6.0, cx + 5.0, cy + 6.0, 0.78, rgb, alpha);
@@ -1874,7 +2249,7 @@ pub fn draw_sym_new_note(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alph
 }
 
 /// Clean `1.5px` monochrome Checklist symbol.
-pub fn draw_sym_checklist(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_checklist(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 6.0, cy - 3.0, cx - 4.2, cy - 1.2, 0.75, rgb, alpha);
     draw_aa_line(fb, cx - 4.2, cy - 1.2, cx - 1.8, cy - 4.5, 0.75, rgb, alpha);
     draw_aa_line(fb, cx + 0.5, cy - 2.8, cx + 6.5, cy - 2.8, 0.78, rgb, alpha);
@@ -1883,7 +2258,7 @@ pub fn draw_sym_checklist(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alp
 }
 
 /// Clean `1.5px` monochrome Sun / Display Brightness symbol.
-pub fn draw_sym_display(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_display(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 3.5) as i32, (cy - 3.5) as i32, 7, 7, 3.5, rgb, alpha);
     for k in 0..8 {
         let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
@@ -1901,7 +2276,7 @@ pub fn draw_sym_display(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha
 }
 
 /// Clean `1.5px` monochrome Bluetooth rune symbol.
-pub fn draw_sym_bluetooth(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_bluetooth(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx, cy - 6.5, cx, cy + 6.5, 0.78, rgb, alpha);
     draw_aa_line(fb, cx, cy - 6.5, cx + 4.2, cy - 3.0, 0.78, rgb, alpha);
     draw_aa_line(fb, cx + 4.2, cy - 3.0, cx - 4.0, cy + 3.0, 0.78, rgb, alpha);
@@ -1910,12 +2285,12 @@ pub fn draw_sym_bluetooth(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alp
 }
 
 /// Clean `1.5px` monochrome Shield outline symbol.
-pub fn draw_sym_shield(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_shield(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_shield_scaled(fb, cx, cy, 6.8, 0.78, rgb, alpha);
 }
 
 fn draw_sym_shield_scaled(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -1939,7 +2314,7 @@ fn draw_sym_shield_scaled(
 }
 
 /// Clean `1.5px` monochrome circular update / refresh arrow (`arrow.triangle.2.circlepath`).
-pub fn draw_sym_refresh(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_refresh(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     let r = 5.8f32;
     let mut prev = None;
     for step in 0..=14 {
@@ -1956,19 +2331,19 @@ pub fn draw_sym_refresh(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha
 }
 
 /// Clean `1.5px` monochrome Appearance (`circle.lefthalf.filled`) symbol.
-pub fn draw_sym_palette(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_palette(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 6.0) as i32, (cy - 6.0) as i32, 12, 12, 6.0, rgb, alpha);
     draw_aa_line(fb, cx, cy - 5.5, cx, cy + 5.5, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 2.4, cy - 3.6, cx - 2.4, cy + 3.6, 1.3, rgb, (alpha as u32 * 70 / 100) as u8);
 }
 
 /// Clean `1.5px` monochrome General / Settings gear ring symbol.
-pub fn draw_sym_general(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_general(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_general_scaled(fb, cx, cy, 6.2, 0.78, rgb, alpha);
 }
 
 fn draw_sym_general_scaled(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -2015,7 +2390,7 @@ fn draw_sym_general_scaled(
 
 /// Clean `1.5px` monochrome Pulse / Activity waveform symbol.
 #[allow(dead_code)]
-pub fn draw_sym_pulse(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_pulse(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 6.5, cy + 0.5, cx - 3.0, cy + 0.5, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 3.0, cy + 0.5, cx - 1.2, cy - 4.8, 0.78, rgb, alpha);
     draw_aa_line(fb, cx - 1.2, cy - 4.8, cx + 1.4, cy + 4.8, 0.78, rgb, alpha);
@@ -2024,7 +2399,7 @@ pub fn draw_sym_pulse(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: 
 }
 
 /// Ultra-refined thin circular macOS/Windows 11 spinning progress ring (for Software Update checking).
-pub fn draw_sym_spinner(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, tick_ms: u64, rgb: u32) {
+pub fn draw_sym_spinner(fb: &mut [u8], cx: f32, cy: f32, r: f32, tick_ms: u64, rgb: u32) {
     let base_ang = ((tick_ms % 1000) as f32 / 1000.0) * std::f32::consts::TAU;
     let segs = 20usize;
     let sweep = std::f32::consts::TAU * 0.72;
@@ -2043,14 +2418,14 @@ pub fn draw_sym_spinner(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, tick_ms
 }
 
 /// Clean `1.5px` monochrome Miller Columns (3 vertical panes) view icon.
-pub fn draw_sym_columns(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+pub fn draw_sym_columns(fb: &mut [u8], x: i32, y: i32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, x, y, 13, 12, 2.0, rgb, alpha);
     fill_rect_alpha(fb, x + 4, y + 1, 1, 10, rgb, alpha);
     fill_rect_alpha(fb, x + 8, y + 1, 1, 10, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome Gallery View (stage + bottom filmstrip) icon.
-pub fn draw_sym_gallery(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+pub fn draw_sym_gallery(fb: &mut [u8], x: i32, y: i32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, x, y, 13, 8, 1.8, rgb, alpha);
     fill_rect_alpha(fb, x + 1, y + 10, 3, 2, rgb, alpha);
     fill_rect_alpha(fb, x + 5, y + 10, 3, 2, rgb, alpha);
@@ -2058,27 +2433,27 @@ pub fn draw_sym_gallery(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: 
 }
 
 /// Clean `1.5px` monochrome Recents clock icon.
-pub fn draw_sym_clock_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_clock_sm(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 5.5) as i32, (cy - 5.5) as i32, 11, 11, 5.5, rgb, alpha);
     draw_aa_line(fb, cx, cy, cx, cy - 3.2, 0.78, rgb, alpha);
     draw_aa_line(fb, cx, cy, cx + 2.6, cy + 1.4, 0.78, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome Disk / Drive icon for `Locations`.
-pub fn draw_sym_drive(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_drive(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 6.0) as i32, (cy - 4.0) as i32, 12, 8, 2.0, rgb, alpha);
     fill_aa_circle(fb, cx + 3.0, cy + 0.5, 1.1, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome Remote Server / SFTP globe icon for `Locations`.
-pub fn draw_sym_server(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_server(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 5.5) as i32, (cy - 5.5) as i32, 11, 11, 5.5, rgb, alpha);
     draw_aa_line(fb, cx - 5.0, cy, cx + 5.0, cy, 0.72, rgb, alpha);
     draw_aa_line(fb, cx, cy - 5.0, cx, cy + 5.0, 0.72, rgb, alpha);
 }
 
 /// Clean `1.5px` monochrome macOS Eject (`⏏`) symbol.
-pub fn draw_sym_eject(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_eject(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 4.0, cy + 0.5, cx, cy - 3.8, 0.85, rgb, alpha);
     draw_aa_line(fb, cx, cy - 3.8, cx + 4.0, cy + 0.5, 0.85, rgb, alpha);
     draw_aa_line(fb, cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 0.85, rgb, alpha);
@@ -2086,33 +2461,37 @@ pub fn draw_sym_eject(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: 
 }
 
 /// Clean `1.5px` monochrome Smart Folder (gear-badge folder) icon.
-pub fn draw_sym_smart_folder(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_smart_folder(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 6.0) as i32, (cy - 4.0) as i32, 12, 9, 2.0, rgb, alpha);
     draw_aa_line(fb, cx - 5.5, cy - 4.0, cx - 1.5, cy - 4.0, 0.9, rgb, alpha);
     draw_rounded_border(fb, (cx - 2.0) as i32, (cy - 1.0) as i32, 4, 4, 2.0, rgb, alpha);
 }
 
 /// Minimal `18px` macOS Finder circular Progress Pie shown in the top toolbar ONLY while transfers run!
-pub fn draw_progress_pie(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, pct: u8, rgb: u32) {
-    let d = (r * 2.0).round() as i32;
-    draw_rounded_border(fb, (cx - r) as i32, (cy - r) as i32, d, d, r, rgb, 195);
+pub fn draw_progress_pie(fb: &mut [u8], cx: f32, cy: f32, r: f32, pct: u8, rgb: u32) {
+    let diam = (r * 2.0).round() as i32;
+    draw_rounded_border(fb, (cx - r) as i32, (cy - r) as i32, diam, diam, r, rgb, 195);
+    let d = dpr();
+    let scx = sp_f(cx, d);
+    let scy = sp_f(cy, d);
+    let pw = phys_w();
+    let ph = phys_h();
     let sweep = (pct.min(100) as f32 / 100.0) * std::f32::consts::TAU;
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
-    let inner_r = (r - 2.2).max(2.0);
-    let x0 = (cx - inner_r - 1.0).floor().max(0.0) as usize;
-    let y0 = (cy - inner_r - 1.0).floor().max(0.0) as usize;
-    let x1 = (cx + inner_r + 1.0).ceil().min(WIDTH as f32) as usize;
-    let y1 = (cy + inner_r + 1.0).ceil().min(HEIGHT as f32) as usize;
+    let inner_r = sp_f((r - 2.2).max(2.0), d);
+    let x0 = (scx - inner_r - 1.0).floor().max(0.0) as usize;
+    let y0 = (scy - inner_r - 1.0).floor().max(0.0) as usize;
+    let x1 = (scx + inner_r + 1.0).ceil().min(pw as f32) as usize;
+    let y1 = (scy + inner_r + 1.0).ceil().min(ph as f32) as usize;
     for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        let row = py * WIDTH * 4;
+        let dy = py as f32 + 0.5 - scy;
+        let row = py * pw * 4;
         for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
+            let dx = px as f32 + 0.5 - scx;
             let dist = (dx * dx + dy * dy).sqrt();
             if dist <= inner_r {
-                // Angle starting at 12 o'clock clockwise
                 let mut ang = dx.atan2(-dy);
                 if ang < 0.0 {
                     ang += std::f32::consts::TAU;
@@ -2127,7 +2506,7 @@ pub fn draw_progress_pie(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, pct: u
 }
 
 /// Clean `1.5px` monochrome Keyboard & Mouse icon for Settings sidebar.
-pub fn draw_sym_keyboard(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_keyboard(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 6.5) as i32, (cy - 4.0) as i32, 13, 8, 2.0, rgb, alpha);
     fill_aa_circle(fb, cx - 3.5, cy - 1.2, 0.85, rgb, alpha);
     fill_aa_circle(fb, cx, cy - 1.2, 0.85, rgb, alpha);
@@ -2136,7 +2515,7 @@ pub fn draw_sym_keyboard(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alph
 }
 
 /// Clean `1.5px` monochrome Power / Energy bolt icon for Settings sidebar.
-pub fn draw_sym_bolt(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_bolt(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx + 1.0, cy - 5.5, cx - 3.2, cy + 0.4, 0.88, rgb, alpha);
     draw_aa_line(fb, cx - 3.2, cy + 0.4, cx + 0.8, cy + 0.4, 0.88, rgb, alpha);
     draw_aa_line(fb, cx + 0.8, cy + 0.4, cx - 1.2, cy + 5.5, 0.88, rgb, alpha);
@@ -2144,7 +2523,7 @@ pub fn draw_sym_bolt(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u
 }
 
 /// Clean `1.5px` monochrome User Silhouette inside ring for signed-out Ammqr Account card.
-pub fn draw_sym_user(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_user(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 2.6) as i32, (cy - 5.2) as i32, 6, 6, 3.0, rgb, alpha);
     draw_aa_line(fb, cx - 5.0, cy + 5.2, cx - 3.0, cy + 2.4, 0.85, rgb, alpha);
     draw_aa_line(fb, cx - 3.0, cy + 2.4, cx + 3.0, cy + 2.4, 0.85, rgb, alpha);
@@ -2152,13 +2531,13 @@ pub fn draw_sym_user(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u
 }
 
 /// Clean `1.5px` monochrome Search magnifying glass for Settings pill input.
-pub fn draw_sym_search_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_search_sm(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 4.8) as i32, (cy - 4.8) as i32, 9, 9, 4.5, rgb, alpha);
     draw_aa_line(fb, cx + 2.4, cy + 2.4, cx + 5.4, cy + 5.4, 0.9, rgb, alpha);
 }
 
 /// Crisp geometric Diamond (`◈`) vector glyph — zero tofu boxes in any font.
-pub fn draw_sym_diamond(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_diamond(fb: &mut [u8], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx, cy - r, cx + r, cy, 0.85, rgb, alpha);
     draw_aa_line(fb, cx + r, cy, cx, cy + r, 0.85, rgb, alpha);
     draw_aa_line(fb, cx, cy + r, cx - r, cy, 0.85, rgb, alpha);
@@ -2169,7 +2548,7 @@ pub fn draw_sym_diamond(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u3
 /// Ribbon-less True Metallic Precision Engineering Seal (`0..12`: Gold, Silver, Titanium!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sym_signet_seal_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -2319,7 +2698,7 @@ pub fn draw_sym_signet_seal_themed(
 /// Centered Theme-Harmonized Circular Emblem for `Settings -> Software Update` (with proportional arc & status badge!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_software_update_emblem_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -2383,7 +2762,7 @@ pub fn draw_software_update_emblem_themed(
 
 /// Crisp Bluetooth device medallion glyph (`0=Headphones, 1=Keyboard, 2=Mouse, 3=Speaker`).
 #[allow(dead_code)]
-pub fn draw_sym_bt_device(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, dev_kind: u8, rgb: u32, alpha: u8) {
+pub fn draw_sym_bt_device(fb: &mut [u8], cx: f32, cy: f32, dev_kind: u8, rgb: u32, alpha: u8) {
     match dev_kind {
         0 => {
             // Studio Headphones: curved headband arch + twin earcups
@@ -2412,7 +2791,7 @@ pub fn draw_sym_bt_device(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, dev_kind: u8,
 }
 
 /// Crisp anti-aliased `1.4px` SF-Symbol magnifying glass search glyph (matched ring & handle weight!).
-pub fn draw_icon_search(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
+pub fn draw_icon_search(fb: &mut [u8], cx: f32, cy: f32, r: f32, rgb: u32, alpha: u8) {
     let lx = cx - 0.8;
     let ly = cy - 0.8;
     draw_ring_glow(fb, lx, ly, r, 1.35, rgb, alpha);
@@ -2422,14 +2801,14 @@ pub fn draw_icon_search(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rgb: u3
 }
 
 /// Crisp 16x13 vector folder glyph for sidebars and list rows.
-pub fn draw_icon_folder_sm(fb: &mut [u8; FB_LEN], x: i32, y: i32, rgb: u32, alpha: u8) {
+pub fn draw_icon_folder_sm(fb: &mut [u8], x: i32, y: i32, rgb: u32, alpha: u8) {
     fill_rounded_rect(fb, x, y, 7, 4, 1.5, rgb, alpha);
     fill_rounded_rect(fb, x, y + 3, 16, 10, 2.5, rgb, alpha);
     fill_rounded_rect(fb, x + 1, y + 5, 14, 1, 0.5, 0xFFFFFF, 70);
 }
 
 /// Crisp 13x15 vector file document glyph.
-pub fn draw_icon_file_sm(fb: &mut [u8; FB_LEN], x: i32, y: i32, accent: u32, alpha: u8) {
+pub fn draw_icon_file_sm(fb: &mut [u8], x: i32, y: i32, accent: u32, alpha: u8) {
     fill_rounded_rect(fb, x, y, 13, 15, 2.5, 0x26262F, alpha);
     draw_rounded_border(fb, x, y, 13, 15, 2.5, accent, alpha);
     fill_rect_alpha(fb, x + 3, y + 5, 7, 1, accent, alpha);
@@ -2438,7 +2817,7 @@ pub fn draw_icon_file_sm(fb: &mut [u8; FB_LEN], x: i32, y: i32, accent: u32, alp
 }
 
 /// Crisp 15x15 vector package cube glyph for `.deb`/`.rpm`/`.aqp` rows.
-pub fn draw_icon_pkg_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_icon_pkg_sm(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     let r = 6.5;
     let top = (cx, cy - r);
     let bot = (cx, cy + r);
@@ -2458,7 +2837,7 @@ pub fn draw_icon_pkg_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha
 }
 
 /// Crisp vector hexagonal security shield with inner telemetry check/pulse accent.
-pub fn draw_icon_shield_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rim: u32, pulse: u32) {
+pub fn draw_icon_shield_sm(fb: &mut [u8], cx: f32, cy: f32, r: f32, rim: u32, pulse: u32) {
     let pts = [
         (cx, cy - r),
         (cx + r * 0.86, cy - r * 0.48),
@@ -2479,19 +2858,19 @@ pub fn draw_icon_shield_sm(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, r: f32, rim:
 }
 
 /// Crisp padlock vector glyph.
-pub fn draw_icon_lock(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_icon_lock(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_rounded_border(fb, (cx - 3.5) as i32, (cy - 6.5) as i32, 7, 7, 3.0, rgb, alpha);
     fill_rounded_rect(fb, (cx - 5.0) as i32, (cy - 1.0) as i32, 10, 8, 2.0, rgb, alpha);
     fill_aa_circle(fb, cx, cy + 3.0, 1.2, 0x141418, 255);
 }
 
 /// Delegates to the clean `1.5px` monochrome Wi-Fi symbol.
-pub fn draw_icon_wifi(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_icon_wifi(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_sym_wifi(fb, cx, cy, rgb, alpha);
 }
 
 /// Crisp checkmark glyph.
-pub fn draw_icon_check(fb: &mut [u8; FB_LEN], x: f32, y: f32, rgb: u32, alpha: u8) {
+pub fn draw_icon_check(fb: &mut [u8], x: f32, y: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, x, y + 3.5, x + 3.2, y + 6.8, 1.1, rgb, alpha);
     draw_aa_line(fb, x + 3.2, y + 6.8, x + 9.2, y + 0.6, 1.1, rgb, alpha);
 }
@@ -2499,7 +2878,7 @@ pub fn draw_icon_check(fb: &mut [u8; FB_LEN], x: f32, y: f32, rgb: u32, alpha: u
 /// Crisp live animated area sparkline / oscilloscope graph.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_sparkline(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -2543,7 +2922,7 @@ pub fn draw_sparkline(
 /// Draws a sculpted obsidian-and-gold analog horology watch dial (used by `Chronos`).
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_analog_clock_face(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -2583,7 +2962,7 @@ pub fn draw_analog_clock_face(
 /// Native Tri-Mode analog watch dial for `Clock` (`Chronos`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_analog_clock_face_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     r: f32,
@@ -2631,7 +3010,7 @@ pub fn draw_analog_clock_face_themed(
 /// Draws a live animated bar FFT audio spectrum (used by `Sonata Audio`).
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_bar_spectrum(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -2664,7 +3043,7 @@ pub fn draw_bar_spectrum(
 /// Native Tri-Mode bar FFT spectrum for `Music` (`SonataAudio`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_bar_spectrum_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -2697,7 +3076,7 @@ pub fn draw_bar_spectrum_themed(
 /// Blits an interactive RGBA pixel buffer (used by `Canvas Studio`) clipped strictly inside `(max_x, max_y)`!
 #[allow(clippy::too_many_arguments)]
 pub fn blit_rgba_canvas_clipped(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     dst_x: i32,
     dst_y: i32,
     cw: usize,
@@ -2706,29 +3085,36 @@ pub fn blit_rgba_canvas_clipped(
     max_x: i32,
     max_y: i32,
 ) {
-    if pixels.len() < cw * ch * 4 {
+    if cw == 0 || ch == 0 || pixels.len() < cw * ch * 4 {
         return;
     }
-    let lim_x = max_x.min(WIDTH as i32);
-    let lim_y = max_y.min(HEIGHT as i32);
-    for sy in 0..ch {
-        let py = dst_y + sy as i32;
-        if py < 0 || py >= lim_y {
-            continue;
-        }
-        let dst_row = (py as usize) * WIDTH * 4;
-        let src_row = sy * cw * 4;
-        for sx in 0..cw {
-            let px = dst_x + sx as i32;
-            if px < 0 || px >= lim_x {
-                continue;
-            }
-            let so = src_row + sx * 4;
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(dst_x, dst_y, cw as i32, ch as i32, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let lim_x = sp_i(max_x, d).min(pw as i32);
+    let lim_y = sp_i(max_y, d).min(ph as i32);
+    let x0 = sx.max(0);
+    let y0 = sy.max(0);
+    let x1 = (sx + sw).min(lim_x);
+    let y1 = (sy + sh).min(lim_y);
+    if x1 <= x0 || y1 <= y0 || sw <= 0 || sh <= 0 {
+        return;
+    }
+    for py in y0..y1 {
+        let src_y = (((py - sy) as usize) * ch / (sh as usize)).min(ch - 1);
+        let dst_row = (py as usize) * pw * 4;
+        let src_row = src_y * cw * 4;
+        for px in x0..x1 {
+            let src_x = (((px - sx) as usize) * cw / (sw as usize)).min(cw - 1);
+            let so = src_row + src_x * 4;
             let doff = dst_row + (px as usize) * 4;
-            fb[doff] = pixels[so];
-            fb[doff + 1] = pixels[so + 1];
-            fb[doff + 2] = pixels[so + 2];
-            fb[doff + 3] = 255;
+            if doff + 3 < fb.len() {
+                fb[doff] = pixels[so];
+                fb[doff + 1] = pixels[so + 1];
+                fb[doff + 2] = pixels[so + 2];
+                fb[doff + 3] = 255;
+            }
         }
     }
 }
@@ -2736,41 +3122,19 @@ pub fn blit_rgba_canvas_clipped(
 /// Blits an interactive RGBA pixel buffer (used by `Canvas Studio`) clipped cleanly inside `(dst_x, dst_y)`.
 #[allow(dead_code)]
 pub fn blit_rgba_canvas(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     dst_x: i32,
     dst_y: i32,
     cw: usize,
     ch: usize,
     pixels: &[u8],
 ) {
-    if pixels.len() < cw * ch * 4 {
-        return;
-    }
-    for sy in 0..ch {
-        let py = dst_y + sy as i32;
-        if py < 0 || py >= HEIGHT as i32 {
-            continue;
-        }
-        let dst_row = (py as usize) * WIDTH * 4;
-        let src_row = sy * cw * 4;
-        for sx in 0..cw {
-            let px = dst_x + sx as i32;
-            if px < 0 || px >= WIDTH as i32 {
-                continue;
-            }
-            let so = src_row + sx * 4;
-            let doff = dst_row + (px as usize) * 4;
-            fb[doff] = pixels[so];
-            fb[doff + 1] = pixels[so + 1];
-            fb[doff + 2] = pixels[so + 2];
-            fb[doff + 3] = 255;
-        }
-    }
+    blit_rgba_canvas_clipped(fb, dst_x, dst_y, cw, ch, pixels, view_w() as i32, view_h() as i32);
 }
 
 /// Draws a soft anti-aliased glowing ring (used for Dock launch & genie absorb ripples).
 pub fn draw_ring_glow(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     radius: f32,
@@ -2781,23 +3145,31 @@ pub fn draw_ring_glow(
     if alpha == 0 || radius <= 1.0 {
         return;
     }
+    let d = dpr();
+    let scx = sp_f(cx, d);
+    let scy = sp_f(cy, d);
+    let srad = sp_f(radius, d);
+    let sth = sp_f(thickness, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
-    let pad = (radius + thickness + 2.0).ceil() as i32;
-    let x0 = (cx as i32 - pad).max(0) as usize;
-    let y0 = (cy as i32 - pad).max(0) as usize;
-    let x1 = (cx as i32 + pad + 1).min(WIDTH as i32).max(0) as usize;
-    let y1 = (cy as i32 + pad + 1).min(HEIGHT as i32).max(0) as usize;
-    let half_t = (thickness * 0.5).max(0.6);
+    let pad = (srad + sth + 2.0).ceil() as i32;
+    let x0 = (scx as i32 - pad).max(0) as usize;
+    let y0 = (scy as i32 - pad).max(0) as usize;
+    let x1 = (scx as i32 + pad + 1).min(pw as i32).max(0) as usize;
+    let y1 = (scy as i32 + pad + 1).min(ph as i32).max(0) as usize;
+    let half_t = (sth * 0.5).max(0.6);
     let base_a = alpha as f32;
 
     for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        let row = py * WIDTH * 4;
+        let dy = py as f32 + 0.5 - scy;
+        let row = py * pw * 4;
         for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let dist = ((dx * dx + dy * dy).sqrt() - radius).abs();
+            let dx = px as f32 + 0.5 - scx;
+            let dist = ((dx * dx + dy * dy).sqrt() - srad).abs();
             if dist < half_t + 1.2 {
                 let cov = (1.0 - ((dist - half_t).max(0.0) / 1.2)).clamp(0.0, 1.0);
                 let a = (base_a * cov) as u32;
@@ -2823,7 +3195,7 @@ fn smoothstep01(x: f32) -> f32 {
 /// - `2`: `CloseToDock` (macOS Sequoia genie-scale shrink + fade into Dock icon)
 #[allow(clippy::too_many_arguments)]
 pub fn blit_genie_window(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     snap: &[u8],
     snap_w: usize,
     snap_h: usize,
@@ -2892,9 +3264,21 @@ pub fn blit_genie_window(
         return;
     }
 
-    let y0 = (cur_top.floor() as i32).max(0) as usize;
-    let y1 = (cur_bot.ceil() as i32).min(HEIGHT as i32).max(0) as usize;
-    let span_y = (cur_bot - cur_top).max(1.0);
+    let pw = phys_w();
+    let ph = phys_h();
+    let d = dpr();
+    let cur_top_p = sp_f(cur_top, d);
+    let cur_bot_p = sp_f(cur_bot, d);
+    let base_lx_p = sp_f(base_lx, d);
+    let base_rx_p = sp_f(base_rx, d);
+    let dock_cx_p = sp_f(dock_cx, d);
+    let dock_cy_p = sp_f(dock_cy, d);
+    let half_dock_p = sp_f(half_dock, d);
+    let wy_p = sp_f(wy, d);
+
+    let y0 = (cur_top_p.floor() as i32).max(0) as usize;
+    let y1 = (cur_bot_p.ceil() as i32).min(ph as i32).max(0) as usize;
+    let span_y = (cur_bot_p - cur_top_p).max(1.0);
     let sw_f = snap_w as f32;
     let sh_f = snap_h as f32;
     let hx = sw_f * 0.5;
@@ -2905,27 +3289,27 @@ pub fn blit_genie_window(
 
     for py in y0..y1 {
         let py_f = py as f32 + 0.5;
-        let v = ((py_f - cur_top) / span_y).clamp(0.0, 1.0);
+        let v = ((py_f - cur_top_p) / span_y).clamp(0.0, 1.0);
         let s = if full_funnel {
-            let fy = ((py_f - wy) / (dock_cy - wy).max(1.0)).clamp(0.0, 1.0);
+            let fy = ((py_f - wy_p) / (dock_cy_p - wy_p).max(1.0)).clamp(0.0, 1.0);
             (fy * fy * (3.0 - 2.0 * fy)) * t_pinch
         } else {
             (v * v * (3.0 - 2.0 * v)) * t_pinch
         };
 
-        let lx = base_lx + (dock_cx - half_dock - base_lx) * s;
-        let rx = base_rx + (dock_cx + half_dock - base_rx) * s;
+        let lx = base_lx_p + (dock_cx_p - half_dock_p - base_lx_p) * s;
+        let rx = base_rx_p + (dock_cx_p + half_dock_p - base_rx_p) * s;
         let span_x = rx - lx;
         if span_x <= 1.0 {
             continue;
         }
 
         let x0 = (lx.floor() as i32).max(0) as usize;
-        let x1 = (rx.ceil() as i32).min(WIDTH as i32).max(0) as usize;
+        let x1 = (rx.ceil() as i32).min(pw as i32).max(0) as usize;
         let sy_f = v * (sh_f - 1.0);
         let sy = (sy_f as usize).min(snap_h - 1);
         let src_row = sy * snap_w * 4;
-        let dst_row = py * WIDTH * 4;
+        let dst_row = py * pw * 4;
         let inv_span_x = 1.0 / span_x;
 
         for px in x0..x1 {
@@ -2978,7 +3362,7 @@ pub fn blit_genie_window(
 
 /// Renders a harmonized `40/48` carbon-obsidian macOS-Sequoia Terminal squircle icon:
 /// zero neon aura bleed, zero illegible `-ox` micro smear, crisp luminous emerald `>` + white `_` prompt!
-pub fn draw_terminal_fluent_icon(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, dst_sz: i32) {
+pub fn draw_terminal_fluent_icon(fb: &mut [u8], dst_x: i32, dst_y: i32, dst_sz: i32) {
     if dst_sz < 10 {
         return;
     }
@@ -3025,11 +3409,10 @@ pub fn draw_terminal_fluent_icon(fb: &mut [u8; FB_LEN], dst_x: i32, dst_y: i32, 
     draw_aa_line(fb, gx1 + 3.0 * sc, gy1, gx1 + 12.8 * sc, gy1, sw, 0xF8FAFC, 255);
 }
 
-/// Renders a multi-stop vertical gradient glass card with Bayer dithering and `1px` diagonal
-/// `135deg` sapphire-white-cyan specular refraction rim (zero flat grey boxes!).
+/// Renders a multi-stop vertical gradient glass card with interior fast-path and `1px` specular rim.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_glass_panel_specular(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3044,71 +3427,119 @@ pub fn draw_glass_panel_specular(
     if w <= 1 || h <= 1 || alpha == 0 {
         return;
     }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let tr0 = ((top_rgb >> 16) & 0xFF) as f32;
     let tg0 = ((top_rgb >> 8) & 0xFF) as f32;
     let tb0 = (top_rgb & 0xFF) as f32;
     let br0 = ((bot_rgb >> 16) & 0xFF) as f32;
     let bg0 = ((bot_rgb >> 8) & 0xFF) as f32;
     let bb0 = (bot_rgb & 0xFF) as f32;
-    let rr = ((rim_rgb >> 16) & 0xFF) as f32;
-    let rg = ((rim_rgb >> 8) & 0xFF) as f32;
-    let rb = (rim_rgb & 0xFF) as f32;
+    let rr = (rim_rgb >> 16) & 0xFF;
+    let rg = (rim_rgb >> 8) & 0xFF;
+    let rb = rim_rgb & 0xFF;
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
-    let h_div = (h - 1).max(1) as f32;
-    let diag_div = (w + h - 2).max(1) as f32;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
+    let h_div = (sh - 1).max(1) as f32;
+    let diag_div = (sw + sh - 2).max(1) as f32;
     let base_a = alpha as f32;
     let rim_a_f = rim_alpha as f32;
 
+    let pad = (r.ceil() as usize) + 3;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let ix1 = x1.saturating_sub(pad).max(ix0);
+    let iy0 = y0.saturating_add(pad).min(y1);
+    let iy1 = y1.saturating_sub(pad).max(iy0);
+
     for py in y0..y1 {
         let pfy = py as f32 + 0.5;
-        let ly = (py as i32 - y).max(0);
+        let ly = (py as i32 - sy).max(0);
         let ty = (ly as f32 / h_div).clamp(0.0, 1.0);
-        let row = py * WIDTH * 4;
-        let gr = tr0 + (br0 - tr0) * ty;
-        let gg = tg0 + (bg0 - tg0) * ty;
-        let gb = tb0 + (bb0 - tb0) * ty;
-        for px in x0..x1 {
-            let pfx = px as f32 + 0.5;
-            let d = rounded_rect_sdf(pfx, pfy, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let dither = (((px & 1) + ((py & 1) << 1)) as f32 - 1.5) * 0.4;
-                let mut sr = (gr + dither).clamp(0.0, 255.0) as u32;
-                let mut sg = (gg + dither).clamp(0.0, 255.0) as u32;
-                let mut sb = (gb + dither).clamp(0.0, 255.0) as u32;
-                let mut a = (cov * base_a) as u32;
+        let row = py * pw * 4;
+        let gr = (tr0 + (br0 - tr0) * ty).clamp(0.0, 255.0) as u32;
+        let gg = (tg0 + (bg0 - tg0) * ty).clamp(0.0, 255.0) as u32;
+        let gb = (tb0 + (bb0 - tb0) * ty).clamp(0.0, 255.0) as u32;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
 
-                if d > -1.45 && rim_alpha > 0 {
-                    let lx = (px as i32 - x).max(0);
+        for px in x0..x1 {
+            if in_y && px >= ix0 && px < ix1 {
+                if alpha == 255 {
+                    fill_span_opaque(fb, row + ix0 * 4, ix1 - ix0, gr as u8, gg as u8, gb as u8);
+                } else {
+                    for mpx in ix0..ix1 {
+                        blend_px(fb, row + mpx * 4, gr, gg, gb, alpha as u32);
+                    }
+                }
+                break;
+            }
+            let pfx = px as f32 + 0.5;
+            let dist = rounded_rect_sdf(pfx, pfy, cx, cy, hx, hy, r);
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let mut sr = gr;
+                let mut sg = gg;
+                let mut sb = gb;
+                let mut a = (cov * base_a) as u32;
+                if dist > -1.45 && rim_alpha > 0 {
+                    let lx = (px as i32 - sx).max(0);
                     let diag = ((lx + ly) as f32 / diag_div).clamp(0.0, 1.0);
                     let edge_boost = if diag < 0.35 { 1.35 } else { 0.85 - diag * 0.25 };
                     let ra = (rim_a_f * edge_boost).clamp(0.0, 240.0) as u32;
                     let inv = 255 - ra;
-                    sr = ((rr as u32) * ra + sr * inv) / 255;
-                    sg = ((rg as u32) * ra + sg * inv) / 255;
-                    sb = ((rb as u32) * ra + sb * inv) / 255;
+                    sr = div255(rr * ra + sr * inv);
+                    sg = div255(rg * ra + sg * inv);
+                    sb = div255(rb * ra + sb * inv);
                     a = a.max((cov * (ra as f32)) as u32);
                 }
                 blend_px(fb, row + px * 4, sr, sg, sb, a);
             }
         }
+        if in_y {
+            for px in ix1..x1 {
+                let pfx = px as f32 + 0.5;
+                let dist = rounded_rect_sdf(pfx, pfy, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let mut sr = gr;
+                    let mut sg = gg;
+                    let mut sb = gb;
+                    let mut a = (cov * base_a) as u32;
+                    if dist > -1.45 && rim_alpha > 0 {
+                        let lx = (px as i32 - sx).max(0);
+                        let diag = ((lx + ly) as f32 / diag_div).clamp(0.0, 1.0);
+                        let edge_boost = if diag < 0.35 { 1.35 } else { 0.85 - diag * 0.25 };
+                        let ra = (rim_a_f * edge_boost).clamp(0.0, 240.0) as u32;
+                        let inv = 255 - ra;
+                        sr = div255(rr * ra + sr * inv);
+                        sg = div255(rg * ra + sg * inv);
+                        sb = div255(rb * ra + sb * inv);
+                        a = a.max((cov * (ra as f32)) as u32);
+                    }
+                    blend_px(fb, row + px * 4, sr, sg, sb, a);
+                }
+            }
+        }
     }
 }
 
-/// Renders a 4x-quality radial-shaded 3D glass Accent Color sphere with outer radial bloom,
-/// top-left glossy crescent reflection, Fresnel rim, and optional selection halo + crisp `✓`!
+/// Renders a 4x-quality radial-shaded 3D glass Accent Color sphere.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_glass_orb_3d(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     cx: f32,
     cy: f32,
     radius: f32,
@@ -3118,6 +3549,13 @@ pub fn draw_glass_orb_3d(
     ring_rgb: u32,
     light_surface: bool,
 ) {
+    let d = dpr();
+    let scx = sp_f(cx, d);
+    let scy = sp_f(cy, d);
+    let srad = sp_f(radius, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let cr = ((core_rgb >> 16) & 0xFF) as f32;
     let cg = ((core_rgb >> 8) & 0xFF) as f32;
     let cb = (core_rgb & 0xFF) as f32;
@@ -3125,52 +3563,50 @@ pub fn draw_glass_orb_3d(
     let eg = ((edge_rgb >> 8) & 0xFF) as f32;
     let eb = (edge_rgb & 0xFF) as f32;
 
-    let glow_r = radius * (if selected { 1.85 } else { 1.5 });
-    let x0 = ((cx - glow_r - 2.0).floor() as i32).max(0) as usize;
-    let y0 = ((cy - glow_r - 2.0).floor() as i32).max(0) as usize;
-    let x1 = ((cx + glow_r + 2.0).ceil() as i32).min(WIDTH as i32).max(0) as usize;
-    let y1 = ((cy + glow_r + 2.0).ceil() as i32).min(HEIGHT as i32).max(0) as usize;
+    let glow_r = srad * (if selected { 1.85 } else { 1.5 });
+    let x0 = ((scx - glow_r - 2.0).floor() as i32).max(0) as usize;
+    let y0 = ((scy - glow_r - 2.0).floor() as i32).max(0) as usize;
+    let x1 = ((scx + glow_r + 2.0).ceil() as i32).min(pw as i32).max(0) as usize;
+    let y1 = ((scy + glow_r + 2.0).ceil() as i32).min(ph as i32).max(0) as usize;
 
-    let lx = cx - radius * 0.34;
-    let ly = cy - radius * 0.36;
+    let lx = scx - srad * 0.34;
+    let ly = scy - srad * 0.36;
 
     for py in y0..y1 {
         let pfy = py as f32 + 0.5;
-        let dy = pfy - cy;
-        let row = py * WIDTH * 4;
+        let dy = pfy - scy;
+        let row = py * pw * 4;
         for px in x0..x1 {
             let pfx = px as f32 + 0.5;
-            let dx = pfx - cx;
+            let dx = pfx - scx;
             let dist = (dx * dx + dy * dy).sqrt();
             if dist >= glow_r {
                 continue;
             }
-            if dist > radius + 0.75 {
-                let t = ((glow_r - dist) / (glow_r - radius).max(1.0)).clamp(0.0, 1.0);
+            if dist > srad + 0.75 {
+                let t = ((glow_r - dist) / (glow_r - srad).max(1.0)).clamp(0.0, 1.0);
                 let halo_a = (t * t * (if selected { 130.0 } else { 72.0 })) as u32;
                 if halo_a > 0 {
                     blend_px(fb, row + px * 4, cr as u32, cg as u32, cb as u32, halo_a);
                 }
                 continue;
             }
-            let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            let cov = (srad + 0.5 - dist).clamp(0.0, 1.0);
             let sdx = pfx - lx;
             let sdy = pfy - ly;
             let sdist = (sdx * sdx + sdy * sdy).sqrt();
-            let shade = (sdist / (radius * 1.65)).clamp(0.0, 1.0);
+            let shade = (sdist / (srad * 1.65)).clamp(0.0, 1.0);
             let mut r = cr + (er - cr) * shade;
             let mut g = cg + (eg - cg) * shade;
             let mut b = cb + (eb - cb) * shade;
-            // Top-left glossy specular glass highlight
-            if sdist < radius * 0.48 {
-                let sp = (1.0 - sdist / (radius * 0.48)).powi(2) * 185.0;
+            if sdist < srad * 0.48 {
+                let sp = (1.0 - sdist / (srad * 0.48)).powi(2) * 185.0;
                 r = (r + sp).min(255.0);
                 g = (g + sp).min(255.0);
                 b = (b + sp).min(255.0);
             }
-            // Fresnel glass rim glow
-            if dist > radius * 0.80 {
-                let fr = ((dist - radius * 0.80) / (radius * 0.20)).clamp(0.0, 1.0) * 115.0;
+            if dist > srad * 0.80 {
+                let fr = ((dist - srad * 0.80) / (srad * 0.20)).clamp(0.0, 1.0) * 115.0;
                 r = (r + fr).min(255.0);
                 g = (g + fr).min(255.0);
                 b = (b + fr).min(255.0);
@@ -3180,12 +3616,10 @@ pub fn draw_glass_orb_3d(
     }
 
     if light_surface {
-        // Subtle crisp outline so bright/translucent orbs never blend into porcelain Day glass
         draw_ring_glow(fb, cx, cy, radius + 0.5, 0.9, 0x0F172A, 42);
     }
     if selected {
         draw_ring_glow(fb, cx, cy, radius + 4.2, 1.8, ring_rgb, 240);
-        // Crisp centered checkmark using WCAG relative luminance against orb core
         let dark_ink = (cr * 0.299 + cg * 0.587 + cb * 0.114) > 165.0;
         let chk_col = if dark_ink { 0x071320 } else { 0xFFFFFF };
         let s = radius * 0.36;
@@ -3197,7 +3631,7 @@ pub fn draw_glass_orb_3d(
 /// Evaluates & draws a smooth quadratic Bezier calligraphic stroke with variable pressure width.
 #[allow(clippy::too_many_arguments)]
 fn draw_calligraphic_quad(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     ox: f32,
     oy: f32,
     sc: f32,
@@ -3226,7 +3660,7 @@ fn draw_calligraphic_quad(
 
 /// Draws the flowing silver-ice calligraphic Bezier vector **`Ammqr OS`** signature wordmark
 /// (matching the exact top-left handwritten signature in Launch Film Scene 2!).
-pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32, rgb: u32, glow_rgb: u32) {
+pub fn draw_signature_ammqr_os(fb: &mut [u8], x: f32, y: f32, scale: f32, rgb: u32, glow_rgb: u32) {
     // Subtle cyan glow underneath signature strokes
     type QuadStroke = ((f32, f32), (f32, f32), (f32, f32), f32, f32);
     let strokes: &[QuadStroke] = &[
@@ -3273,7 +3707,7 @@ pub fn draw_signature_ammqr_os(fb: &mut [u8; FB_LEN], x: f32, y: f32, scale: f32
 /// `#00F0FF` bright center trace + mirrored sapphire/aqua vertical bloom envelope!
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn draw_oscilloscope_wave(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3362,7 +3796,7 @@ pub fn draw_oscilloscope_wave(
 /// and adapts background, grid, bloom, and core spine luminance natively without pixel inversion.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_oscilloscope_wave_themed(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3465,10 +3899,10 @@ pub fn draw_oscilloscope_wave_themed(
     }
 }
 
-/// Renders one of the 4 rounded `12px` volumetric sapphire silk-wave wallpaper thumbnail cards (`idx = 0..4`).
+/// Renders one of the 4 rounded `12px` volumetric silk-wave wallpaper thumbnail cards (`idx = 0..4`), cached!
 #[allow(clippy::too_many_arguments)]
 pub fn draw_wallpaper_thumb(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3477,81 +3911,86 @@ pub fn draw_wallpaper_thumb(
     selected: bool,
     ring_rgb: u32,
 ) {
-    // Matches OS_THEMES[0..4] faithfully: 0=Day Glacier Sky, 1=Night Slate Sapphire, 2=Midnight OLED Violet, 3=Forest Emerald
-    let (r0, g0, b0, r1, g1, b1, rib_r, rib_g, rib_b) = match idx % 4 {
-        0 => (59.0f32, 130.0, 196.0, 102.0, 199.0, 218.0, 217.0f32, 240.0, 250.0), // Day Glacier Sky
-        1 => (22.0, 29.0, 43.0, 42.0, 57.0, 80.0, 78.0, 119.0, 168.0),             // Night Slate Sapphire
-        2 => (6.0, 7.0, 12.0, 22.0, 20.0, 38.0, 139.0, 111.0, 232.0),              // Midnight OLED Violet
-        _ => (0.0, 46.0, 46.0, 10.0, 94.0, 88.0, 103.0, 232.0, 181.0),             // Forest Emerald Teal
-    };
+    if w <= 2 || h <= 2 {
+        return;
+    }
     if selected {
         fill_rounded_rect(fb, x - 3, y - 3, w + 6, h + 6, 13.0, ring_rgb, 68);
     }
-    let rad = 10.0f32.min((w as f32) * 0.5).min((h as f32) * 0.5);
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(WIDTH as i32);
-    let y1 = (y + h).min(HEIGHT as i32);
-    let wf = (w.max(1)) as f32;
-    let hf = (h.max(1)) as f32;
-
-    for py in y0..y1 {
-        let ly = (py - y) as f32;
-        let ny = ly / hf;
-        let cy_off = if ly < rad {
-            rad - ly
-        } else if ly > hf - rad {
-            ly - (hf - rad)
-        } else {
-            0.0
-        };
-        let row = (py as usize) * WIDTH * 4;
-        for px in x0..x1 {
-            let lx = (px - x) as f32;
-            let cx_off = if lx < rad {
-                rad - lx
-            } else if lx > wf - rad {
-                lx - (wf - rad)
-            } else {
-                0.0
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let key = (idx % 4, sw, sh);
+    WALL_THUMB_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let pixels = map.entry(key).or_insert_with(|| {
+            let (r0, g0, b0, r1, g1, b1, rib_r, rib_g, rib_b) = match idx % 4 {
+                0 => (59.0f32, 130.0, 196.0, 102.0, 199.0, 218.0, 217.0f32, 240.0, 250.0),
+                1 => (22.0, 29.0, 43.0, 42.0, 57.0, 80.0, 78.0, 119.0, 168.0),
+                2 => (6.0, 7.0, 12.0, 22.0, 20.0, 38.0, 139.0, 111.0, 232.0),
+                _ => (0.0, 46.0, 46.0, 10.0, 94.0, 88.0, 103.0, 232.0, 181.0),
             };
-            let cov = if cx_off == 0.0 || cy_off == 0.0 {
-                1.0
-            } else {
-                let d = (cx_off * cx_off + cy_off * cy_off).sqrt();
-                (rad + 0.5 - d).clamp(0.0, 1.0)
-            };
-            if cov <= 0.0 {
+            let uw = sw.max(1) as usize;
+            let uh = sh.max(1) as usize;
+            let mut buf = vec![0u8; uw * uh * 4];
+            let rad = sp_f(10.0, d).min((uw as f32) * 0.5).min((uh as f32) * 0.5);
+            let wf = uw as f32;
+            let hf = uh as f32;
+            for py in 0..uh {
+                let ly = py as f32;
+                let ny = ly / hf;
+                let cy_off = if ly < rad { rad - ly } else if ly > hf - rad { ly - (hf - rad) } else { 0.0 };
+                for px in 0..uw {
+                    let lx = px as f32;
+                    let cx_off = if lx < rad { rad - lx } else if lx > wf - rad { lx - (wf - rad) } else { 0.0 };
+                    let cov = if cx_off == 0.0 || cy_off == 0.0 {
+                        1.0
+                    } else {
+                        (rad + 0.5 - (cx_off * cx_off + cy_off * cy_off).sqrt()).clamp(0.0, 1.0)
+                    };
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let nx = lx / wf;
+                    let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
+                    let wave1 = (nx * 4.4 + ny * 1.9).sin() * 0.17;
+                    let dist1 = ((ny - (0.58 - nx * 0.28 + wave1)).abs() * 5.0).min(1.0);
+                    let glow1 = (1.0 - dist1).powi(3);
+                    let dist2 = ((ny - (0.34 + nx * 0.22 - wave1 * 0.65)).abs() * 6.0).min(1.0);
+                    let glow2 = (1.0 - dist2).powi(3) * 0.65;
+                    let g_sum = (glow1 + glow2).min(1.25);
+                    let off = (py * uw + px) * 4;
+                    buf[off] = (r0 + (r1 - r0) * diag + rib_r * g_sum * 0.68).clamp(0.0, 255.0) as u8;
+                    buf[off + 1] = (g0 + (g1 - g0) * diag + rib_g * g_sum * 0.68).clamp(0.0, 255.0) as u8;
+                    buf[off + 2] = (b0 + (b1 - b0) * diag + rib_b * g_sum * 0.74).clamp(0.0, 255.0) as u8;
+                    buf[off + 3] = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            buf
+        });
+        let uw = sw.max(1) as usize;
+        let uh = sh.max(1) as usize;
+        for ly in 0..uh {
+            let py = sy + ly as i32;
+            if py < 0 || py >= ph as i32 {
                 continue;
             }
-            let nx = lx / wf;
-            let diag = (nx * 0.55 + ny * 0.45).clamp(0.0, 1.0);
-            let wave1 = (nx * 4.4 + ny * 1.9).sin() * 0.17;
-            let dist1 = ((ny - (0.58 - nx * 0.28 + wave1)).abs() * 5.0).min(1.0);
-            let glow1 = (1.0 - dist1).powi(3);
-            let dist2 = ((ny - (0.34 + nx * 0.22 - wave1 * 0.65)).abs() * 6.0).min(1.0);
-            let glow2 = (1.0 - dist2).powi(3) * 0.65;
-            let g_sum = (glow1 + glow2).min(1.25);
-
-            let sr = (r0 + (r1 - r0) * diag + rib_r * g_sum * 0.68).clamp(0.0, 255.0) as u32;
-            let sg = (g0 + (g1 - g0) * diag + rib_g * g_sum * 0.68).clamp(0.0, 255.0) as u32;
-            let sb = (b0 + (b1 - b0) * diag + rib_b * g_sum * 0.74).clamp(0.0, 255.0) as u32;
-            let a = (cov * 255.0).round() as u32;
-            let off = row + (px as usize) * 4;
-            if a >= 254 {
-                fb[off] = sr as u8;
-                fb[off + 1] = sg as u8;
-                fb[off + 2] = sb as u8;
-                fb[off + 3] = 255;
-            } else {
-                let inv = 255 - a;
-                fb[off] = ((sr * a + fb[off] as u32 * inv) / 255) as u8;
-                fb[off + 1] = ((sg * a + fb[off + 1] as u32 * inv) / 255) as u8;
-                fb[off + 2] = ((sb * a + fb[off + 2] as u32 * inv) / 255) as u8;
-                fb[off + 3] = 255;
+            let row = (py as usize) * pw * 4;
+            let srow = ly * uw * 4;
+            for lx in 0..uw {
+                let px = sx + lx as i32;
+                if px < 0 || px >= pw as i32 {
+                    continue;
+                }
+                let so = srow + lx * 4;
+                let a = pixels[so + 3] as u32;
+                if a > 0 {
+                    blend_px(fb, row + (px as usize) * 4, pixels[so] as u32, pixels[so + 1] as u32, pixels[so + 2] as u32, a);
+                }
             }
         }
-    }
+    });
     draw_rounded_border(
         fb,
         x,
@@ -3564,10 +4003,10 @@ pub fn draw_wallpaper_thumb(
     );
 }
 
-/// Renders a crisp rounded rectangle strictly clipped vertically to `[y_min, y_max)` for scrolling views.
+/// Renders a crisp rounded rectangle strictly clipped vertically to `[y_min, y_max)` with fast interior span!
 #[allow(clippy::too_many_arguments)]
 pub fn fill_rounded_rect_y_clip(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3581,36 +4020,88 @@ pub fn fill_rounded_rect_y_clip(
     if alpha == 0 || w <= 0 || h <= 0 || y + h <= y_min || y >= y_max {
         return;
     }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let cy_min = sp_i(y_min, d).max(0);
+    let cy_max = sp_i(y_max, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
-    let x0 = x.max(0);
-    let x1 = (x + w).min(WIDTH as i32);
-    let y0 = y.max(y_min).max(0);
-    let y1 = (y + h).min(y_max).min(HEIGHT as i32);
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
+    let base_a = alpha as f32;
+    let x0 = sx.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y0 = sy.max(cy_min).max(0) as usize;
+    let y1 = (sy + sh).min(cy_max).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
+    let pad = (r.ceil() as usize) + 2;
+    let ix0 = (sx.max(0) as usize).saturating_add(pad).min(x1).max(x0);
+    let ix1 = ((sx + sw).min(pw as i32).max(0) as usize).saturating_sub(pad).max(ix0);
+    let iy0 = (sy.max(0) as usize).saturating_add(pad);
+    let iy1 = ((sy + sh).max(0) as usize).saturating_sub(pad);
+
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = (py as usize) * WIDTH * 4;
-        for px in x0..x1 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let a = ((cov * alpha as f32) + 0.5) as u32;
-                blend_px(fb, row + (px as usize) * 4, sr, sg, sb, a);
+        let row = py * pw * 4;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
+        if in_y {
+            for px in x0..ix0 {
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, row + px * 4, sr, sg, sb, ((cov * base_a) + 0.5) as u32);
+                }
+            }
+            if alpha == 255 {
+                fill_span_opaque(fb, row + ix0 * 4, ix1 - ix0, sr as u8, sg as u8, sb as u8);
+            } else {
+                let a = alpha as u32;
+                let inv = 255 - a;
+                let (sra, sga, sba) = (sr * a, sg * a, sb * a);
+                let s = row + ix0 * 4;
+                let e = row + ix1 * 4;
+                if e <= fb.len() {
+                    for p in fb[s..e].as_chunks_mut::<4>().0 {
+                        p[0] = div255(sra + (p[0] as u32) * inv) as u8;
+                        p[1] = div255(sga + (p[1] as u32) * inv) as u8;
+                        p[2] = div255(sba + (p[2] as u32) * inv) as u8;
+                        p[3] = 255;
+                    }
+                }
+            }
+            for px in ix1..x1 {
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, row + px * 4, sr, sg, sb, ((cov * base_a) + 0.5) as u32);
+                }
+            }
+        } else {
+            for px in x0..x1 {
+                let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+                if dist < 0.75 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    blend_px(fb, row + px * 4, sr, sg, sb, ((cov * base_a) + 0.5) as u32);
+                }
             }
         }
     }
 }
 
-/// Draws a crisp `1px` rounded outline ring clipped vertically to `[y_min, y_max)`.
+/// Draws a crisp `1px` rounded outline ring clipped vertically to `[y_min, y_max)` with interior skip!
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_border_y_clip(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3624,36 +4115,57 @@ pub fn draw_rounded_border_y_clip(
     if alpha == 0 || w <= 2 || h <= 2 || y + h <= y_min || y >= y_max {
         return;
     }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let cy_min = sp_i(y_min, d).max(0);
+    let cy_max = sp_i(y_max, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let sr = (rgb >> 16) & 0xFF;
     let sg = (rgb >> 8) & 0xFF;
     let sb = rgb & 0xFF;
-    let x0 = x.max(0);
-    let x1 = (x + w).min(WIDTH as i32);
-    let y0 = y.max(y_min).max(0);
-    let y1 = (y + h).min(y_max).min(HEIGHT as i32);
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
+    let base_a = alpha as f32;
+    let x0 = sx.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y0 = sy.max(cy_min).max(0) as usize;
+    let y1 = (sy + sh).min(cy_max).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
+    let pad = (r.ceil() as usize) + 3;
+    let ix0 = (sx.max(0) as usize).saturating_add(pad).min(x1).max(x0);
+    let ix1 = ((sx + sw).min(pw as i32).max(0) as usize).saturating_sub(pad).max(ix0);
+    let iy0 = (sy.max(0) as usize).saturating_add(pad);
+    let iy1 = ((sy + sh).max(0) as usize).saturating_sub(pad);
+
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = (py as usize) * WIDTH * 4;
+        let row = py * pw * 4;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
         for px in x0..x1 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
-            if d > -1.35 && d < 0.75 {
-                let edge = 1.0 - ((d + 0.35).abs() / 1.05).clamp(0.0, 1.0);
-                let a = ((edge * alpha as f32) + 0.5) as u32;
-                blend_px(fb, row + (px as usize) * 4, sr, sg, sb, a);
+            if in_y && px >= ix0 && px < ix1 {
+                continue;
+            }
+            let dist = rounded_rect_sdf(px as f32 + 0.5, pf_y, cx, cy, hx, hy, r);
+            if dist > -1.35 && dist < 0.75 {
+                let edge = 1.0 - ((dist + 0.35).abs() / 1.05).clamp(0.0, 1.0);
+                blend_px(fb, row + px * 4, sr, sg, sb, ((edge * base_a) + 0.5) as u32);
             }
         }
     }
 }
 
-/// Renders a miniature Slate-style smooth gradient + luminous sphere swatch card for the 2×6 Themes grid!
+/// Renders a cached Slate-style smooth gradient + luminous sphere swatch card for the 2×6 Themes grid!
 #[allow(clippy::too_many_arguments)]
 pub fn draw_theme_swatch_gradient(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3668,55 +4180,80 @@ pub fn draw_theme_swatch_gradient(
     if w <= 2 || h <= 2 || y + h <= y_min || y >= y_max {
         return;
     }
-    let tr = ((top_rgb >> 16) & 0xFF) as f32;
-    let tg = ((top_rgb >> 8) & 0xFF) as f32;
-    let tb = (top_rgb & 0xFF) as f32;
-    let br = ((bot_rgb >> 16) & 0xFF) as f32;
-    let bg = ((bot_rgb >> 8) & 0xFF) as f32;
-    let bb = (bot_rgb & 0xFF) as f32;
-    let or = ((orb_rgb >> 16) & 0xFF) as f32;
-    let og = ((orb_rgb >> 8) & 0xFF) as f32;
-    let ob = (orb_rgb & 0xFF) as f32;
-
-    let x0 = x.max(0);
-    let x1 = (x + w).min(WIDTH as i32);
-    let y0 = y.max(y_min).max(0);
-    let y1 = (y + h).min(y_max).min(HEIGHT as i32);
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
-    let wf = w.max(1) as f32;
-    let hf = h.max(1) as f32;
-
-    for py in y0..y1 {
-        let ny = (py - y) as f32 / hf;
-        let row = (py as usize) * WIDTH * 4;
-        for px in x0..x1 {
-            let d = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
-            if d >= 0.75 {
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let cy_min = sp_i(y_min, d).max(0);
+    let cy_max = sp_i(y_max, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let key = (top_rgb, bot_rgb, orb_rgb, sw, sh);
+    SWATCH_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let pixels = map.entry(key).or_insert_with(|| {
+            let tr = ((top_rgb >> 16) & 0xFF) as f32;
+            let tg = ((top_rgb >> 8) & 0xFF) as f32;
+            let tb = (top_rgb & 0xFF) as f32;
+            let br = ((bot_rgb >> 16) & 0xFF) as f32;
+            let bg = ((bot_rgb >> 8) & 0xFF) as f32;
+            let bb = (bot_rgb & 0xFF) as f32;
+            let or = ((orb_rgb >> 16) & 0xFF) as f32;
+            let og = ((orb_rgb >> 8) & 0xFF) as f32;
+            let ob = (orb_rgb & 0xFF) as f32;
+            let uw = sw.max(1) as usize;
+            let uh = sh.max(1) as usize;
+            let mut buf = vec![0u8; uw * uh * 4];
+            let wf = uw as f32;
+            let hf = uh as f32;
+            let cx = wf * 0.5;
+            let cy = hf * 0.5;
+            let r = sp_f(radius, d).min(cx).min(cy);
+            for py in 0..uh {
+                let ny = py as f32 / hf;
+                for px in 0..uw {
+                    let dist = rounded_rect_sdf(px as f32 + 0.5, py as f32 + 0.5, cx, cy, cx, cy, r);
+                    if dist >= 0.75 {
+                        continue;
+                    }
+                    let nx = px as f32 / wf;
+                    let t = (nx * 0.42 + ny * 0.58).clamp(0.0, 1.0);
+                    let dx = (nx - 0.68) * 1.35;
+                    let dy = ny - 0.34;
+                    let orb = (1.0 - ((dx * dx + dy * dy).sqrt() * 1.45).min(1.0)).powi(2) * 0.52;
+                    let off = (py * uw + px) * 4;
+                    buf[off] = ((tr + (br - tr) * t) * (1.0 - orb) + or * orb).clamp(0.0, 255.0) as u8;
+                    buf[off + 1] = ((tg + (bg - tg) * t) * (1.0 - orb) + og * orb).clamp(0.0, 255.0) as u8;
+                    buf[off + 2] = ((tb + (bb - tb) * t) * (1.0 - orb) + ob * orb).clamp(0.0, 255.0) as u8;
+                    buf[off + 3] = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
+            buf
+        });
+        let uw = sw.max(1) as usize;
+        let uh = sh.max(1) as usize;
+        for ly in 0..uh {
+            let py = sy + ly as i32;
+            if py < cy_min || py >= cy_max || py >= ph as i32 {
                 continue;
             }
-            let nx = (px - x) as f32 / wf;
-            let t = (nx * 0.42 + ny * 0.58).clamp(0.0, 1.0);
-            // Soft radial luminous orb bloom (Slate Desktop One spherical highlight)
-            let dx = (nx - 0.68) * 1.35;
-            let dy = ny - 0.34;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let orb = (1.0 - (dist * 1.45).min(1.0)).powi(2) * 0.52;
-            let rr = ((tr + (br - tr) * t) * (1.0 - orb) + or * orb).clamp(0.0, 255.0) as u32;
-            let rg = ((tg + (bg - tg) * t) * (1.0 - orb) + og * orb).clamp(0.0, 255.0) as u32;
-            let rb = ((tb + (bb - tb) * t) * (1.0 - orb) + ob * orb).clamp(0.0, 255.0) as u32;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            blend_px(fb, row + (px as usize) * 4, rr, rg, rb, (cov * 255.0) as u32);
+            let row = (py as usize) * pw * 4;
+            let srow = ly * uw * 4;
+            for lx in 0..uw {
+                let px = sx + lx as i32;
+                if px < 0 || px >= pw as i32 {
+                    continue;
+                }
+                let so = srow + lx * 4;
+                let a = pixels[so + 3] as u32;
+                if a > 0 {
+                    blend_px(fb, row + (px as usize) * 4, pixels[so] as u32, pixels[so + 1] as u32, pixels[so + 2] as u32, a);
+                }
+            }
         }
-    }
+    });
 }
 
-/// Applies real-time **Night Warmth** (amber color-temperature shift) and **Display Brightness**
-/// (`45..=100%`) directly to the composited framebuffer in pure integer arithmetic (`< 0.8 ms`).
-pub fn apply_display_postprocess(fb: &mut [u8; FB_LEN], night_warmth: bool, brightness_pct: u8) {
+/// Applies real-time **Night Warmth** and **Display Brightness** directly to the framebuffer.
+pub fn apply_display_postprocess(fb: &mut [u8], night_warmth: bool, brightness_pct: u8) {
     let br = brightness_pct.clamp(45, 100) as u32;
     if !night_warmth && br >= 100 {
         return;
@@ -3739,7 +4276,12 @@ pub fn apply_display_postprocess(fb: &mut [u8; FB_LEN], night_warmth: bool, brig
 /// - `4`: **Canvas Botanical** (Warm apricot-peach canvas with sculptural terracotta bloom)
 /// - `5`: **HitOS Porcelain** (Soft `#F4F3FA` luminous light with floating pastel lavender spheres)
 /// - `6..11`: **Nord**, **Ocean**, **Sunset**, **Canvas Sage**, **Blush Rose**, **Monochrome Studio**
-pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
+pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8]) {
+    let pw = phys_w();
+    let ph = phys_h();
+    if dst.len() < pw * ph * 4 || pw == 0 || ph == 0 {
+        return;
+    }
     let p = preset % 12;
     // Mode flag: 0 = Slate 3D Luminous Spheres, 1 = Forest/Silk Flowing Waves, 2 = Canvas Botanical Bloom
     let style: u8 = match p {
@@ -3776,11 +4318,12 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
         _ => (18.0, 20.0, 24.0, 38.0, 42.0, 50.0, 92.0, 102.0, 118.0, 198.0, 208.0, 222.0),
     };
 
-    for py in 0..HEIGHT {
-        let ny = py as f32 / HEIGHT as f32;
-        let row = py * WIDTH * 4;
-        for px in 0..WIDTH {
-            let nx = px as f32 / WIDTH as f32;
+    let aspect = (pw as f32) / (ph as f32);
+    for py in 0..ph {
+        let ny = py as f32 / ph as f32;
+        let row = py * pw * 4;
+        for px in 0..pw {
+            let nx = px as f32 / pw as f32;
             let diag = (nx * 0.52 + ny * 0.48).clamp(0.0, 1.0);
             let mut r = r0 + (r1 - r0) * diag;
             let mut g = g0 + (g1 - g0) * diag;
@@ -3788,9 +4331,7 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
 
             match style {
                 0 => {
-                    // Sculptural 3D floating glass spheres with Fresnel rim (Slate Desktop One!)
-                    // Sphere 1: Large bottom-center luminous dome
-                    let d1x = (nx - 0.44) * 1.77;
+                    let d1x = (nx - 0.44) * aspect;
                     let d1y = ny - 0.88;
                     let dist1 = (d1x * d1x + d1y * d1y).sqrt();
                     if dist1 < 0.68 {
@@ -3802,8 +4343,7 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
                         g = g * (1.0 - mix) + h_g * mix;
                         b = b * (1.0 - mix) + h_b * mix;
                     }
-                    // Sphere 2: Upper-right cyan/accent glass orb
-                    let d2x = (nx - 0.84) * 1.77;
+                    let d2x = (nx - 0.84) * aspect;
                     let d2y = ny - 0.22;
                     let dist2 = (d2x * d2x + d2y * d2y).sqrt();
                     if dist2 < 0.48 {
@@ -3815,8 +4355,7 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
                         g = g * (1.0 - mix) + a_g * mix;
                         b = b * (1.0 - mix) + a_b * mix;
                     }
-                    // Sphere 3: Soft bokeh orb upper-left
-                    let d3x = (nx - 0.16) * 1.77;
+                    let d3x = (nx - 0.16) * aspect;
                     let d3y = ny - 0.42;
                     let dist3 = (d3x * d3x + d3y * d3y).sqrt();
                     let bokeh = (1.0 - (dist3 / 0.32).min(1.0)).powi(2) * 0.26;
@@ -3865,15 +4404,14 @@ pub fn synthesize_wallpaper_preset(preset: usize, dst: &mut [u8; FB_LEN]) {
 
 /// Synthesizes the default luminous **Slate Day** light wallpaper (delegating to preset `0`).
 #[allow(dead_code)]
-pub fn synthesize_light_wallpaper(dst: &mut [u8; FB_LEN]) {
+pub fn synthesize_light_wallpaper(dst: &mut [u8]) {
     synthesize_wallpaper_preset(0, dst);
 }
 
-/// Anti-aliased rounded rectangle filled with a smooth diagonal/horizontal gradient (`rgb_a -> rgb_b`)
-/// plus a crisp `1px` top specular refraction gleam (used for Calculator's `#0A84FF -> #06B6D4` `=` key).
+/// Anti-aliased rounded rectangle filled with a smooth diagonal/horizontal gradient + top gleam.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_rounded_gradient_rect(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x: i32,
     y: i32,
     w: i32,
@@ -3887,6 +4425,11 @@ pub fn fill_rounded_gradient_rect(
     if w <= 0 || h <= 0 || alpha == 0 {
         return;
     }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
     let ar = ((rgb_a >> 16) & 0xFF) as f32;
     let ag = ((rgb_a >> 8) & 0xFF) as f32;
     let ab = (rgb_a & 0xFF) as f32;
@@ -3895,51 +4438,69 @@ pub fn fill_rounded_gradient_rect(
     let bb = (rgb_b & 0xFF) as f32;
     let base_a = alpha as f32;
 
-    let x0 = x.max(0) as usize;
-    let y0 = y.max(0) as usize;
-    let x1 = (x + w).min(WIDTH as i32).max(0) as usize;
-    let y1 = (y + h).min(HEIGHT as i32).max(0) as usize;
+    let x0 = sx.max(0) as usize;
+    let y0 = sy.max(0) as usize;
+    let x1 = (sx + sw).min(pw as i32).max(0) as usize;
+    let y1 = (sy + sh).min(ph as i32).max(0) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
 
-    let cx = x as f32 + w as f32 * 0.5;
-    let cy = y as f32 + h as f32 * 0.5;
-    let hx = w as f32 * 0.5;
-    let hy = h as f32 * 0.5;
-    let r = radius.min(hx).min(hy);
-    let inv_w = 1.0 / (w.max(1) as f32);
-    let inv_h = 1.0 / (h.max(1) as f32);
+    let cx = sx as f32 + sw as f32 * 0.5;
+    let cy = sy as f32 + sh as f32 * 0.5;
+    let hx = sw as f32 * 0.5;
+    let hy = sh as f32 * 0.5;
+    let r = sp_f(radius, d).min(hx).min(hy);
+    let inv_w = 1.0 / (sw.max(1) as f32);
+    let inv_h = 1.0 / (sh.max(1) as f32);
+    let pad = (r.ceil() as usize) + 2;
+    let ix0 = x0.saturating_add(pad).min(x1);
+    let ix1 = x1.saturating_sub(pad).max(ix0);
+    let iy0 = y0.saturating_add(pad).min(y1);
+    let iy1 = y1.saturating_sub(pad).max(iy0);
 
     for py in y0..y1 {
         let pf_y = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
-        let ty = ((py as i32 - y) as f32 * inv_h).clamp(0.0, 1.0);
-        let is_top = (py as i32 - y) == 1;
+        let row = py * pw * 4;
+        let ty = ((py as i32 - sy) as f32 * inv_h).clamp(0.0, 1.0);
+        let is_top = (py as i32 - sy) == 1;
+        let in_y = py >= iy0 && py < iy1 && ix1 > ix0;
         for px in x0..x1 {
+            if in_y && px >= ix0 && px < ix1 {
+                let tx = ((px as i32 - sx) as f32 * inv_w).clamp(0.0, 1.0);
+                let t = (tx * 0.78 + ty * 0.22).clamp(0.0, 1.0);
+                let sr = (ar + (br - ar) * t).clamp(0.0, 255.0) as u32;
+                let sg = (ag + (bg - ag) * t).clamp(0.0, 255.0) as u32;
+                let sb = (ab + (bb - ab) * t).clamp(0.0, 255.0) as u32;
+                blend_px(fb, row + px * 4, sr, sg, sb, alpha as u32);
+                continue;
+            }
             let pf_x = px as f32 + 0.5;
-            let d = rounded_rect_sdf(pf_x, pf_y, cx, cy, hx, hy, r);
-            if d < 0.75 {
-                let tx = ((px as i32 - x) as f32 * inv_w).clamp(0.0, 1.0);
+            let dist = rounded_rect_sdf(pf_x, pf_y, cx, cy, hx, hy, r);
+            if dist < 0.75 {
+                let tx = ((px as i32 - sx) as f32 * inv_w).clamp(0.0, 1.0);
                 let t = (tx * 0.78 + ty * 0.22).clamp(0.0, 1.0);
                 let mut sr = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
                 let mut sg = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
                 let mut sb = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
-                if is_top && d < -1.0 && top_gleam_alpha > 0 {
+                if is_top && dist < -1.0 && top_gleam_alpha > 0 {
                     let ga = top_gleam_alpha as u32;
                     let inv_g = 255 - ga;
-                    sr = (255 * ga + sr * inv_g) / 255;
-                    sg = (255 * ga + sg * inv_g) / 255;
-                    sb = (255 * ga + sb * inv_g) / 255;
+                    sr = div255(255 * ga + sr * inv_g);
+                    sg = div255(255 * ga + sg * inv_g);
+                    sb = div255(255 * ga + sb * inv_g);
                 }
-                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
                 blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
         }
     }
 }
 
-/// Anti-aliased line segment strictly clipped to `[clip_x0..clip_x1, clip_y0..clip_y1)` (used for 60 FPS function plotting).
+/// Anti-aliased line segment strictly clipped to `[clip_x0..clip_x1, clip_y0..clip_y1)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_aa_line_clipped(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     x0: f32,
     y0: f32,
     x1: f32,
@@ -3952,10 +4513,19 @@ pub fn draw_aa_line_clipped(
     clip_x1: i32,
     clip_y1: i32,
 ) {
-    let cx0 = clip_x0.max(0);
-    let cy0 = clip_y0.max(0);
-    let cx1 = clip_x1.min(WIDTH as i32);
-    let cy1 = clip_y1.min(HEIGHT as i32);
+    let d = dpr();
+    let sx0 = sp_f(x0, d);
+    let sy0 = sp_f(y0, d);
+    let sx1 = sp_f(x1, d);
+    let sy1 = sp_f(y1, d);
+    let srad = sp_f(radius, d);
+    let pw = phys_w();
+    let ph = phys_h();
+
+    let cx0 = sp_i(clip_x0, d).max(0);
+    let cy0 = sp_i(clip_y0, d).max(0);
+    let cx1 = sp_i(clip_x1, d).min(pw as i32);
+    let cy1 = sp_i(clip_y1, d).min(ph as i32);
     if cx1 <= cx0 || cy1 <= cy0 || alpha == 0 {
         return;
     }
@@ -3964,43 +4534,41 @@ pub fn draw_aa_line_clipped(
     let sb = rgb & 0xFF;
     let base_a = alpha as f32;
 
-    let pad = radius + 2.0;
-    let min_x = ((x0.min(x1) - pad).floor() as i32).max(cx0) as usize;
-    let max_x = ((x0.max(x1) + pad).ceil() as i32).min(cx1).max(min_x as i32) as usize;
-    let min_y = ((y0.min(y1) - pad).floor() as i32).max(cy0) as usize;
-    let max_y = ((y0.max(y1) + pad).ceil() as i32).min(cy1).max(min_y as i32) as usize;
+    let pad = srad + 2.0;
+    let min_x = ((sx0.min(sx1) - pad).floor() as i32).max(cx0) as usize;
+    let max_x = ((sx0.max(sx1) + pad).ceil() as i32).min(cx1).max(min_x as i32) as usize;
+    let min_y = ((sy0.min(sy1) - pad).floor() as i32).max(cy0) as usize;
+    let max_y = ((sy0.max(sy1) + pad).ceil() as i32).min(cy1).max(min_y as i32) as usize;
 
-    let vx = x1 - x0;
-    let vy = y1 - y0;
+    let vx = sx1 - sx0;
+    let vy = sy1 - sy0;
     let len_sq = vx * vx + vy * vy;
 
     for py in min_y..max_y {
         let pfy = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
+        let row = py * pw * 4;
         for px in min_x..max_x {
             let pfx = px as f32 + 0.5;
             let t = if len_sq > 1e-4 {
-                (((pfx - x0) * vx + (pfy - y0) * vy) / len_sq).clamp(0.0, 1.0)
+                (((pfx - sx0) * vx + (pfy - sy0) * vy) / len_sq).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let cx = x0 + t * vx;
-            let cy = y0 + t * vy;
-            let d = ((pfx - cx) * (pfx - cx) + (pfy - cy) * (pfy - cy)).sqrt() - radius;
-            if d < 0.75 {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
+            let cx = sx0 + t * vx;
+            let cy = sy0 + t * vy;
+            let dist = ((pfx - cx) * (pfx - cx) + (pfy - cy) * (pfy - cy)).sqrt() - srad;
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
                 blend_px(fb, row + px * 4, sr, sg, sb, (cov * base_a) as u32);
             }
         }
     }
 }
 
-/// Blits a real arbitrary `(src_w × src_h)` RGBA bitmap (e.g. an extracted PE `.rsrc` `RT_ICON` DIB)
-/// into a smooth anti-aliased squircle `(dst_x, dst_y, dst_sz, dst_sz)` with premultiplied-alpha
-/// bilinear filtering and a crisp `1px` specular glass rim.
+/// Blits an arbitrary `(src_w × src_h)` RGBA bitmap into a smooth anti-aliased squircle.
 #[allow(clippy::too_many_arguments)]
 pub fn blit_rgba_squircle_icon(
-    fb: &mut [u8; FB_LEN],
+    fb: &mut [u8],
     src_rgba: &[u8],
     src_w: u32,
     src_h: u32,
@@ -4020,36 +4588,44 @@ pub fn blit_rgba_squircle_icon(
     if dst_sz >= 28 {
         draw_subtle_shadow(fb, dst_x + 1, dst_y + 1, dst_sz - 2, dst_sz - 2, (dst_sz as f32) * 0.22, 6, 2, 54.0);
     }
-    let x0 = dst_x.max(0) as usize;
-    let y0 = dst_y.max(0) as usize;
-    let x1 = (dst_x + dst_sz).min(WIDTH as i32).max(0) as usize;
-    let y1 = (dst_y + dst_sz).min(HEIGHT as i32).max(0) as usize;
+    let d = dpr();
+    let (psx, psy, psw, psh) = sp_rect(dst_x, dst_y, dst_sz, dst_sz, d);
+    let pw = phys_w();
+    let ph = phys_h();
 
-    let szf = dst_sz as f32;
-    let cx = dst_x as f32 + szf * 0.5;
-    let cy = dst_y as f32 + szf * 0.5;
-    let half = szf * 0.5;
-    let rad = (szf * 0.22).clamp(3.5, 16.0);
+    let x0 = psx.max(0) as usize;
+    let y0 = psy.max(0) as usize;
+    let x1 = (psx + psw).min(pw as i32).max(0) as usize;
+    let y1 = (psy + psh).min(ph as i32).max(0) as usize;
+
+    let szfx = psw.max(1) as f32;
+    let szfy = psh.max(1) as f32;
+    let cx = psx as f32 + szfx * 0.5;
+    let cy = psy as f32 + szfy * 0.5;
+    let half_x = szfx * 0.5;
+    let half_y = szfy * 0.5;
+    let rad_l = (dst_sz as f32 * 0.22).clamp(3.5, 16.0);
+    let rad = sp_f(rad_l, d);
     let max_sx = (src_w - 1) as f32;
     let max_sy = (src_h - 1) as f32;
     let sw = src_w as usize;
 
     for py in y0..y1 {
         let pfy = py as f32 + 0.5;
-        let row = py * WIDTH * 4;
-        let v = (((pfy - dst_y as f32) / szf).clamp(0.0, 1.0)) * max_sy;
-        let sy0 = (v.floor() as usize).min(sw.max(src_h as usize) - 1).min(src_h as usize - 1);
+        let row = py * pw * 4;
+        let v = (((pfy - psy as f32) / szfy).clamp(0.0, 1.0)) * max_sy;
+        let sy0 = (v.floor() as usize).min(src_h as usize - 1);
         let sy1 = (sy0 + 1).min(src_h as usize - 1);
         let fy = v - sy0 as f32;
 
         for px in x0..x1 {
             let pfx = px as f32 + 0.5;
-            let d = rounded_rect_sdf(pfx, pfy, cx, cy, half, half, rad);
-            if d >= 0.75 {
+            let dist = rounded_rect_sdf(pfx, pfy, cx, cy, half_x, half_y, rad);
+            if dist >= 0.75 {
                 continue;
             }
-            let mask_cov = (0.5 - d).clamp(0.0, 1.0);
-            let u = (((pfx - dst_x as f32) / szf).clamp(0.0, 1.0)) * max_sx;
+            let mask_cov = (0.5 - dist).clamp(0.0, 1.0);
+            let u = (((pfx - psx as f32) / szfx).clamp(0.0, 1.0)) * max_sx;
             let sx0 = (u.floor() as usize).min(sw - 1);
             let sx1 = (sx0 + 1).min(sw - 1);
             let fx = u - sx0 as f32;
@@ -4057,23 +4633,16 @@ pub fn blit_rgba_squircle_icon(
             let sample = |sx: usize, sy: usize| -> (f32, f32, f32, f32) {
                 let off = (sy * sw + sx) * 4;
                 let a = src_rgba[off + 3] as f32 / 255.0;
-                (
-                    src_rgba[off] as f32 * a,
-                    src_rgba[off + 1] as f32 * a,
-                    src_rgba[off + 2] as f32 * a,
-                    a,
-                )
+                (src_rgba[off] as f32 * a, src_rgba[off + 1] as f32 * a, src_rgba[off + 2] as f32 * a, a)
             };
             let p00 = sample(sx0, sy0);
             let p10 = sample(sx1, sy0);
             let p01 = sample(sx0, sy1);
             let p11 = sample(sx1, sy1);
-
             let w00 = (1.0 - fx) * (1.0 - fy);
             let w10 = fx * (1.0 - fy);
             let w01 = (1.0 - fx) * fy;
             let w11 = fx * fy;
-
             let pa = p00.3 * w00 + p10.3 * w10 + p01.3 * w01 + p11.3 * w11;
             if pa > 0.004 {
                 let pr = ((p00.0 * w00 + p10.0 * w10 + p01.0 * w01 + p11.0 * w11) / pa).clamp(0.0, 255.0) as u32;
@@ -4085,12 +4654,163 @@ pub fn blit_rgba_squircle_icon(
         }
     }
     if rim_alpha > 0 {
-        draw_rounded_border(fb, dst_x, dst_y, dst_sz, dst_sz, rad, rim_rgb, rim_alpha);
+        draw_rounded_border(fb, dst_x, dst_y, dst_sz, dst_sz, rad_l, rim_rgb, rim_alpha);
     }
 }
 
+/// HiDPI-safe linear gradient rounded rect clipped to `[cx0..cx1, cy0..cy1)` (for Atlas web gradients).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_linear_gradient_clipped(
+    fb: &mut [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    from: (u8, u8, u8, u8),
+    to: (u8, u8, u8, u8),
+    horizontal: bool,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let d = dpr();
+    let (sx, sy, sw, sh) = sp_rect(x, y, w, h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let dx0 = sx.max(sp_i(cx0, d)).max(0);
+    let dy0 = sy.max(sp_i(cy0, d)).max(0);
+    let dx1 = (sx + sw).min(sp_i(cx1, d)).min(pw as i32);
+    let dy1 = (sy + sh).min(sp_i(cy1, d)).min(ph as i32);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+    let rad = sp_f((radius.min(w / 2).min(h / 2)).max(0) as f32, d);
+    let denom = if horizontal { (sw - 1).max(1) } else { (sh - 1).max(1) };
+    for py in dy0..dy1 {
+        let ly = (py - sy) as f32;
+        let row = (py as usize) * pw * 4;
+        for px in dx0..dx1 {
+            if rad > 1.0 {
+                let lx = (px - sx) as f32;
+                let rx = if lx < rad { rad - lx } else if lx > (sw as f32 - rad) { lx - (sw as f32 - rad) } else { 0.0 };
+                let ry = if ly < rad { rad - ly } else if ly > (sh as f32 - rad) { ly - (sh as f32 - rad) } else { 0.0 };
+                if rx > 0.0 && ry > 0.0 && (rx * rx + ry * ry).sqrt() > rad + 0.5 {
+                    continue;
+                }
+            }
+            let t = if horizontal { px - sx } else { py - sy }.clamp(0, denom);
+            let r = (from.0 as i32 + ((to.0 as i32 - from.0 as i32) * t) / denom) as u32;
+            let g = (from.1 as i32 + ((to.1 as i32 - from.1 as i32) * t) / denom) as u32;
+            let b = (from.2 as i32 + ((to.2 as i32 - from.2 as i32) * t) / denom) as u32;
+            let a = (from.3 as i32 + ((to.3 as i32 - from.3 as i32) * t) / denom).clamp(0, 255) as u32;
+            if a > 0 {
+                blend_px(fb, row + (px as usize) * 4, r, g, b, a);
+            }
+        }
+    }
+}
+
+/// HiDPI-safe aspect-preserving (`object-cover` / `object-contain`) rounded-corner RGBA image blitter.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgba_web_image_clipped(
+    fb: &mut [u8],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    iw: u32,
+    ih: u32,
+    rgba: &[u8],
+    object_cover: bool,
+    cx0: i32,
+    cy0: i32,
+    cx1: i32,
+    cy1: i32,
+) {
+    if w <= 0 || h <= 0 || iw == 0 || ih == 0 {
+        return;
+    }
+    let src_aspect = (iw as f32) / (ih as f32);
+    let dst_aspect = (w as f32) / (h as f32);
+    let (dst_x, dst_y, dst_w, dst_h, src_x0, src_y0, src_w, src_h) = if object_cover {
+        if src_aspect > dst_aspect {
+            let sw = (ih as f32) * dst_aspect;
+            (x, y, w, h, ((iw as f32 - sw) * 0.5).max(0.0), 0.0, sw.min(iw as f32), ih as f32)
+        } else {
+            let sh = (iw as f32) / dst_aspect;
+            (x, y, w, h, 0.0, ((ih as f32 - sh) * 0.5).max(0.0), iw as f32, sh.min(ih as f32))
+        }
+    } else if (src_aspect - dst_aspect).abs() > 0.03 {
+        if src_aspect > dst_aspect {
+            let fh = ((w as f32) / src_aspect).round().clamp(1.0, h as f32) as i32;
+            (x, y + (h - fh) / 2, w, fh, 0.0, 0.0, iw as f32, ih as f32)
+        } else {
+            let fw = ((h as f32) * src_aspect).round().clamp(1.0, w as f32) as i32;
+            (x + (w - fw) / 2, y, fw, h, 0.0, 0.0, iw as f32, ih as f32)
+        }
+    } else {
+        (x, y, w, h, 0.0, 0.0, iw as f32, ih as f32)
+    };
+    let d = dpr();
+    let (px_x, px_y, px_w, px_h) = sp_rect(dst_x, dst_y, dst_w, dst_h, d);
+    let pw = phys_w();
+    let ph = phys_h();
+    let dx0 = px_x.max(sp_i(cx0, d)).max(0);
+    let dy0 = px_y.max(sp_i(cy0, d)).max(0);
+    let dx1 = (px_x + px_w).min(sp_i(cx1, d)).min(pw as i32);
+    let dy1 = (px_y + px_h).min(sp_i(cy1, d)).min(ph as i32);
+    if dx1 <= dx0 || dy1 <= dy0 || px_w <= 0 || px_h <= 0 {
+        return;
+    }
+    let rad = sp_f((radius.min(dst_w / 2).min(dst_h / 2)).max(0) as f32, d);
+    for py in dy0..dy1 {
+        let ly = (py - px_y) as f32;
+        let sy = (src_y0 + (ly * src_h) / (px_h as f32)).clamp(0.0, (ih - 1) as f32) as usize;
+        let row = (py as usize) * pw * 4;
+        for px in dx0..dx1 {
+            let lx = (px - px_x) as f32;
+            if rad > 1.0 {
+                let rx = if lx < rad { rad - lx } else if lx > (px_w as f32 - rad) { lx - (px_w as f32 - rad) } else { 0.0 };
+                let ry = if ly < rad { rad - ly } else if ly > (px_h as f32 - rad) { ly - (px_h as f32 - rad) } else { 0.0 };
+                if rx > 0.0 && ry > 0.0 && (rx * rx + ry * ry).sqrt() > rad + 0.5 {
+                    continue;
+                }
+            }
+            let sx = (src_x0 + (lx * src_w) / (px_w as f32)).clamp(0.0, (iw - 1) as f32) as usize;
+            let s_off = (sy * (iw as usize) + sx) * 4;
+            if s_off + 3 < rgba.len() {
+                let a = rgba[s_off + 3] as u32;
+                if a > 4 {
+                    blend_px(fb, row + (px as usize) * 4, rgba[s_off] as u32, rgba[s_off + 1] as u32, rgba[s_off + 2] as u32, a);
+                }
+            }
+        }
+    }
+}
+
+/// Blends a single logical pixel (scaled to physical DPR block cleanly) for procedural preview thumbs.
+#[inline(always)]
+pub fn put_px_logical(fb: &mut [u8], x: i32, y: i32, r: u8, g: u8, b: u8, alpha: u8) {
+    let d = dpr();
+    if d <= 1.001 {
+        let pw = phys_w();
+        let ph = phys_h();
+        if x >= 0 && y >= 0 && (x as usize) < pw && (y as usize) < ph {
+            blend_px(fb, ((y as usize) * pw + (x as usize)) * 4, r as u32, g as u32, b as u32, alpha as u32);
+        }
+        return;
+    }
+    fill_rect_alpha(fb, x, y, 1, 1, ((r as u32) << 16) | ((g as u32) << 8) | (b as u32), alpha);
+}
+
 /// Crisp anti-aliased vector Backspace keycap symbol (`⌫`) — zero missing-glyph fallback boxes.
-pub fn draw_sym_backspace(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_backspace(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     let tip_x = cx - 7.5;
     let shoulder_x = cx - 3.2;
     let right_x = cx + 7.2;
@@ -4107,7 +4827,7 @@ pub fn draw_sym_backspace(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alp
 }
 
 /// Crisp anti-aliased vector Copy sheets symbol (`12×12`).
-pub fn draw_sym_copy(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_copy(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     let x = cx.round() as i32;
     let y = cy.round() as i32;
     draw_rounded_border(fb, x - 5, y - 5, 8, 9, 2.0, rgb, (alpha as u32 * 72 / 100) as u8);
@@ -4115,7 +4835,7 @@ pub fn draw_sym_copy(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u
 }
 
 /// Crisp anti-aliased horizontal swap symbol (`⇄`) for Unit Converter.
-pub fn draw_sym_swap_h(fb: &mut [u8; FB_LEN], cx: f32, cy: f32, rgb: u32, alpha: u8) {
+pub fn draw_sym_swap_h(fb: &mut [u8], cx: f32, cy: f32, rgb: u32, alpha: u8) {
     draw_aa_line(fb, cx - 5.5, cy - 2.5, cx + 5.0, cy - 2.5, 0.85, rgb, alpha);
     draw_aa_line(fb, cx + 2.5, cy - 4.8, cx + 5.2, cy - 2.5, 0.85, rgb, alpha);
     draw_aa_line(fb, cx + 2.5, cy - 0.2, cx + 5.2, cy - 2.5, 0.85, rgb, alpha);

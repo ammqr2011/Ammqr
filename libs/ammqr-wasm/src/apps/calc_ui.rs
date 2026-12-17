@@ -16,11 +16,7 @@
 //!   cyan curve with hover `(x, y)` crosshair + Length / Data / Temperature / Time converters).
 
 use crate::app_registry::{AppId, app_display_name};
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, blit_squircle_icon, draw_aa_line, draw_aa_line_clipped,
-    draw_rounded_border, draw_subtle_shadow, draw_sym_backspace, draw_sym_copy, draw_sym_swap_h,
-    fill_aa_circle, fill_rect_alpha, fill_rounded_gradient_rect, fill_rounded_rect,
-};
+use crate::gfx::{ICON_ATLAS_LEN, blit_squircle_icon, draw_aa_line, draw_aa_line_clipped, draw_rounded_border, draw_subtle_shadow, draw_sym_backspace, draw_sym_copy, draw_sym_swap_h, fill_aa_circle, fill_rect_alpha, fill_rounded_gradient_rect, fill_rounded_rect};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 
@@ -522,7 +518,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -612,7 +608,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_mode_switcher(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -681,7 +677,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_display_well(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -913,7 +909,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_tactile_key(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         key_id: u16,
@@ -1058,7 +1054,7 @@ impl CalculatorUiState {
     /// `xⁿ`, `x²`) and GPOS-kerned text labels so zero missing-glyph fallback dots ever appear.
     #[allow(clippy::too_many_arguments)]
     fn draw_key_glyph(
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         x: i32,
         y: i32,
@@ -1170,7 +1166,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_standard_mode(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -1304,7 +1300,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_scientific_mode(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -1435,7 +1431,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_programmer_mode(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -1728,7 +1724,7 @@ impl CalculatorUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_graph_convert_mode(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,

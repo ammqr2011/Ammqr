@@ -77,8 +77,8 @@ impl SearchEngine {
     pub fn search_url(self, query: &str) -> String {
         let q = percent_encode_query(query.trim());
         match self {
-            Self::DuckDuckGo => format!("atlas://search?q={q}"),
-            Self::Google => format!("atlas://search?q={q}"),
+            Self::Google => format!("atlas://search?q={q}&engine=google"),
+            Self::DuckDuckGo => format!("atlas://search?q={q}&engine=ddg"),
             Self::Brave => format!("atlas://search?q={q}&engine=brave"),
             Self::Wikipedia => format!("https://en.wikipedia.org/wiki/Special:Search?search={q}"),
             Self::GitHub => format!("https://github.com/search?q={q}"),
@@ -253,8 +253,11 @@ pub struct AtlasDownloadV2 {
     pub is_windows_exe: bool,
 }
 
-/// Heavy SPA domains eligible for bare-metal userspace `wl_subsurface` Compat-Tab upgrade.
+/// Heavy SPA domains eligible for live Chromium Compat-Tab rendering (100% real JS/CSS/WebGL).
 const HEAVY_SPA_DOMAINS: &[&str] = &[
+    "google.com",
+    "code.visualstudio.com",
+    "github.com",
     "youtube.com",
     "mail.google.com",
     "figma.com",
@@ -314,8 +317,8 @@ impl AtlasEcosystemV2 {
     pub fn new() -> Self {
         Self {
             tab_layout: TabLayoutMode::HorizontalTop,
-            show_bookmarks_bar: false,
-            search_engine: SearchEngine::DuckDuckGo,
+            show_bookmarks_bar: true,
+            search_engine: SearchEngine::Google,
             profiles: vec![
                 BrowserProfile {
                     name: String::from("Personal"),
@@ -560,7 +563,17 @@ impl AtlasEcosystemV2 {
             return t.to_string();
         }
         if !t.contains(' ') && t.contains('.') {
-            return format!("https://{t}");
+            let host = t.split('/').next().unwrap_or("");
+            let host_no_port = host.split(':').next().unwrap_or("");
+            let tld = host_no_port.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let is_file_ext = matches!(
+                tld.as_str(),
+                "js" | "ts" | "jsx" | "tsx" | "rs" | "py" | "exe" | "msi" | "zip" | "7z" | "md" | "json" | "css" | "html" | "txt" | "pdf" | "png" | "jpg"
+            );
+            let valid_tld = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()) && !is_file_ext;
+            if valid_tld && !host_no_port.starts_with('.') && !host_no_port.ends_with('.') {
+                return format!("https://{t}");
+            }
         }
         self.search_engine.search_url(t)
     }
@@ -632,11 +645,14 @@ mod tests {
         eco.tab_layout = eco.tab_layout.toggle();
         assert_eq!(eco.tab_layout, TabLayoutMode::VerticalSidebar);
 
-        // Smart omnibox with live DuckDuckGo search route & @shortcuts
+        // Smart omnibox defaults to Google Search & supports @shortcuts
+        assert_eq!(eco.search_engine, SearchEngine::Google);
+        assert_eq!(eco.resolve_smart_omnibox("ammqr os"), "atlas://search?q=ammqr%20os&engine=google");
+        assert_eq!(eco.resolve_smart_omnibox("node.js"), "atlas://search?q=node.js&engine=google");
         assert_eq!(eco.resolve_smart_omnibox("@gh ammqr"), "https://github.com/search?q=ammqr");
         assert_eq!(eco.resolve_smart_omnibox("@wiki rust"), "https://en.wikipedia.org/wiki/Special:Search?search=rust");
         eco.search_engine = SearchEngine::DuckDuckGo;
-        assert_eq!(eco.resolve_smart_omnibox("ammqr os"), "atlas://search?q=ammqr%20os");
+        assert_eq!(eco.resolve_smart_omnibox("ammqr os"), "atlas://search?q=ammqr%20os&engine=ddg");
 
         // Private mode never logs history and wipes private cookies on exit
         assert!(eco.toggle_private_mode());

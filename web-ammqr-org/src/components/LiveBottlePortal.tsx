@@ -24,6 +24,7 @@ export interface RemoteWindowGeom {
 
 export interface LiveBottlePortalHandle {
   startBinary: (filename: string, bytes: Uint8Array) => Promise<void>;
+  startFromUrl: (url: string, filename: string) => Promise<void>;
   launchInstalled: (winPath: string) => boolean;
   closeActiveWindow: () => void;
   terminateSession: () => void;
@@ -87,10 +88,19 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
   ) {
     const wrapRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
+    const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
     const wsRef = useRef<WebSocket | null>(null);
     const credsRef = useRef<BottleSessionCredentials | null>(null);
     const installedCountRef = useRef<number>(0);
     const notifiedInstalledRef = useRef<Set<string>>(new Set());
+    const lastLayoutRef = useRef<{
+      show: boolean;
+      left: string;
+      top: string;
+      width: string;
+      height: string;
+      rad: string;
+    }>({ show: false, left: '', top: '', width: '', height: '', rad: '' });
 
     const hasFrameRef = useRef<boolean>(false);
     const hadWindowRef = useRef<boolean>(false);
@@ -209,6 +219,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
           await fetch(`${base}/sessions/${encodeURIComponent(creds.id)}`, {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${creds.token}` },
+            keepalive: true,
           });
         } catch {
           // Best-effort cleanup
@@ -278,8 +289,13 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
             if (canvas.width !== targetW || canvas.height !== targetH) {
               canvas.width = targetW;
               canvas.height = targetH;
+              ctxRef.current = null;
             }
-            const ctx = canvas.getContext('2d', { alpha: false });
+            let ctx = ctxRef.current;
+            if (!ctx) {
+              ctx = canvas.getContext('2d', { alpha: false });
+              ctxRef.current = ctx;
+            }
             if (ctx) {
               ctx.drawImage(img, 0, 0, targetW, targetH);
             }
@@ -555,6 +571,96 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
       [apiBaseUrl, connectWs, deleteSessionRemote, teardownCurrentSession],
     );
 
+    const startFromUrl = useCallback(
+      async (url: string, filename: string) => {
+        const cleanUrl = String(url || '').trim();
+        if (!cleanUrl) return;
+        const seq = ++startSeqRef.current;
+        const base = apiBaseUrl.replace(/\/+$/, '');
+        const cleanName = String(filename || '').replace(/[\r\n]/g, '').slice(0, 120) || 'program.exe';
+
+        // Reuse an already-warm Bottle container when open so previously installed apps stay intact!
+        const warmCreds = credsRef.current;
+        if (warmCreds && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          hasFrameRef.current = false;
+          hadWindowRef.current = false;
+          onStatusRef.current?.(1, 0);
+          setPortalMeta({ state: 'uploading', title: cleanName, w: 0, h: 0 });
+          try {
+            const reuseRes = await fetch(
+              `${base}/sessions/${encodeURIComponent(warmCreds.id)}/run-url`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${warmCreds.token}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ url: cleanUrl, filename: cleanName }),
+              },
+            );
+            if (startSeqRef.current !== seq) return;
+            if (reuseRes.ok) {
+              setPortalMeta((m) => ({ ...m, state: 'connecting', title: cleanName }));
+              return;
+            }
+          } catch {
+            // Fall back to fresh Bottle session below
+          }
+        }
+
+        onStatusRef.current?.(1, 0);
+        setPortalMeta({ state: 'uploading', title: cleanName, w: 0, h: 0 });
+
+        await teardownCurrentSession(true);
+        if (startSeqRef.current !== seq) return;
+
+        try {
+          const res = await fetch(`${base}/sessions/from-url`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ url: cleanUrl, filename: cleanName }),
+          });
+          const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+          if (startSeqRef.current !== seq) {
+            if (res.ok && typeof data.id === 'string' && typeof data.token === 'string') {
+              void deleteSessionRemote({ id: data.id, token: data.token });
+            }
+            return;
+          }
+          if (!res.ok || !data.id || !data.token) {
+            const msg = String(data.message || data.error || `HTTP ${res.status}`);
+            onStatusRef.current?.(4, res.status || 500);
+            onErrRef.current?.(msg);
+            setPortalMeta({ state: 'error', title: msg, w: 0, h: 0 });
+            return;
+          }
+          const creds: BottleSessionCredentials = {
+            id: String(data.id),
+            token: String(data.token),
+            wsUrl: typeof data.wsUrl === 'string' ? data.wsUrl : undefined,
+            wsPath: typeof data.wsPath === 'string' ? data.wsPath : undefined,
+            name: String(data.filename || data.name || cleanName),
+            kind: data.kind === 'msi' ? 'msi' : 'exe',
+            arch: typeof data.arch === 'string' ? data.arch : undefined,
+            sha256: typeof data.sha256 === 'string' ? data.sha256 : undefined,
+            size: typeof data.totalBytes === 'number' ? data.totalBytes : typeof data.size === 'number' ? data.size : undefined,
+            expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
+          };
+          credsRef.current = creds;
+          connectWs(creds, seq);
+        } catch (err) {
+          if (startSeqRef.current !== seq) return;
+          const msg = err instanceof Error ? err.message : 'Bottle bridge unreachable';
+          onStatusRef.current?.(4, 502);
+          onErrRef.current?.(msg);
+          setPortalMeta({ state: 'error', title: msg, w: 0, h: 0 });
+        }
+      },
+      [apiBaseUrl, connectWs, deleteSessionRemote, teardownCurrentSession],
+    );
+
     const launchInstalled = useCallback(
       (winPath: string): boolean => {
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
@@ -604,22 +710,45 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
       (left: number, top: number, width: number, height: number, visible: boolean, radiusPx: number) => {
         const el = wrapRef.current;
         if (!el) return;
+        const prev = lastLayoutRef.current;
         const show = visible && hasFrameRef.current && width > 20 && height > 20;
         if (!show) {
-          if (el.style.visibility !== 'hidden') {
+          if (prev.show || el.style.visibility !== 'hidden') {
             el.style.visibility = 'hidden';
             el.style.pointerEvents = 'none';
+            prev.show = false;
           }
           return;
         }
-        el.style.visibility = 'visible';
-        el.style.pointerEvents = 'auto';
-        el.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
-        el.style.width = `${width.toFixed(2)}px`;
-        el.style.height = `${height.toFixed(2)}px`;
-        const rad = `${Math.max(0, radiusPx).toFixed(1)}px`;
-        el.style.borderBottomLeftRadius = rad;
-        el.style.borderBottomRightRadius = rad;
+        const lStr = left.toFixed(2);
+        const tStr = top.toFixed(2);
+        const wStr = `${width.toFixed(2)}px`;
+        const hStr = `${height.toFixed(2)}px`;
+        const radStr = `${Math.max(0, radiusPx).toFixed(1)}px`;
+
+        if (!prev.show) {
+          el.style.visibility = 'visible';
+          el.style.pointerEvents = 'auto';
+          prev.show = true;
+        }
+        if (prev.left !== lStr || prev.top !== tStr) {
+          el.style.transform = `translate3d(${lStr}px, ${tStr}px, 0)`;
+          prev.left = lStr;
+          prev.top = tStr;
+        }
+        if (prev.width !== wStr) {
+          el.style.width = wStr;
+          prev.width = wStr;
+        }
+        if (prev.height !== hStr) {
+          el.style.height = hStr;
+          prev.height = hStr;
+        }
+        if (prev.rad !== radStr) {
+          el.style.borderBottomLeftRadius = radStr;
+          el.style.borderBottomRightRadius = radStr;
+          prev.rad = radStr;
+        }
       },
       [],
     );
@@ -666,6 +795,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
       ref,
       () => ({
         startBinary,
+        startFromUrl,
         launchInstalled,
         closeActiveWindow,
         terminateSession,
@@ -675,7 +805,7 @@ export const LiveBottlePortal = forwardRef<LiveBottlePortalHandle, LiveBottlePor
         syncLayout,
         hasActiveSession: () => Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN),
       }),
-      [closeActiveWindow, launchInstalled, resizeRemote, sendClipboard, startBinary, syncLayout, terminateSession, uploadFileToBottle],
+      [closeActiveWindow, launchInstalled, resizeRemote, sendClipboard, startBinary, startFromUrl, syncLayout, terminateSession, uploadFileToBottle],
     );
 
     useEffect(() => {

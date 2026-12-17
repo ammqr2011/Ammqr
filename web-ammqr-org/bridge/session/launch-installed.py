@@ -70,6 +70,30 @@ def resolve_under_drive_c(win_path):
     return real_target
 
 
+ELECTRON_EXE_NAMES = {
+    "code.exe",
+    "code - insiders.exe",
+    "codium.exe",
+    "vscodium.exe",
+    "cursor.exe",
+    "electron.exe",
+}
+
+
+def is_electron_app(linux_path, app_dir):
+    base = os.path.basename(linux_path).lower()
+    if base in ELECTRON_EXE_NAMES or base.startswith("vscode"):
+        return True
+    markers = (
+        os.path.join(app_dir, "resources", "app.asar"),
+        os.path.join(app_dir, "resources", "electron.asar"),
+        os.path.join(app_dir, "chrome_100_percent.pak"),
+        os.path.join(app_dir, "v8_context_snapshot.bin"),
+        os.path.join(app_dir, "snapshot_blob.bin"),
+    )
+    return any(os.path.exists(p) for p in markers)
+
+
 def main():
     if len(sys.argv) != 2:
         fail("usage", "Expected single winPath argument.")
@@ -77,16 +101,34 @@ def main():
     linux_path = resolve_under_drive_c(win_path)
     app_dir = os.path.dirname(linux_path)
 
+    electron = is_electron_app(linux_path, app_dir)
+    cmd = ["wine", linux_path]
+    env = os.environ.copy()
+    if electron:
+        cmd.extend(["--no-sandbox", "--disable-gpu"])
+        env["ELECTRON_DISABLE_SANDBOX"] = "1"
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+
     log_f = open("/tmp/wine-launched.log", "ab")
     proc = subprocess.Popen(
-        ["wine", linux_path],
+        cmd,
         cwd=app_dir,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=log_f,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-    sys.stdout.write(json.dumps({"ok": True, "pid": proc.pid, "winPath": win_path, "linuxPath": linux_path}) + "\n")
+    sys.stdout.write(
+        json.dumps({
+            "ok": True,
+            "pid": proc.pid,
+            "winPath": win_path,
+            "linuxPath": linux_path,
+            "electron": electron,
+        })
+        + "\n"
+    )
     sys.stdout.flush()
 
 

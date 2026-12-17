@@ -1,9 +1,12 @@
 /**
- * Zero-dependency Express 5 + Node http.Server reverse-proxy helper for the Live Wine Bottle Broker.
+ * Zero-dependency Express 5 + Node http.Server reverse-proxy helper for the Live Wine Bottle Broker
+ * and Isolated Chromium Compat-Tab Bridge.
  *
  * Proxies:
- *   - HTTP REST & raw binary PE/MSI uploads: `/api/v1/bottle/*`  -> `http://127.0.0.1:4490/api/v1/bottle/*`
- *   - WebSocket 60 FPS stream & XTEST input: `/ws/bottle`        -> `ws://127.0.0.1:4490/ws/bottle`
+ *   - HTTP REST & raw binary PE/MSI uploads / URL runs: `/api/v1/bottle/*`       -> `http://127.0.0.1:4490/api/v1/bottle/*`
+ *   - Isolated Chromium Compat-Tab sessions:            `/api/v1/atlas/compat/*` -> `http://127.0.0.1:4490/api/v1/atlas/compat/*`
+ *   - WebSocket Bottle stream & XTEST input:            `/ws/bottle`             -> `ws://127.0.0.1:4490/ws/bottle`
+ *   - WebSocket Compat-Tab screencast & CDP input:      `/ws/compat`             -> `ws://127.0.0.1:4490/ws/compat`
  *
  * Example wiring in `web-ammqr-org/server/index.mjs`:
  *   import { registerBottleProxy } from '../bridge/express-proxy.mjs';
@@ -44,15 +47,18 @@ function buildForwardedFor(req) {
 }
 
 /**
- * Creates an Express middleware forwarding `/api/v1/bottle/*` requests (including streaming 64 MiB
- * raw `.exe` / `.msi` uploads) directly to the local Bottle Broker (`127.0.0.1:4490`).
+ * Creates an Express middleware forwarding `/api/v1/bottle/*` (or `/api/v1/atlas/compat/*`)
+ * requests — including streaming up to 512 MiB raw `.exe` / `.msi` uploads and `from-url` / `run-url`
+ * streaming sessions — directly to the local Bridge Broker (`127.0.0.1:4490`).
  *
- * @param {{ brokerHost?: string, brokerPort?: number, timeoutMs?: number }} [options]
+ * @param {{ brokerHost?: string, brokerPort?: number, timeoutMs?: number, unavailableCode?: string, serviceLabel?: string }} [options]
  */
 export function createBottleHttpProxy(options = {}) {
   const brokerHost = options.brokerHost || process.env.BOTTLE_BROKER_HOST || '127.0.0.1';
   const brokerPort = Number(options.brokerPort || process.env.BOTTLE_BROKER_PORT || 4490);
-  const timeoutMs = Number(options.timeoutMs || 75_000);
+  const timeoutMs = Number(options.timeoutMs || 180_000);
+  const unavailableCode = options.unavailableCode || 'broker_unavailable';
+  const serviceLabel = options.serviceLabel || 'Live Wine Bottle Broker';
 
   return function bottleHttpProxyMiddleware(req, res) {
     const upstreamPath = req.originalUrl || req.url || '/';
@@ -101,7 +107,7 @@ export function createBottleHttpProxy(options = {}) {
     );
 
     upstreamReq.on('timeout', () => {
-      upstreamReq.destroy(new Error('Bottle broker upstream timeout'));
+      upstreamReq.destroy(new Error(`${serviceLabel} upstream timeout`));
     });
 
     upstreamReq.on('error', (err) => {
@@ -112,11 +118,11 @@ export function createBottleHttpProxy(options = {}) {
       const status = err.code === 'ECONNREFUSED' ? 503 : 502;
       const body = JSON.stringify({
         ok: false,
-        code: status === 503 ? 'broker_unavailable' : 'broker_gateway_error',
+        code: status === 503 ? unavailableCode : 'broker_gateway_error',
         message:
           status === 503
-            ? `Live Wine Bottle Broker (${brokerHost}:${brokerPort}) is offline.`
-            : 'Error communicating with Live Wine Bottle Broker.',
+            ? `${serviceLabel} (${brokerHost}:${brokerPort}) is offline.`
+            : `Error communicating with ${serviceLabel}.`,
       });
       res.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -136,6 +142,18 @@ export function createBottleHttpProxy(options = {}) {
   };
 }
 
+/**
+ * Express middleware forwarding `/api/v1/atlas/compat/*` to the Bridge Broker, cleanly reporting
+ * `{ ok: false, code: 'compat_unavailable' }` when the broker is offline.
+ */
+export function createCompatHttpProxy(options = {}) {
+  return createBottleHttpProxy({
+    ...options,
+    unavailableCode: options.unavailableCode || 'compat_unavailable',
+    serviceLabel: options.serviceLabel || 'Isolated Chromium Compat-Tab Bridge',
+  });
+}
+
 function isBottleWsPath(rawUrl) {
   if (typeof rawUrl !== 'string') return false;
   const qIdx = rawUrl.indexOf('?');
@@ -143,6 +161,8 @@ function isBottleWsPath(rawUrl) {
   return (
     pathname === '/ws/bottle' ||
     pathname.startsWith('/ws/bottle/') ||
+    pathname === '/ws/compat' ||
+    pathname.startsWith('/ws/compat/') ||
     /^\/api\/v1\/bottle\/sessions\/[0-9a-f]{24}\/stream$/.test(pathname)
   );
 }
@@ -219,16 +239,18 @@ export function attachBottleWsUpgradeProxy(httpServer, options = {}) {
 }
 
 /**
- * Convenience helper registering both `/api/v1/bottle` HTTP proxy on Express `app` and
- * `/ws/bottle` WebSocket upgrade proxy on `httpServer` (if provided).
+ * Convenience helper registering `/api/v1/bottle` + `/api/v1/atlas/compat` HTTP proxies on
+ * Express `app` and `/ws/bottle` + `/ws/compat` WebSocket upgrade proxies on `httpServer`.
  *
  * @param {import('express').Express} app
  * @param {import('node:http').Server | null} [httpServer]
- * @param {{ mountPath?: string, brokerHost?: string, brokerPort?: number }} [options]
+ * @param {{ mountPath?: string, compatMountPath?: string, brokerHost?: string, brokerPort?: number }} [options]
  */
 export function registerBottleProxy(app, httpServer = null, options = {}) {
   const mountPath = options.mountPath || '/api/v1/bottle';
+  const compatMountPath = options.compatMountPath || '/api/v1/atlas/compat';
   app.use(mountPath, createBottleHttpProxy(options));
+  app.use(compatMountPath, createCompatHttpProxy(options));
   if (httpServer) {
     return attachBottleWsUpgradeProxy(httpServer, options);
   }

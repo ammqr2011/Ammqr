@@ -8,6 +8,7 @@ mod apps;
 mod desktop_fs;
 mod gfx;
 mod text;
+mod text_input;
 mod theme;
 mod widgets;
 
@@ -58,25 +59,7 @@ use ammqr_core::files_engine::{FilesViewMode, split_stem_ext};
 use crate::desktop_fs::{
     DesktopIconSize, DesktopItemKind, DesktopWorkspace, DockPinnedShortcut,
 };
-use crate::gfx::{
-    FB_LEN, HEIGHT, ICON_ATLAS_LEN, WIDTH, apply_display_postprocess, blit_genie_window,
-    blit_rgba_squircle_icon, blit_squircle_icon, compute_blurred_backdrop, draw_aa_line,
-    draw_ammqr_diamond,
-    draw_checkbox_themed, draw_dock_trash_icon, draw_file_icon, draw_file_icon_scaled_themed,
-    draw_folder_icon, draw_folder_icon_scaled,
-    draw_icon_file_sm, draw_icon_folder_sm, draw_icon_lock,
-    draw_icon_search, draw_oscilloscope_wave_themed, draw_ring_glow, draw_rounded_border,
-    draw_shortcut_arrow_badge, draw_soft_shadow, draw_sparkline, draw_subtle_shadow,
-    draw_sym_apps, draw_sym_battery, draw_sym_bluetooth, draw_sym_bolt, draw_sym_chevron_left,
-    draw_sym_chevron_right, draw_sym_desktop, draw_sym_display, draw_sym_doc, draw_sym_download,
-    draw_sym_grid, draw_sym_list, draw_sym_media_next, draw_sym_media_pause, draw_sym_media_play,
-    draw_sym_media_prev, draw_sym_palette, draw_sym_refresh, draw_sym_search_sm, draw_sym_sliders,
-    draw_sym_sound, draw_sym_sound_muted, draw_sym_spinner, draw_sym_trash,
-    draw_sym_wifi, draw_sym_wifi_off, draw_tactile_slider,
-    draw_win_exe_icon, fill_aa_circle, fill_bottom_rounded_rect, fill_rect_alpha,
-    fill_rounded_rect, fill_vibrancy_glass, fill_vibrancy_glass_left_rounded,
-    slider_pct_for_track, synthesize_wallpaper_preset,
-};
+use crate::gfx::{ICON_ATLAS_LEN, apply_display_postprocess, blit_genie_window, blit_rgba_squircle_icon, blit_squircle_icon, compute_blurred_backdrop, draw_aa_line, draw_ammqr_diamond, draw_checkbox_themed, draw_dock_trash_icon, draw_file_icon, draw_file_icon_scaled_themed, draw_folder_icon, draw_folder_icon_scaled, draw_icon_file_sm, draw_icon_folder_sm, draw_icon_lock, draw_icon_search, draw_oscilloscope_wave_themed, draw_ring_glow, draw_rounded_border, draw_shortcut_arrow_badge, draw_soft_shadow, draw_sparkline, draw_subtle_shadow, draw_sym_apps, draw_sym_battery, draw_sym_bluetooth, draw_sym_bolt, draw_sym_chevron_left, draw_sym_chevron_right, draw_sym_desktop, draw_sym_display, draw_sym_doc, draw_sym_download, draw_sym_grid, draw_sym_list, draw_sym_media_next, draw_sym_media_pause, draw_sym_media_play, draw_sym_media_prev, draw_sym_palette, draw_sym_refresh, draw_sym_search_sm, draw_sym_sliders, draw_sym_sound, draw_sym_sound_muted, draw_sym_spinner, draw_sym_trash, draw_sym_wifi, draw_sym_wifi_off, draw_tactile_slider, draw_win_exe_icon, fill_aa_circle, fill_bottom_rounded_rect, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass, fill_vibrancy_glass_left_rounded, slider_pct_for_track, synthesize_wallpaper_preset};
 #[cfg(test)]
 use crate::gfx::{synthesize_light_wallpaper, synthesize_silk_wallpaper};
 use crate::text::{FontKind, TextEngine};
@@ -111,9 +94,24 @@ struct StoreCatalogEntry {
     is_win_exe: bool,
     download_url: Option<&'static str>,
     download_filename: Option<&'static str>,
+    direct_bottle_url: bool,
 }
 
-const STORE_CATALOG: [StoreCatalogEntry; 9] = [
+const STORE_CATALOG: [StoreCatalogEntry; 14] = [
+    StoreCatalogEntry {
+        name: "Visual Studio Code",
+        desc: "Official Microsoft code editor, IntelliSense & extensions (Bottle x64)",
+        category: "Developer",
+        size: "250 MB",
+        version: "1.99",
+        icon_app: AppId::ForgeIde,
+        app_idx: None,
+        launch_cmd: "code",
+        is_win_exe: true,
+        download_url: Some("https://code.visualstudio.com/sha/download?build=stable&os=win32-x64-user"),
+        download_filename: Some("VSCodeUserSetup-x64.exe"),
+        direct_bottle_url: true,
+    },
     StoreCatalogEntry {
         name: "7-Zip",
         desc: "High-ratio .7z/.zip archiver & file manager (Bottle x64)",
@@ -126,6 +124,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: true,
         download_url: Some("https://www.7-zip.org/a/7z2501-x64.exe"),
         download_filename: Some("7z2501-x64.exe"),
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "PuTTY",
@@ -139,6 +138,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: true,
         download_url: Some("https://the.earth.li/~sgtatham/putty/latest/w64/putty.exe"),
         download_filename: Some("putty.exe"),
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "Notepad++",
@@ -152,6 +152,63 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: true,
         download_url: Some("https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.7/npp.8.7.7.Installer.x64.exe"),
         download_filename: Some("npp.8.7.7.Installer.x64.exe"),
+        direct_bottle_url: false,
+    },
+    StoreCatalogEntry {
+        name: "Git for Windows",
+        desc: "Distributed version control + Git Bash CLI (Bottle x64)",
+        category: "Developer",
+        size: "66 MB",
+        version: "2.48.1",
+        icon_app: AppId::ShellX,
+        app_idx: None,
+        launch_cmd: "git",
+        is_win_exe: true,
+        download_url: Some("https://github.com/git-for-windows/git/releases/download/v2.48.1.windows.1/Git-2.48.1-64-bit.exe"),
+        download_filename: Some("Git-2.48.1-64-bit.exe"),
+        direct_bottle_url: true,
+    },
+    StoreCatalogEntry {
+        name: "Python 3.13",
+        desc: "Official Python 3 runtime, pip & IDLE (Bottle x64)",
+        category: "Developer",
+        size: "27 MB",
+        version: "3.13.2",
+        icon_app: AppId::ForgeIde,
+        app_idx: None,
+        launch_cmd: "python",
+        is_win_exe: true,
+        download_url: Some("https://www.python.org/ftp/python/3.13.2/python-3.13.2-amd64.exe"),
+        download_filename: Some("python-3.13.2-amd64.exe"),
+        direct_bottle_url: true,
+    },
+    StoreCatalogEntry {
+        name: "VLC Media Player",
+        desc: "Open-source multimedia player for any codec (Bottle x64)",
+        category: "Windows",
+        size: "42 MB",
+        version: "3.0.21",
+        icon_app: AppId::SonataAudio,
+        app_idx: None,
+        launch_cmd: "vlc",
+        is_win_exe: true,
+        download_url: Some("https://get.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.exe"),
+        download_filename: Some("vlc-3.0.21-win64.exe"),
+        direct_bottle_url: true,
+    },
+    StoreCatalogEntry {
+        name: "Firefox",
+        desc: "Mozilla Gecko browser for Windows (Bottle x64)",
+        category: "Windows",
+        size: "65 MB",
+        version: "136.0",
+        icon_app: AppId::NavisBrowser,
+        app_idx: None,
+        launch_cmd: "firefox",
+        is_win_exe: true,
+        download_url: Some("https://download.mozilla.org/?product=firefox-latest-ssl&os=win64&lang=en-US"),
+        download_filename: Some("Firefox-Setup-x64.exe"),
+        direct_bottle_url: true,
     },
     StoreCatalogEntry {
         name: "Everything",
@@ -165,6 +222,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: true,
         download_url: Some("https://www.voidtools.com/Everything-1.4.1.1026.x64-Setup.exe"),
         download_filename: Some("Everything-1.4.1.1026.x64-Setup.exe"),
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "Rufus",
@@ -178,6 +236,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: true,
         download_url: Some("https://github.com/pbatard/rufus/releases/download/v4.6/rufus-4.6p.exe"),
         download_filename: Some("rufus-4.6p.exe"),
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "Bottles",
@@ -191,6 +250,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: false,
         download_url: None,
         download_filename: None,
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "Activity",
@@ -204,6 +264,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: false,
         download_url: None,
         download_filename: None,
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "Neovim",
@@ -217,6 +278,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: false,
         download_url: None,
         download_filename: None,
+        direct_bottle_url: false,
     },
     StoreCatalogEntry {
         name: "Ripgrep",
@@ -230,6 +292,7 @@ const STORE_CATALOG: [StoreCatalogEntry; 9] = [
         is_win_exe: false,
         download_url: None,
         download_filename: None,
+        direct_bottle_url: false,
     },
 ];
 
@@ -401,7 +464,9 @@ enum UpdateCheckState {
 enum PulseKind {
     App(usize),
     Atrium,
-    File(&'static str),
+    File(u32, String),
+    Note(usize),
+    BottleApp(String),
     Calc(String),
     CheckUpdates,
     Lock,
@@ -424,13 +489,32 @@ struct SingleThread<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SingleThread<T> {}
 
 static STATE: SingleThread<Option<Desktop>> = SingleThread(UnsafeCell::new(None));
-static FB: SingleThread<[u8; FB_LEN]> = SingleThread(UnsafeCell::new([0u8; FB_LEN]));
-static WIN_SCRATCH: SingleThread<[u8; FB_LEN]> = SingleThread(UnsafeCell::new([0u8; FB_LEN]));
-static WALLPAPER_BG: SingleThread<[u8; FB_LEN]> = SingleThread(UnsafeCell::new([0u8; FB_LEN]));
-static WALLPAPER_BLUR: SingleThread<[u8; FB_LEN]> = SingleThread(UnsafeCell::new([0u8; FB_LEN]));
+static FB: SingleThread<Vec<u8>> = SingleThread(UnsafeCell::new(Vec::new()));
+static WIN_SCRATCH: SingleThread<Vec<u8>> = SingleThread(UnsafeCell::new(Vec::new()));
+static WALLPAPER_BG: SingleThread<Vec<u8>> = SingleThread(UnsafeCell::new(Vec::new()));
+static WALLPAPER_BLUR: SingleThread<Vec<u8>> = SingleThread(UnsafeCell::new(Vec::new()));
 static ICON_ATLAS: SingleThread<[u8; ICON_ATLAS_LEN]> =
     SingleThread(UnsafeCell::new([0u8; ICON_ATLAS_LEN]));
 static ICON_ATLAS_READY: SingleThread<bool> = SingleThread(UnsafeCell::new(false));
+
+fn ensure_fb_buffers() {
+    let need = crate::gfx::fb_len();
+    // SAFETY: single-threaded wasm32 / test execution.
+    unsafe {
+        let fb = &mut *FB.0.get();
+        if fb.len() != need {
+            fb.resize(need, 0);
+        }
+        let bg = &mut *WALLPAPER_BG.0.get();
+        if bg.len() != need {
+            bg.resize(need, 0);
+        }
+        let blur = &mut *WALLPAPER_BLUR.0.get();
+        if blur.len() != need {
+            blur.resize(need, 0);
+        }
+    }
+}
 
 // macOS Sequoia + Windows 11 Fluent Calm Dark Palette (Single Accent: #0A84FF)
 const GOLD: u32 = 0x0A84FF;
@@ -733,6 +817,22 @@ struct Desktop {
     atlas_asset_kind: u8,
     a11y_announce: String,
     state_dirty: bool,
+    frame_dirty: bool,
+    last_frame_presented: bool,
+    last_clock_tick_bucket: u64,
+    last_wp_key: Option<(usize, usize, usize)>,
+    pending_bottle_url: String,
+    pending_bottle_url_name: String,
+    pending_cancel_dl_url: String,
+    export_file_name: String,
+    export_file_data: Vec<u8>,
+    alt_tab_held: bool,
+    key_mods: u32,
+    orb_search: String,
+    #[allow(dead_code)]
+    orb_search_focused: bool,
+    notif_history: Vec<(String, String)>,
+    dnd_enabled: bool,
 }
 
 impl Desktop {
@@ -766,6 +866,13 @@ impl Desktop {
         let wp = wp_idx % OS_THEMES.len();
         self.design.wallpaper_idx = wp;
         self.settings_app.store.wallpaper_idx = wp;
+        ensure_fb_buffers();
+        let key = (wp, crate::gfx::phys_w(), crate::gfx::phys_h());
+        if self.last_wp_key == Some(key) {
+            return;
+        }
+        self.last_wp_key = Some(key);
+        self.frame_dirty = true;
         // SAFETY: single-threaded wasm32 / unit test execution.
         let bg = unsafe { &mut *WALLPAPER_BG.0.get() };
         let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
@@ -1092,7 +1199,7 @@ impl Desktop {
             orb_tab: 0,
             orb_cat_filter: 0,
             orb_scroll: 0,
-            alchemy_installed: [false, false, false, false, false, true, true, true, false],
+            alchemy_installed: [false, false, false, false, false, false, false, false, false, false, true, true, true, false],
             pending_store_dl_url: String::new(),
             pending_store_dl_name: String::new(),
             store_dl_active_idx: None,
@@ -1147,6 +1254,21 @@ impl Desktop {
             atlas_asset_kind: 0,
             a11y_announce: String::new(),
             state_dirty: false,
+            frame_dirty: true,
+            last_frame_presented: true,
+            last_clock_tick_bucket: u64::MAX,
+            last_wp_key: None,
+            pending_bottle_url: String::new(),
+            pending_bottle_url_name: String::new(),
+            pending_cancel_dl_url: String::new(),
+            export_file_name: String::new(),
+            export_file_data: Vec::new(),
+            alt_tab_held: false,
+            key_mods: 0,
+            orb_search: String::new(),
+            orb_search_focused: false,
+            notif_history: Vec::new(),
+            dnd_enabled: false,
         }
     }
 
@@ -1254,17 +1376,17 @@ impl Desktop {
             DockStyle::Compact => 6,
             _ => 12,
         };
-        let dock_y = (HEIGHT as i32) - dock_h - bottom_margin;
+        let dock_y = (crate::gfx::view_h() as i32) - dock_h - bottom_margin;
         match self.design.dock_style {
             DockStyle::SplitPill => {
                 let util_w = 148;
                 let gap = 10;
                 let total_w = util_w + gap + app_w;
-                let start_x = (WIDTH as i32 - total_w) / 2;
+                let start_x = (crate::gfx::view_w() as i32 - total_w) / 2;
                 (Some((start_x, dock_y, util_w, dock_h)), (start_x + util_w + gap, dock_y, app_w, dock_h))
             }
             _ => {
-                let app_x = (WIDTH as i32 - app_w) / 2;
+                let app_x = (crate::gfx::view_w() as i32 - app_w) / 2;
                 (None, (app_x, dock_y, app_w, dock_h))
             }
         }
@@ -1303,12 +1425,12 @@ impl Desktop {
         } else if let Some(atrium_s) = items.iter().position(|it| matches!(it, DockItem::Atrium)) {
             centers.get(atrium_s).copied().unwrap_or(dock_x + 40) as f32
         } else {
-            (WIDTH as f32) * 0.5
+            (crate::gfx::view_w() as f32) * 0.5
         };
         let cy = if self.design.dock_auto_hide && self.dock_reveal < 0.25 {
-            (HEIGHT as f32) - 6.0
+            (crate::gfx::view_h() as f32) - 6.0
         } else {
-            ((dock_y + dock_h / 2) as f32).min((HEIGHT as f32) - 6.0)
+            ((dock_y + dock_h / 2) as f32).min((crate::gfx::view_h() as f32) - 6.0)
         };
         (slot, cx, cy)
     }
@@ -1652,7 +1774,7 @@ impl Desktop {
         let shown = format!("{}{}", self.rename_buf, self.rename_ext);
         let text_w = self.text.measure(FontKind::SansSemiBold, 11, &shown);
         let edit_w = (text_w + 18).clamp(84, 176);
-        let ex = (cell_x + (cell_w - edit_w) / 2).clamp(8, WIDTH as i32 - edit_w - 8);
+        let ex = (cell_x + (cell_w - edit_w) / 2).clamp(8, crate::gfx::view_w() as i32 - edit_w - 8);
         (ex..=ex + edit_w).contains(&x) && (ly - 4..=ly + 22).contains(&y)
     }
 
@@ -2037,10 +2159,14 @@ impl Desktop {
     }
 
     fn raise_wine(&mut self) {
+        if self.wine_ui.runner_minimized && self.wine_ui.runner_is_alive() {
+            self.wine_ui.restore_runner();
+        }
         self.z_counter += 1;
         self.wine_z = self.z_counter;
         self.desktop_focused = false;
         self.atrium_open = false;
+        self.frame_dirty = true;
     }
 
     fn wine_is_topmost(&self) -> bool {
@@ -2049,12 +2175,13 @@ impl Desktop {
     }
 
     fn wm_work_bounds(&self) -> (i32, i32) {
+        let vh = crate::gfx::view_h() as i32;
         let min_y = if self.design.topbar_style == TopBarStyle::FloatingPills { 42 } else { 32 };
         let dock_top = if self.design.dock_auto_hide {
-            HEIGHT as i32 - 12
+            vh - 12
         } else {
             let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
-            dock_y.clamp(580, HEIGHT as i32 - 16)
+            dock_y.clamp((vh - 160).max(240), (vh - 16).max(240))
         };
         (min_y, dock_top)
     }
@@ -2105,13 +2232,13 @@ impl Desktop {
         let to = if w.maximized {
             w.maximized = false;
             let (px, py, pw, ph) = w.prev_rect;
-            (px.clamp(12, (WIDTH as i32 - pw - 12).max(12)), py.max(min_y), pw, ph)
+            (px.clamp(12, (crate::gfx::view_w() as i32 - pw - 12).max(12)), py.max(min_y), pw, ph)
         } else {
             if !in_flight {
                 w.prev_rect = from;
             }
             w.maximized = true;
-            (20, min_y, WIDTH as i32 - 40, max_h)
+            (20, min_y, crate::gfx::view_w() as i32 - 40, max_h)
         };
         let is_atlas = w.app == AppId::NavisBrowser;
         self.rect_anims.retain(|a| a.app_idx != idx);
@@ -2158,26 +2285,28 @@ impl Desktop {
         }
 
         if was_hidden {
-            let (slot_opt, dock_cx, dock_cy) = self.dock_slot_and_center(idx);
+            let (slot_opt, _dock_cx, _dock_cy) = self.dock_slot_and_center(idx);
             if let Some(slot) = slot_opt {
                 self.trigger_dock_hop(slot, 1);
             }
-            let w = &self.windows[idx];
-            let rect = (w.x, w.y, w.w, w.h);
             self.win_anims.retain(|a| a.app_idx != idx);
-            self.win_anims.push(WinAnim {
-                app_idx: idx,
-                kind: WinAnimKind::OpenFromDock,
-                rect,
-                dock_cx,
-                dock_cy,
-                elapsed_ms: 0,
-                duration_ms: 280,
-                snap_w: 0,
-                snap_h: 0,
-                snap: Vec::new(),
-                dock_impact_fired: true,
-            });
+            // Zero-alloc snappy 105ms spring-pop open (0ms when reduced_motion is active — NO 2.7 MB scratch stall!)
+            if !self.design.reduced_motion {
+                let w = &self.windows[idx];
+                let to = (w.x, w.y, w.w, w.h);
+                let inset_w = (w.w / 24).clamp(8, 28);
+                let inset_h = (w.h / 24).clamp(8, 22);
+                let from = (w.x + inset_w, w.y + inset_h + 12, (w.w - inset_w * 2).max(160), (w.h - inset_h * 2).max(120));
+                self.rect_anims.retain(|a| a.app_idx != idx);
+                self.rect_anims.push(RectAnim {
+                    app_idx: idx,
+                    from,
+                    to,
+                    elapsed_ms: 0,
+                    duration_ms: 105,
+                });
+            }
+            self.frame_dirty = true;
         }
     }
 
@@ -2195,27 +2324,30 @@ impl Desktop {
         self.win_anims.retain(|a| a.app_idx != idx);
         self.windows[idx].open = false;
         self.windows[idx].minimized = false;
+        self.frame_dirty = true;
         if !DOCK_PINNED_APPS.contains(&idx) {
             self.closing_dock_icons.retain(|c| c.app_idx != idx);
             self.closing_dock_icons.push(ClosingDockIcon {
                 app_idx: idx,
                 elapsed_ms: 0,
-                duration_ms: 380,
+                duration_ms: 180,
             });
         }
-        self.win_anims.push(WinAnim {
-            app_idx: idx,
-            kind: WinAnimKind::CloseToDock,
-            rect,
-            dock_cx,
-            dock_cy,
-            elapsed_ms: 0,
-            duration_ms: 280,
-            snap_w: 0,
-            snap_h: 0,
-            snap: Vec::new(),
-            dock_impact_fired: false,
-        });
+        if !self.design.reduced_motion {
+            self.win_anims.push(WinAnim {
+                app_idx: idx,
+                kind: WinAnimKind::CloseToDock,
+                rect,
+                dock_cx,
+                dock_cy,
+                elapsed_ms: 0,
+                duration_ms: 140,
+                snap_w: 0,
+                snap_h: 0,
+                snap: Vec::new(),
+                dock_impact_fired: false,
+            });
+        }
     }
 
     fn minimize_window_animated(&mut self, idx: usize) {
@@ -2232,19 +2364,22 @@ impl Desktop {
         self.win_anims.retain(|a| a.app_idx != idx);
         self.windows[idx].open = false;
         self.windows[idx].minimized = true;
-        self.win_anims.push(WinAnim {
-            app_idx: idx,
-            kind: WinAnimKind::MinimizeGenie,
-            rect,
-            dock_cx,
-            dock_cy,
-            elapsed_ms: 0,
-            duration_ms: 340,
-            snap_w: 0,
-            snap_h: 0,
-            snap: Vec::new(),
-            dock_impact_fired: false,
-        });
+        self.frame_dirty = true;
+        if !self.design.reduced_motion {
+            self.win_anims.push(WinAnim {
+                app_idx: idx,
+                kind: WinAnimKind::MinimizeGenie,
+                rect,
+                dock_cx,
+                dock_cy,
+                elapsed_ms: 0,
+                duration_ms: 150,
+                snap_w: 0,
+                snap_h: 0,
+                snap: Vec::new(),
+                dock_impact_fired: false,
+            });
+        }
     }
 
     fn sorted_open_indices(&self) -> Vec<usize> {
@@ -2264,10 +2399,17 @@ impl Desktop {
     }
 
     fn toast(&mut self, msg: &str) {
-        self.toast_text = msg.to_string();
-        self.toast_ttl_ms = 2600;
-        self.toast_total_ms = 2600;
+        let (hrs, mins, _, _) = self.live_clock_hm_wday();
+        let ts = format!("{hrs:02}:{mins:02}");
+        self.notif_history.insert(0, (ts, msg.to_string()));
+        self.notif_history.truncate(32);
+        if !self.dnd_enabled {
+            self.toast_text = msg.to_string();
+            self.toast_ttl_ms = 2600;
+            self.toast_total_ms = 2600;
+        }
         self.a11y_announce = msg.to_string();
+        self.frame_dirty = true;
     }
 
     /// Rebuilds live `activity_procs` dynamically from running OS windows, live Atlas tabs, and live WineBridge processes!
@@ -2393,15 +2535,15 @@ impl Desktop {
             }
             if sw.w < 820 {
                 sw.w = 820;
-                sw.x = ((WIDTH as i32) - sw.w) / 2;
+                sw.x = ((crate::gfx::view_w() as i32) - sw.w) / 2;
             }
             self.toast("Split btop++ Oscilloscope enabled");
         } else {
             if let Some((orig_x, orig_w)) = self.shell_pre_split_rect.take()
                 && !sw.maximized
             {
-                sw.w = orig_w.clamp(480, WIDTH as i32 - 24);
-                sw.x = orig_x.clamp(12, WIDTH as i32 - sw.w - 12);
+                sw.w = orig_w.clamp(480, crate::gfx::view_w() as i32 - 24);
+                sw.x = orig_x.clamp(12, crate::gfx::view_w() as i32 - sw.w - 12);
             }
             self.toast("Single Terminal pane restored");
         }
@@ -2479,14 +2621,22 @@ impl Desktop {
     }
 
     fn orb_discover_indices(&self) -> Vec<usize> {
+        let q = self.orb_search.trim();
         STORE_CATALOG
             .iter()
             .enumerate()
-            .filter(|(_, entry)| match self.orb_cat_filter {
-                1 => entry.category == "Windows",
-                2 => entry.category == "Utilities",
-                3 => entry.category == "Developer",
-                _ => true,
+            .filter(|(_, entry)| {
+                let cat_ok = match self.orb_cat_filter {
+                    1 => entry.category == "Windows",
+                    2 => entry.category == "Utilities",
+                    3 => entry.category == "Developer",
+                    _ => true,
+                };
+                cat_ok
+                    && (q.is_empty()
+                        || crate::text_input::tr_contains_ci(entry.name, q)
+                        || crate::text_input::tr_contains_ci(entry.desc, q)
+                        || crate::text_input::tr_contains_ci(entry.category, q))
             })
             .map(|(i, _)| i)
             .collect()
@@ -2538,6 +2688,21 @@ impl Desktop {
             }
             if self.store_dl_active_idx == Some(pi) {
                 self.toast(&format!("{} is already downloading ({}%)", entry.name, self.store_dl_pct));
+                return;
+            }
+            if entry.direct_bottle_url {
+                // Zero-RAM server-side Bottle URL streaming (handles 250 MiB VS Code & large setups!)
+                self.pending_bottle_url = url.to_string();
+                self.pending_bottle_url_name = fname.to_string();
+                self.alchemy_installed[pi] = true;
+                self.state_dirty = true;
+                self.wine_ui.open_remote_url_runner(entry.name, fname);
+                self.raise_wine();
+                self.toast(&format!(
+                    "Streaming {} ({}) straight into Wine64 Bottle...",
+                    entry.name, entry.size
+                ));
+                self.a11y_announce = format!("Streaming {} into Wine64 Bottle", entry.name);
                 return;
             }
             self.pending_store_dl_url = url.to_string();
@@ -2692,7 +2857,7 @@ impl Desktop {
         let mode_lbl = self.design.mode.label_i18n(self.locale == 1);
         let th_w = (22 + self.text.measure(FontKind::SansSemiBold, 10, mode_lbl) + 10).clamp(56, 110);
         let floating = self.design.topbar_style == TopBarStyle::FloatingPills;
-        let right_edge = if floating { WIDTH as i32 - 10 } else { WIDTH as i32 - 8 };
+        let right_edge = if floating { crate::gfx::view_w() as i32 - 10 } else { crate::gfx::view_w() as i32 - 8 };
 
         let clk_x = right_edge - 12 - clk_w;
         let cc_x = clk_x - 32;
@@ -2887,6 +3052,31 @@ impl Desktop {
             self.clipboard_out = clip.clone();
             self.clipboard.copy("Files", ClipboardPayload::Text(clip));
         }
+        if let Some((ename, edata)) = act.export_host_file {
+            self.export_file_name = ename;
+            self.export_file_data = edata;
+        }
+    }
+
+    fn apply_atlas_action(&mut self, act: crate::apps::atlas_ui::AtlasAction) {
+        if let Some(clip) = act.copy_text {
+            self.clipboard_out = clip.clone();
+            self.clipboard.copy("Atlas", ClipboardPayload::Text(clip));
+        }
+        if let Some(exe) = act.launch_wine_exe {
+            let _ = self.launch_win_program_by_query(&exe);
+        }
+        if act.open_files_dir.is_some() {
+            let dl_id = self.files_app.engine.downloads_id;
+            self.files_app.open_folder_direct(dl_id);
+            self.focus_window(AppId::Vault as usize);
+        }
+        if let Some(cancel_u) = act.cancel_download_url {
+            self.pending_cancel_dl_url = cancel_u;
+        }
+        if let Some(msg) = act.toast {
+            self.toast(&msg);
+        }
     }
 
     fn open_remote_ssh_tab(&mut self, mount_id: u32, remote_dir: &str) {
@@ -3077,7 +3267,74 @@ impl Desktop {
     }
 
     fn exec_shell(&mut self, raw: &str) {
-        let full_cmd = raw.trim();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Support `cmd1 && cmd2` and `cmd1 ; cmd2` chaining outside expression evaluators (`js`/`calc`/`omni`)
+        let t_low = trimmed.to_ascii_lowercase();
+        let is_expr = t_low.starts_with("js ") || t_low.starts_with("calc ") || t_low.starts_with("omni ");
+        if !is_expr && (trimmed.contains("&&") || trimmed.contains(';')) {
+            let mut cur = String::new();
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut segs: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\'' && !in_dq {
+                    in_sq = !in_sq;
+                    cur.push(c);
+                } else if c == '"' && !in_sq {
+                    in_dq = !in_dq;
+                    cur.push(c);
+                } else if !in_sq && !in_dq && c == ';' {
+                    if !cur.trim().is_empty() {
+                        segs.push(cur.trim().to_string());
+                    }
+                    cur.clear();
+                } else if !in_sq && !in_dq && c == '&' && i + 1 < chars.len() && chars[i + 1] == '&' {
+                    if !cur.trim().is_empty() {
+                        segs.push(cur.trim().to_string());
+                    }
+                    cur.clear();
+                    i += 1;
+                } else {
+                    cur.push(c);
+                }
+                i += 1;
+            }
+            if !cur.trim().is_empty() {
+                segs.push(cur.trim().to_string());
+            }
+            if segs.len() > 1 {
+                for seg in segs {
+                    self.exec_shell_single(&seg);
+                }
+                return;
+            }
+        }
+        self.exec_shell_single(trimmed);
+    }
+
+    fn exec_shell_single(&mut self, raw: &str) {
+        // Basic `$HOME` / `$USER` / `$SHELL` / `$PWD` expansion
+        let cwd_cur = self.shell_tabs[self.active_shell_tab].cwd.replace('~', "/Users/mohamed");
+        let expanded = raw
+            .replace("$HOME", "/Users/mohamed")
+            .replace("$USER", "mohamed")
+            .replace("$SHELL", "/bin/aqsh")
+            .replace("$PWD", &cwd_cur);
+        // Optional simple pipe stage (`cmd | grep pat`, `cmd | head`, `cmd | tail`, `cmd | wc`)
+        let (main_part, pipe_stage): (String, Option<String>) = if !expanded.to_ascii_lowercase().starts_with("js ")
+            && let Some(pidx) = expanded.find(" | ")
+        {
+            (expanded[..pidx].trim().to_string(), Some(expanded[pidx + 3..].trim().to_string()))
+        } else {
+            (expanded.trim().to_string(), None)
+        };
+        let full_cmd = main_part.as_str();
         if full_cmd.is_empty() {
             return;
         }
@@ -3200,13 +3457,17 @@ impl Desktop {
                 lines.push(("Ammqr OS v1.0.0 x86_64 Framekernel (0 unsafe / 29 files · 72/72 gates)".into(), INK));
             }
             "date" => {
-                let elapsed_secs = self.tick_ms.saturating_sub(self.clock_sync_tick_ms) / 1000;
-                let total_secs = (self.clock_hour as u64) * 3600 + (self.clock_min as u64) * 60 + (self.clock_sec as u64) + elapsed_secs;
-                let tod = total_secs % 86_400;
-                let hrs = (tod / 3600) % 24;
-                let mins = (tod % 3600) / 60;
-                let secs = tod % 60;
-                lines.push((format!("UTC+00 {hrs:02}:{mins:02}:{secs:02} · Ammqr Monotonic {}ms", self.tick_ms), INK));
+                let (hrs, mins, secs, wday) = self.live_clock_hm_wday();
+                let off = self.host_utc_offset_min;
+                let sign = if off >= 0 { '+' } else { '-' };
+                let oh = off.abs() / 60;
+                let om = off.abs() % 60;
+                let date_part = if let Some((y, m, d)) = self.host_date {
+                    format!("{wday} {y:04}-{m:02}-{d:02}")
+                } else {
+                    wday.to_string()
+                };
+                lines.push((format!("{date_part} {hrs:02}:{mins:02}:{secs:02} UTC{sign}{oh:02}:{om:02}"), INK));
             }
             "env" => {
                 let theme_v = if self.light_mode { "glacier-light" } else { "glacier-dark" };
@@ -3215,8 +3476,9 @@ impl Desktop {
             }
             "history" => {
                 let hist = self.shell_tabs[self.active_shell_tab].history.clone();
-                for (hi, hcmd) in hist.iter().rev().take(6).rev().enumerate() {
-                    lines.push((format!("{:3}  {hcmd}", hi + 1), INK));
+                let start = hist.len().saturating_sub(32);
+                for (hi, hcmd) in hist[start..].iter().enumerate() {
+                    lines.push((format!("{:3}  {hcmd}", start + hi + 1), INK));
                 }
             }
             "neofetch" => {
@@ -3233,9 +3495,9 @@ impl Desktop {
                 let dir_id = self.resolve_shell_cwd_node();
                 let children = self.files_app.engine.children_sorted(dir_id, ammqr_core::files_engine::SortColumn::Name, true);
                 lines.push((self.shell_tabs[self.active_shell_tab].cwd.clone(), AZURE));
-                for (ci, cid) in children.iter().take(6).enumerate() {
+                for (ci, cid) in children.iter().take(32).enumerate() {
                     if let Some(n) = self.files_app.engine.nodes.get(cid) {
-                        let branch = if ci + 1 == children.len().min(6) { "`-- " } else { "|-- " };
+                        let branch = if ci + 1 == children.len().min(32) { "`-- " } else { "|-- " };
                         let suffix = if n.is_dir() { "/" } else { "" };
                         lines.push((format!("{branch}{}{suffix}", n.name), if n.is_dir() { AZURE } else { INK }));
                     }
@@ -3266,7 +3528,7 @@ impl Desktop {
                     true,
                 );
                 let mut names = Vec::new();
-                for cid in children.iter().take(12) {
+                for cid in &children {
                     if let Some(n) = self.files_app.engine.nodes.get(cid) {
                         if n.is_dir() {
                             names.push(format!("{}/", n.name));
@@ -3433,7 +3695,15 @@ impl Desktop {
                     lines.push((format!("Created folder '{dname}/' (live synced with Files)"), VERDIGRIS));
                     self.toast(&format!("Created folder “{dname}”"));
                 } else if let Some(msg) = cmd.strip_prefix("echo ") {
-                    lines.push((msg.to_string(), INK));
+                    let unq = msg.trim();
+                    let out_s = if (unq.starts_with('"') && unq.ends_with('"') && unq.len() >= 2)
+                        || (unq.starts_with('\'') && unq.ends_with('\'') && unq.len() >= 2)
+                    {
+                        &unq[1..unq.len() - 1]
+                    } else {
+                        msg
+                    };
+                    lines.push((out_s.to_string(), INK));
                 } else if let Some(expr) = cmd.strip_prefix("js ").map(str::trim).filter(|s| !s.is_empty()) {
                     let dom = &mut self.atlas_app.engine.current_mut().dom;
                     let out = self.atlas_app.eco.js_v2.eval_console(expr, dom);
@@ -3456,11 +3726,12 @@ impl Desktop {
                     self.snap_window(AppId::ShellX as usize, s);
                     lines.push((format!("Snapped Terminal -> {side}"), AZURE));
                 } else if let Some(fname) = cmd.strip_prefix("cat ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let fname = fname.trim_matches('"').trim_matches('\'');
                     if let Some(node) = self.find_vfs_file_by_name(fname) {
                         let txt = node.content_text();
                         let mut count = 0;
-                        for ln in txt.lines().take(5) {
-                            lines.push((ln.chars().take(74).collect(), INK));
+                        for ln in txt.lines().take(64) {
+                            lines.push((ln.chars().take(120).collect(), INK));
                             count += 1;
                         }
                         if count == 0 {
@@ -3469,27 +3740,41 @@ impl Desktop {
                     } else {
                         lines.push((format!("cat: {fname}: No such file in VFS"), CRIMSON));
                     }
-                } else if let Some(fname) = cmd.strip_prefix("head ").map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(node) = self.find_vfs_file_by_name(fname) {
-                        for ln in node.content_text().lines().take(3) {
-                            lines.push((ln.chars().take(74).collect(), INK));
+                } else if let Some(rest) = cmd.strip_prefix("head ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n_lines, fname) = if let Some(after) = rest.strip_prefix("-n ") {
+                        let mut sp = after.trim().splitn(2, ' ');
+                        let n = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(15).clamp(1, 64);
+                        (n, sp.next().map(str::trim).unwrap_or(""))
+                    } else {
+                        (15, rest)
+                    };
+                    if let Some(node) = self.find_vfs_file_by_name(fname.trim_matches('"')) {
+                        for ln in node.content_text().lines().take(n_lines) {
+                            lines.push((ln.chars().take(120).collect(), INK));
                         }
                     } else {
                         lines.push((format!("head: {fname}: No such file"), CRIMSON));
                     }
-                } else if let Some(fname) = cmd.strip_prefix("tail ").map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(node) = self.find_vfs_file_by_name(fname) {
+                } else if let Some(rest) = cmd.strip_prefix("tail ").map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n_lines, fname) = if let Some(after) = rest.strip_prefix("-n ") {
+                        let mut sp = after.trim().splitn(2, ' ');
+                        let n = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(15).clamp(1, 64);
+                        (n, sp.next().map(str::trim).unwrap_or(""))
+                    } else {
+                        (15, rest)
+                    };
+                    if let Some(node) = self.find_vfs_file_by_name(fname.trim_matches('"')) {
                         let txt = node.content_text();
                         let all: Vec<&str> = txt.lines().collect();
-                        let start = all.len().saturating_sub(3);
+                        let start = all.len().saturating_sub(n_lines);
                         for ln in &all[start..] {
-                            lines.push((ln.chars().take(74).collect(), INK));
+                            lines.push((ln.chars().take(120).collect(), INK));
                         }
                     } else {
                         lines.push((format!("tail: {fname}: No such file"), CRIMSON));
                     }
                 } else if let Some(fname) = cmd.strip_prefix("wc ").map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(node) = self.find_vfs_file_by_name(fname) {
+                    if let Some(node) = self.find_vfs_file_by_name(fname.trim_matches('"')) {
                         let txt = node.content_text();
                         let lc = txt.lines().count();
                         let wc = txt.split_whitespace().count();
@@ -3499,16 +3784,15 @@ impl Desktop {
                     }
                 } else if let Some(rest) = cmd.strip_prefix("grep ").map(str::trim).filter(|s| !s.is_empty()) {
                     let mut sp = rest.splitn(2, ' ');
-                    let pat = sp.next().unwrap_or("");
-                    let fname = sp.next().map(str::trim).unwrap_or("");
+                    let pat = sp.next().unwrap_or("").trim_matches('"').trim_matches('\'');
+                    let fname = sp.next().map(str::trim).unwrap_or("").trim_matches('"');
                     if let Some(node) = self.find_vfs_file_by_name(fname) {
-                        let pat_low = pat.to_ascii_lowercase();
                         let mut hits = 0usize;
                         for (li, ln) in node.content_text().lines().enumerate() {
-                            if ln.to_ascii_lowercase().contains(&pat_low) {
-                                lines.push((format!("{}: {}", li + 1, ln.chars().take(68).collect::<String>()), VERDIGRIS));
+                            if crate::text_input::tr_contains_ci(ln, pat) {
+                                lines.push((format!("{}: {}", li + 1, ln.chars().take(112).collect::<String>()), VERDIGRIS));
                                 hits += 1;
-                                if hits >= 4 { break; }
+                                if hits >= 48 { break; }
                             }
                         }
                         if hits == 0 {
@@ -3518,15 +3802,15 @@ impl Desktop {
                         lines.push(("Usage: grep <pattern> <filename>".into(), MUTED));
                     }
                 } else if let Some(q) = cmd.strip_prefix("find ").map(str::trim).filter(|s| !s.is_empty()) {
-                    let ql = q.to_ascii_lowercase();
+                    let q = q.trim_matches('"').trim_matches('\'');
                     let matches: Vec<String> = self
                         .files_app
                         .engine
                         .nodes
                         .values()
-                        .filter(|n| n.trashed_from.is_none() && n.name.to_ascii_lowercase().contains(&ql))
-                        .take(5)
-                        .map(|n| format!("~/{} ({})", n.name, n.kind.label()))
+                        .filter(|n| n.trashed_from.is_none() && crate::text_input::tr_contains_ci(&n.name, q))
+                        .take(32)
+                        .map(|n| format!("{} ({})", self.files_app.engine.unix_path(n.id).replace("/Users/mohamed", "~"), n.kind.label()))
                         .collect();
                     if matches.is_empty() {
                         lines.push((format!("find: no match for '{q}'"), MUTED));
@@ -3615,7 +3899,7 @@ impl Desktop {
                     if children.is_empty() {
                         lines.push(("(empty folder)".into(), MUTED));
                     } else if long_fmt {
-                        for cid in children.iter().take(6) {
+                        for cid in children.iter().take(48) {
                             if let Some(n) = self.files_app.engine.nodes.get(cid) {
                                 let mode = if n.is_dir() { "drwxr-xr-x" } else { "-rw-r--r--" };
                                 let suffix = if n.is_dir() { "/" } else { "" };
@@ -3862,6 +4146,37 @@ impl Desktop {
             }
         }
 
+        // Optional simple pipe filter (`| grep pat`, `| head`, `| tail`, `| wc`)
+        if let Some(ref pcmd) = pipe_stage {
+            let ptrim = pcmd.trim();
+            if let Some(pat) = ptrim.strip_prefix("grep ").map(str::trim) {
+                let pat = pat.trim_matches('"').trim_matches('\'');
+                lines.retain(|(l, _)| crate::text_input::tr_contains_ci(l, pat));
+                if lines.is_empty() {
+                    lines.push((format!("(0 pipe matches for '{pat}')"), MUTED));
+                }
+            } else if ptrim == "wc" || ptrim == "wc -l" {
+                let n = lines.len();
+                let words: usize = lines.iter().map(|(l, _)| l.split_whitespace().count()).sum();
+                lines = vec![(format!("  {n} lines  {words} words"), VERDIGRIS)];
+            } else if ptrim == "head" || ptrim.starts_with("head ") {
+                let n = ptrim
+                    .strip_prefix("head -n ")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(10)
+                    .clamp(1, 64);
+                lines.truncate(n);
+            } else if ptrim == "tail" || ptrim.starts_with("tail ") {
+                let n = ptrim
+                    .strip_prefix("tail -n ")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(10)
+                    .clamp(1, 64);
+                let skip = lines.len().saturating_sub(n);
+                lines = lines.split_off(skip);
+            }
+        }
+
         // Apply `> file` / `>> file` redirection directly into the live Files VFS!
         if let Some((ref target_name, append)) = redirect_target {
             let mut body = lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n");
@@ -4003,6 +4318,9 @@ impl Desktop {
                 (if tr { "Görünüm Stüdyosu" } else { "Appearance Studio" }.into(), "", true, false),
                 (if tr { "Kurulum Stüdyosu" } else { "Make It Yours Studio" }.into(), "", true, false),
                 (if tr { "Ekranı Kilitle" } else { "Lock Screen" }.into(), "", true, true),
+                (if tr { "Uyku Modu" } else { "Sleep" }.into(), "", true, false),
+                (if tr { "Oturumu Yeniden Başlat" } else { "Restart Session" }.into(), "", true, false),
+                (if tr { "Bilgisayarı Kapat" } else { "Shut Down..." }.into(), "", true, false),
             ],
             0 => {
                 if top_app == Some(AppId::Vault) {
@@ -4089,10 +4407,10 @@ impl Desktop {
         }
         let (top_y, dock_top) = self.wm_work_bounds();
         let (min_w, min_h) = self.app_min_size(self.windows[idx].app);
-        let snap_h = (dock_top - top_y - 10).max(min_h).min(HEIGHT as i32 - top_y - 12);
-        let half_w = 620.max(min_w).min(WIDTH as i32 - 28);
+        let snap_h = (dock_top - top_y - 10).max(min_h).min(crate::gfx::view_h() as i32 - top_y - 12);
+        let half_w = 620.max(min_w).min(crate::gfx::view_w() as i32 - 28);
         let w = &mut self.windows[idx];
-        if !w.maximized && w.w < WIDTH as i32 - 60 {
+        if !w.maximized && w.w < crate::gfx::view_w() as i32 - 60 {
             w.prev_rect = (w.x, w.y, w.w, w.h);
         }
         w.open = true;
@@ -4107,14 +4425,14 @@ impl Desktop {
             }
             1 => {
                 w.w = half_w;
-                w.x = (WIDTH as i32 - half_w - 14).max(14);
+                w.x = (crate::gfx::view_w() as i32 - half_w - 14).max(14);
                 w.y = top_y;
                 w.h = snap_h;
             }
             _ => {
                 w.w = w.w.clamp(min_w, 1040);
                 w.h = w.h.clamp(min_h, snap_h);
-                w.x = (WIDTH as i32 - w.w) / 2;
+                w.x = (crate::gfx::view_w() as i32 - w.w) / 2;
                 w.y = ((dock_top - w.h + top_y) / 2).max(top_y);
             }
         }
@@ -4205,6 +4523,27 @@ impl Desktop {
             (4, 4) => {
                 self.lock_now();
             }
+            (4, 5) => {
+                self.lock_now();
+                self.toast(if self.locale == 1 { "Uyku moduna geçildi" } else { "Display entered Sleep" });
+            }
+            (4, 6) => {
+                for w in &mut self.windows {
+                    w.open = false;
+                    w.minimized = false;
+                }
+                self.wine_ui.close_all_windows();
+                self.toast(if self.locale == 1 { "Masaüstü oturumu yeniden başlatıldı" } else { "Desktop session restarted cleanly" });
+            }
+            (4, 7) => {
+                for w in &mut self.windows {
+                    w.open = false;
+                    w.minimized = false;
+                }
+                self.wine_ui.close_all_windows();
+                self.lock_now();
+                self.toast(if self.locale == 1 { "Sistem güvenli kapatma için kilitlendi" } else { "Workstation locked for shutdown" });
+            }
             (0, 0) => {
                 if top_app == Some(AppId::Vault) {
                     let cur_fid = self.files_app.active_folder_id(self.files_app.cur_tab().active_pane);
@@ -4213,7 +4552,7 @@ impl Desktop {
                     self.sync_desktop_from_files(None);
                 } else {
                     self.focus_window(AppId::ShellX as usize);
-                    if self.shell_tabs.len() < 3 {
+                    if self.shell_tabs.len() < 8 {
                         self.shell_tabs.push(ShellTab {
                             title: "aqsh".into(),
                             cwd: "~".into(),
@@ -4229,7 +4568,7 @@ impl Desktop {
                         self.active_shell_tab = self.shell_tabs.len() - 1;
                         self.toast("Opened new Terminal tab");
                     } else {
-                        self.toast("Terminal tab limit reached (3/3)");
+                        self.toast("Terminal tab limit reached (8/8)");
                     }
                 }
             }
@@ -4299,7 +4638,7 @@ impl Desktop {
                     self.terminal_split_btop = !self.terminal_split_btop;
                     if self.terminal_split_btop && self.windows[AppId::ShellX as usize].w < 820 {
                         self.windows[AppId::ShellX as usize].w = 820;
-                        self.windows[AppId::ShellX as usize].x = ((WIDTH as i32) - 820) / 2;
+                        self.windows[AppId::ShellX as usize].x = ((crate::gfx::view_w() as i32) - 820) / 2;
                     }
                 } else {
                     self.focus_window(AppId::Vault as usize);
@@ -4376,6 +4715,9 @@ impl Desktop {
         let copied = if let Some(top) = self.top_window_idx() {
             match self.windows[top].app {
                 AppId::Vault => {
+                    if let Some(msg) = self.files_app.copy_selected_to_file_clipboard(false) {
+                        self.toast(&msg);
+                    }
                     let sel = self.files_app.cur_tab().active().selected_ids.clone();
                     if !sel.is_empty() {
                         sel.iter()
@@ -4387,7 +4729,13 @@ impl Desktop {
                         self.files_app.engine.unix_path(fid)
                     }
                 }
-                AppId::NavisBrowser => self.atlas_app.engine.current().url.clone(),
+                AppId::NavisBrowser => {
+                    if self.atlas_app.url_bar_focused {
+                        self.atlas_app.url_bar_text.clone()
+                    } else {
+                        self.atlas_app.engine.current().url.clone()
+                    }
+                }
                 AppId::CodexNotes => self
                     .extra_apps
                     .prod
@@ -4434,17 +4782,100 @@ impl Desktop {
         if !copied.is_empty() {
             self.clipboard_out = copied.clone();
             self.clipboard.copy("Desktop", ClipboardPayload::Text(copied));
-            self.toast("Copied to clipboard");
+            if self.top_window_idx().map(|i| self.windows[i].app) != Some(AppId::Vault) {
+                self.toast("Copied to clipboard");
+            }
+        }
+    }
+
+    fn cut_focused_to_clipboard(&mut self) {
+        if self.pulse_open {
+            let cut = std::mem::take(&mut self.pulse_query);
+            if !cut.is_empty() {
+                self.clipboard_out = cut.clone();
+                self.clipboard.copy("Pulse", ClipboardPayload::Text(cut));
+                self.toast("Cut to clipboard");
+            }
+            return;
+        }
+        let Some(top) = self.top_window_idx() else {
+            return;
+        };
+        let cut = match self.windows[top].app {
+            AppId::Vault => {
+                if self.files_app.search_focused {
+                    std::mem::take(&mut self.files_app.search_query)
+                } else if self.files_app.renaming_node.is_some() {
+                    std::mem::take(&mut self.files_app.rename_stem_buf)
+                } else {
+                    if let Some(msg) = self.files_app.copy_selected_to_file_clipboard(true) {
+                        self.toast(&msg);
+                    }
+                    return;
+                }
+            }
+            AppId::NavisBrowser => {
+                if self.atlas_app.url_bar_focused {
+                    self.atlas_app.url_bar_select_all = false;
+                    std::mem::take(&mut self.atlas_app.url_bar_text)
+                } else if self.atlas_app.engine.find_open {
+                    std::mem::take(&mut self.atlas_app.engine.find_query)
+                } else {
+                    self.atlas_app.engine.current().url.clone()
+                }
+            }
+            AppId::CodexNotes => {
+                self.state_dirty = true;
+                self.extra_apps.prod.cut_from_notes()
+            }
+            AppId::ForgeIde => {
+                self.state_dirty = true;
+                self.extra_apps.dev.cut_active_line_or_all()
+            }
+            AppId::ShellX => {
+                let tab = &mut self.shell_tabs[self.active_shell_tab];
+                tab.cursor_char_idx = 0;
+                std::mem::take(&mut tab.input)
+            }
+            AppId::SqlVault => std::mem::take(&mut self.extra_apps.dev.sql_query),
+            AppId::Agenda => std::mem::take(&mut self.extra_apps.prod.new_task_input),
+            AppId::Monitor | AppId::XRay | AppId::PacketScope if self.activity_filter_focused => {
+                std::mem::take(&mut self.activity_filter)
+            }
+            _ => String::new(),
+        };
+        if !cut.is_empty() {
+            self.clipboard_out = cut.clone();
+            self.clipboard.copy("Desktop", ClipboardPayload::Text(cut));
+            self.toast("Cut to clipboard");
         }
     }
 
     fn paste_clipboard_text(&mut self, text: &str) {
-        let clean: String = text.chars().take(512).collect();
+        let clean: String = text.chars().take(65536).collect();
         if clean.is_empty() {
+            // If host clipboard text was empty but Files has an internal file clipboard, paste those files!
+            if self.top_window_idx().map(|i| self.windows[i].app) == Some(AppId::Vault)
+                && let Some(msg) = self.files_app.paste_from_file_clipboard()
+            {
+                self.sync_desktop_from_files(None);
+                self.state_dirty = true;
+                self.toast(&msg);
+            }
             return;
         }
         self.clipboard_out = clean.clone();
         self.clipboard.copy("Host", ClipboardPayload::Text(clean.clone()));
+        if self.pulse_open {
+            for c in clean.chars().take(64) {
+                if c == '\n' || c == '\r' { break; }
+                if !c.is_control() && self.pulse_query.chars().count() < 64 {
+                    self.pulse_query.push(c);
+                }
+            }
+            self.pulse_selected = 0;
+            return;
+        }
         if let Some(top) = self.top_window_idx() {
             match self.windows[top].app {
                 AppId::Vault => {
@@ -4452,7 +4883,7 @@ impl Desktop {
                         || self.files_app.search_focused
                         || self.files_app.overlay.is_some()
                     {
-                        for c in clean.chars().take(64) {
+                        for c in clean.chars().take(96) {
                             if c == '\n' || c == '\r' {
                                 break;
                             }
@@ -4460,6 +4891,10 @@ impl Desktop {
                             self.apply_files_action(act);
                         }
                         self.toast("Pasted into Files");
+                    } else if let Some(msg) = self.files_app.paste_from_file_clipboard() {
+                        self.sync_desktop_from_files(None);
+                        self.state_dirty = true;
+                        self.toast(&msg);
                     } else if let Some(nid) = self.files_app.cur_tab().active().primary_selected()
                         && let Some(dup) = self.files_app.engine.duplicate_cow(nid)
                     {
@@ -4471,7 +4906,7 @@ impl Desktop {
                     }
                 }
                 AppId::NavisBrowser => {
-                    for c in clean.chars().take(180) {
+                    for c in clean.chars().take(1024) {
                         if c == '\n' || c == '\r' {
                             break;
                         }
@@ -4481,19 +4916,16 @@ impl Desktop {
                     self.toast("Pasted into Atlas");
                 }
                 AppId::CodexNotes => {
-                    if let Some((_, body)) = self.extra_apps.prod.notes.get_mut(self.extra_apps.prod.active_note) {
-                        body.push_str(&clean);
+                    if self.extra_apps.prod.paste_into_notes(&clean) {
                         self.state_dirty = true;
+                        self.toast("Pasted into Notes");
                     }
-                    self.toast("Pasted into Notes");
                 }
                 AppId::ForgeIde => {
-                    if let Some(doc) = self.extra_apps.dev.forge_files.get_mut(self.extra_apps.dev.active_file) {
-                        doc.content.push_str(&clean);
-                        doc.dirty = true;
+                    if self.extra_apps.dev.paste_at_cursor(&clean) {
                         self.state_dirty = true;
+                        self.toast("Pasted into Code");
                     }
-                    self.toast("Pasted into Code");
                 }
                 AppId::LedgerCalc => {
                     self.extra_apps.prod.calc.paste_text(&clean);
@@ -4506,7 +4938,7 @@ impl Desktop {
                 AppId::SqlVault => {
                     for c in clean.chars() {
                         if c == '\n' || c == '\r' { break; }
-                        if self.extra_apps.dev.sql_query.chars().count() < 128 && !c.is_control() {
+                        if self.extra_apps.dev.sql_query.chars().count() < 256 && !c.is_control() {
                             self.extra_apps.dev.sql_query.push(c);
                             self.extra_apps.dev.sql_preset = None;
                         }
@@ -4516,7 +4948,7 @@ impl Desktop {
                 AppId::Agenda => {
                     for c in clean.chars() {
                         if c == '\n' || c == '\r' { break; }
-                        if self.extra_apps.prod.new_task_input.chars().count() < 56 && !c.is_control() {
+                        if self.extra_apps.prod.new_task_input.chars().count() < 96 && !c.is_control() {
                             self.extra_apps.prod.new_task_input.push(c);
                         }
                     }
@@ -4524,11 +4956,11 @@ impl Desktop {
                 }
                 AppId::ShellX => {
                     let tab = &mut self.shell_tabs[self.active_shell_tab];
-                    for c in clean.chars() {
+                    for c in clean.chars().take(1024) {
                         if c == '\n' || c == '\r' {
                             break;
                         }
-                        if tab.input.chars().count() < 160 && !c.is_control() {
+                        if tab.input.chars().count() < 1024 && !c.is_control() {
                             let idx = tab.cursor_char_idx.min(tab.input.chars().count());
                             let byte_i = tab
                                 .input
@@ -4941,7 +5373,7 @@ impl Desktop {
         max_w.clamp(184, 256)
     }
 
-    fn draw_top_menu_dropdown(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+    fn draw_top_menu_dropdown(&mut self, fb: &mut [u8], blur: &[u8]) {
         let Some(mi) = self.active_menu_bar else {
             return;
         };
@@ -4953,7 +5385,7 @@ impl Desktop {
         let mx = if mi == 4 {
             10
         } else {
-            slots[mi.min(3)].0.clamp(10, WIDTH as i32 - mw - 10)
+            slots[mi.min(3)].0.clamp(10, crate::gfx::view_w() as i32 - mw - 10)
         };
         let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 29 };
         let div_count = items.iter().filter(|it| it.3).count() as i32;
@@ -5023,7 +5455,7 @@ impl Desktop {
             .map(|(i, _)| i)
             .collect();
         open_list.sort_by(|&a, &b| self.windows[b].z.cmp(&self.windows[a].z));
-        if self.wine_ui.has_open_window() {
+        if self.wine_ui.has_open_window() || self.wine_ui.runner_is_alive() {
             let pos = open_list
                 .iter()
                 .position(|&wi| self.wine_z >= self.windows[wi].z)
@@ -5043,36 +5475,31 @@ impl Desktop {
         let col = ci % 3;
         let row_cols = (total.saturating_sub(row * 3)).clamp(1, 3) as i32;
         let row_w = row_cols * card_w + (row_cols - 1) * gap_x;
-        let x0 = (WIDTH as i32 - row_w) / 2;
+        let x0 = (crate::gfx::view_w() as i32 - row_w) / 2;
         let y0 = 92 + lift;
         let cx = x0 + (col as i32) * (card_w + gap_x);
         let cy = y0 + (row as i32) * (card_h + gap_y);
         (cx, cy, card_w, card_h)
     }
 
-    fn draw_mission_control(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN], atlas: &[u8; ICON_ATLAS_LEN], atlas_ready: bool) {
+    fn draw_mission_control(&mut self, fb: &mut [u8], blur: &[u8], atlas: &[u8; ICON_ATLAS_LEN], atlas_ready: bool) {
         let pal = self.design.palette();
         let p = self.mc_anim.clamp(0.0, 1.0);
         let inv = 1.0 - p;
         let ease = 1.0 - inv * inv * inv;
         let lift = ((1.0 - ease) * 24.0) as i32;
-        let scrim_a = (ease * if pal.is_light { 188.0 } else { 206.0 }) as u32;
-        let blur_w = 255u32.saturating_sub(scrim_a);
+        let scrim_a = (ease * if pal.is_light { 188.0 } else { 206.0 }) as u8;
         let scrim_rgb = if pal.is_oled { 0x040508 } else { pal.window_bg };
-        let sr = (scrim_rgb >> 16) & 0xFF;
-        let sg = (scrim_rgb >> 8) & 0xFF;
-        let sb = scrim_rgb & 0xFF;
-        // Full-bleed `0..HEIGHT` scrim eliminates the harsh horizontal seam behind Floating Top Bar Pills!
-        for y in 0..HEIGHT {
-            let row = y * WIDTH * 4;
-            for x in 0..WIDTH {
-                let off = row + x * 4;
-                fb[off] = ((sr * scrim_a + (blur[off] as u32) * blur_w) / 255) as u8;
-                fb[off + 1] = ((sg * scrim_a + (blur[off + 1] as u32) * blur_w) / 255) as u8;
-                fb[off + 2] = ((sb * scrim_a + (blur[off + 2] as u32) * blur_w) / 255) as u8;
-                fb[off + 3] = 255;
-            }
-        }
+        crate::gfx::fill_blur_scrim_rect(
+            fb,
+            blur,
+            0,
+            0,
+            crate::gfx::view_w() as i32,
+            crate::gfx::view_h() as i32,
+            scrim_rgb,
+            scrim_a,
+        );
 
         // Frosted floating header pill so instructions are 100% crisp in Day, Night, and Midnight OLED!
         let hdr = if self.locale == 1 {
@@ -5081,8 +5508,8 @@ impl Desktop {
             "Mission Control  ·  Alt+Tab or Arrows to cycle  ·  Enter to focus  ·  Esc to close"
         };
         let hw = self.text.measure(FontKind::SansSemiBold, 13, hdr);
-        let pill_w = (hw + 36).min(WIDTH as i32 - 80);
-        let pill_x = (WIDTH as i32 - pill_w) / 2;
+        let pill_w = (hw + 36).min(crate::gfx::view_w() as i32 - 80);
+        let pill_x = (crate::gfx::view_w() as i32 - pill_w) / 2;
         let pill_y = 46 + lift / 2;
         let hdr_a = (if self.high_contrast { 248.0 } else { 228.0 } * ease) as u8;
         fill_vibrancy_glass(fb, blur, pill_x, pill_y, pill_w, 32, 16.0, pal.topbar_bg, hdr_a, pal.topbar_rim, (pal.topbar_rim_alpha as f32 * ease) as u8);
@@ -5092,7 +5519,7 @@ impl Desktop {
         if open_list.is_empty() {
             let ew_box = 340;
             let eh_box = 104;
-            let ex = (WIDTH as i32 - ew_box) / 2;
+            let ex = (crate::gfx::view_w() as i32 - ew_box) / 2;
             let ey = 250 + lift;
             draw_subtle_shadow(fb, ex, ey, ew_box, eh_box, pal.radius.clamp(8.0, 18.0), 14, 6, 84.0 * ease);
             fill_vibrancy_glass(fb, blur, ex, ey, ew_box, eh_box, pal.radius.clamp(8.0, 18.0), pal.card_bg, (238.0 * ease) as u8, pal.card_border, (pal.card_border_alpha as f32 * ease) as u8);
@@ -5206,7 +5633,7 @@ impl Desktop {
         }
     }
 
-    fn draw_alt_shift_hud(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+    fn draw_alt_shift_hud(&mut self, fb: &mut [u8], blur: &[u8]) {
         if self.alt_shift_hud_ttl_ms == 0 {
             return;
         }
@@ -5221,7 +5648,7 @@ impl Desktop {
         }
         let hw = 416;
         let hh = 78;
-        let hx = (WIDTH as i32 - hw) / 2;
+        let hx = (crate::gfx::view_w() as i32 - hw) / 2;
         let base_y = if self.setup_studio.open {
             58
         } else if self.stage == Stage::Lock {
@@ -5373,17 +5800,14 @@ impl Desktop {
                     });
                 }
             } else if f == 2 {
-                for (fname, folder, icon_slot) in [
-                    ("Design Notes.md", "Documents", AppId::CodexNotes.icon_idx()),
-                    ("Architecture Guide.pdf", "Documents", AppId::FolioReader.icon_idx()),
-                    ("Quarterly Budget.csv", "Documents", AppId::SqlVault.icon_idx()),
-                ] {
+                for node in self.files_app.engine.nodes.values().filter(|n| n.trashed_from.is_none() && !n.is_dir()).take(5) {
+                    let folder = self.files_app.engine.unix_path(node.parent_id.unwrap_or(self.files_app.engine.documents_id)).replace("/Users/mohamed", "~");
                     out.push(PulseHit {
-                        kind: PulseKind::File(fname),
-                        icon_slot,
-                        title: fname.into(),
-                        subtitle: folder.into(),
-                        badge: "Document",
+                        kind: PulseKind::File(node.id, node.name.clone()),
+                        icon_slot: AppId::Vault.icon_idx(),
+                        title: node.name.clone(),
+                        subtitle: folder,
+                        badge: node.kind.label(),
                         badge_col: MUTED,
                     });
                 }
@@ -5480,14 +5904,17 @@ impl Desktop {
                 if !meta.visible_in_apps {
                     continue;
                 }
-                let name_l = meta.name.to_ascii_lowercase();
+                let name_tr = app_display_name(meta.id, true);
+                let name_l = crate::text_input::tr_lowercase(meta.name);
+                let name_tr_l = crate::text_input::tr_lowercase(name_tr);
+                let ql_tr = crate::text_input::tr_lowercase(q);
                 let sub_l = meta.subtitle.to_ascii_lowercase();
                 let kw = Self::app_search_keywords(meta.id);
-                let score = if name_l == ql {
+                let score = if name_l == ql_tr || name_tr_l == ql_tr {
                     118
-                } else if name_l.starts_with(&ql) {
+                } else if name_l.starts_with(&ql_tr) || name_tr_l.starts_with(&ql_tr) {
                     105
-                } else if name_l.contains(&ql) {
+                } else if name_l.contains(&ql_tr) || name_tr_l.contains(&ql_tr) {
                     88
                 } else if sub_l.contains(&ql) {
                     70
@@ -5502,7 +5929,7 @@ impl Desktop {
                         PulseHit {
                             kind: PulseKind::App(i),
                             icon_slot: meta.id.icon_idx(),
-                            title: meta.name.into(),
+                            title: app_display_name(meta.id, self.locale == 1).into(),
                             subtitle: meta.subtitle.into(),
                             badge: "Application",
                             badge_col: MUTED,
@@ -5510,25 +5937,63 @@ impl Desktop {
                     ));
                 }
             }
+            // Bottle-installed Windows apps
+            for bapp in &self.wine_ui.rt.bottles.apps {
+                if crate::text_input::tr_contains_ci(&bapp.display_name, q)
+                    || crate::text_input::tr_contains_ci(&bapp.slug, q)
+                {
+                    ranked.push((
+                        96,
+                        PulseHit {
+                            kind: PulseKind::BottleApp(bapp.slug.clone()),
+                            icon_slot: AppId::ArchiveBox.icon_idx(),
+                            title: bapp.display_name.clone(),
+                            subtitle: format!("Wine64 Bottle · {}", bapp.bottle_slug),
+                            badge: "Windows",
+                            badge_col: MUTED,
+                        },
+                    ));
+                }
+            }
         }
 
-        // 4. Clean User Documents
+        // 4. Real Live VFS Files & User Notes!
         if f == 0 || f == 2 {
-            let docs: [(&str, &str, usize); 3] = [
-                ("Design Notes.md", "Documents", AppId::CodexNotes.icon_idx()),
-                ("Architecture Guide.pdf", "Documents", AppId::FolioReader.icon_idx()),
-                ("Quarterly Budget.csv", "Documents", AppId::SqlVault.icon_idx()),
-            ];
-            for (fname, folder, icon_slot) in docs {
-                if fname.to_ascii_lowercase().contains(&ql) {
+            for node in self.files_app.engine.nodes.values() {
+                if node.trashed_from.is_some() || node.is_dir() {
+                    continue;
+                }
+                if crate::text_input::tr_contains_ci(&node.name, q) {
+                    let parent_path = self
+                        .files_app
+                        .engine
+                        .unix_path(node.parent_id.unwrap_or(self.files_app.engine.documents_id))
+                        .replace("/Users/mohamed", "~");
+                    let exact = crate::text_input::tr_lowercase(&node.name).starts_with(&crate::text_input::tr_lowercase(q));
                     ranked.push((
-                        92,
+                        if exact { 98 } else { 86 },
                         PulseHit {
-                            kind: PulseKind::File(fname),
-                            icon_slot,
-                            title: fname.into(),
-                            subtitle: folder.into(),
-                            badge: "Document",
+                            kind: PulseKind::File(node.id, node.name.clone()),
+                            icon_slot: AppId::Vault.icon_idx(),
+                            title: node.name.clone(),
+                            subtitle: parent_path,
+                            badge: node.kind.label(),
+                            badge_col: MUTED,
+                        },
+                    ));
+                }
+            }
+            for (ni, (date_lbl, body)) in self.extra_apps.prod.notes.iter().enumerate() {
+                if crate::text_input::tr_contains_ci(body, q) {
+                    let first_ln = body.lines().next().unwrap_or("Untitled Note");
+                    ranked.push((
+                        82,
+                        PulseHit {
+                            kind: PulseKind::Note(ni),
+                            icon_slot: AppId::CodexNotes.icon_idx(),
+                            title: first_ln.chars().take(36).collect(),
+                            subtitle: format!("Note · {date_lbl}"),
+                            badge: "Note",
                             badge_col: MUTED,
                         },
                     ));
@@ -5564,9 +6029,22 @@ impl Desktop {
             PulseKind::Atrium => {
                 self.atrium_open = true;
             }
-            PulseKind::File(fname) => {
-                self.focus_window(AppId::Vault as usize);
-                self.toast(&format!("Opened {fname} in Files"));
+            PulseKind::File(nid, fname) => {
+                let act = self.files_app.activate_node(nid);
+                self.apply_files_action(act);
+                if !self.windows[AppId::Vault as usize].open && self.top_window_idx().is_none() {
+                    self.focus_window(AppId::Vault as usize);
+                }
+                self.toast(&format!("Opened {fname}"));
+            }
+            PulseKind::Note(ni) => {
+                if ni < self.extra_apps.prod.notes.len() {
+                    self.extra_apps.prod.active_note = ni;
+                }
+                self.focus_window(AppId::CodexNotes as usize);
+            }
+            PulseKind::BottleApp(slug) => {
+                let _ = self.launch_win_program_by_query(&slug);
             }
             PulseKind::Calc(res) => {
                 if let Some(v) = ammqr_core::apps_core::CalcEngine::eval(&prev_query) {
@@ -5681,7 +6159,8 @@ impl Desktop {
 
         if let Some(SystemDialog::InstallingApp { elapsed_ms, .. }) = &mut self.system_dialog {
             *elapsed_ms = elapsed_ms.saturating_add(dt_ms);
-            if *elapsed_ms >= 2200 {
+            self.frame_dirty = true;
+            if *elapsed_ms >= 180 {
                 self.system_dialog = None;
             }
         }
@@ -5727,7 +6206,10 @@ impl Desktop {
                 hb = 0.95;
             }
             self.hb_samples[43] = hb;
-            self.sync_live_activity_procs();
+            if self.windows[AppId::Monitor as usize].open {
+                self.sync_live_activity_procs();
+                self.frame_dirty = true;
+            }
         }
 
         // Smooth Window Maximize / Restore Rect Interpolation (instant when Reduced Motion is active!)
@@ -5796,7 +6278,7 @@ impl Desktop {
         // Smooth Auto-Hide slide animation (zero instant pop-in or blind hidden clicks!)
         let want_dock = !self.design.dock_auto_hide
             || self.atrium_open
-            || self.mouse_y >= HEIGHT as i32 - 8
+            || self.mouse_y >= crate::gfx::view_h() as i32 - 8
             || (self.dock_reveal > 0.35 && self.mouse_y >= dock_y - 10);
         let rev_target = if want_dock { 1.0f32 } else { 0.0f32 };
         self.dock_reveal += (rev_target - self.dock_reveal) * (dt * 14.0).min(1.0);
@@ -5820,8 +6302,8 @@ impl Desktop {
         let pulse_overlap_win = self.windows.iter().any(|w| {
             w.open
                 && !w.minimized
-                && w.x < WIDTH as i32
-                && w.x + w.w > WIDTH as i32 - 252
+                && w.x < crate::gfx::view_w() as i32
+                && w.x + w.w > crate::gfx::view_w() as i32 - 252
                 && w.y < 158
                 && w.y + w.h > 30
         }) || self.wine_ui.has_open_window();
@@ -5861,7 +6343,7 @@ impl Desktop {
             && self.design.dock_magnify
             && self.dock_reveal > 0.85
             && self.mouse_y >= dock_y - 6
-            && self.mouse_y <= (dock_y + dock_h + 12).min(HEIGHT as i32 - 1);
+            && self.mouse_y <= (dock_y + dock_h + 12).min(crate::gfx::view_h() as i32 - 1);
         let mag_boost = if self.design.dock_style == DockStyle::Compact { 0.14 } else { 0.24 };
 
         for i in 0..MAX_DOCK_SLOTS {
@@ -6182,12 +6664,7 @@ impl Desktop {
             let w = self.windows[AppId::NavisBrowser as usize].clone();
             if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
                 let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
-                if let Some(exe) = act.launch_wine_exe {
-                    let _ = self.launch_win_program_by_query(&exe);
-                }
-                if let Some(msg) = act.toast {
-                    self.toast(&msg);
-                }
+                self.apply_atlas_action(act);
                 return;
             } else {
                 // Click outside Atlas dismisses its floating menu/autocomplete and falls through cleanly!
@@ -6542,7 +7019,7 @@ impl Desktop {
             let slots = self.menu_bar_slots(top);
             let items = self.top_menu_items(mi);
             let mw = self.top_menu_dropdown_width(&items);
-            let mx = if mi == 4 { 10 } else { slots[mi.min(3)].0.clamp(10, WIDTH as i32 - mw - 10) };
+            let mx = if mi == 4 { 10 } else { slots[mi.min(3)].0.clamp(10, crate::gfx::view_w() as i32 - mw - 10) };
             let my = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 29 };
             let div_count = items.iter().filter(|it| it.3).count() as i32;
             let mh = 12 + (items.len() as i32) * 26 + div_count * 7;
@@ -6638,7 +7115,7 @@ impl Desktop {
 
         // 3. Bento Control Center Popover (`336 × 432` with live draggable sliders & Now Playing!)
         if self.control_center_open {
-            let cx = WIDTH as i32 - 348;
+            let cx = crate::gfx::view_w() as i32 - 348;
             let cy = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 32 };
             let cw = 336;
             let ch = 432;
@@ -7006,7 +7483,7 @@ impl Desktop {
             let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
             let drawer_x = 62;
             let drawer_y = 44;
-            let drawer_w = WIDTH as i32 - 124;
+            let drawer_w = crate::gfx::view_w() as i32 - 124;
             let drawer_h = (dock_y - 14 - drawer_y).clamp(480, 586);
             // Click anywhere outside the 2D drawer bounds dismisses Atrium cleanly!
             if !(drawer_x..=drawer_x + drawer_w).contains(&x) || !(drawer_y..=drawer_y + drawer_h).contains(&y) {
@@ -7100,6 +7577,15 @@ impl Desktop {
                                 self.files_app.open_trash();
                                 self.focus_window(AppId::Vault as usize);
                                 self.trigger_dock_hop(slot, 1);
+                            } else if button == 2 {
+                                let removed = self.files_app.engine.empty_trash();
+                                self.sync_desktop_from_files(None);
+                                self.state_dirty = true;
+                                self.toast(if removed > 0 {
+                                    "Emptied Trash"
+                                } else {
+                                    "Trash is already empty"
+                                });
                             }
                         }
                         DockItem::Atrium => {
@@ -7121,7 +7607,7 @@ impl Desktop {
                             if button == 2 {
                                 self.ctx_menu = ContextMenu {
                                     open: true,
-                                    x: (x - 80).clamp(16, WIDTH as i32 - 252),
+                                    x: (x - 80).clamp(16, crate::gfx::view_w() as i32 - 252),
                                     y: (dock_y - 84).max(40),
                                     target: ContextMenuTarget::DockPinned(pi),
                                 };
@@ -7296,15 +7782,7 @@ impl Desktop {
                         return;
                     }
                     let act = self.atlas_app.on_mouse_down(x, y, w.x, w.y, w.w, w.h);
-                    if let Some(clip) = act.copy_text {
-                        self.clipboard_out = clip;
-                    }
-                    if let Some(exe) = act.launch_wine_exe {
-                        let _ = self.launch_win_program_by_query(&exe);
-                    }
-                    if let Some(msg) = act.toast {
-                        self.toast(&msg);
-                    }
+                    self.apply_atlas_action(act);
                     return;
                 }
 
@@ -7662,8 +8140,8 @@ impl Desktop {
                 let mh = if can_pin { 210 } else { 182 };
                 self.ctx_menu = ContextMenu {
                     open: true,
-                    x: x.clamp(14, WIDTH as i32 - 250),
-                    y: y.clamp(36, HEIGHT as i32 - mh - 86),
+                    x: x.clamp(14, crate::gfx::view_w() as i32 - 250),
+                    y: y.clamp(36, crate::gfx::view_h() as i32 - mh - 86),
                     target: ContextMenuTarget::DesktopItem(hit_id),
                 };
                 return;
@@ -7684,14 +8162,14 @@ impl Desktop {
                 self.drag_icon_oy = y - it.y.round() as i32;
             }
         } else if button == 0 && self.design.desktop_widgets {
-            let wx = WIDTH as i32 - 234;
+            let wx = crate::gfx::view_w() as i32 - 234;
             let wy = 46;
             if self.pulse_widget_alpha > 0.5 && (wx..=wx + 224).contains(&x) && (wy..=wy + 94).contains(&y) {
                 self.focus_window(AppId::Monitor as usize);
                 return;
             }
             if self.hero_clock_alpha > 0.5
-                && ((WIDTH as i32) / 2 - 150..=(WIDTH as i32) / 2 + 150).contains(&x)
+                && ((crate::gfx::view_w() as i32) / 2 - 150..=(crate::gfx::view_w() as i32) / 2 + 150).contains(&x)
                 && (140..=172).contains(&y)
             {
                 self.settings_app.navigate(SettingsCategory::Appearance, SettingsSubpage::Root);
@@ -7704,8 +8182,8 @@ impl Desktop {
             self.desktop_ws.select_only(None);
             self.ctx_menu = ContextMenu {
                 open: true,
-                x: x.clamp(14, WIDTH as i32 - 250),
-                y: y.clamp(36, HEIGHT as i32 - 274 - 86),
+                x: x.clamp(14, crate::gfx::view_w() as i32 - 250),
+                y: y.clamp(36, crate::gfx::view_h() as i32 - 274 - 86),
                 target: ContextMenuTarget::EmptyDesktop,
             };
         } else {
@@ -7733,7 +8211,7 @@ impl Desktop {
         }
         // Live 60 FPS Control Center Slider Drag + Popover Hover Isolation
         if self.control_center_open {
-            let cx = WIDTH as i32 - 348;
+            let cx = crate::gfx::view_w() as i32 - 348;
             let cy = if self.design.topbar_style == TopBarStyle::FloatingPills { 40 } else { 32 };
             if let Some(which) = self.cc_drag_slider {
                 let rx = x - cx;
@@ -7780,7 +8258,7 @@ impl Desktop {
             let (_, dock_top) = self.wm_work_bounds();
             let max_y = (dock_top - ch - 6).max(60);
             if let Some(it) = self.desktop_ws.items.iter_mut().find(|i| i.id == id) {
-                let nx = (x - self.drag_icon_ox).clamp(14, WIDTH as i32 - cw - 6) as f32;
+                let nx = (x - self.drag_icon_ox).clamp(14, crate::gfx::view_w() as i32 - cw - 6) as f32;
                 let ny = (y - self.drag_icon_oy).clamp(36, max_y) as f32;
                 it.x = nx;
                 it.y = ny;
@@ -7823,7 +8301,7 @@ impl Desktop {
             let old_r = old_x + self.windows[idx].w;
             let old_b = old_y + self.windows[idx].h;
             if (edge & 2) != 0 {
-                let max_w = (WIDTH as i32 - old_x - 12).max(min_w);
+                let max_w = (crate::gfx::view_w() as i32 - old_x - 12).max(min_w);
                 self.windows[idx].w = (x - old_x).clamp(min_w, max_w);
             }
             if (edge & 1) != 0 {
@@ -7869,13 +8347,13 @@ impl Desktop {
                 self.drag_oy = 18;
             }
             let w = self.windows[idx].w;
-            let max_x = (WIDTH as i32 - w - 12).max(12);
+            let max_x = (crate::gfx::view_w() as i32 - w - 12).max(12);
             let max_y = (dock_top - 52).max(min_y);
             self.windows[idx].x = (x - self.drag_ox).clamp(12, max_x);
             self.windows[idx].y = (y - self.drag_oy).clamp(min_y, max_y);
             self.snap_preview = if x <= 18 {
                 Some(0)
-            } else if x >= WIDTH as i32 - 18 {
+            } else if x >= crate::gfx::view_w() as i32 - 18 {
                 Some(1)
             } else if y <= min_y + 4 {
                 Some(2)
@@ -7904,6 +8382,14 @@ impl Desktop {
                     break;
                 }
                 if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
+                    if w.app == AppId::NavisBrowser {
+                        self.cursor_kind = self.atlas_app.cursor_kind_at(x, y, w.x, w.y, w.w, w.h);
+                    } else if matches!(w.app, AppId::CodexNotes | AppId::ForgeIde | AppId::ShellX)
+                        && y > w.y + 42
+                        && x > w.x + 170
+                    {
+                        self.cursor_kind = 6;
+                    }
                     break;
                 }
             }
@@ -8202,8 +8688,8 @@ impl Desktop {
             }
         }
 
-        // 000. Global Mission Control (`Alt+Tab`=0xE025, `F3`=0xE026) & Copy (`Ctrl+C`=0xE027/0xE028)
-        if ch == 0xE025 || ch == 0xE026 {
+        // 000. Global Mission Control (`Alt+Tab`=0xE025, `Alt+Shift+Tab`=0xE03F, `F3`=0xE026)
+        if ch == 0xE025 || ch == 0xE03F || ch == 0xE026 {
             self.active_menu_bar = None;
             self.pulse_open = false;
             self.pulse_query.clear();
@@ -8214,17 +8700,28 @@ impl Desktop {
             self.control_center_open = false;
             let open_list = self.mission_control_open_list();
             if ch == 0xE026 {
+                self.alt_tab_held = false;
                 self.mission_control_open = !self.mission_control_open;
                 if self.mission_control_open {
                     self.mc_anim = 0.0;
                     self.mc_selected = 0;
                 }
             } else if !self.mission_control_open {
+                self.alt_tab_held = true;
                 self.mission_control_open = true;
                 self.mc_anim = 0.0;
-                self.mc_selected = if open_list.len() > 1 { 1 } else { 0 };
+                self.mc_selected = if open_list.len() > 1 {
+                    if ch == 0xE03F { open_list.len() - 1 } else { 1 }
+                } else {
+                    0
+                };
             } else if !open_list.is_empty() {
-                self.mc_selected = (self.mc_selected + 1) % open_list.len();
+                self.alt_tab_held = true;
+                if ch == 0xE03F {
+                    self.mc_selected = if self.mc_selected == 0 { open_list.len() - 1 } else { self.mc_selected - 1 };
+                } else {
+                    self.mc_selected = (self.mc_selected + 1) % open_list.len();
+                }
             }
             return;
         }
@@ -8232,7 +8729,9 @@ impl Desktop {
             let open_list = self.mission_control_open_list();
             if ch == 27 {
                 self.mission_control_open = false;
+                self.alt_tab_held = false;
             } else if ch == 13 {
+                self.alt_tab_held = false;
                 if let Some(&wi) = open_list.get(self.mc_selected % open_list.len().max(1)) {
                     self.mission_control_open = false;
                     if wi == Self::WINE_MC_SENTINEL {
@@ -8261,8 +8760,12 @@ impl Desktop {
             }
             return;
         }
-        if ch == 0xE027 || ch == 0xE037 {
+        if ch == 0xE027 {
             self.copy_focused_to_clipboard();
+            return;
+        }
+        if ch == 0xE037 {
+            self.cut_focused_to_clipboard();
             return;
         }
         if ch == 0xE028 {
@@ -8308,8 +8811,15 @@ impl Desktop {
             return;
         }
         // Standard WM Snap / Maximize / Restore shortcuts (`Alt+Left/Right/Up/Down`)
+        // Fix conflict: when Atlas Browser is topmost, `Alt+Left` / `Alt+Right` navigate Back / Forward!
         if matches!(ch, 0xE032..=0xE035) {
             if let Some(ti) = self.top_window_idx() {
+                if self.windows[ti].app == AppId::NavisBrowser && matches!(ch, 0xE032 | 0xE033) {
+                    let ww = self.windows[ti].w;
+                    let act = self.atlas_app.on_key_char(ch, ww);
+                    self.apply_atlas_action(act);
+                    return;
+                }
                 match ch {
                     0xE032 => {
                         self.snap_window(ti, 0);
@@ -8600,12 +9110,7 @@ impl Desktop {
         {
             let ww = self.windows[AppId::NavisBrowser as usize].w;
             let act = self.atlas_app.on_key_char(text_ch, ww);
-            if let Some(exe) = act.launch_wine_exe {
-                let _ = self.launch_win_program_by_query(&exe);
-            }
-            if let Some(msg) = act.toast {
-                self.toast(&msg);
-            }
+            self.apply_atlas_action(act);
             return;
         }
 
@@ -8644,7 +9149,11 @@ impl Desktop {
                     | AppId::SqlVault
                     | AppId::CanvasStudio
             ) {
-                let kc = if ch == 0xE017 { ch } else { text_ch };
+                let kc = if matches!(ch, 0xE017 | 0xE018 | 0xE01C | 0xE023 | 0xE02D..=0xE030 | 0xE03A | 0xE03B) {
+                    ch
+                } else {
+                    text_ch
+                };
                 if self.extra_apps.on_key_char(top_app, kc, self.locale) {
                     self.state_dirty = true;
                 }
@@ -8663,7 +9172,7 @@ impl Desktop {
             self.toggle_terminal_split();
             return;
         }
-        if ch == 0xE014 && self.shell_tabs.len() < 3 {
+        if ch == 0xE014 && self.shell_tabs.len() < 8 {
             // Ctrl/Cmd+T opens a new Terminal tab in `~`
             self.shell_tabs.push(ShellTab {
                 title: "aqsh".into(),
@@ -8682,6 +9191,29 @@ impl Desktop {
         }
         let ch_orig = ch;
         let ch = text_ch;
+        if ch_orig == 0xE02F {
+            // Home -> start of line
+            self.shell_tabs[self.active_shell_tab].cursor_char_idx = 0;
+            return;
+        }
+        if ch_orig == 0xE030 {
+            // End -> end of line
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            tab.cursor_char_idx = tab.input.chars().count();
+            return;
+        }
+        if ch_orig == 0xE02D {
+            // PageUp -> scroll back
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            tab.scroll_offset = tab.scroll_offset.saturating_add(4);
+            return;
+        }
+        if ch_orig == 0xE02E {
+            // PageDown -> scroll forward
+            let tab = &mut self.shell_tabs[self.active_shell_tab];
+            tab.scroll_offset = tab.scroll_offset.saturating_sub(4);
+            return;
+        }
         if ch_orig == 0xE01C {
             // Forward Delete at inline cursor
             let tab = &mut self.shell_tabs[self.active_shell_tab];
@@ -8809,7 +9341,7 @@ impl Desktop {
                 }
             }
         } else if is_printable_unicode(ch)
-            && self.shell_tabs[self.active_shell_tab].input.chars().count() < 120
+            && self.shell_tabs[self.active_shell_tab].input.chars().count() < 1024
             && let Some(c) = to_text_char(ch)
         {
             let tab = &mut self.shell_tabs[self.active_shell_tab];
@@ -8830,10 +9362,10 @@ impl Desktop {
     #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        scratch: &mut [u8; FB_LEN],
-        bg: &[u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        scratch: &mut [u8],
+        bg: &[u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -8851,46 +9383,73 @@ impl Desktop {
         }
         self.draw_desktop_icons(fb, atlas, atlas_ready);
 
-        // 1b. Lazily capture crisp offscreen RGBA snapshots for any freshly started Genie/Spring animations
-        let pending_caps: Vec<_> = self
-            .win_anims
-            .iter()
-            .enumerate()
-            .filter(|(_, wa)| wa.snap.is_empty())
-            .map(|(ai, wa)| (ai, wa.app_idx, wa.rect))
-            .collect();
-        for (anim_i, app_idx, rect) in pending_caps {
-            let x0 = rect.0.max(0) as usize;
-            let y0 = rect.1.max(0) as usize;
-            let x1 = (rect.0 + rect.2).min(WIDTH as i32).max(0) as usize;
-            let y1 = (rect.1 + rect.3).min(HEIGHT as i32).max(0) as usize;
-            let sw = x1.saturating_sub(x0);
-            let sh = y1.saturating_sub(y0);
-            if sw > 4 && sh > 4 {
-                for row in y0..y1 {
-                    let row_off = (row * WIDTH + x0) * 4;
-                    scratch[row_off..row_off + sw * 4].copy_from_slice(&bg[row_off..row_off + sw * 4]);
-                }
-                self.draw_window(scratch, blur, atlas, atlas_ready, app_idx, true);
-                let mut buf = vec![0u8; sw * sh * 4];
-                for row in 0..sh {
-                    let src_off = ((y0 + row) * WIDTH + x0) * 4;
-                    let dst_off = row * sw * 4;
-                    buf[dst_off..dst_off + sw * 4].copy_from_slice(&scratch[src_off..src_off + sw * 4]);
-                }
-                if let Some(wa) = self.win_anims.get_mut(anim_i) {
-                    wa.snap_w = sw;
-                    wa.snap_h = sh;
-                    wa.snap = buf;
+        // 1b. Lazily capture offscreen RGBA snapshots ONLY when Minimize/Close Genie animations exist
+        if !self.win_anims.is_empty() {
+            let need = crate::gfx::fb_len();
+            let pending_caps: Vec<_> = self
+                .win_anims
+                .iter()
+                .enumerate()
+                .filter(|(_, wa)| wa.snap.is_empty())
+                .map(|(ai, wa)| (ai, wa.app_idx, wa.rect))
+                .collect();
+            if !pending_caps.is_empty() && scratch.len() >= need && bg.len() >= need {
+                let d_scale = crate::gfx::dpr();
+                let pw = crate::gfx::phys_w();
+                let ph = crate::gfx::phys_h();
+                for (anim_i, app_idx, rect) in pending_caps {
+                    let x0 = (((rect.0 as f32) * d_scale).round() as i32).max(0) as usize;
+                    let y0 = (((rect.1 as f32) * d_scale).round() as i32).max(0) as usize;
+                    let x1 = ((((rect.0 + rect.2) as f32) * d_scale).round() as i32).min(pw as i32).max(0) as usize;
+                    let y1 = ((((rect.1 + rect.3) as f32) * d_scale).round() as i32).min(ph as i32).max(0) as usize;
+                    let sw = x1.saturating_sub(x0);
+                    let sh = y1.saturating_sub(y0);
+                    if sw > 4 && sh > 4 {
+                        for row in y0..y1 {
+                            let row_off = (row * pw + x0) * 4;
+                            scratch[row_off..row_off + sw * 4].copy_from_slice(&bg[row_off..row_off + sw * 4]);
+                        }
+                        self.draw_window(scratch, blur, atlas, atlas_ready, app_idx, true);
+                        let mut buf = vec![0u8; sw * sh * 4];
+                        for row in 0..sh {
+                            let src_off = ((y0 + row) * pw + x0) * 4;
+                            let dst_off = row * sw * 4;
+                            buf[dst_off..dst_off + sw * 4].copy_from_slice(&scratch[src_off..src_off + sw * 4]);
+                        }
+                        if let Some(wa) = self.win_anims.get_mut(anim_i) {
+                            wa.snap_w = sw;
+                            wa.snap_h = sh;
+                            wa.snap = buf;
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Open macOS Sequoia vibrancy windows + WineBridge v2 in TRUE shared Z-order + live Drag-to-Snap preview!
+        // 2. Open macOS Sequoia vibrancy windows + WineBridge v2 in TRUE shared Z-order + Occlusion Culling!
         let pal_win = self.design.palette();
         let order = self.sorted_open_indices();
         let wine_top = self.wine_is_topmost();
         let top = if wine_top { None } else { order.last().copied() };
+
+        // Occlusion culling: precompute booleans so we don't hold an immutable borrow across `self.draw_window`
+        let occluded: Vec<bool> = order
+            .iter()
+            .enumerate()
+            .map(|(pos, &idx)| {
+                let w = &self.windows[idx];
+                if w.w <= 0 || w.h <= 0 || !self.rect_anims.is_empty() {
+                    return false;
+                }
+                for &above_idx in &order[(pos + 1)..] {
+                    let aw = &self.windows[above_idx];
+                    if aw.maximized && aw.x <= w.x && aw.y <= w.y && aw.x + aw.w >= w.x + w.w && aw.y + aw.h >= w.y + w.h {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
 
         // Live frosted translucent Drag-to-Snap Preview behind the dragged window!
         if let Some(side) = self.snap_preview
@@ -8898,20 +9457,23 @@ impl Desktop {
         {
             let (min_y, dock_top) = self.wm_work_bounds();
             let (min_w, min_h) = self.app_min_size(self.windows[didx].app);
-            let snap_h = (dock_top - min_y - 10).max(min_h).min(HEIGHT as i32 - min_y - 12);
-            let half_w = 620.max(min_w).min(WIDTH as i32 - 28);
+            let snap_h = (dock_top - min_y - 10).max(min_h).min(crate::gfx::view_h() as i32 - min_y - 12);
+            let half_w = ((crate::gfx::view_w() as i32 - 36) / 2).max(min_w).min(crate::gfx::view_w() as i32 - 28);
             let (sx, sy, sw, sh) = match side {
                 0 => (14, min_y, half_w, snap_h),
-                1 => ((WIDTH as i32 - half_w - 14).max(14), min_y, half_w, snap_h),
-                _ => (20, min_y, WIDTH as i32 - 40, snap_h),
+                1 => ((crate::gfx::view_w() as i32 - half_w - 14).max(14), min_y, half_w, snap_h),
+                _ => (20, min_y, crate::gfx::view_w() as i32 - 40, snap_h),
             };
             fill_rounded_rect(fb, sx, sy, sw, sh, pal_win.radius, pal_win.accent, if pal_win.is_light { 36 } else { 48 });
             draw_rounded_border(fb, sx, sy, sw, sh, pal_win.radius, pal_win.accent, 210);
         }
 
         // Draw native windows BELOW WineBridge Z-layer first
-        for &idx in &order {
+        for (pos, &idx) in order.iter().enumerate() {
             if self.wine_ui.has_open_window() && self.windows[idx].z > self.wine_z {
+                continue;
+            }
+            if occluded[pos] {
                 continue;
             }
             let emerging = self
@@ -9066,9 +9628,9 @@ impl Desktop {
 
         // Shared non-overlapping Toast column right-edge (shifts cleanly left of open Control Center!)
         let toast_right_x = if self.control_center_open {
-            WIDTH as i32 - 362
+            crate::gfx::view_w() as i32 - 362
         } else {
-            WIDTH as i32 - 16
+            crate::gfx::view_w() as i32 - 16
         };
         let gaming_slot_h = if self.gaming_toast.active {
             let el = self.gaming_toast.elapsed_ms;
@@ -9161,8 +9723,8 @@ impl Desktop {
 
     fn draw_system_dialog(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -9173,7 +9735,7 @@ impl Desktop {
         // Semantic modal backdrop scrim so Day & Midnight OLED dialogs pop cleanly above windows!
         let scrim_col = if pal.is_light { 0x0F172A } else { 0x030712 };
         let scrim_a = if pal.is_light { 68 } else { 128 };
-        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, scrim_col, scrim_a);
+        fill_rect_alpha(fb, 0, 0, crate::gfx::view_w() as i32, crate::gfx::view_h() as i32, scrim_col, scrim_a);
 
         let dlg_rad = pal.radius.clamp(8.0, 18.0);
         let dlg_alpha = if self.high_contrast { 252 } else { pal.window_alpha.max(244) };
@@ -9479,7 +10041,7 @@ impl Desktop {
 
     fn draw_desktop_icons(
         &mut self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -9580,7 +10142,7 @@ impl Desktop {
                 let text_w = self.text.measure(FontKind::SansSemiBold, 11, &shown);
                 let stem_w = self.text.measure(FontKind::SansSemiBold, 11, &stem);
                 let edit_w = (text_w + 18).clamp(84, 176);
-                let ex = (cell_x + (cell_w - edit_w) / 2).clamp(8, WIDTH as i32 - edit_w - 8);
+                let ex = (cell_x + (cell_w - edit_w) / 2).clamp(8, crate::gfx::view_w() as i32 - edit_w - 8);
                 fill_rounded_rect(fb, ex, ly - 3, edit_w, 22, 6.0, pal.card_bg, 254);
                 draw_rounded_border(fb, ex, ly - 3, edit_w, 22, 6.0, pal.accent, 240);
                 let drawn_w = text_w.min(edit_w - 14);
@@ -9607,7 +10169,7 @@ impl Desktop {
                     let max_line = w1.max(w2);
                     let pill_w = max_line + 12;
                     let pill_h = if l2.is_some() { line_step * 2 + 4 } else { 18 };
-                    let px = (center_x - pill_w / 2).clamp(6, WIDTH as i32 - pill_w - 6);
+                    let px = (center_x - pill_w / 2).clamp(6, crate::gfx::view_w() as i32 - pill_w - 6);
                     fill_rounded_rect(fb, px, ly - 1, pill_w, pill_h, 5.5, acc, 245);
                     let x1 = (center_x - w1 / 2).clamp(px + 4, px + pill_w - 4);
                     self.text.draw_clipped(fb, FontKind::SansSemiBold, fsz, x1, ly + 1, px + pill_w - 4, &l1, pal.ink_on_accent, 255);
@@ -9616,9 +10178,9 @@ impl Desktop {
                         self.text.draw_clipped(fb, FontKind::SansSemiBold, fsz, x2, ly + 1 + line_step, px + pill_w - 4, s2, pal.ink_on_accent, 255);
                     }
                 } else {
-                    let draw_desk_line = |te: &mut TextEngine, buf: &mut [u8; FB_LEN], s: &str, sw: i32, y_pos: i32| {
-                        let lx = (center_x - sw / 2).clamp(6, WIDTH as i32 - sw - 6);
-                        let clip_r = (lx + sw + 2).min(WIDTH as i32 - 4);
+                    let draw_desk_line = |te: &mut TextEngine, buf: &mut [u8], s: &str, sw: i32, y_pos: i32| {
+                        let lx = (center_x - sw / 2).clamp(6, crate::gfx::view_w() as i32 - sw - 6);
+                        let clip_r = (lx + sw + 2).min(crate::gfx::view_w() as i32 - 4);
                         if pale_porcelain_wp {
                             te.draw_clipped(buf, FontKind::SansSemiBold, fsz, lx, y_pos + 1, clip_r, s, 0xFFFFFF, 145);
                             te.draw_clipped(buf, FontKind::SansSemiBold, fsz, lx, y_pos, clip_r, s, 0x0F172A, 252);
@@ -9649,7 +10211,7 @@ impl Desktop {
         }
     }
 
-    fn draw_context_menu(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+    fn draw_context_menu(&mut self, fb: &mut [u8], blur: &[u8]) {
         let pal = self.design.palette();
         let acc = pal.accent;
         let p_fg = pal.ink_on_accent;
@@ -9692,7 +10254,7 @@ impl Desktop {
             pal.border_alpha,
         );
 
-        let draw_row = |fb: &mut [u8; FB_LEN], text: &mut TextEngine, ry: i32, lbl: &str, right: &str, col: u32, hovered: bool| {
+        let draw_row = |fb: &mut [u8], text: &mut TextEngine, ry: i32, lbl: &str, right: &str, col: u32, hovered: bool| {
             if hovered {
                 fill_rounded_rect(fb, mx + 6, my + ry, mw - 12, 24, 7.0, acc, 238);
             }
@@ -9826,8 +10388,8 @@ impl Desktop {
     #[allow(clippy::too_many_arguments)]
     fn draw_gaming_toast(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
         right_x: i32,
@@ -9837,7 +10399,7 @@ impl Desktop {
         let gh = 86i32;
         let gy = 40i32;
         let target_x = (right_x - gw).max(16);
-        let start_x = WIDTH as i32 + 24;
+        let start_x = crate::gfx::view_w() as i32 + 24;
 
         let el = self.gaming_toast.elapsed_ms;
         let dur = self.gaming_toast.duration_ms.max(700);
@@ -9928,7 +10490,7 @@ impl Desktop {
         }
     }
 
-    fn draw_traffic_lights(&self, fb: &mut [u8; FB_LEN], wx: i32, wy: i32, focused: bool, pal: &crate::theme::ThemePalette) {
+    fn draw_traffic_lights(&self, fb: &mut [u8], wx: i32, wy: i32, focused: bool, pal: &crate::theme::ThemePalette) {
         let hover = focused
             && (wx + 12..=wx + 72).contains(&self.mouse_x)
             && (wy + 10..=wy + 32).contains(&self.mouse_y);
@@ -9947,7 +10509,7 @@ impl Desktop {
     }
 
     /// Canvas OS-inspired floating desktop hero clock & live sparkline System Pulse card (occlusion-aware!).
-    fn draw_desktop_widgets(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+    fn draw_desktop_widgets(&mut self, fb: &mut [u8], blur: &[u8]) {
         let pal = self.design.palette();
         let w_rad = pal.radius.clamp(10.0, 18.0);
         let w_alpha = if self.high_contrast { 248 } else { pal.topbar_alpha };
@@ -9971,11 +10533,11 @@ impl Desktop {
             let c_w = self.text.measure(FontKind::SansSemiBold, 56, ":");
             let m_w = self.text.measure(FontKind::SansSemiBold, 56, &mm);
             let total_w = h_w + c_w + m_w;
-            let cx = (WIDTH as i32 - total_w) / 2;
+            let cx = (crate::gfx::view_w() as i32 - total_w) / 2;
             let dark_ink = matches!(self.design.wallpaper_idx, 5 | 10);
             let scale_a = |a: u8| ((a as f32) * ha).round().clamp(0.0, 255.0) as u8;
 
-            let draw_clock_pass = |te: &mut TextEngine, buf: &mut [u8; FB_LEN], dx: i32, dy: i32, col: u32, a: u8| {
+            let draw_clock_pass = |te: &mut TextEngine, buf: &mut [u8], dx: i32, dy: i32, col: u32, a: u8| {
                 te.draw(buf, FontKind::SansSemiBold, 56, cx + dx, 74 + dy, &hh, col, a);
                 // Optically lift colon by -4px so it centers cleanly between cap-height numerals!
                 te.draw(buf, FontKind::SansSemiBold, 56, cx + h_w + dx, 70 + dy, ":", col, a);
@@ -9999,7 +10561,7 @@ impl Desktop {
             };
             let sw = self.text.measure(FontKind::SansMedium, 12, &sub);
             let pill_w = (sw + 42).clamp(176, 304);
-            let pill_x = (WIDTH as i32 - pill_w) / 2;
+            let pill_x = (crate::gfx::view_w() as i32 - pill_w) / 2;
             let pill_y = 142;
             let pill_hov = !overlay_blocks
                 && ha > 0.8
@@ -10038,7 +10600,7 @@ impl Desktop {
         // 2. Right-Aligned `224×94` System Pulse Card with Live CPU Sparkline (flush 10px margin + occlusion-aware!)
         let pa = self.pulse_widget_alpha.clamp(0.0, 1.0);
         if pa > 0.02 {
-            let wx = WIDTH as i32 - 234;
+            let wx = crate::gfx::view_w() as i32 - 234;
             let wy = 46;
             let ww = 224;
             let wh = 94;
@@ -10110,8 +10672,8 @@ impl Desktop {
 
     fn draw_horizon_bar(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
         top: Option<usize>,
@@ -10140,23 +10702,8 @@ impl Desktop {
             draw_subtle_shadow(fb, rlay.right_x, bar_y, rlay.right_w, bar_h, 14.0, 10, 4, 58.0);
             fill_vibrancy_glass(fb, blur, rlay.right_x, bar_y, rlay.right_w, bar_h, 14.0, pal.topbar_bg, bar_a, pal.topbar_rim, pal.topbar_rim_alpha);
         } else {
-            // Clean Modern Flat Frosted Full-Width Top Bar (zero outdated Vista top sheen!)
-            let tr = (pal.topbar_bg >> 16) & 0xFF;
-            let tg = (pal.topbar_bg >> 8) & 0xFF;
-            let tb = pal.topbar_bg & 0xFF;
-            let a = bar_a as u32;
-            let inv = 255 - a;
-            for y in 0..28usize {
-                let row = y * WIDTH * 4;
-                for x in 0..WIDTH {
-                    let off = row + x * 4;
-                    fb[off] = ((tr * a + (blur[off] as u32) * inv) / 255) as u8;
-                    fb[off + 1] = ((tg * a + (blur[off + 1] as u32) * inv) / 255) as u8;
-                    fb[off + 2] = ((tb * a + (blur[off + 2] as u32) * inv) / 255) as u8;
-                    fb[off + 3] = 255;
-                }
-            }
-            fill_rect_alpha(fb, 0, 28, WIDTH as i32, 1, pal.divider, pal.divider_alpha);
+            crate::gfx::fill_blur_scrim_rect(fb, blur, 0, 0, crate::gfx::view_w() as i32, 28, pal.topbar_bg, bar_a);
+            fill_rect_alpha(fb, 0, 28, crate::gfx::view_w() as i32, 1, pal.divider, pal.divider_alpha);
         }
 
         let in_bar_y = self.mouse_y >= bar_y && self.mouse_y <= bar_y + bar_h;
@@ -10299,8 +10846,8 @@ impl Desktop {
 
     fn draw_window(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
         idx: usize,
@@ -10398,7 +10945,7 @@ impl Desktop {
 
     fn draw_shellx(
         &mut self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
         w: &Window,
@@ -10725,8 +11272,8 @@ impl Desktop {
     #[allow(dead_code)]
     fn draw_vault(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
         w: &Window,
@@ -10968,8 +11515,8 @@ impl Desktop {
 
     fn draw_vault_modal(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -10980,7 +11527,7 @@ impl Desktop {
         let acc = pal.accent;
         let p_fg = pal.ink_on_accent;
         let (mx, my, mw, mh) = (320, 140, 640, 392);
-        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 56 } else { 108 });
+        fill_rect_alpha(fb, 0, 0, crate::gfx::view_w() as i32, crate::gfx::view_h() as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 56 } else { 108 });
         draw_soft_shadow(fb, mx, my, mw, mh, 16.0);
         fill_vibrancy_glass(fb, blur, mx, my, mw, mh, 16.0, pal.window_bg, 248, pal.border, pal.border_alpha);
 
@@ -11159,8 +11706,8 @@ impl Desktop {
 
     fn draw_pulse_palette(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -11282,8 +11829,8 @@ impl Desktop {
 
     fn draw_quickpeek(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -11295,7 +11842,7 @@ impl Desktop {
             return;
         };
         let (px, py, pw, ph) = (370, 168, 540, 360);
-        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 56 } else { 108 });
+        fill_rect_alpha(fb, 0, 0, crate::gfx::view_w() as i32, crate::gfx::view_h() as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 56 } else { 108 });
         draw_soft_shadow(fb, px, py, pw, ph, 14.0);
         fill_vibrancy_glass(fb, blur, px, py, pw, ph, 14.0, pal.window_bg, 248, pal.border, pal.border_alpha);
 
@@ -11395,15 +11942,15 @@ impl Desktop {
 
     fn draw_control_center(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
     ) {
         let pal = self.design.palette();
         let tr = self.locale == 1;
         let floating = self.design.topbar_style == TopBarStyle::FloatingPills;
-        let cx = WIDTH as i32 - 348;
+        let cx = crate::gfx::view_w() as i32 - 348;
         let cy = if floating { 40 } else { 32 };
         let cw = 336;
         let ch = 432;
@@ -11707,25 +12254,33 @@ impl Desktop {
         }
         if let Some(v) = act.set_volume {
             self.volume_pct = v;
+            self.extra_apps.media.audio_volume = v as u32;
+            self.state_dirty = true;
         }
         if let Some(w) = act.set_wifi {
             self.wifi_enabled = w;
+            self.state_dirty = true;
         }
         if let Some(b) = act.set_bluetooth {
             self.bt_enabled = b;
+            self.state_dirty = true;
         }
         if let Some(f) = act.set_firewall {
             self.firewall_enabled = f;
+            self.state_dirty = true;
         }
         if let Some(n) = act.set_night_shift {
             self.night_shift = n;
             self.design.night_warmth = n;
+            self.state_dirty = true;
         }
         if let Some(s) = act.set_alert_sounds {
             self.alert_sounds = s;
+            self.state_dirty = true;
         }
         if let Some(ch) = act.set_beta_channel {
             self.beta_channel = ch;
+            self.state_dirty = true;
         }
         if act.generate_ssh_key {
             let idx = self.files_app.netfs.agent.keys.len() + 1;
@@ -11864,8 +12419,8 @@ impl Desktop {
 
     fn draw_settings(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
         w: &Window,
@@ -11885,8 +12440,8 @@ impl Desktop {
 
     fn draw_orb(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
         w: &Window,
@@ -12107,7 +12662,7 @@ impl Desktop {
             for (pos, &i) in items.iter().enumerate() {
                 let entry = STORE_CATALOG[i];
                 let ry = card_y + (pos as i32) * row_h - self.orb_scroll;
-                if ry < card_y - 4 || ry + row_h > card_y + card_h + 4 {
+                if ry + row_h <= card_y || ry >= card_y + card_h {
                     continue;
                 }
                 let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
@@ -12175,7 +12730,7 @@ impl Desktop {
 
             for (i, row) in installed.iter().enumerate() {
                 let ry = card_y + (i as i32) * row_h - self.orb_scroll;
-                if ry < card_y - 4 || ry + row_h > card_y + card_h + 4 {
+                if ry + row_h <= card_y || ry >= card_y + card_h {
                     continue;
                 }
                 let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
@@ -12213,7 +12768,7 @@ impl Desktop {
 
     fn draw_monitor(
         &mut self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         _atlas: &[u8; ICON_ATLAS_LEN],
         _atlas_ready: bool,
         w: &Window,
@@ -12537,8 +13092,8 @@ impl Desktop {
 
     fn draw_deck_dock(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
         top: Option<usize>,
@@ -12548,8 +13103,8 @@ impl Desktop {
 
         // Smooth animated auto-hide reveal (crisp frosted handle when hidden so user is NEVER trapped!)
         if self.dock_reveal < 0.06 {
-            let rx = WIDTH as i32 / 2 - 64;
-            let ry = HEIGHT as i32 - 10;
+            let rx = crate::gfx::view_w() as i32 / 2 - 64;
+            let ry = crate::gfx::view_h() as i32 - 10;
             draw_subtle_shadow(fb, rx, ry, 128, 5, 2.5, 6, 2, 55.0);
             fill_vibrancy_glass(fb, blur, rx, ry, 128, 5, 2.5, pal.dock_bg, 230, pal.dock_rim, pal.dock_rim_alpha);
             return;
@@ -12685,7 +13240,7 @@ impl Desktop {
             && !overlay_blocks_dock
             && self.dock_reveal > 0.85
             && self.mouse_y >= dock_y - 6
-            && self.mouse_y <= (dock_y + dock_h + 12).min(HEIGHT as i32 - 1);
+            && self.mouse_y <= (dock_y + dock_h + 12).min(crate::gfx::view_h() as i32 - 1);
         let base_icon = self.design.dock_icon_size.clamp(36, 56) as f32;
         let icon_bottom_pad = if self.design.dock_style == DockStyle::Compact { 11 } else { 13 };
 
@@ -12834,7 +13389,7 @@ impl Desktop {
         if let Some((cx, ty, label)) = hovered_tip {
             let lbl_w = self.text.measure(FontKind::SansMedium, 11, &label);
             let tw = (lbl_w + 22).clamp(48, 220);
-            let tx = (cx - tw / 2).clamp(12, WIDTH as i32 - tw - 12);
+            let tx = (cx - tw / 2).clamp(12, crate::gfx::view_w() as i32 - tw - 12);
             draw_subtle_shadow(fb, tx, ty, tw, 24, 8.0, 8, 3, 60.0);
             fill_vibrancy_glass(fb, blur, tx, ty, tw, 24, 8.0, pal.topbar_bg, 244, pal.topbar_rim, pal.topbar_rim_alpha);
             // Downward pointer caret anchored at icon center `cx`
@@ -12850,8 +13405,8 @@ impl Desktop {
 
     fn draw_atrium_drawer(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
     ) {
@@ -12859,13 +13414,13 @@ impl Desktop {
         let (_, (_, dock_y, _, _)) = self.dock_layout_rects();
         let drawer_x = 62;
         let drawer_y = 44;
-        let drawer_w = WIDTH as i32 - 124;
+        let drawer_w = crate::gfx::view_w() as i32 - 124;
         let drawer_h = (dock_y - 14 - drawer_y).clamp(480, 586);
         let tr = self.locale == 1;
         let rad = pal.radius.clamp(8.0, 22.0);
 
         // Subtle backdrop scrim behind Atrium (respecting Day/Night/Midnight OLED!)
-        fill_rect_alpha(fb, 0, 0, WIDTH as i32, HEIGHT as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 46 } else { 96 });
+        fill_rect_alpha(fb, 0, 0, crate::gfx::view_w() as i32, crate::gfx::view_h() as i32, if pal.is_light { 0x0F172A } else { 0x030712 }, if pal.is_light { 46 } else { 96 });
 
         let win_a = if self.high_contrast { 252 } else { pal.window_alpha.max(236) };
         draw_subtle_shadow(fb, drawer_x, drawer_y, drawer_w, drawer_h, rad, 18, 8, 96.0);
@@ -12927,8 +13482,8 @@ impl Desktop {
             let mw = self.text.measure(FontKind::SansMedium, 15, msg);
             let sub = if tr { "Farklı bir kelime deneyin veya Tümü'ne dönün" } else { "Try a different keyword or switch back to All" };
             let sw = self.text.measure(FontKind::SansRegular, 12, sub);
-            self.text.draw(fb, FontKind::SansMedium, 15, (WIDTH as i32 - mw) / 2, drawer_y + drawer_h / 2 - 14, msg, pal.ink_primary, 240);
-            self.text.draw(fb, FontKind::SansRegular, 12, (WIDTH as i32 - sw) / 2, drawer_y + drawer_h / 2 + 12, sub, pal.ink_secondary, 225);
+            self.text.draw(fb, FontKind::SansMedium, 15, (crate::gfx::view_w() as i32 - mw) / 2, drawer_y + drawer_h / 2 - 14, msg, pal.ink_primary, 240);
+            self.text.draw(fb, FontKind::SansRegular, 12, (crate::gfx::view_w() as i32 - sw) / 2, drawer_y + drawer_h / 2 + 12, sub, pal.ink_secondary, 225);
             return;
         }
 
@@ -12960,24 +13515,19 @@ impl Desktop {
         }
     }
 
-    fn draw_lock_screen(&mut self, fb: &mut [u8; FB_LEN], blur: &[u8; FB_LEN]) {
+    fn draw_lock_screen(&mut self, fb: &mut [u8], blur: &[u8]) {
         let pal = self.design.palette();
-        let bg_r = (pal.window_bg >> 16) & 0xFF;
-        let bg_g = (pal.window_bg >> 8) & 0xFF;
-        let bg_b = pal.window_bg & 0xFF;
-        // Stronger Day scrim (174/255) so hero date subtitle & clock stay high-contrast over bright wallpaper!
-        let scrim_w: u32 = if pal.is_light { 174 } else { 142 };
-        let blur_w: u32 = 255 - scrim_w;
-        for y in 0..HEIGHT {
-            let row = y * WIDTH * 4;
-            for x in 0..WIDTH {
-                let off = row + x * 4;
-                fb[off] = ((bg_r * scrim_w + (blur[off] as u32) * blur_w) / 255) as u8;
-                fb[off + 1] = ((bg_g * scrim_w + (blur[off + 1] as u32) * blur_w) / 255) as u8;
-                fb[off + 2] = ((bg_b * scrim_w + (blur[off + 2] as u32) * blur_w) / 255) as u8;
-                fb[off + 3] = 255;
-            }
-        }
+        let scrim_w: u8 = if pal.is_light { 174 } else { 142 };
+        crate::gfx::fill_blur_scrim_rect(
+            fb,
+            blur,
+            0,
+            0,
+            crate::gfx::view_w() as i32,
+            crate::gfx::view_h() as i32,
+            pal.window_bg,
+            scrim_w,
+        );
 
         // Top-right frosted Lock Screen status capsule (Keyboard Layout · Wi-Fi · Battery)
         let layout_code = match self.settings_app.store.keyboard_layout_idx % 3 {
@@ -12986,7 +13536,7 @@ impl Desktop {
             _ => "US",
         };
         let cap_w = 136;
-        let cap_x = WIDTH as i32 - cap_w - 16;
+        let cap_x = crate::gfx::view_w() as i32 - cap_w - 16;
         let cap_y = 12;
         fill_vibrancy_glass(fb, blur, cap_x, cap_y, cap_w, 28, 14.0, pal.topbar_bg, if self.high_contrast { 248 } else { 224 }, pal.topbar_rim, pal.topbar_rim_alpha);
         self.text.draw(fb, FontKind::MonoMedium, 11, cap_x + 14, cap_y + 8, layout_code, pal.ink_primary, 245);
@@ -13004,7 +13554,7 @@ impl Desktop {
         let sep_w = self.text.measure(FontKind::SansSemiBold, 54, ":");
         let mm_w = self.text.measure(FontKind::SansSemiBold, 54, &mm_str);
         let total_w = hh_w + sep_w + mm_w;
-        let start_x = (WIDTH as i32 - total_w) / 2;
+        let start_x = (crate::gfx::view_w() as i32 - total_w) / 2;
         self.text.draw(fb, FontKind::SansSemiBold, 54, start_x, 46, &hh_str, pal.ink_primary, 255);
         let sep_a = if secs.is_multiple_of(2) { 255 } else { 88 };
         self.text.draw(fb, FontKind::SansSemiBold, 54, start_x + hh_w, 46, ":", pal.ink_primary, sep_a);
@@ -13012,7 +13562,7 @@ impl Desktop {
 
         let sub = format!("{wday}  ·  Ammqr OS 1.0");
         let sw = self.text.measure(FontKind::SansMedium, 13, &sub);
-        self.text.draw(fb, FontKind::SansMedium, 13, (WIDTH as i32 - sw) / 2, 112, &sub, pal.ink_secondary, 245);
+        self.text.draw(fb, FontKind::SansMedium, 13, (crate::gfx::view_w() as i32 - sw) / 2, 112, &sub, pal.ink_secondary, 245);
 
         let cx = 440;
         let cy = 152;
@@ -13117,6 +13667,91 @@ impl Desktop {
         }
         apply_display_postprocess(fb, self.design.night_warmth, self.design.brightness_pct);
     }
+    fn has_active_motion_or_live_clock(&mut self) -> bool {
+        if self.frame_dirty
+            || !self.win_anims.is_empty()
+            || !self.rect_anims.is_empty()
+            || !self.closing_dock_icons.is_empty()
+            || self.toast_ttl_ms > 0
+            || self.gaming_toast.active
+            || self.alt_shift_hud_ttl_ms > 0
+            || self.ota_updating
+            || self.system_dialog.is_some()
+            || self.store_dl_active_idx.is_some()
+            || self.drag_idx.is_some()
+            || self.resize_idx.is_some()
+            || self.drag_icon_id.is_some()
+            || self.marquee_start.is_some()
+            || (self.mission_control_open && self.mc_anim < 0.999)
+            || (!self.mission_control_open && self.mc_anim > 0.001)
+            || self.dock_hop_ms.iter().any(|&v| v > 0)
+            || self.dock_pulse_ms.iter().any(|&v| v > 0)
+            || self.windows[AppId::Monitor as usize].open
+            || self.windows[AppId::XRay as usize].open
+            || self.windows[AppId::SonataAudio as usize].open
+            || self.windows[AppId::Chronos as usize].open
+            || self.update_state == UpdateCheckState::Checking
+        {
+            return true;
+        }
+        // Check if Dock magnification or auto-hide is still easing
+        let target_reveal = if self.design.dock_auto_hide && self.mouse_y < crate::gfx::view_h() as i32 - 86 {
+            0.0f32
+        } else {
+            1.0f32
+        };
+        if (self.dock_reveal - target_reveal).abs() > 0.01 {
+            return true;
+        }
+        if self.dock_scales.iter().any(|&s| (s - 1.0).abs() > 0.01) {
+            return true;
+        }
+        // Blink / Clock ticks: every 500ms on Lock Screen or when cursor-blinking app is open; every 30s on idle desktop
+        let bucket_ms: u64 = if self.stage == Stage::Lock
+            || self.pulse_open
+            || self.atrium_open
+            || self.windows[AppId::ShellX as usize].open
+            || self.windows[AppId::ForgeIde as usize].open
+            || self.windows[AppId::CodexNotes as usize].open
+            || self.windows[AppId::NavisBrowser as usize].open
+        {
+            500
+        } else {
+            30_000
+        };
+        let bucket = self.tick_ms / bucket_ms;
+        if bucket != self.last_clock_tick_bucket {
+            self.last_clock_tick_bucket = bucket;
+            return true;
+        }
+        false
+    }
+
+    fn clamp_windows_to_viewport(&mut self) {
+        let vw = crate::gfx::view_w() as i32;
+        let (min_y, dock_top) = self.wm_work_bounds();
+        let avail_h = (dock_top - min_y - 8).max(280);
+        for w in &mut self.windows {
+            if w.maximized {
+                w.x = 12;
+                w.y = min_y;
+                w.w = (vw - 24).max(360);
+                w.h = avail_h;
+            } else {
+                w.w = w.w.min((vw - 24).max(360));
+                w.h = w.h.min(avail_h.max(240));
+                w.x = w.x.clamp(8, (vw - w.w - 8).max(8));
+                w.y = w.y.clamp(min_y, (dock_top - 48).max(min_y));
+            }
+        }
+        if self.windows[AppId::NavisBrowser as usize].open {
+            let aw = self.windows[AppId::NavisBrowser as usize].w;
+            self.atlas_app.relayout_visible(aw);
+        }
+        self.text.clear_clip_y();
+        self.text.clear_caches();
+        self.frame_dirty = true;
+    }
 }
 
 fn with_desktop<R>(f: impl FnOnce(&mut Desktop) -> R) -> R {
@@ -13128,36 +13763,72 @@ fn with_desktop<R>(f: impl FnOnce(&mut Desktop) -> R) -> R {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_init() {
-    // SAFETY: single-threaded wasm32 execution.
-    let bg = unsafe { &mut *WALLPAPER_BG.0.get() };
-    let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
-    let atlas = unsafe { &*ICON_ATLAS.0.get() };
-    let atlas_ready = unsafe { *ICON_ATLAS_READY.0.get() };
-    synthesize_wallpaper_preset(1, bg);
-    compute_blurred_backdrop(bg, blur);
+    ensure_fb_buffers();
     with_desktop(|d| {
+        d.apply_wallpaper_now(d.design.wallpaper_idx);
+        // SAFETY: single-threaded wasm32 execution.
         let fb = unsafe { &mut *FB.0.get() };
         let scratch = unsafe { &mut *WIN_SCRATCH.0.get() };
+        let bg = unsafe { &*WALLPAPER_BG.0.get() };
+        let blur = unsafe { &*WALLPAPER_BLUR.0.get() };
+        let atlas = unsafe { &*ICON_ATLAS.0.get() };
+        let atlas_ready = unsafe { *ICON_ATLAS_READY.0.get() };
         d.render(fb, scratch, bg, blur, atlas, atlas_ready);
+        d.frame_dirty = false;
+        d.last_frame_presented = true;
     });
+}
+
+/// Resizes logical desktop viewport (`960..=2560` × `540..=1440`) and HiDPI backing scale (`dpr_x100` in `100..=200`).
+/// Returns `1` if backing resolution changed, `0` if unchanged.
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_resize(logical_w: u32, logical_h: u32, dpr_x100: u32) -> u32 {
+    let prev = (crate::gfx::view_w(), crate::gfx::view_h(), crate::gfx::phys_w(), crate::gfx::phys_h());
+    crate::gfx::set_viewport(logical_w, logical_h, dpr_x100);
+    let next = (crate::gfx::view_w(), crate::gfx::view_h(), crate::gfx::phys_w(), crate::gfx::phys_h());
+    if prev == next {
+        return 0;
+    }
+    ensure_fb_buffers();
+    with_desktop(|d| {
+        d.last_wp_key = None;
+        d.apply_wallpaper_now(d.design.wallpaper_idx);
+        d.clamp_windows_to_viewport();
+        let fb = unsafe { &mut *FB.0.get() };
+        let scratch = unsafe { &mut *WIN_SCRATCH.0.get() };
+        let bg = unsafe { &*WALLPAPER_BG.0.get() };
+        let blur = unsafe { &*WALLPAPER_BLUR.0.get() };
+        let atlas = unsafe { &*ICON_ATLAS.0.get() };
+        let atlas_ready = unsafe { *ICON_ATLAS_READY.0.get() };
+        d.render(fb, scratch, bg, blur, atlas, atlas_ready);
+        d.frame_dirty = false;
+        d.last_frame_presented = true;
+    });
+    1
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_framebuffer_ptr() -> *const u8 {
-    FB.0.get() as *const u8
+    ensure_fb_buffers();
+    // SAFETY: single-threaded wasm32 execution.
+    unsafe { (*FB.0.get()).as_ptr() }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_wallpaper_ptr() -> *mut u8 {
-    WALLPAPER_BG.0.get() as *mut u8
+    ensure_fb_buffers();
+    // SAFETY: single-threaded wasm32 execution.
+    unsafe { (*WALLPAPER_BG.0.get()).as_mut_ptr() }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_notify_wallpaper_ready() {
+    ensure_fb_buffers();
     // SAFETY: single-threaded wasm32 execution.
     let bg = unsafe { &*WALLPAPER_BG.0.get() };
     let blur = unsafe { &mut *WALLPAPER_BLUR.0.get() };
     compute_blurred_backdrop(bg, blur);
+    with_desktop(|d| d.frame_dirty = true);
 }
 
 #[unsafe(no_mangle)]
@@ -13171,22 +13842,61 @@ pub extern "C" fn wasm_notify_icons_ready() {
     unsafe {
         *ICON_ATLAS_READY.0.get() = true;
     }
+    with_desktop(|d| d.frame_dirty = true);
 }
 
+/// Physical backing framebuffer width in pixels (matches `wasm_framebuffer_ptr()` buffer width).
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_width() -> u32 {
-    WIDTH as u32
+    crate::gfx::phys_w() as u32
+}
+
+/// Physical backing framebuffer height in pixels (matches `wasm_framebuffer_ptr()` buffer height).
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_height() -> u32 {
+    crate::gfx::phys_h() as u32
+}
+
+/// Logical CSS viewport width in pixels (coordinate space for pointer input & window geometry).
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_logical_width() -> u32 {
+    crate::gfx::view_w() as u32
+}
+
+/// Logical CSS viewport height in pixels (coordinate space for pointer input & window geometry).
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_logical_height() -> u32 {
+    crate::gfx::view_h() as u32
+}
+
+/// Returns `1` if the last `wasm_tick` painted a fresh frame, `0` when completely idle (host skips `putImageData`!).
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_frame_dirty() -> u32 {
+    with_desktop(|d| u32::from(d.last_frame_presented))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn wasm_height() -> u32 {
-    HEIGHT as u32
+pub extern "C" fn wasm_mark_dirty() {
+    with_desktop(|d| d.frame_dirty = true);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_tick(dt_ms: u32) {
+    ensure_fb_buffers();
     with_desktop(|d| {
         d.on_tick(dt_ms);
+        if !d.has_active_motion_or_live_clock() {
+            d.last_frame_presented = false;
+            return;
+        }
+        // Lazily allocate WIN_SCRATCH only when an active Minimize/Close Genie animation actually needs it!
+        if !d.win_anims.is_empty() {
+            let need = crate::gfx::fb_len();
+            let scratch = unsafe { &mut *WIN_SCRATCH.0.get() };
+            if scratch.len() != need {
+                scratch.resize(need, 0);
+            }
+        }
         // SAFETY: single-threaded wasm32 execution.
         let fb = unsafe { &mut *FB.0.get() };
         let scratch = unsafe { &mut *WIN_SCRATCH.0.get() };
@@ -13195,37 +13905,112 @@ pub extern "C" fn wasm_tick(dt_ms: u32) {
         let atlas = unsafe { &*ICON_ATLAS.0.get() };
         let atlas_ready = unsafe { *ICON_ATLAS_READY.0.get() };
         d.render(fb, scratch, bg, blur, atlas, atlas_ready);
+        d.frame_dirty = false;
+        d.last_frame_presented = true;
     });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_mouse_down(x: i32, y: i32, button: u32) {
-    with_desktop(|d| d.on_mouse_down(x, y, button));
+    with_desktop(|d| {
+        d.frame_dirty = true;
+        d.on_mouse_down(x, y, button);
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_mouse_move(x: i32, y: i32) {
-    with_desktop(|d| d.on_mouse_move(x, y));
+    with_desktop(|d| {
+        if d.mouse_x != x || d.mouse_y != y {
+            d.frame_dirty = true;
+        }
+        d.on_mouse_move(x, y);
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_mouse_up(_x: i32, _y: i32, _button: u32) {
-    with_desktop(|d| d.on_mouse_up());
+    with_desktop(|d| {
+        d.frame_dirty = true;
+        d.on_mouse_up();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_mouse_down_ex(x: i32, y: i32, button: u32, mods: u32) {
+    with_desktop(|d| {
+        d.key_mods = mods;
+        d.frame_dirty = true;
+        d.on_mouse_down(x, y, button);
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_mouse_wheel(x: i32, y: i32, delta_y: i32) {
-    with_desktop(|d| d.on_mouse_wheel(x, y, delta_y));
+    with_desktop(|d| {
+        d.frame_dirty = true;
+        d.on_mouse_wheel(x, y, delta_y);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_mouse_wheel_ex(x: i32, y: i32, _delta_x: i32, delta_y: i32) {
+    with_desktop(|d| {
+        d.frame_dirty = true;
+        d.on_mouse_wheel(x, y, delta_y);
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_key_char(ch: u32) {
-    with_desktop(|d| d.on_key_char(ch));
+    with_desktop(|d| {
+        d.frame_dirty = true;
+        d.on_key_char(ch);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_key_down_ex(ch: u32, mods: u32) {
+    with_desktop(|d| {
+        d.key_mods = mods;
+        d.frame_dirty = true;
+        let layout_idx = d.settings_app.store.keyboard_layout_idx;
+        let mapped = if (mods & 0x0E) == 0 && layout_idx != 0 && (0x20..=0x7E).contains(&ch) {
+            char::from_u32(ch)
+                .map(|c| crate::text_input::remap_layout_char(layout_idx as u8, c) as u32)
+                .unwrap_or(ch)
+        } else {
+            ch
+        };
+        d.on_key_char(mapped);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_key_up(key_code: u32, mods: u32) {
+    with_desktop(|d| {
+        d.key_mods = mods;
+        // Releasing Alt (`18`) commits the selected window when Alt+Tab switcher is active!
+        if key_code == 18 && d.mission_control_open && d.alt_tab_held {
+            d.alt_tab_held = false;
+            d.frame_dirty = true;
+            let open_list = d.mission_control_open_list();
+            d.mission_control_open = false;
+            if let Some(&wi) = open_list.get(d.mc_selected % open_list.len().max(1)) {
+                if wi == Desktop::WINE_MC_SENTINEL {
+                    d.raise_wine();
+                } else {
+                    d.focus_window(wi);
+                }
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_set_locale(idx: u32) {
     with_desktop(|d| {
+        d.frame_dirty = true;
         d.locale = (idx as usize) % 10;
         d.settings_app.store.language_idx = match d.locale {
             1 => 1,
@@ -13245,6 +14030,7 @@ impl Desktop {
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_set_theme(idx: u32) {
     with_desktop(|d| {
+        d.frame_dirty = true;
         d.high_contrast = idx == 2;
         d.set_light_mode(idx == 1);
     });
@@ -13258,6 +14044,7 @@ pub extern "C" fn wasm_open_app(app_id: u32) {
         }
         let idx = app_id as usize;
         if idx < APP_COUNT {
+            d.frame_dirty = true;
             d.pulse_open = false;
             d.control_center_open = false;
             d.atrium_open = false;
@@ -13272,6 +14059,7 @@ pub extern "C" fn wasm_toggle_atrium() {
         if d.stage == Stage::Lock {
             return;
         }
+        d.frame_dirty = true;
         d.control_center_open = false;
         d.atrium_open = false;
         d.pulse_open = !d.pulse_open;
@@ -14001,6 +14789,7 @@ pub extern "C" fn wasm_set_clock(weekday: u32, hour: u32, min: u32, sec: u32) {
         d.clock_min = (min % 60) as u8;
         d.clock_sec = (sec % 60) as u8;
         d.clock_sync_tick_ms = d.tick_ms;
+        d.frame_dirty = true;
     });
 }
 
@@ -14012,6 +14801,7 @@ pub extern "C" fn wasm_set_date(year: i32, month: u32, day: u32, utc_offset_min:
             d.host_date = Some((year, month, day));
         }
         d.host_utc_offset_min = utc_offset_min.clamp(-840, 840);
+        d.frame_dirty = true;
     });
 }
 
@@ -14077,6 +14867,7 @@ pub extern "C" fn wasm_atlas_deliver_error(url_len: usize, err_len: usize) {
             let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let err = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
             d.atlas_app.engine.deliver_live_error(&url, &err);
+            d.frame_dirty = true;
         }
     });
 }
@@ -14292,6 +15083,7 @@ pub extern "C" fn wasm_atlas_deliver_html(url_len: usize, html_len: usize) {
             let html = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
             d.text.reset_glyph_diagnostics();
             d.atlas_app.engine.deliver_live_response(&final_url, &html);
+            d.frame_dirty = true;
         }
     });
 }
@@ -14308,6 +15100,7 @@ pub extern "C" fn wasm_atlas_deliver_search(url_len: usize, json_len: usize) {
                 || (d.atlas_app.eco.settings.accept_lang_idx == 0 && d.locale == 1);
             d.text.reset_glyph_diagnostics();
             d.atlas_app.engine.deliver_live_search_localized(&search_url, &json, dark, is_tr);
+            d.frame_dirty = true;
         }
     });
 }
@@ -14400,6 +15193,7 @@ pub extern "C" fn wasm_atlas_deliver_css(url_len: usize, css_len: usize) {
             let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let css = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
             d.atlas_app.engine.deliver_live_css(&url, &css);
+            d.frame_dirty = true;
         }
     });
 }
@@ -14412,6 +15206,7 @@ pub extern "C" fn wasm_atlas_deliver_image(url_len: usize, img_w: u32, img_h: u3
             let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let rgba = d.atlas_rx_buf[url_len..total].to_vec();
             d.atlas_app.engine.deliver_live_image(&url, img_w, img_h, rgba);
+            d.frame_dirty = true;
         }
     });
 }
@@ -14424,6 +15219,7 @@ pub extern "C" fn wasm_atlas_deliver_script(url_len: usize, js_len: usize) {
             let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
             let js = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
             d.atlas_app.engine.deliver_live_script(&url, &js);
+            d.frame_dirty = true;
         }
     });
 }
@@ -14443,6 +15239,7 @@ pub extern "C" fn wasm_clipboard_paste(len: usize) {
         let n = len.min(d.clipboard_in_buf.len());
         let txt = String::from_utf8_lossy(&d.clipboard_in_buf[..n]).into_owned();
         d.clipboard_in_buf.clear();
+        d.frame_dirty = true;
         d.paste_clipboard_text(&txt);
     });
 }
@@ -14463,8 +15260,16 @@ pub extern "C" fn wasm_clipboard_clear_out() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn wasm_state_dirty() -> u32 {
+    with_desktop(|d| u32::from(d.state_dirty))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn wasm_export_state_ptr() -> *const u8 {
-    with_desktop(|d| d.build_state_snapshot().as_ptr())
+    with_desktop(|d| {
+        d.state_dirty = false;
+        d.build_state_snapshot().as_ptr()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -14487,6 +15292,7 @@ pub extern "C" fn wasm_import_state_apply(len: usize) -> u32 {
         let n = len.min(d.state_import_buf.len());
         let txt = String::from_utf8_lossy(&d.state_import_buf[..n]).into_owned();
         d.state_import_buf.clear();
+        d.frame_dirty = true;
         d.apply_state_snapshot(&txt)
     })
 }
@@ -14579,6 +15385,7 @@ pub extern "C" fn wasm_store_clear_pending_dl() {
 pub extern "C" fn wasm_store_dl_progress(pct: u32) {
     with_desktop(|d| {
         d.store_dl_pct = pct.min(99) as u8;
+        d.frame_dirty = true;
     });
 }
 
@@ -14587,6 +15394,7 @@ pub extern "C" fn wasm_store_dl_error() {
     with_desktop(|d| {
         d.store_dl_active_idx = None;
         d.store_dl_pct = 0;
+        d.frame_dirty = true;
         d.toast("Store download failed — check network connection");
     });
 }
@@ -14821,7 +15629,10 @@ pub extern "C" fn wasm_bottle_raise_runner() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_bottle_set_bridge_status(code: u32, fps: u32) {
-    with_desktop(|d| d.wine_ui.set_bridge_status(code, fps))
+    with_desktop(|d| {
+        d.wine_ui.set_bridge_status(code, fps);
+        d.frame_dirty = true;
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -14842,12 +15653,16 @@ pub extern "C" fn wasm_bottle_sync_remote_geom(win_w: i32, win_h: i32, title_len
         let (min_y, dock_top) = d.wm_work_bounds();
         d.wine_ui
             .sync_remote_window_geom(win_w, win_h, &title, resizable != 0, min_y, dock_top);
+        d.frame_dirty = true;
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_bottle_close_runner_from_host() {
-    with_desktop(|d| d.wine_ui.close_runner_from_host())
+    with_desktop(|d| {
+        d.wine_ui.close_runner_from_host();
+        d.frame_dirty = true;
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -15070,9 +15885,336 @@ pub extern "C" fn wasm_atlas_download_finish(name_len: usize, bin_len: usize) ->
             tab.load_progress = 1.0;
         }
         d.atlas_app.engine.downloads_open = true;
+        d.frame_dirty = true;
         d.toast(&format!("Downloaded “{filename}” -> ~/Downloads"));
         nid
     })
+}
+
+// =============================================================================
+// v17.0 ATLAS LIVE CHROMIUM COMPAT-TAB, ZERO-RAM BOTTLE URL & HOST EXPORT FFI
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_is_text_input_focused() -> u32 {
+    with_desktop(|d| {
+        let focused = d.stage == Stage::Lock
+            || d.pulse_open
+            || d.atrium_open
+            || d.renaming_icon_id.is_some()
+            || d.activity_filter_focused
+            || d.files_app.search_focused
+            || d.files_app.renaming_node.is_some()
+            || d.settings_app.search_focused
+            || (d.top_window_idx() == Some(AppId::NavisBrowser as usize) && d.atlas_app.is_text_focused())
+            || matches!(
+                d.top_window_idx().map(|i| d.windows[i].app),
+                Some(AppId::CodexNotes | AppId::ForgeIde | AppId::ShellX | AppId::SqlVault | AppId::Agenda)
+            );
+        u32::from(focused)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_active() -> u32 {
+    with_desktop(|d| {
+        let aw = &d.windows[AppId::NavisBrowser as usize];
+        if d.stage != Stage::Desktop
+            || !aw.open
+            || aw.minimized
+            || !d.atlas_app.compat_active
+            || d.atlas_app.compat_url.is_empty()
+            || d.atlas_app.has_floating_overlay()
+            || d.atlas_app.eco.active_drawer != ammqr_core::atlas_browser_state::AtlasDrawerPanel::None
+            || d.atrium_open
+            || d.mission_control_open
+            || d.pulse_open
+            || d.control_center_open
+            || d.setup_studio.open
+            || d.system_dialog.is_some()
+            || d.ctx_menu.open
+            || d.active_menu_bar.is_some()
+            || d.quickpeek_open
+        {
+            return 0;
+        }
+        let (cx, cy, cw, ch) = d.atlas_app.compat_viewport_rect_cached;
+        if cw <= 40 || ch <= 40 {
+            return 0;
+        }
+        let occluded_win = d.windows.iter().enumerate().any(|(i, w)| {
+            i != AppId::NavisBrowser as usize
+                && w.open
+                && !w.minimized
+                && w.z > aw.z
+                && w.x < cx + cw
+                && w.x + w.w > cx
+                && w.y < cy + ch
+                && w.y + w.h > cy
+        });
+        let occluded_wine = d.wine_ui.has_open_window() && d.wine_z > aw.z;
+        u32::from(!occluded_win && !occluded_wine)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_rect_x() -> i32 {
+    with_desktop(|d| d.atlas_app.compat_viewport_rect_cached.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_rect_y() -> i32 {
+    with_desktop(|d| d.atlas_app.compat_viewport_rect_cached.1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_rect_w() -> i32 {
+    with_desktop(|d| d.atlas_app.compat_viewport_rect_cached.2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_rect_h() -> i32 {
+    with_desktop(|d| d.atlas_app.compat_viewport_rect_cached.3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_url_ptr() -> *const u8 {
+    with_desktop(|d| d.atlas_app.compat_url.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_url_len() -> usize {
+    with_desktop(|d| d.atlas_app.compat_url.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_gen() -> u32 {
+    with_desktop(|d| d.atlas_app.compat_gen)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_activate(url_len: usize) {
+    with_desktop(|d| {
+        if url_len > 0 && url_len <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            d.atlas_app.compat_active = true;
+            d.atlas_app.compat_url = url.clone();
+            d.atlas_app.compat_gen = d.atlas_app.compat_gen.wrapping_add(1);
+            if let Some(tab) = d.atlas_app.engine.tabs.get_mut(d.atlas_app.engine.active_tab) {
+                tab.url = url;
+                tab.is_start_page = false;
+                tab.is_loading = false;
+                tab.load_progress = 1.0;
+            }
+            d.frame_dirty = true;
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_deactivate() {
+    with_desktop(|d| {
+        d.atlas_app.compat_active = false;
+        d.atlas_app.compat_url.clear();
+        d.frame_dirty = true;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_sync(url_len: usize, title_len: usize) {
+    with_desktop(|d| {
+        let total = url_len.saturating_add(title_len);
+        if total <= d.atlas_rx_buf.len() {
+            let url = String::from_utf8_lossy(&d.atlas_rx_buf[..url_len]).into_owned();
+            let title = String::from_utf8_lossy(&d.atlas_rx_buf[url_len..total]).into_owned();
+            if !url.is_empty() {
+                d.atlas_app.compat_url = url.clone();
+                if let Some(tab) = d.atlas_app.engine.tabs.get_mut(d.atlas_app.engine.active_tab) {
+                    tab.url = url;
+                    tab.is_start_page = false;
+                    tab.is_loading = false;
+                    tab.load_progress = 1.0;
+                    if !title.is_empty() {
+                        tab.title = title;
+                    }
+                }
+                d.frame_dirty = true;
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_nav_cmd() -> u32 {
+    with_desktop(|d| d.atlas_app.compat_nav_cmd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_compat_clear_nav_cmd() {
+    with_desktop(|d| d.atlas_app.compat_nav_cmd = 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_raise_window() {
+    with_desktop(|d| {
+        d.focus_window(AppId::NavisBrowser as usize);
+        d.frame_dirty = true;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_download_error(name_len: usize, err_len: usize) {
+    with_desktop(|d| {
+        let total = name_len.saturating_add(err_len);
+        let (fname, reason) = if total > 0 && total <= d.host_file_buf.len() {
+            let f = String::from_utf8_lossy(&d.host_file_buf[..name_len]).into_owned();
+            let r = String::from_utf8_lossy(&d.host_file_buf[name_len..total]).into_owned();
+            d.host_file_buf.clear();
+            (f, r)
+        } else if total > 0 && total <= d.atlas_rx_buf.len() {
+            let f = String::from_utf8_lossy(&d.atlas_rx_buf[..name_len]).into_owned();
+            let r = String::from_utf8_lossy(&d.atlas_rx_buf[name_len..total]).into_owned();
+            (f, r)
+        } else {
+            return;
+        };
+        d.atlas_app
+            .eco
+            .downloads_v2
+            .retain(|dl| !(dl.filename == fname && !dl.complete));
+        d.frame_dirty = true;
+        d.toast(&format!("Download failed ({fname}): {reason}"));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_download_remote_ready(name_len: usize, url_len: usize, total_bytes: u32) {
+    with_desktop(|d| {
+        let total = name_len.saturating_add(url_len);
+        let (fname, url) = if total > 0 && total <= d.host_file_buf.len() {
+            let f = String::from_utf8_lossy(&d.host_file_buf[..name_len]).into_owned();
+            let u = String::from_utf8_lossy(&d.host_file_buf[name_len..total]).into_owned();
+            d.host_file_buf.clear();
+            (f, u)
+        } else if total > 0 && total <= d.atlas_rx_buf.len() {
+            let f = String::from_utf8_lossy(&d.atlas_rx_buf[..name_len]).into_owned();
+            let u = String::from_utf8_lossy(&d.atlas_rx_buf[name_len..total]).into_owned();
+            (f, u)
+        } else {
+            return;
+        };
+        let is_win = fname.to_ascii_lowercase().ends_with(".exe")
+            || fname.to_ascii_lowercase().ends_with(".msi");
+        if let Some(existing) = d
+            .atlas_app
+            .eco
+            .downloads_v2
+            .iter_mut()
+            .find(|dl| dl.filename == fname)
+        {
+            existing.done_bytes = u64::from(total_bytes.max(1));
+            existing.total_bytes = u64::from(total_bytes.max(1));
+            existing.complete = true;
+            existing.is_windows_exe = is_win;
+            existing.url = url.clone();
+        } else {
+            let next_id = d.atlas_app.eco.downloads_v2.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+            d.atlas_app.eco.downloads_v2.insert(
+                0,
+                ammqr_core::atlas_browser_state::AtlasDownloadV2 {
+                    id: next_id,
+                    filename: fname.clone(),
+                    url: url.clone(),
+                    total_bytes: u64::from(total_bytes.max(1)),
+                    done_bytes: u64::from(total_bytes.max(1)),
+                    paused: false,
+                    complete: true,
+                    quarantine_clean: true,
+                    is_windows_exe: is_win,
+                },
+            );
+        }
+        if is_win {
+            d.wine_ui.open_remote_url_runner(&fname, &fname);
+            d.raise_wine();
+            d.toast(&format!("Streaming “{fname}” straight into Wine64 Bottle..."));
+        } else {
+            d.toast(&format!("Saved “{fname}”"));
+        }
+        d.atlas_app.engine.downloads_open = true;
+        d.frame_dirty = true;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_cancel_dl_url_ptr() -> *const u8 {
+    with_desktop(|d| d.pending_cancel_dl_url.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_cancel_dl_url_len() -> usize {
+    with_desktop(|d| d.pending_cancel_dl_url.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_atlas_clear_cancel_dl() {
+    with_desktop(|d| d.pending_cancel_dl_url.clear());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_url_ptr() -> *const u8 {
+    with_desktop(|d| d.pending_bottle_url.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_url_len() -> usize {
+    with_desktop(|d| d.pending_bottle_url.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_url_name_ptr() -> *const u8 {
+    with_desktop(|d| d.pending_bottle_url_name.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_pending_url_name_len() -> usize {
+    with_desktop(|d| d.pending_bottle_url_name.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_bottle_ack_pending_url() {
+    with_desktop(|d| {
+        d.pending_bottle_url.clear();
+        d.pending_bottle_url_name.clear();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_export_file_name_ptr() -> *const u8 {
+    with_desktop(|d| d.export_file_name.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_export_file_name_len() -> usize {
+    with_desktop(|d| d.export_file_name.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_export_file_data_ptr() -> *const u8 {
+    with_desktop(|d| d.export_file_data.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_export_file_data_len() -> usize {
+    with_desktop(|d| d.export_file_data.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_export_file_clear() {
+    with_desktop(|d| {
+        d.export_file_name.clear();
+        d.export_file_data.clear();
+    });
 }
 
 #[cfg(test)]
@@ -15150,16 +16292,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15170,7 +16312,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}\\{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}\\{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         // 1. Desktop + 7-App Dock + Trash + Clean Menu Bar + Control Center
@@ -15315,16 +16457,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15335,7 +16477,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}\\{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}\\{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         let make_files_desktop = || {
@@ -15465,16 +16607,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15485,7 +16627,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}\\{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}\\{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         let make_files = || {
@@ -15584,16 +16726,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15604,7 +16746,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         let make_settings = || {
@@ -15700,16 +16842,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15720,7 +16862,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         let make_clean = || {
@@ -15805,16 +16947,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15825,7 +16967,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         let make_clean = || {
@@ -15882,16 +17024,16 @@ mod visual_qa {
             Ok(d) if !d.is_empty() => d,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -15902,7 +17044,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-            save_rgba_png(&format!("{out_dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         let make_clean = || {
@@ -15961,14 +17103,14 @@ mod visual_qa {
         // Optional pixel QA snapshot of active select-all rename box on Desktop!
         let out_dir = std::env::var("AMMQR_QA_DIR").ok().filter(|s| !s.is_empty());
         let mut qa_bufs = out_dir.as_ref().map(|_| {
-            let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-            let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-            let fb = vec![0u8; FB_LEN].into_boxed_slice();
-            let scratch = vec![0u8; FB_LEN].into_boxed_slice();
+            let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+            let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+            let fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+            let scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
             let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
             {
-                let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-                let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+                let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+                let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
                 synthesize_silk_wallpaper(bg_arr);
                 compute_blurred_backdrop(bg_arr, blur_arr);
             }
@@ -15977,16 +17119,16 @@ mod visual_qa {
         type QaBufs = (Box<[u8]>, Box<[u8]>, Box<[u8]>, Box<[u8]>, Box<[u8]>);
         let snap_if = |d: &mut Desktop, bufs: &mut Option<QaBufs>, name: &str| {
             if let (Some(dir), Some((bg, blur, fb, scratch, atlas))) = (out_dir.as_ref(), bufs.as_mut()) {
-                let bg_arr: &[u8; FB_LEN] = (&**bg).try_into().unwrap();
-                let blur_arr: &[u8; FB_LEN] = (&**blur).try_into().unwrap();
-                let fb_arr: &mut [u8; FB_LEN] = (&mut **fb).try_into().unwrap();
-                let sc_arr: &mut [u8; FB_LEN] = (&mut **scratch).try_into().unwrap();
+                let bg_arr: &[u8] = (&**bg).try_into().unwrap();
+                let blur_arr: &[u8] = (&**blur).try_into().unwrap();
+                let fb_arr: &mut [u8] = (&mut **fb).try_into().unwrap();
+                let sc_arr: &mut [u8] = (&mut **scratch).try_into().unwrap();
                 let at_arr: &[u8; ICON_ATLAS_LEN] = (&**atlas).try_into().unwrap();
                 d.win_anims.clear();
                 d.rect_anims.clear();
                 d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
                 d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, false);
-                save_rgba_png(&format!("{dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+                save_rgba_png(&format!("{dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
             }
         };
 
@@ -16030,8 +17172,8 @@ mod visual_qa {
         snap_if(&mut d, &mut qa_bufs, "v461_files_real_image_thumbnails.png");
 
         // Verify raw pixel differences between two image thumbnails using draw_image_artwork directly
-        let mut fb_a = vec![0u8; FB_LEN];
-        let mut fb_b = vec![0u8; FB_LEN];
+        let mut fb_a = vec![0u8; crate::gfx::fb_len()];
+        let mut fb_b = vec![0u8; crate::gfx::fb_len()];
         draw_image_artwork((&mut *fb_a).try_into().unwrap(), "studio_render_01.png", 0x0A84FF, 0, 10, 10, 64, 64, 8.0);
         draw_image_artwork((&mut *fb_b).try_into().unwrap(), "studio_render_02.png", 0x30D158, 0, 10, 10, 64, 64, 8.0);
         assert_ne!(fb_a, fb_b, "Different image files must render unique artwork thumbnails!");
@@ -16186,10 +17328,10 @@ mod visual_qa {
             Ok(dir) if !dir.is_empty() => dir,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let mut atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
         let mut atlas_ready = false;
         if let Ok(raw_path) = std::env::var("AMMQR_ATLAS_RAW")
@@ -16200,10 +17342,10 @@ mod visual_qa {
             atlas_ready = true;
         }
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -16214,7 +17356,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, atlas_ready);
-            save_rgba_png(&format!("{out_dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         // Render clean baseline frames (`◈ 8` unlocked seals, zero test-mutation toast clutter!)
@@ -16287,10 +17429,10 @@ mod visual_qa {
             Ok(dir) if !dir.is_empty() => dir,
             _ => return,
         };
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let mut atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
         let mut atlas_ready = false;
         if let Ok(raw_path) = std::env::var("AMMQR_ATLAS_RAW")
@@ -16301,10 +17443,10 @@ mod visual_qa {
             atlas_ready = true;
         }
 
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let at_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         synthesize_silk_wallpaper(bg_arr);
@@ -16315,7 +17457,7 @@ mod visual_qa {
             d.rect_anims.clear();
             d.dock_anim_w = Desktop::dock_target_width(&d.dock_items());
             d.render(fb_arr, sc_arr, bg_arr, blur_arr, at_arr, use_atlas);
-            save_rgba_png(&format!("{out_dir}/{name}"), WIDTH, HEIGHT, fb_arr);
+            save_rgba_png(&format!("{out_dir}/{name}"), crate::gfx::view_w(), crate::gfx::view_h(), fb_arr);
         };
 
         // 1. Clean Desktop + Floating Fluent Dock (zero dark grey squircle boxes!)
@@ -16341,29 +17483,29 @@ mod visual_qa {
     fn v520_prism_cinematic_make_it_yours_activity_split_terminal_and_animated_space_preview() {
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
         synthesize_wallpaper_preset(0, bg_arr);
         compute_blurred_backdrop(bg_arr, blur_arr);
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
-        let save_png = |fb: &[u8; FB_LEN], name: &str| {
+        let save_png = |fb: &[u8], name: &str| {
             let dir = std::path::Path::new(r"C:\Users\Mohamed NEGM\.gemini\antigravity\brain\d0a30bab-d0a5-45f0-8be4-9033c9c88605");
             if dir.exists() {
-                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
                 for px in fb.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
                 }
-                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
                 ppm.extend_from_slice(&rgb);
                 let ppm_p = dir.join(format!("{name}.ppm"));
                 let png_p = dir.join(format!("{name}.png"));
@@ -16455,31 +17597,31 @@ mod visual_qa {
 
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
         synthesize_wallpaper_preset(0, bg_arr);
         compute_blurred_backdrop(bg_arr, blur_arr);
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let dir = std::path::PathBuf::from(
             r"C:\Users\Mohamed NEGM\.gemini\antigravity\brain\d0a30bab-d0a5-45f0-8be4-9033c9c88605",
         );
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+        let save_png = |buf: &[u8], name: &str| {
             if dir.exists() {
-                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
                 for px in buf.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
                 }
-                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
                 ppm.extend_from_slice(&rgb);
                 let ppm_p = dir.join(format!("{name}.ppm"));
                 let png_p = dir.join(format!("{name}.png"));
@@ -16607,31 +17749,31 @@ mod visual_qa {
 
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
         synthesize_light_wallpaper(bg_arr);
         compute_blurred_backdrop(bg_arr, blur_arr);
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let dir = std::path::PathBuf::from(
             r"C:\Users\Mohamed NEGM\.gemini\antigravity\brain\d0a30bab-d0a5-45f0-8be4-9033c9c88605",
         );
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+        let save_png = |buf: &[u8], name: &str| {
             if dir.exists() {
-                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
                 for px in buf.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
                 }
-                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
                 ppm.extend_from_slice(&rgb);
                 let ppm_p = dir.join(format!("{name}.ppm"));
                 let png_p = dir.join(format!("{name}.png"));
@@ -16703,7 +17845,7 @@ mod visual_qa {
         save_png(fb_arr, "v610_os_light_winebridge_bottles");
 
         // Verify clicking top-bar Light pill toggles back to Dark cleanly
-        d.on_mouse_down(WIDTH as i32 - 270, 14, 0);
+        d.on_mouse_down(crate::gfx::view_w() as i32 - 270, 14, 0);
         assert!(!d.light_mode, "Top-bar Light pill must toggle back to Dark mode!");
     }
 
@@ -16711,29 +17853,29 @@ mod visual_qa {
     fn v700_apex_completeness_visual_and_functional_audit() {
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let dir = std::path::PathBuf::from(
             "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605",
         );
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+        let save_png = |buf: &[u8], name: &str| {
             if dir.exists() {
-                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
                 for px in buf.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
                 }
-                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
                 ppm.extend_from_slice(&rgb);
                 let ppm_p = dir.join(format!("{name}.ppm"));
                 let png_p = dir.join(format!("{name}.png"));
@@ -16847,29 +17989,29 @@ mod visual_qa {
     fn v800_atlas_v3_ladybird_and_real_mbaai_visual_proof() {
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let dir = std::path::PathBuf::from(
             "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605",
         );
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+        let save_png = |buf: &[u8], name: &str| {
             if dir.exists() {
-                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
                 for px in buf.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
                 }
-                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
                 ppm.extend_from_slice(&rgb);
                 let ppm_p = dir.join(format!("{name}.ppm"));
                 let png_p = dir.join(format!("{name}.png"));
@@ -16958,29 +18100,29 @@ mod visual_qa {
     fn v900_behance_ui_redesign_visual_audit() {
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let dir = std::path::PathBuf::from(
             "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605",
         );
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
+        let save_png = |buf: &[u8], name: &str| {
             if dir.exists() {
-                let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+                let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
                 for px in buf.as_chunks::<4>().0 {
                     rgb.push(px[0]);
                     rgb.push(px[1]);
                     rgb.push(px[2]);
                 }
-                let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
                 ppm.extend_from_slice(&rgb);
                 let ppm_p = dir.join(format!("{name}.ppm"));
                 let png_p = dir.join(format!("{name}.png"));
@@ -17081,29 +18223,29 @@ mod visual_qa {
     fn qa_round_snapshots() {
         let mut d = Desktop::new();
         d.stage = Stage::Desktop;
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let dir = std::path::PathBuf::from(
             "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/qa",
         );
         let _ = std::fs::create_dir_all(&dir);
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
-            let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+        let save_png = |buf: &[u8], name: &str| {
+            let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
             for px in buf.as_chunks::<4>().0 {
                 rgb.push(px[0]);
                 rgb.push(px[1]);
                 rgb.push(px[2]);
             }
-            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
             ppm.extend_from_slice(&rgb);
             let ppm_p = dir.join(format!("{name}.ppm"));
             let png_p = dir.join(format!("{name}.png"));
@@ -17114,7 +18256,7 @@ mod visual_qa {
             let _ = std::fs::remove_file(&ppm_p);
         };
 
-        let set_theme = |d: &mut Desktop, idx: usize, bg_arr: &mut [u8; FB_LEN], blur_arr: &mut [u8; FB_LEN]| {
+        let set_theme = |d: &mut Desktop, idx: usize, bg_arr: &mut [u8], blur_arr: &mut [u8]| {
             d.design.apply_theme_preset(idx);
             d.light_mode = d.design.mode == ThemeMode::Day;
             synthesize_wallpaper_preset(d.design.wallpaper_idx, bg_arr);
@@ -17477,14 +18619,14 @@ mod visual_qa {
             "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/qa",
         );
         let _ = std::fs::create_dir_all(&dir);
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
-            let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+        let save_png = |buf: &[u8], name: &str| {
+            let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
             for px in buf.as_chunks::<4>().0 {
                 rgb.push(px[0]);
                 rgb.push(px[1]);
                 rgb.push(px[2]);
             }
-            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
             ppm.extend_from_slice(&rgb);
             let ppm_p = dir.join(format!("{name}.ppm"));
             let png_p = dir.join(format!("{name}.png"));
@@ -17496,18 +18638,18 @@ mod visual_qa {
         };
 
         let mut d = Desktop::new();
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let fb_arr: &mut [u8; FB_LEN] = fb.as_mut_slice().try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = scratch.as_mut_slice().try_into().unwrap();
-        let bg_arr: &mut [u8; FB_LEN] = bg.as_mut_slice().try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = blur.as_mut_slice().try_into().unwrap();
+        let fb_arr: &mut [u8] = fb.as_mut_slice().try_into().unwrap();
+        let sc_arr: &mut [u8] = scratch.as_mut_slice().try_into().unwrap();
+        let bg_arr: &mut [u8] = bg.as_mut_slice().try_into().unwrap();
+        let blur_arr: &mut [u8] = blur.as_mut_slice().try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = atlas.as_slice().try_into().unwrap();
 
-        let set_preset = |desk: &mut Desktop, preset_idx: usize, bg_b: &mut [u8; FB_LEN], bl_b: &mut [u8; FB_LEN]| {
+        let set_preset = |desk: &mut Desktop, preset_idx: usize, bg_b: &mut [u8], bl_b: &mut [u8]| {
             let p = crate::theme::OS_THEMES[preset_idx];
             desk.design.active_theme_idx = preset_idx;
             desk.design.mode = p.mode;
@@ -17688,14 +18830,14 @@ mod visual_qa {
             "C:/Users/Mohamed NEGM/.gemini/antigravity/brain/d0a30bab-d0a5-45f0-8be4-9033c9c88605/scratch/qa",
         );
         let _ = std::fs::create_dir_all(&dir);
-        let save_png = |buf: &[u8; FB_LEN], name: &str| {
-            let mut rgb = Vec::with_capacity(WIDTH * HEIGHT * 3);
+        let save_png = |buf: &[u8], name: &str| {
+            let mut rgb = Vec::with_capacity(crate::gfx::view_w() * crate::gfx::view_h() * 3);
             for px in buf.as_chunks::<4>().0 {
                 rgb.push(px[0]);
                 rgb.push(px[1]);
                 rgb.push(px[2]);
             }
-            let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+            let mut ppm = format!("P6\n{} {}\n255\n", crate::gfx::view_w(), crate::gfx::view_h()).into_bytes();
             ppm.extend_from_slice(&rgb);
             let ppm_p = dir.join(format!("{name}.ppm"));
             let png_p = dir.join(format!("{name}.png"));
@@ -17707,18 +18849,18 @@ mod visual_qa {
         };
 
         let mut d = Desktop::new();
-        let mut fb = vec![0u8; FB_LEN];
-        let mut scratch = vec![0u8; FB_LEN];
-        let mut bg = vec![0u8; FB_LEN];
-        let mut blur = vec![0u8; FB_LEN];
+        let mut fb = vec![0u8; crate::gfx::fb_len()];
+        let mut scratch = vec![0u8; crate::gfx::fb_len()];
+        let mut bg = vec![0u8; crate::gfx::fb_len()];
+        let mut blur = vec![0u8; crate::gfx::fb_len()];
         let atlas = vec![0u8; ICON_ATLAS_LEN];
-        let fb_arr: &mut [u8; FB_LEN] = fb.as_mut_slice().try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = scratch.as_mut_slice().try_into().unwrap();
-        let bg_arr: &mut [u8; FB_LEN] = bg.as_mut_slice().try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = blur.as_mut_slice().try_into().unwrap();
+        let fb_arr: &mut [u8] = fb.as_mut_slice().try_into().unwrap();
+        let sc_arr: &mut [u8] = scratch.as_mut_slice().try_into().unwrap();
+        let bg_arr: &mut [u8] = bg.as_mut_slice().try_into().unwrap();
+        let blur_arr: &mut [u8] = blur.as_mut_slice().try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = atlas.as_slice().try_into().unwrap();
 
-        let set_preset = |desk: &mut Desktop, preset_idx: usize, bg_b: &mut [u8; FB_LEN], bl_b: &mut [u8; FB_LEN]| {
+        let set_preset = |desk: &mut Desktop, preset_idx: usize, bg_b: &mut [u8], bl_b: &mut [u8]| {
             let p = crate::theme::OS_THEMES[preset_idx];
             desk.design.active_theme_idx = preset_idx;
             desk.design.mode = p.mode;
@@ -17824,10 +18966,10 @@ mod visual_qa {
                                 sub: SettingsSubpage,
                                 scroll: i32,
                                 name: &str,
-                                fb_b: &mut [u8; FB_LEN],
-                                sc_b: &mut [u8; FB_LEN],
-                                bg_b: &mut [u8; FB_LEN],
-                                bl_b: &mut [u8; FB_LEN]| {
+                                fb_b: &mut [u8],
+                                sc_b: &mut [u8],
+                                bg_b: &mut [u8],
+                                bl_b: &mut [u8]| {
             set_preset(desk, preset, bg_b, bl_b);
             desk.locale = loc;
             desk.settings_app.navigate(cat, sub);
@@ -17876,21 +19018,21 @@ mod visual_qa {
             "Calculator must boot with zero fake seeded history!"
         );
 
-        let mut fb = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut scratch = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut bg = vec![0u8; FB_LEN].into_boxed_slice();
-        let mut blur = vec![0u8; FB_LEN].into_boxed_slice();
+        let mut fb = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut scratch = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut bg = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
+        let mut blur = vec![0u8; crate::gfx::fb_len()].into_boxed_slice();
         let atlas = vec![0u8; ICON_ATLAS_LEN].into_boxed_slice();
-        let bg_arr: &mut [u8; FB_LEN] = (&mut *bg).try_into().unwrap();
-        let blur_arr: &mut [u8; FB_LEN] = (&mut *blur).try_into().unwrap();
-        let fb_arr: &mut [u8; FB_LEN] = (&mut *fb).try_into().unwrap();
-        let sc_arr: &mut [u8; FB_LEN] = (&mut *scratch).try_into().unwrap();
+        let bg_arr: &mut [u8] = (&mut *bg).try_into().unwrap();
+        let blur_arr: &mut [u8] = (&mut *blur).try_into().unwrap();
+        let fb_arr: &mut [u8] = (&mut *fb).try_into().unwrap();
+        let sc_arr: &mut [u8] = (&mut *scratch).try_into().unwrap();
         let atlas_arr: &[u8; ICON_ATLAS_LEN] = (&*atlas).try_into().unwrap();
 
         let apply_theme = |desk: &mut Desktop,
                            preset: usize,
-                           bg_b: &mut [u8; FB_LEN],
-                           bl_b: &mut [u8; FB_LEN]| {
+                           bg_b: &mut [u8],
+                           bl_b: &mut [u8]| {
             desk.design.apply_theme_preset(preset);
             desk.light_mode = desk.design.mode == ThemeMode::Day;
             synthesize_wallpaper_preset(desk.design.wallpaper_idx, bg_b);
@@ -17901,9 +19043,9 @@ mod visual_qa {
                 desk.on_tick(32);
             }
         };
-        let write_shot = |buf: &[u8; FB_LEN], name: &str| {
+        let write_shot = |buf: &[u8], name: &str| {
             let p = qa_dir.join(name);
-            save_rgba_png(&p.to_string_lossy(), WIDTH, HEIGHT, buf);
+            save_rgba_png(&p.to_string_lossy(), crate::gfx::view_w(), crate::gfx::view_h(), buf);
         };
         let close_all = |desk: &mut Desktop| {
             for w in &mut desk.windows {

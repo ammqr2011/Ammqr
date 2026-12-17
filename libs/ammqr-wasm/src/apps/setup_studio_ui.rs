@@ -7,12 +7,7 @@
 
 use ammqr_core::terminal_aqsh::AqshShell;
 
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, blit_squircle_icon, draw_aa_line, draw_glass_orb_3d,
-    draw_glass_panel_specular, draw_icon_check, draw_rounded_border, draw_signature_ammqr_os,
-    draw_soft_shadow, draw_sym_spinner, draw_wallpaper_thumb, fill_aa_circle, fill_rect_alpha,
-    fill_rounded_rect, fill_vibrancy_glass,
-};
+use crate::gfx::{ICON_ATLAS_LEN, blit_squircle_icon, draw_aa_line, draw_glass_orb_3d, draw_glass_panel_specular, draw_icon_check, draw_rounded_border, draw_signature_ammqr_os, draw_soft_shadow, draw_sym_spinner, draw_wallpaper_thumb, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::{ThemeMode, ThemePalette};
 
@@ -333,8 +328,8 @@ impl SetupStudioState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -640,7 +635,7 @@ impl SetupStudioState {
     #[allow(clippy::too_many_arguments)]
     fn draw_provisioning_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         wx: i32,
         wy: i32,

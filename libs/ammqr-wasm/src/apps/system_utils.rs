@@ -6,10 +6,7 @@
 //! - `Archive Utility` (`ArchiveBox`): Responsive tab track & named extraction feedback
 
 use crate::app_registry::AppId;
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, draw_icon_check, draw_icon_folder_sm, draw_icon_pkg_sm,
-    draw_rounded_border, fill_rounded_rect,
-};
+use crate::gfx::{ICON_ATLAS_LEN, draw_icon_check, draw_icon_folder_sm, draw_icon_pkg_sm, draw_rounded_border, fill_rounded_rect};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{
@@ -52,7 +49,7 @@ impl SystemUtilsState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_diskcraft(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -100,7 +97,7 @@ impl SystemUtilsState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_clipvault(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -150,7 +147,7 @@ impl SystemUtilsState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_archivebox(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,

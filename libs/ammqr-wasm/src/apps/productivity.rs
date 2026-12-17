@@ -15,12 +15,7 @@ use ammqr_core::apps_core::{SyntaxHighlighter, TokenKind};
 use ammqr_core::files_engine::{FileKind, FileNode, FilesEngine, NodeId};
 
 use crate::app_registry::{AppId, app_display_name};
-use crate::gfx::{
-    FB_LEN, ICON_ATLAS_LEN, draw_aa_line, draw_analog_clock_face_themed, draw_icon_check,
-    draw_rounded_border, draw_sym_checklist, draw_sym_doc, draw_sym_gallery, draw_sym_new_note,
-    draw_sym_trash, fill_aa_circle, fill_rect_alpha, fill_rounded_rect,
-    fill_vibrancy_glass_left_rounded,
-};
+use crate::gfx::{ICON_ATLAS_LEN, draw_aa_line, draw_analog_clock_face_themed, draw_icon_check, draw_rounded_border, draw_sym_checklist, draw_sym_doc, draw_sym_gallery, draw_sym_new_note, draw_sym_trash, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass_left_rounded};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{
@@ -90,6 +85,9 @@ pub struct ProductivityState {
     pub notes_body_scroll: usize,
     pub notes_confirm_delete: Option<usize>,
     pub notes_last_deleted: Option<(usize, (String, String))>,
+    pub notes_undo: Vec<(usize, String)>,
+    pub notes_redo: Vec<(usize, String)>,
+    pub notes_select_all: bool,
 
     // Flagship Sapphire-Acrylic Calculator
     pub calc: CalculatorUiState,
@@ -148,6 +146,9 @@ impl ProductivityState {
             notes_body_scroll: 0,
             notes_confirm_delete: None,
             notes_last_deleted: None,
+            notes_undo: Vec::new(),
+            notes_redo: Vec::new(),
+            notes_select_all: false,
 
             calc: CalculatorUiState::new(),
 
@@ -272,8 +273,8 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_codex_notes(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -771,7 +772,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_ledger_calc(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -795,7 +796,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_chronos(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -1058,8 +1059,8 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_folio_reader(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         wx: i32,
@@ -1229,7 +1230,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     fn draw_preview_image_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         node: &FileNode,
@@ -1269,7 +1270,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     fn draw_preview_pdf_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         node: &FileNode,
@@ -1310,7 +1311,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     fn draw_preview_code_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         node: &FileNode,
@@ -1359,7 +1360,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     fn draw_preview_markdown_stage(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         node: &FileNode,
@@ -1375,7 +1376,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     fn draw_wrapped_prose(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         raw: &str,
@@ -1469,7 +1470,7 @@ impl ProductivityState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_agenda(
         &self,
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,
@@ -2003,6 +2004,66 @@ impl ProductivityState {
         }
     }
 
+    fn push_notes_undo(&mut self) {
+        if let Some((_, body)) = self.notes.get(self.active_note) {
+            if self.notes_undo.len() >= 48 {
+                self.notes_undo.remove(0);
+            }
+            self.notes_undo.push((self.active_note, body.clone()));
+            self.notes_redo.clear();
+        }
+    }
+
+    pub fn paste_into_notes(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if self.notes.is_empty() {
+            self.notes.push(("Today".into(), String::new()));
+            self.active_note = 0;
+        }
+        self.push_notes_undo();
+        if let Some((_, body)) = self.notes.get_mut(self.active_note) {
+            if self.notes_select_all {
+                body.clear();
+                self.notes_select_all = false;
+            }
+            let room = 65536usize.saturating_sub(body.len());
+            let mut take_b = 0usize;
+            for (bi, c) in text.char_indices() {
+                if bi + c.len_utf8() > room {
+                    break;
+                }
+                take_b = bi + c.len_utf8();
+            }
+            body.push_str(&text[..take_b]);
+            return true;
+        }
+        false
+    }
+
+    pub fn cut_from_notes(&mut self) -> String {
+        if self.notes.is_empty() {
+            return String::new();
+        }
+        self.push_notes_undo();
+        let Some((_, body)) = self.notes.get_mut(self.active_note) else {
+            return String::new();
+        };
+        if self.notes_select_all {
+            self.notes_select_all = false;
+            return std::mem::take(body);
+        }
+        // Cut last line when no range selected
+        if let Some(pos) = body.rfind('\n') {
+            let cut = body[pos..].to_string();
+            body.truncate(pos);
+            cut
+        } else {
+            std::mem::take(body)
+        }
+    }
+
     pub fn on_key_char(&mut self, app: AppId, ch: u32, locale: usize) -> bool {
         match app {
             AppId::CodexNotes => {
@@ -2010,22 +2071,81 @@ impl ProductivityState {
                     self.notes_confirm_delete = None;
                     return false;
                 }
+                if ch == 0xE03A {
+                    self.notes_select_all = true;
+                    return true;
+                }
+                if ch == 0xE017 {
+                    if let Some((idx, prev)) = self.notes_undo.pop()
+                        && let Some((_, body)) = self.notes.get_mut(idx)
+                    {
+                        self.notes_redo.push((idx, body.clone()));
+                        *body = prev;
+                        self.active_note = idx;
+                        self.notes_select_all = false;
+                        return true;
+                    }
+                    return false;
+                }
+                if ch == 0xE018 {
+                    if let Some((idx, next)) = self.notes_redo.pop()
+                        && let Some((_, body)) = self.notes.get_mut(idx)
+                    {
+                        self.notes_undo.push((idx, body.clone()));
+                        *body = next;
+                        self.active_note = idx;
+                        self.notes_select_all = false;
+                        return true;
+                    }
+                    return false;
+                }
                 if self.notes.is_empty() && is_printable_unicode(ch) {
                     self.notes.push(("Today".into(), String::new()));
                     self.active_note = 0;
                 }
-                if let Some((_, body)) = self.notes.get_mut(self.active_note) {
-                    if ch == 8 {
-                        body.pop();
+                if self.notes.get(self.active_note).is_some() {
+                    if ch == 8 || ch == 0xE01C {
+                        self.push_notes_undo();
+                        if let Some((_, body)) = self.notes.get_mut(self.active_note) {
+                            if self.notes_select_all {
+                                body.clear();
+                                self.notes_select_all = false;
+                            } else {
+                                body.pop();
+                            }
+                        }
                         return true;
                     } else if ch == 13 {
-                        body.push('\n');
+                        self.push_notes_undo();
+                        if let Some((_, body)) = self.notes.get_mut(self.active_note) {
+                            if self.notes_select_all {
+                                body.clear();
+                                self.notes_select_all = false;
+                            }
+                            body.push('\n');
+                        }
                         return true;
-                    } else if is_printable_unicode(ch)
-                        && body.chars().count() < 2400
-                        && let Some(c) = char::from_u32(ch)
+                    } else if ch == 9 {
+                        self.push_notes_undo();
+                        if let Some((_, body)) = self.notes.get_mut(self.active_note)
+                            && body.len() < 65536
+                        {
+                            body.push_str("    ");
+                        }
+                        return true;
+                    } else if (ch == 0xE020 || is_printable_unicode(ch))
+                        && let Some(c) = if ch == 0xE020 { Some(' ') } else { char::from_u32(ch) }
                     {
-                        body.push(c);
+                        self.push_notes_undo();
+                        if let Some((_, body)) = self.notes.get_mut(self.active_note) {
+                            if self.notes_select_all {
+                                body.clear();
+                                self.notes_select_all = false;
+                            }
+                            if body.len() < 65536 {
+                                body.push(c);
+                            }
+                        }
                         return true;
                     }
                 }

@@ -10,6 +10,8 @@ import {
   validateSyncFolder,
 } from './protocol.mjs';
 import { ConcurrencyCounter } from './ratelimit.mjs';
+import { openValidatedUrlStream } from './ssrf.mjs';
+import { validateUploadHeader, safeDisplayName } from './validate.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (s) => createHash('sha256').update(s).digest();
@@ -21,13 +23,117 @@ export class BrokerError extends Error {
   }
 }
 
+/**
+ * Reads at least `targetBytes` (e.g. 4 KiB) from a Node Readable stream without buffering the rest
+ * of the stream, then pauses the stream so the remainder can be piped straight into a container.
+ * Attaches a persistent `streamState` tracker so `end`/`error` events arriving while paused
+ * (e.g. single-packet files or fast TCP finishes during container boot) are never lost.
+ */
+function readStreamPrefix(stream, targetBytes = 4096, { maxBytes, idleTimeoutMs = 60_000 } = {}) {
+  const streamState = { ended: Boolean(stream.readableEnded), error: null };
+  const onPersistentEnd = () => { streamState.ended = true; };
+  const onPersistentError = (e) => { streamState.error = e; };
+  stream.once('end', onPersistentEnd);
+  stream.on('error', onPersistentError);
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    let timer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+      stream.off('error', onError);
+      stream.off('aborted', onAborted);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stream.off('end', onPersistentEnd);
+      stream.off('error', onPersistentError);
+      stream.destroy();
+      reject(err);
+    };
+
+    const arm = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        fail(new BrokerError(504, 'url_timeout', 'Remote URL timed out while reading header.'));
+      }, idleTimeoutMs);
+    };
+
+    const onData = (chunk) => {
+      arm();
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (maxBytes && total > maxBytes) {
+        fail(new BrokerError(413, 'too_large', `Remote file exceeds ${maxBytes} bytes.`));
+        return;
+      }
+      chunks.push(buf);
+      if (total >= targetBytes) {
+        stream.pause();
+        settled = true;
+        cleanup();
+        resolve({
+          headerBuf: Buffer.concat(chunks, total),
+          eof: streamState.ended || Boolean(stream.readableEnded),
+          streamState,
+          detachState: () => {
+            stream.off('end', onPersistentEnd);
+            stream.off('error', onPersistentError);
+          },
+        });
+      }
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stream.off('end', onPersistentEnd);
+      stream.off('error', onPersistentError);
+      resolve({
+        headerBuf: Buffer.concat(chunks, total),
+        eof: true,
+        streamState,
+        detachState: () => {},
+      });
+    };
+
+    const onError = (e) => {
+      fail(new BrokerError(502, 'url_stream_error', `Remote URL read error: ${e?.message || 'stream failed'}`));
+    };
+
+    const onAborted = () => {
+      fail(new BrokerError(502, 'url_aborted', 'Remote URL connection aborted.'));
+    };
+
+    arm();
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
+    stream.on('aborted', onAborted);
+    stream.resume();
+  });
+}
+
 export class SessionManager {
-  constructor({ cfg, runtime, log = console }) {
+  constructor({ cfg, runtime, log = console, openUrlStream = openValidatedUrlStream }) {
     this.cfg = cfg;
     this.rt = runtime;
     this.log = log;
+    this.openUrlStream = openUrlStream;
     this.sessions = new Map();
     this.perIp = new ConcurrencyCounter();
+    this.warmPool = []; // Array<{ id, createdAt, containerExpiresAt }>
+    this.warmingEntries = new Map(); // id -> { id, createdAt, containerExpiresAt, promise }
+    this.warmRetryTimer = null;
     this.reaper = null;
     this.closing = false;
   }
@@ -35,38 +141,175 @@ export class SessionManager {
   // ---------------------------------------------------------------- lifecycle
   async init() {
     await this.reapOrphans(true);
-    this.reaper = setInterval(() => this.reapOrphans(false).catch((e) => this.log.error('reaper', e.message)), this.cfg.reaperIntervalMs);
+    this.reaper = setInterval(() => {
+      this.reapOrphans(false).catch((e) => this.log.error('reaper', e.message));
+    }, this.cfg.reaperIntervalMs);
     this.reaper.unref?.();
+    // Pre-warm standby bottle pool in the background (non-blocking).
+    this.replenishWarmPool();
+  }
+
+  isKnownContainer(id) {
+    if (!id) return false;
+    if (this.sessions.has(id)) return true;
+    if (this.warmingEntries.has(id)) return true;
+    return this.warmPool.some((w) => w.id === id);
+  }
+
+  totalContainers() {
+    return this.sessions.size + this.warmPool.length + this.warmingEntries.size;
+  }
+
+  replenishWarmPool() {
+    if (this.closing) return;
+    const configuredWarm = Math.max(0, Number(this.cfg.warmPoolSize || 0));
+    if (configuredWarm === 0) return;
+    const headroom = Math.max(0, this.cfg.maxSessions - this.sessions.size);
+    const targetWarm = Math.min(configuredWarm, headroom);
+    while (
+      !this.closing &&
+      this.warmPool.length + this.warmingEntries.size < targetWarm &&
+      this.totalContainers() < this.cfg.maxSessions
+    ) {
+      this.spawnWarmStandby();
+    }
+  }
+
+  spawnWarmStandby() {
+    const id = randomBytes(12).toString('hex');
+    const createdAt = Date.now();
+    const standbyTtlSec = Math.max(this.cfg.sessionTtlSec * 4, 1800);
+    const containerExpiresAt = createdAt + standbyTtlSec * 1000;
+    const entry = { id, createdAt, containerExpiresAt, claimed: false, promise: null };
+
+    const readyPromise = (async () => {
+      try {
+        await this.rt.start({
+          id,
+          ttlSec: standbyTtlSec,
+          expiresAtEpoch: Math.floor(containerExpiresAt / 1000),
+        });
+        await this.waitReady(id);
+        if (this.closing) {
+          this.warmingEntries.delete(id);
+          await this.rt.remove(id).catch(() => {});
+          return false;
+        }
+        if (entry.claimed) {
+          this.warmingEntries.delete(id);
+          return true;
+        }
+        this.warmingEntries.delete(id);
+        this.warmPool.push({ id, createdAt, containerExpiresAt });
+        this.log.info?.(`warm bottle ${id} ready (pool=${this.warmPool.length}/${this.cfg.warmPoolSize})`);
+        return true;
+      } catch (e) {
+        this.warmingEntries.delete(id);
+        this.log.warn?.(`warm bottle ${id} failed: ${e?.message || e}`);
+        await this.rt.remove(id).catch(() => {});
+        if (!this.closing && !entry.claimed && !this.warmRetryTimer) {
+          this.warmRetryTimer = setTimeout(() => {
+            this.warmRetryTimer = null;
+            this.replenishWarmPool();
+          }, 5000);
+          this.warmRetryTimer.unref?.();
+        }
+        if (entry.claimed) throw e;
+        return false;
+      }
+    })();
+
+    entry.promise = readyPromise;
+    this.warmingEntries.set(id, entry);
+    return entry;
+  }
+
+  /**
+   * Claims a pre-warmed container immediately (<1ms), awaits an in-flight warming container,
+   * or falls back to cold-starting a fresh container.
+   */
+  claimWarmSlotSync(expiresAt) {
+    // 1. Prefer an already-ready standby bottle whose container TTL exceeds session expiry.
+    while (this.warmPool.length > 0) {
+      const entry = this.warmPool.shift();
+      if (entry.containerExpiresAt > expiresAt + 15_000) {
+        return { id: entry.id, warmHit: true, readyPromise: null };
+      }
+      // Stale standby container -> clean up asynchronously.
+      this.rt.remove(entry.id).catch(() => {});
+    }
+    // 2. Otherwise claim an in-flight warming bottle so we save startup time and respect maxSessions.
+    for (const [id, entry] of this.warmingEntries.entries()) {
+      if (!entry.claimed && entry.containerExpiresAt > expiresAt + 15_000) {
+        entry.claimed = true;
+        this.warmingEntries.delete(id);
+        return { id, warmHit: true, readyPromise: entry.promise };
+      }
+    }
+    return null;
   }
 
   async reapOrphans(all) {
+    // Recycle any warm pool container getting close to its standby TTL.
+    const staleThreshold = Date.now() + Math.max(this.cfg.sessionTtlSec * 1000, 60_000);
+    const freshWarm = [];
+    for (const w of this.warmPool) {
+      if (w.containerExpiresAt <= staleThreshold) {
+        this.log.info?.(`recycling aged warm bottle ${w.id}`);
+        await this.rt.remove(w.id).catch(() => {});
+      } else {
+        freshWarm.push(w);
+      }
+    }
+    this.warmPool = freshWarm;
+
     const list = await this.rt.listManaged();
     const nowSec = Date.now() / 1000;
     for (const c of list) {
-      const known = c.id && this.sessions.has(c.id);
+      const known = this.isKnownContainer(c.id);
       const expired = c.expires && c.expires + 30 < nowSec;
       if (all ? !known : (!known || expired)) {
         this.log.warn?.(`reaping orphan container ${c.name}`);
         await this.rt.remove(c.id || c.name);
       }
     }
+
+    if (!all && !this.closing) {
+      this.replenishWarmPool();
+    }
   }
 
   async shutdown() {
     this.closing = true;
     clearInterval(this.reaper);
-    await Promise.all([...this.sessions.keys()].map((id) => this.destroy(id, 'shutdown')));
+    clearTimeout(this.warmRetryTimer);
+    this.warmRetryTimer = null;
+
+    const activeIds = [...this.sessions.keys()];
+    const warmIds = this.warmPool.map((w) => w.id);
+    const warmingIds = [...this.warmingEntries.keys()];
+    this.warmPool = [];
+    this.warmingEntries.clear();
+
+    await Promise.all([
+      ...activeIds.map((id) => this.destroy(id, 'shutdown')),
+      ...warmIds.map((id) => this.rt.remove(id).catch((e) => this.log.error(`remove warm ${id}: ${e.message}`))),
+      ...warmingIds.map((id) => this.rt.remove(id).catch((e) => this.log.error(`remove warming ${id}: ${e.message}`))),
+    ]);
   }
 
   stats() {
-    return { sessions: this.sessions.size, max: this.cfg.maxSessions };
+    return {
+      sessions: this.sessions.size,
+      max: this.cfg.maxSessions,
+      warmReady: this.warmPool.length,
+      warming: this.warmingEntries.size,
+      warmTarget: this.cfg.warmPoolSize ?? 0,
+    };
   }
 
-  // ---------------------------------------------------------------- create
-  /**
-   * @param {{ip:string, upload:Buffer, info:object, args:string[], name:string}} p  (already validated)
-   */
-  async create({ ip, upload, info, args, name }) {
+  // ---------------------------------------------------------------- capacity / slot allocation
+  async checkCapacityForIp(ip) {
     if (this.closing) throw new BrokerError(503, 'shutting_down', 'Broker is shutting down.');
     // If this IP already reached its concurrency cap, immediately reap any detached (grace-period)
     // session owned by the same IP so uploading/switching to a new .exe never hits a 15s cooldown 429.
@@ -85,15 +328,20 @@ export class SessionManager {
     if (this.perIp.get(ip) >= this.cfg.maxSessionsPerIp) {
       throw new BrokerError(429, 'ip_concurrency', 'You already have maximum running sandbox sessions.', { retryAfterSec: 30 });
     }
+  }
 
-    const id = randomBytes(12).toString('hex');
-    const token = randomBytes(24).toString('base64url');
+  allocateSessionRecord({ ip, info, name, mode = 'gui' }) {
     const createdAt = Date.now();
     const expiresAt = createdAt + this.cfg.sessionTtlSec * 1000;
+    const warmClaim = this.claimWarmSlotSync(expiresAt);
+    const id = warmClaim ? warmClaim.id : randomBytes(12).toString('hex');
+    const token = randomBytes(24).toString('base64url');
     const s = {
       id, ip, tokenHash: sha(token), createdAt, expiresAt,
       kind: info.kind, arch: info.arch, subsystem: info.subsystem ?? 'gui',
-      sha256: info.sha256, size: info.size, name,
+      mode,
+      sha256: info.sha256 ?? '', size: info.size ?? 0, name,
+      warmHit: Boolean(warmClaim),
       state: 'starting',
       ws: null, capture: null, input: null, scanner: null, scannerBuf: '',
       installedPrograms: [], installedKeys: new Set(),
@@ -102,13 +350,40 @@ export class SessionManager {
     };
     this.sessions.set(id, s);
     this.perIp.inc(ip);
+    return { id, token, s, warmClaim };
+  }
+
+  async ensureContainerReady(id, expiresAt, warmClaim) {
+    if (warmClaim) {
+      if (warmClaim.readyPromise) {
+        await warmClaim.readyPromise;
+      }
+      return;
+    }
+    await this.rt.start({
+      id,
+      ttlSec: this.cfg.sessionTtlSec + 10,
+      expiresAtEpoch: Math.floor(expiresAt / 1000),
+    });
+    await this.waitReady(id);
+  }
+
+  // ---------------------------------------------------------------- create (buffered upload)
+  /**
+   * @param {{ip:string, upload:Buffer, info:object, args:string[], name:string}} p  (already validated)
+   */
+  async create({ ip, upload, info, args, name }) {
+    await this.checkCapacityForIp(ip);
+
+    const { id, token, s, warmClaim } = this.allocateSessionRecord({ ip, info, name });
 
     try {
-      await this.rt.start({ id, ttlSec: this.cfg.sessionTtlSec + 10, expiresAtEpoch: Math.floor(expiresAt / 1000) });
-      await this.waitReady(id);
+      await this.ensureContainerReady(id, s.expiresAt, warmClaim);
       const runKind = info.kind === 'exe' && info.subsystem === 'console' ? 'console' : info.kind;
       const r = await this.rt.execIn(id, ['/opt/bridge/receive-and-run.sh', runKind, ...args], {
-        input: upload, timeoutMs: this.cfg.uploadTimeoutMs,
+        input: upload,
+        timeoutMs: Math.max(this.cfg.uploadTimeoutMs, 120_000),
+        env: { BOTTLE_UPLOAD_NAME: name },
       });
       if (r.code !== 0) throw new Error(`launch failed (code ${r.code}): ${r.stderr.toString().slice(0, 300)}`);
       s.state = 'running';
@@ -119,14 +394,371 @@ export class SessionManager {
       throw new BrokerError(502, 'start_failed', 'Could not start the sandbox container.');
     }
 
-    s.hardTtl = setTimeout(() => this.destroy(id, 'ttl'), Math.max(0, expiresAt - Date.now()));
+    s.hardTtl = setTimeout(() => this.destroy(id, 'ttl'), Math.max(0, s.expiresAt - Date.now()));
     s.firstConnectTimer = setTimeout(() => this.destroy(id, 'never_connected'), this.cfg.firstConnectMs);
-    return { id, token, s };
+    this.replenishWarmPool();
+    return { id, token, s, warmHit: s.warmHit };
+  }
+
+  // ---------------------------------------------------------------- create / run from URL (zero-RAM-buffering stream)
+  async streamIntoReceiveAndRun({
+    id,
+    runKind,
+    args = [],
+    displayName,
+    headerBuf,
+    upstreamRes,
+    eof,
+    streamState = null,
+    detachState = null,
+    expectedContentLength = 0,
+    maxBytes,
+    idleTimeoutMs,
+  }) {
+    const hash = createHash('sha256');
+    let totalBytes = 0;
+
+    if (streamState?.error) {
+      detachState?.();
+      try { upstreamRes?.destroy(); } catch { /* ignore */ }
+      throw new BrokerError(502, 'url_stream_error', `Remote download error: ${streamState.error?.message || 'stream failed'}`);
+    }
+
+    const alreadyEnded =
+      Boolean(eof) ||
+      Boolean(streamState?.ended) ||
+      Boolean(upstreamRes?.readableEnded) ||
+      (expectedContentLength > 0 && headerBuf.length >= expectedContentLength && (upstreamRes?.readableLength ?? 0) === 0);
+
+    const proc = this.rt.spawnIn(id, ['/opt/bridge/receive-and-run.sh', runKind, ...args], {
+      stdin: true,
+      env: { BOTTLE_UPLOAD_NAME: displayName },
+    });
+
+    const stderrChunks = [];
+    let stderrLen = 0;
+    proc.stderr?.on('data', (d) => {
+      if (stderrLen < 65536) {
+        stderrChunks.push(d);
+        stderrLen += d.length;
+      }
+    });
+    proc.stdout?.on('data', () => {});
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let idleTimer = null;
+      let streamEnded = alreadyEnded;
+
+      const cleanup = () => {
+        clearTimeout(idleTimer);
+        detachState?.();
+        if (upstreamRes) {
+          upstreamRes.off('data', onData);
+          upstreamRes.off('end', onEnd);
+          upstreamRes.off('error', onStreamErr);
+          upstreamRes.off('aborted', onStreamAborted);
+        }
+        proc.stdin?.off('error', onStdinErr);
+      };
+
+      const abortAll = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { upstreamRes?.destroy(); } catch { /* ignore */ }
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+        reject(err);
+      };
+
+      const armIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          abortAll(new BrokerError(504, 'url_timeout', 'Remote URL transfer idle timeout exceeded.'));
+        }, idleTimeoutMs);
+      };
+
+      const onStdinErr = (e) => {
+        if (!settled && e?.code !== 'EPIPE') {
+          abortAll(new BrokerError(502, 'stream_pipe_error', `Container stdin error: ${e?.message || e}`));
+        }
+      };
+
+      const onData = (chunk) => {
+        if (settled) return;
+        armIdle();
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > maxBytes) {
+          abortAll(new BrokerError(413, 'too_large', `Remote file exceeds maximum ${maxBytes} bytes.`));
+          return;
+        }
+        hash.update(buf);
+        if (proc.stdin && !proc.stdin.destroyed) {
+          if (!proc.stdin.write(buf)) {
+            upstreamRes.pause();
+            proc.stdin.once('drain', () => {
+              if (!settled && !streamEnded) upstreamRes.resume();
+            });
+          }
+        }
+      };
+
+      const onEnd = () => {
+        if (settled) return;
+        streamEnded = true;
+        armIdle();
+        if (proc.stdin && !proc.stdin.destroyed) {
+          proc.stdin.end();
+        }
+      };
+
+      const onStreamErr = (e) => {
+        abortAll(new BrokerError(502, 'url_stream_error', `Remote download error: ${e?.message || 'stream failed'}`));
+      };
+
+      const onStreamAborted = () => {
+        abortAll(new BrokerError(502, 'url_aborted', 'Remote download connection aborted mid-stream.'));
+      };
+
+      proc.on('error', (e) => {
+        abortAll(new BrokerError(502, 'exec_error', `Container exec error: ${e?.message || e}`));
+      });
+
+      proc.on('close', (code) => {
+        if (settled) return;
+        if (!streamEnded) {
+          abortAll(new BrokerError(502, 'launch_failed', `Container exited early (code ${code}): ${Buffer.concat(stderrChunks).toString('utf8').slice(0, 240)}`));
+          return;
+        }
+        if (code !== 0) {
+          abortAll(new BrokerError(502, 'launch_failed', `Launch failed (code ${code}): ${Buffer.concat(stderrChunks).toString('utf8').slice(0, 240)}`));
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve({ totalBytes, sha256: hash.digest('hex') });
+      });
+
+      proc.stdin?.on('error', onStdinErr);
+      armIdle();
+
+      // Write the already-validated 4 KiB+ prefix chunk first, then resume live piping.
+      totalBytes += headerBuf.length;
+      if (totalBytes > maxBytes) {
+        abortAll(new BrokerError(413, 'too_large', `Remote file exceeds maximum ${maxBytes} bytes.`));
+        return;
+      }
+      hash.update(headerBuf);
+
+      if (alreadyEnded) {
+        proc.stdin.end(headerBuf);
+        return;
+      }
+
+      upstreamRes.on('data', onData);
+      upstreamRes.on('end', onEnd);
+      upstreamRes.on('error', onStreamErr);
+      upstreamRes.on('aborted', onStreamAborted);
+
+      if (proc.stdin.write(headerBuf)) {
+        upstreamRes.resume();
+      } else {
+        proc.stdin.once('drain', () => {
+          if (!settled && !streamEnded) upstreamRes.resume();
+        });
+      }
+    });
+  }
+
+  async openAndValidateRemotePe(url, { filename, maxBytes, idleTimeoutMs }) {
+    let upstream;
+    try {
+      upstream = await this.openUrlStream(url, {
+        maxRedirects: 10,
+        maxBytes,
+        idleTimeoutMs,
+      });
+    } catch (e) {
+      if (e instanceof BrokerError) throw e;
+      const status = e?.status || (e?.code === 'ssrf_blocked' ? 403 : e?.code === 'too_large' ? 413 : e?.code === 'ETIMEDOUT' ? 504 : 502);
+      throw new BrokerError(status, e?.code || 'url_fetch_failed', e?.message || 'Failed to fetch remote URL.');
+    }
+
+    let prefix;
+    try {
+      prefix = await readStreamPrefix(upstream.res, 4096, { maxBytes, idleTimeoutMs });
+    } catch (e) {
+      try { upstream.res.destroy(); } catch { /* ignore */ }
+      throw e;
+    }
+
+    const info = validateUploadHeader(prefix.headerBuf, {
+      totalSize: upstream.contentLength > 0 ? upstream.contentLength : (prefix.eof ? prefix.headerBuf.length : null),
+    });
+    if (!info.ok) {
+      prefix.detachState?.();
+      try { upstream.res.destroy(); } catch { /* ignore */ }
+      throw new BrokerError(info.code === 'empty' ? 400 : 415, info.code, info.message);
+    }
+
+    const displayName = safeDisplayName(filename || upstream.filename || 'installer.exe');
+    return { upstream, prefix, info, displayName };
+  }
+
+  /**
+   * Streams a PE/MSI binary directly from a public HTTP/HTTPS URL into a (pre-warmed) Bottle container
+   * with zero full-file RAM buffering in Node.
+   */
+  async createSessionFromUrl({ url, filename, clientIp, ip, mode = 'gui', args = [], denySha = null }) {
+    const bucketIp = clientIp || ip || 'unknown';
+    await this.checkCapacityForIp(bucketIp);
+
+    const maxBytes = this.cfg.maxUploadBytes;
+    const idleTimeoutMs = this.cfg.urlIdleTimeoutMs ?? 60_000;
+    const { upstream, prefix, info, displayName } = await this.openAndValidateRemotePe(url, {
+      filename,
+      maxBytes,
+      idleTimeoutMs,
+    });
+
+    const { id, token, s, warmClaim } = this.allocateSessionRecord({
+      ip: bucketIp,
+      info: { ...info, sha256: '', size: upstream.contentLength || prefix.headerBuf.length },
+      name: displayName,
+      mode,
+    });
+
+    let streamed;
+    try {
+      await this.ensureContainerReady(id, s.expiresAt, warmClaim);
+      const runKind = info.kind === 'exe' && info.subsystem === 'console' ? 'console' : info.kind;
+      streamed = await this.streamIntoReceiveAndRun({
+        id,
+        runKind,
+        args,
+        displayName,
+        headerBuf: prefix.headerBuf,
+        upstreamRes: upstream.res,
+        eof: prefix.eof,
+        streamState: prefix.streamState,
+        detachState: prefix.detachState,
+        expectedContentLength: upstream.contentLength,
+        maxBytes,
+        idleTimeoutMs,
+      });
+      if (denySha && denySha.has(streamed.sha256)) {
+        await this.destroy(id, 'denied');
+        throw new BrokerError(403, 'denied', 'This file is blocked.');
+      }
+      s.size = streamed.totalBytes;
+      s.sha256 = streamed.sha256;
+      s.state = 'running';
+      this.startScanner(s);
+    } catch (e) {
+      prefix.detachState?.();
+      try { upstream.res.destroy(); } catch { /* ignore */ }
+      this.log.error(`session ${id} from-url failed: ${e.message}`);
+      await this.destroy(id, 'start_failed');
+      if (e instanceof BrokerError) throw e;
+      throw new BrokerError(502, 'start_failed', 'Could not stream binary into sandbox container.');
+    }
+
+    s.hardTtl = setTimeout(() => this.destroy(id, 'ttl'), Math.max(0, s.expiresAt - Date.now()));
+    s.firstConnectTimer = setTimeout(() => this.destroy(id, 'never_connected'), this.cfg.firstConnectMs);
+    this.replenishWarmPool();
+    this.log.info?.(
+      `session ${id} created from-url warmHit=${s.warmHit} kind=${info.kind} arch=${info.arch} bytes=${streamed.totalBytes} file="${displayName}"`,
+    );
+    return {
+      id,
+      token,
+      wsPath: `/ws/bottle?session=${id}`,
+      filename: displayName,
+      totalBytes: streamed.totalBytes,
+      arch: info.arch,
+      kind: info.kind,
+      sha256: streamed.sha256,
+      warmHit: s.warmHit,
+      s,
+    };
+  }
+
+  /**
+   * Streams an additional PE/MSI binary from a public HTTP/HTTPS URL directly into an active Bottle
+   * session (zero full-file RAM buffering).
+   */
+  async runUrlInSession(id, token, { url, filename, args = [], denySha = null }) {
+    const s = this.authenticate(id, token);
+    if (!s) throw new BrokerError(401, 'unauthorized', 'Unknown session or bad token.');
+    if (s.destroyed) throw new BrokerError(410, 'gone', 'Session already ended.');
+
+    const maxBytes = this.cfg.maxUploadBytes;
+    const idleTimeoutMs = this.cfg.urlIdleTimeoutMs ?? 60_000;
+    const { upstream, prefix, info, displayName } = await this.openAndValidateRemotePe(url, {
+      filename,
+      maxBytes,
+      idleTimeoutMs,
+    });
+
+    const runKind = info.kind === 'exe' && info.subsystem === 'console'
+      ? 'console-extra'
+      : `${info.kind}-extra`;
+
+    const streamed = await this.streamIntoReceiveAndRun({
+      id: s.id,
+      runKind,
+      args,
+      displayName,
+      headerBuf: prefix.headerBuf,
+      upstreamRes: upstream.res,
+      eof: prefix.eof,
+      streamState: prefix.streamState,
+      detachState: prefix.detachState,
+      expectedContentLength: upstream.contentLength,
+      maxBytes,
+      idleTimeoutMs,
+    });
+
+    if (denySha && denySha.has(streamed.sha256)) {
+      await this.destroy(s.id, 'denied');
+      throw new BrokerError(403, 'denied', 'This file is blocked.');
+    }
+
+    s.name = displayName;
+    s.kind = info.kind;
+    s.arch = info.arch;
+    s.subsystem = info.subsystem ?? 'gui';
+    s.sha256 = streamed.sha256;
+    s.size = streamed.totalBytes;
+
+    if (s.ws) {
+      this.sendJson(s.ws, {
+        type: 'program_launched',
+        t: 'program_launched',
+        name: displayName,
+        kind: info.kind,
+        arch: info.arch,
+        warmReuse: true,
+      });
+    }
+    this.log.info?.(`session ${s.id} run-url "${displayName}" (${info.kind}/${info.arch}, ${streamed.totalBytes} B)`);
+    return {
+      id: s.id,
+      wsPath: `/ws/bottle?session=${s.id}`,
+      filename: displayName,
+      totalBytes: streamed.totalBytes,
+      arch: info.arch,
+      kind: info.kind,
+      sha256: streamed.sha256,
+      ...this.publicInfo(s),
+    };
   }
 
   async waitReady(id) {
     const deadline = Date.now() + this.cfg.startTimeoutMs;
     while (Date.now() < deadline) {
+      if (this.closing) throw new Error('broker shutting down');
       const r = await this.rt.execIn(id, ['test', '-f', '/session/ready'], { timeoutMs: 5000 }).catch(() => ({ code: 1 }));
       if (r.code === 0) return;
       await sleep(300);
@@ -149,6 +781,7 @@ export class SessionManager {
       sha256: s.sha256, size: s.size, name: s.name,
       createdAt: s.createdAt, expiresAt: s.expiresAt, screen: this.cfg.screen,
       installedCount: s.installedPrograms.length,
+      warmHit: Boolean(s.warmHit),
     };
   }
 
@@ -228,7 +861,8 @@ export class SessionManager {
       : `${info.kind}-extra`;
     const r = await this.rt.execIn(s.id, ['/opt/bridge/receive-and-run.sh', runKind, ...args], {
       input: upload,
-      timeoutMs: this.cfg.uploadTimeoutMs,
+      timeoutMs: Math.max(this.cfg.uploadTimeoutMs, 120_000),
+      env: { BOTTLE_UPLOAD_NAME: name },
     });
     if (r.code !== 0) {
       throw new BrokerError(502, 'run_extra_failed', `Warm Bottle launch failed: ${r.stderr.toString().slice(0, 240)}`);
@@ -549,5 +1183,8 @@ export class SessionManager {
     try { await this.rt.remove(id); } catch (e) { this.log.error(`remove ${id}: ${e.message}`); }
     this.sessions.delete(id);
     this.perIp.dec(s.ip);
+    if (!this.closing) {
+      this.replenishWarmPool();
+    }
   }
 }

@@ -19,7 +19,7 @@ pub mod wine_ui;
 use ammqr_core::files_engine::FilesEngine;
 
 use crate::app_registry::AppId;
-use crate::gfx::{FB_LEN, ICON_ATLAS_LEN};
+use crate::gfx::{ICON_ATLAS_LEN};
 use crate::text::TextEngine;
 use crate::theme::ThemePalette;
 
@@ -74,8 +74,8 @@ impl ExtraAppsState {
     pub fn draw(
         &self,
         app: AppId,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         atlas: &[u8; ICON_ATLAS_LEN],
         atlas_ready: bool,

@@ -73,7 +73,7 @@ test('REAL PuTTY executable is accepted by magic-byte PE validator', { skip: !ex
 });
 
 test('express-proxy.mjs tunnels /api/v1/bottle/* HTTP uploads and /ws/bottle WebSocket streams', async () => {
-  const cfg = loadConfig();
+  const cfg = loadConfig({ BRIDGE_WARM_POOL: '0' });
   cfg.allowedOrigins = ['http://127.0.0.1'];
   cfg.trustProxyHops = 1;
 

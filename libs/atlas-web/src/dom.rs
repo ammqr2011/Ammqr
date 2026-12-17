@@ -232,7 +232,7 @@ impl DomTree {
                 let mut has_viewbox = false;
                 for (k, v) in attrs {
                     let kl = k.to_ascii_lowercase();
-                    if kl.starts_with("on") || kl == "class" {
+                    if kl.starts_with("on") {
                         continue;
                     }
                     if kl == "style" {
@@ -300,7 +300,10 @@ impl DomTree {
                     if !attrs.contains_key("color") {
                         out.push_str(&alloc::format!(" color=\"{color_hex}\""));
                     }
-                    if !attrs.contains_key("fill") {
+                    let style_sets_fill = attrs
+                        .get("style")
+                        .is_some_and(|sv| sv.to_ascii_lowercase().contains("fill"));
+                    if !attrs.contains_key("fill") && !style_sets_fill && !self.svg_is_stroke_only(nid) {
                         out.push_str(&alloc::format!(" fill=\"{color_hex}\""));
                     }
                 }
@@ -318,6 +321,71 @@ impl DomTree {
             }
             NodeKind::Document => {}
         }
+    }
+
+    fn svg_is_stroke_only(&self, root_nid: usize) -> bool {
+        let mut saw_stroke = false;
+        let mut saw_explicit_fill = false;
+        let mut saw_style_tag = false;
+        self.scan_svg_paint_hints(root_nid, 0, &mut saw_stroke, &mut saw_explicit_fill, &mut saw_style_tag);
+        saw_style_tag || (saw_stroke && !saw_explicit_fill)
+    }
+
+    fn scan_svg_paint_hints(
+        &self,
+        nid: usize,
+        depth: u8,
+        saw_stroke: &mut bool,
+        saw_explicit_fill: &mut bool,
+        saw_style_tag: &mut bool,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let Some(node) = self.nodes.get(nid) else { return };
+        if let NodeKind::Element { tag, attrs, .. } = &node.kind {
+            if tag == "style" {
+                *saw_style_tag = true;
+            }
+            if let Some(st_attr) = attrs.get("stroke") {
+                let s = st_attr.trim();
+                if !s.is_empty() && !s.eq_ignore_ascii_case("none") {
+                    *saw_stroke = true;
+                }
+            }
+            if let Some(f_attr) = attrs.get("fill") {
+                let f = f_attr.trim();
+                if !f.is_empty() && !f.eq_ignore_ascii_case("none") {
+                    *saw_explicit_fill = true;
+                }
+            }
+            if let Some(css) = attrs.get("style") {
+                let low = css.to_ascii_lowercase();
+                if low.contains("stroke:") && !low.contains("stroke:none") && !low.contains("stroke: none") {
+                    *saw_stroke = true;
+                }
+                if low.contains("fill:") && !low.contains("fill:none") && !low.contains("fill: none") {
+                    *saw_explicit_fill = true;
+                }
+            }
+            for &cid in &node.children {
+                self.scan_svg_paint_hints(cid, depth + 1, saw_stroke, saw_explicit_fill, saw_style_tag);
+            }
+        }
+    }
+
+    /// Resolves `<base href="...">` against `doc_url` if present in the document.
+    pub fn effective_base_url(&self, doc_url: &str) -> String {
+        for n in &self.nodes {
+            if n.tag() == Some("base")
+                && !self.has_ancestor_tag(n.id, &["noscript", "template"])
+                && let Some(href) = n.attr("href").map(str::trim).filter(|s| !s.is_empty())
+                && let Some(resolved) = crate::resolve_url(doc_url, href)
+            {
+                return resolved;
+            }
+        }
+        doc_url.to_string()
     }
 
     pub fn title(&self) -> String {
@@ -1492,15 +1560,25 @@ pub fn decode_html_entities(input: &str) -> String {
     while i < n {
         if bytes[i] == b'&'
             && let Some(rel_semi) = input[i + 1..].find(';')
-            && rel_semi <= 10
+            && rel_semi <= 16
         {
             let ent = &input[i + 1..i + 1 + rel_semi];
             let rep: Option<char> = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" | "#x27" => Some('\''),
+                "amp" | "AMP" => Some('&'),
+                "lt" | "LT" => Some('<'),
+                "gt" | "GT" => Some('>'),
+                "quot" | "QUOT" => Some('"'),
+                "apos" | "#39" | "#x27" | "#X27" => Some('\''),
+                "equals" => Some('='),
+                "sol" => Some('/'),
+                "colon" => Some(':'),
+                "quest" => Some('?'),
+                "num" => Some('#'),
+                "percnt" => Some('%'),
+                "semi" => Some(';'),
+                "comma" => Some(','),
+                "period" => Some('.'),
+                "plus" => Some('+'),
                 "nbsp" | "ensp" | "emsp" | "thinsp" => Some(' '),
                 "middot" | "bull" => Some('·'),
                 "mdash" => Some('—'),
@@ -1514,8 +1592,8 @@ pub fn decode_html_entities(input: &str) -> String {
                 "uarr" => Some('↑'),
                 "darr" => Some('↓'),
                 "harr" => Some('↔'),
-                "copy" => Some('©'),
-                "reg" => Some('®'),
+                "copy" | "COPY" => Some('©'),
+                "reg" | "REG" => Some('®'),
                 "trade" => Some('™'),
                 "euro" => Some('€'),
                 "pound" => Some('£'),
@@ -1532,9 +1610,19 @@ pub fn decode_html_entities(input: &str) -> String {
                 "times" => Some('×'),
                 "check" => Some('✓'),
                 s if s.starts_with("#x") || s.starts_with("#X") => {
-                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                    let hex = s[2..].trim_start_matches('0');
+                    let val = if hex.is_empty() && !s[2..].is_empty() {
+                        None
+                    } else {
+                        u32::from_str_radix(hex, 16).ok()
+                    };
+                    val.filter(|&cp| cp > 0).and_then(char::from_u32)
                 }
-                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                s if s.starts_with('#') => s[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&cp| cp > 0)
+                    .and_then(char::from_u32),
                 _ => None,
             };
             if let Some(ch) = rep {

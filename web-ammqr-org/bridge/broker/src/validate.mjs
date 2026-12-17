@@ -14,20 +14,35 @@ const CFB_MAGIC = Buffer.from('d0cf11e0a1b11ae1', 'hex');
 const fail = (code, message) => ({ ok: false, code, message });
 
 /**
+ * Validate PE/MSI magic bytes & structural headers from a leading buffer (e.g. first 4 KiB
+ * during zero-buffering URL streaming). Does NOT compute full-file SHA-256.
+ *
+ * @param {Buffer} buf
+ * @param {{ totalSize?: number | null }} [opts]
+ * @returns {{ok:true, kind:'exe'|'msi', arch:string, subsystem?:string}
+ *          | {ok:false, code:string, message:string}}
+ */
+export function validateUploadHeader(buf, { totalSize = null } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return fail('empty', 'Empty upload.');
+  if (buf.length < 0x40) return fail('unsupported_type', 'File too small to be a PE or MSI.');
+
+  if (buf[0] === 0x4d && buf[1] === 0x5a) return validatePeHeader(buf);
+  if (buf.subarray(0, 8).equals(CFB_MAGIC)) return validateMsiHeader(buf, { totalSize });
+  return fail('unsupported_type', 'Not a Windows PE executable (MZ/PE) or MSI (OLE2) by content.');
+}
+
+/**
  * @param {Buffer} buf
  * @returns {{ok:true, kind:'exe'|'msi', arch:string, subsystem?:string, sha256:string, size:number}
  *          | {ok:false, code:string, message:string}}
  */
 export function validateUpload(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length === 0) return fail('empty', 'Empty upload.');
-  if (buf.length < 0x40) return fail('unsupported_type', 'File too small to be a PE or MSI.');
-
-  if (buf[0] === 0x4d && buf[1] === 0x5a) return validatePe(buf);
-  if (buf.subarray(0, 8).equals(CFB_MAGIC)) return validateMsi(buf);
-  return fail('unsupported_type', 'Not a Windows PE executable (MZ/PE) or MSI (OLE2) by content.');
+  const r = validateUploadHeader(buf, { totalSize: Buffer.isBuffer(buf) ? buf.length : null });
+  if (!r.ok) return r;
+  return { ...r, sha256: sha256(buf), size: buf.length };
 }
 
-function validatePe(buf) {
+function validatePeHeader(buf) {
   const peOff = buf.readUInt32LE(0x3c);
   if (peOff < 0x40 || peOff > buf.length - 24 || peOff > 0x100000) return fail('bad_pe', 'Invalid PE header offset.');
   if (buf.readUInt32LE(peOff) !== 0x00004550) return fail('bad_pe', 'Missing PE\\0\\0 signature (DOS-only or non-PE MZ file).');
@@ -55,27 +70,38 @@ function validatePe(buf) {
     kind: 'exe',
     arch,
     subsystem: subsystem === 2 ? 'gui' : 'console',
-    sha256: sha256(buf),
-    size: buf.length,
   };
 }
 
-function validateMsi(buf) {
-  // OLE2/CFB is shared with .doc/.xls/...; identify MSI by the root-entry CLSID.
+function validateMsiHeader(buf, { totalSize = null } = {}) {
+  // OLE2/CFB is shared with .doc/.xls/...; identify MSI by the root-entry CLSID when directory is present in prefix.
   if (buf.length < 512) return fail('bad_msi', 'Truncated OLE2 header.');
   if (buf.readUInt16LE(28) !== 0xfffe) return fail('bad_msi', 'Unexpected OLE2 byte order.');
   const shift = buf.readUInt16LE(30);
   if (shift !== 9 && shift !== 12) return fail('bad_msi', 'Unexpected OLE2 sector size.');
   const dirSector = buf.readUInt32LE(48);
   const off = (dirSector + 1) * (1 << shift);
-  if (!Number.isSafeInteger(off) || off + 128 > buf.length) return fail('bad_msi', 'OLE2 directory outside file.');
+  if (!Number.isSafeInteger(off) || off < 512) return fail('bad_msi', 'OLE2 directory outside file.');
+  if (off + 128 > buf.length) {
+    // Streaming header prefix of a large MSI whose OLE2 root directory sits beyond the initial 4 KiB:
+    // accept ONLY if totalSize is known to exceed the directory offset (or unknown streaming) AND
+    // full-buffer callers always have totalSize === buf.length so they fail cleanly as before.
+    const isPartialPrefix = totalSize === null || totalSize > buf.length;
+    const withinTotal = totalSize === null || off + 128 <= totalSize;
+    const majorVer = buf.readUInt16LE(26);
+    const miniCutoff = buf.readUInt32LE(56);
+    if (isPartialPrefix && withinTotal && (majorVer === 3 || majorVer === 4) && miniCutoff === 0x1000) {
+      return { ok: true, kind: 'msi', arch: 'any' };
+    }
+    return fail('bad_msi', 'OLE2 directory outside file.');
+  }
   const nameLen = buf.readUInt16LE(off + 64);
   const name = buf.subarray(off, off + Math.min(nameLen, 64)).toString('utf16le').replace(/\0+$/, '');
   if (name !== 'Root Entry' || buf[off + 66] !== 5) return fail('bad_msi', 'OLE2 root entry not found.');
   const clsid = buf.subarray(off + 80, off + 96);
   if (clsid.equals(MSP_CLSID) || clsid.equals(MST_CLSID)) return fail('unsupported_type', 'MSI patch/transform files cannot be launched.');
   if (!clsid.equals(MSI_CLSID)) return fail('unsupported_type', 'OLE2 document is not a Windows Installer package.');
-  return { ok: true, kind: 'msi', arch: 'any', sha256: sha256(buf), size: buf.length };
+  return { ok: true, kind: 'msi', arch: 'any' };
 }
 
 export function sha256(buf) {

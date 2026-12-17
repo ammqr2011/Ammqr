@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { attachBottleWsUpgradeProxy, createBottleHttpProxy } from '../bridge/express-proxy.mjs';
+import { attachBottleWsUpgradeProxy, createBottleHttpProxy, createCompatHttpProxy } from '../bridge/express-proxy.mjs';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import jwt from 'jsonwebtoken';
@@ -52,8 +56,9 @@ ensureAlchemySchema(db);
 ensureOracleSchema(db);
 ensurePraetoriumSchema(db);
 const app = express();
-// Live Wine Bottle bridge (real wine64 containers behind 127.0.0.1:4490): mounted before the JSON body parser so raw PE/MSI uploads stream through untouched.
+// Live Wine Bottle & Isolated Chromium Compat-Tab bridge (behind 127.0.0.1:4490): mounted before the JSON body parser so raw PE/MSI uploads stream through untouched.
 app.use('/api/v1/bottle', createBottleHttpProxy());
+app.use('/api/v1/atlas/compat', createCompatHttpProxy());
 app.disable('x-powered-by');
 
 function getClientIp(req) {
@@ -1423,26 +1428,264 @@ function isPrivateOrLoopbackIp(ip) {
   return false;
 }
 
+const ATLAS_ALLOWED_PORTS = new Set([80, 443]);
+
+function createPinnedLookup(pinned) {
+  return (_hostname, opts, cb) => {
+    if (typeof opts === 'function') {
+      return opts(null, pinned.address, pinned.family);
+    }
+    if (opts && opts.all) {
+      return cb(null, [{ address: pinned.address, family: pinned.family }]);
+    }
+    return cb(null, pinned.address, pinned.family);
+  };
+}
+
 async function assertPublicAtlasUrl(rawUrl, dnsMod) {
-  const parsed = new URL(rawUrl);
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, blocked: 'scheme', error: 'Malformed URL' };
+  }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { ok: false, blocked: 'scheme', error: 'Only http/https allowed' };
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+  if (parsed.username || parsed.password) {
+    return { ok: false, blocked: 'ssrf', error: 'Embedded URL credentials blocked by SSRF shield' };
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || !ATLAS_ALLOWED_PORTS.has(portNum)) {
+      return { ok: false, blocked: 'port', error: 'Only HTTP/HTTPS ports 80 and 443 are allowed by SSRF shield' };
+    }
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain')
+  ) {
     return { ok: false, blocked: 'ssrf', error: 'Localhost/private hostname blocked by SSRF shield' };
   }
-  if (/^[0-9.]+$/.test(host) || host.includes(':')) {
+  if (net.isIP(host) || /^[0-9.]+$/.test(host) || host.includes(':')) {
     if (isPrivateOrLoopbackIp(host)) {
       return { ok: false, blocked: 'ssrf', error: 'IP literal blocked by SSRF shield' };
     }
-    return { ok: true, parsed };
+    const pinned = { address: host, family: host.includes(':') ? 6 : 4 };
+    return { ok: true, parsed, resolved: [pinned], pinned, lookup: createPinnedLookup(pinned) };
   }
   const addrs = await dnsMod.promises.lookup(host, { all: true });
   if (!addrs.length || addrs.some((a) => isPrivateOrLoopbackIp(a.address))) {
     return { ok: false, blocked: 'ssrf', error: 'Resolved IP blocked by SSRF shield' };
   }
-  return { ok: true, parsed };
+  const pinned = addrs[0];
+  return { ok: true, parsed, resolved: addrs, pinned, lookup: createPinnedLookup(pinned) };
+}
+
+/**
+ * DNS-pinned HTTP/HTTPS request that connects strictly to the IP validated by `assertPublicAtlasUrl`,
+ * eliminating DNS rebinding TOCTOU while exposing a Fetch-like `{ status, headers, body }` surface.
+ */
+function pinnedAtlasRequest(parsed, pinned, { method = 'GET', headers = {}, body = null, signal = null, decompress = true } = {}) {
+  return new Promise((resolve, reject) => {
+    const isHttps = parsed.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, '');
+    const isIpLit = net.isIP(rawHost) !== 0;
+    const reqHeaders = { ...headers };
+    if (decompress) {
+      if (!('Accept-Encoding' in reqHeaders) && !('accept-encoding' in reqHeaders)) {
+        reqHeaders['Accept-Encoding'] = 'gzip, deflate, br';
+      }
+    } else {
+      reqHeaders['Accept-Encoding'] = 'identity';
+    }
+    let bodyBuf = null;
+    if (body !== null && body !== undefined && method !== 'GET' && method !== 'HEAD') {
+      bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+      reqHeaders['Content-Length'] = String(bodyBuf.length);
+    }
+
+    const reqOpts = {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || (isHttps ? 443 : 80),
+      path: `${parsed.pathname || '/'}${parsed.search || ''}`,
+      method,
+      headers: reqHeaders,
+      lookup: createPinnedLookup(pinned),
+      signal: signal || undefined,
+    };
+    if (isHttps && !isIpLit) {
+      reqOpts.servername = parsed.hostname;
+    }
+
+    let settled = false;
+    const req = mod.request(reqOpts, (res) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      settled = true;
+
+      const hdrs = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) hdrs.append(k, String(item));
+        } else {
+          hdrs.set(k, String(v));
+        }
+      }
+
+      let stream = res;
+      const status = res.statusCode || 0;
+      const ce = String(res.headers['content-encoding'] || '').trim().toLowerCase();
+      if (decompress && method !== 'HEAD' && status !== 204 && status !== 304) {
+        if (ce === 'gzip' || ce === 'x-gzip') {
+          const gz = zlib.createGunzip();
+          res.pipe(gz);
+          stream = gz;
+        } else if (ce === 'br') {
+          const br = zlib.createBrotliDecompress();
+          res.pipe(br);
+          stream = br;
+        } else if (ce === 'deflate') {
+          const inf = zlib.createInflate();
+          res.pipe(inf);
+          stream = inf;
+        }
+      }
+
+      if (signal) {
+        const onAbort = () => {
+          try { res.destroy(new Error('Aborted')); } catch { /* ignore */ }
+          if (stream !== res) {
+            try { stream.destroy(new Error('Aborted')); } catch { /* ignore */ }
+          }
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const webBody = Readable.toWeb(stream);
+      resolve({
+        status,
+        headers: hdrs,
+        body: webBody,
+        async arrayBuffer() {
+          const chunks = [];
+          for await (const ch of stream) chunks.push(Buffer.from(ch));
+          const merged = Buffer.concat(chunks);
+          return merged.buffer.slice(merged.byteOffset, merged.byteOffset + merged.byteLength);
+        },
+      });
+    });
+
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    if (bodyBuf) req.end(bodyBuf);
+    else req.end();
+  });
+}
+
+/**
+ * RFC 6265-style hostname/domain-scoped cookie jar for redirect chains.
+ * Never leaks cookies set on one host/domain to cross-origin CDN/redirect targets.
+ */
+class ScopedCookieJar {
+  constructor() {
+    this.entries = new Map(); // key: `${domain}|${hostOnly ? 'H' : 'D'}|${path}|${name}`
+  }
+
+  static normalizeHost(raw) {
+    return String(raw || '').replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  }
+
+  static isValidCookieDomain(attrDomain, sourceHost) {
+    const dom = String(attrDomain || '').trim().replace(/^\.+/, '').replace(/\.+$/, '').toLowerCase();
+    if (!dom || !dom.includes('.') || net.isIP(dom)) return null; // Reject bare TLDs & IP literals
+    if (sourceHost === dom || sourceHost.endsWith('.' + dom)) return dom;
+    return null;
+  }
+
+  setFromHeaders(sourceUrl, setCookieList) {
+    let parsed;
+    try { parsed = sourceUrl instanceof URL ? sourceUrl : new URL(sourceUrl); } catch { return; }
+    const sourceHost = ScopedCookieJar.normalizeHost(parsed.hostname);
+    if (!sourceHost) return;
+    for (const raw of setCookieList || []) {
+      const parts = String(raw || '').split(';');
+      const nv = parts[0]?.trim() || '';
+      const eq = nv.indexOf('=');
+      if (eq <= 0) continue;
+      const name = nv.slice(0, eq).trim();
+      const value = nv.slice(eq + 1).trim();
+      if (!name) continue;
+
+      let domain = sourceHost;
+      let hostOnly = true;
+      let cookiePath = '/';
+      let secure = false;
+      let domainRejected = false;
+
+      for (let i = 1; i < parts.length; i++) {
+        const attr = parts[i].trim();
+        const aEq = attr.indexOf('=');
+        const k = (aEq >= 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase();
+        const v = aEq >= 0 ? attr.slice(aEq + 1).trim() : '';
+        if (k === 'domain' && v) {
+          const valid = ScopedCookieJar.isValidCookieDomain(v, sourceHost);
+          if (valid) {
+            domain = valid;
+            hostOnly = false;
+          } else {
+            domainRejected = true;
+          }
+        } else if (k === 'path' && v.startsWith('/')) {
+          cookiePath = v;
+        } else if (k === 'secure') {
+          secure = true;
+        }
+      }
+      if (domainRejected) continue;
+      const key = `${domain}|${hostOnly ? 'H' : 'D'}|${cookiePath}|${name}`;
+      if (this.entries.size >= 64 && !this.entries.has(key)) continue;
+      this.entries.set(key, { name, value, domain, hostOnly, path: cookiePath, secure });
+    }
+  }
+
+  getCookieHeader(targetUrl) {
+    let parsed;
+    try { parsed = targetUrl instanceof URL ? targetUrl : new URL(targetUrl); } catch { return ''; }
+    const targetHost = ScopedCookieJar.normalizeHost(parsed.hostname);
+    const targetPath = parsed.pathname || '/';
+    const isHttps = parsed.protocol === 'https:';
+    const matched = [];
+    for (const c of this.entries.values()) {
+      if (c.secure && !isHttps) continue;
+      const hostMatch = c.hostOnly
+        ? targetHost === c.domain
+        : targetHost === c.domain || targetHost.endsWith('.' + c.domain);
+      if (!hostMatch) continue;
+      const pathMatch =
+        targetPath === c.path ||
+        (c.path.endsWith('/') ? targetPath.startsWith(c.path) : targetPath.startsWith(c.path + '/'));
+      if (!pathMatch) continue;
+      matched.push(`${c.name}=${c.value}`);
+    }
+    return matched.join('; ');
+  }
 }
 
 async function readBoundedBody(upstream, maxBytes = 2 * 1024 * 1024) {
@@ -1502,6 +1745,18 @@ function decodeHtmlBufferCharset(buf, contentType) {
 }
 
 function sniffAssetMimeFromBytes(buf, urlStr) {
+  if (buf.length >= 4 && buf[0] === 0x77 && buf[1] === 0x4F && buf[2] === 0x46 && buf[3] === 0x32) {
+    return 'font/woff2';
+  }
+  if (buf.length >= 4 && buf[0] === 0x77 && buf[1] === 0x4F && buf[2] === 0x46 && buf[3] === 0x46) {
+    return 'font/woff';
+  }
+  if (buf.length >= 4 && buf[0] === 0x4F && buf[1] === 0x54 && buf[2] === 0x54 && buf[3] === 0x4F) {
+    return 'font/otf';
+  }
+  if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) {
+    return 'font/ttf';
+  }
   if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
     return 'image/webp';
   }
@@ -1528,6 +1783,10 @@ function sniffAssetMimeFromBytes(buf, urlStr) {
     return 'image/svg+xml';
   }
   const lowUrl = String(urlStr || '').toLowerCase().split('?')[0];
+  if (lowUrl.endsWith('.woff2')) return 'font/woff2';
+  if (lowUrl.endsWith('.woff')) return 'font/woff';
+  if (lowUrl.endsWith('.ttf')) return 'font/ttf';
+  if (lowUrl.endsWith('.otf')) return 'font/otf';
   if (lowUrl.endsWith('.svg')) return 'image/svg+xml';
   if (lowUrl.endsWith('.avif')) return 'image/avif';
   if (lowUrl.endsWith('.ico')) return 'image/x-icon';
@@ -1547,9 +1806,6 @@ function resolveAtlasLangPair(rawLang) {
   return { hl: 'en', gl: 'US' };
 }
 
-// F14 (audit): NO Google special-casing beyond the user's own language preference.
-// Removed: forced `gbv=1` basic-HTML rewrite, `gws_rd=cr`, forged CONSENT/SOCS cookies and the
-// spoofed `Chrome/134` token. Whatever Google returns to an honestly identified client is what Atlas renders.
 function normalizeAtlasFetchUrl(rawUrl, rawLang) {
   try {
     const u = new URL(rawUrl);
@@ -1566,9 +1822,9 @@ function normalizeAtlasFetchUrl(rawUrl, rawLang) {
   return rawUrl;
 }
 
-// Honest client identity (no Chrome/Safari impersonation). Wikimedia gets a descriptive contact UA per their policy.
-const ATLAS_UA = 'Mozilla/5.0 (X11; Ammqr OS x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Atlas/3.0';
-const ATLAS_UA_WIKIMEDIA = 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)';
+// Standards-compatible desktop Chrome/Safari + AmmqrAtlas token. Wikimedia gets a descriptive contact UA per their policy.
+const ATLAS_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 AmmqrAtlas/4.0';
+const ATLAS_UA_WIKIMEDIA = 'AmmqrOS-Atlas/4.0 (https://ammqr.org; contact@ammqr.org)';
 
 // Binary types that must be downloaded (streamed with progress) instead of rendered.
 const ATLAS_DOWNLOAD_MIME = [
@@ -1597,7 +1853,7 @@ const ATLAS_DOWNLOAD_MIME = [
   'application/pdf',
 ];
 const ATLAS_DOWNLOAD_EXT_RE = /\.(exe|msi|7z|zip|rar|dmg|iso|deb|rpm|tar\.gz|tgz|tar\.xz)(\?|$)/i;
-const ATLAS_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024;
+const ATLAS_DOWNLOAD_MAX_BYTES = 512 * 1024 * 1024;
 
 function atlasIsDownloadResponse(ctypeLow, disposition, finalUrl = '') {
   if (/^\s*attachment/i.test(String(disposition || ''))) return true;
@@ -1744,6 +2000,28 @@ function sanitizeClientAtlasCookieHeader(rawHeader) {
   return s;
 }
 
+function sanitizeAtlasReferer(rawRef, fallbackOrigin) {
+  const s = String(rawRef || '').replace(/[\r\n]/g, '').trim().slice(0, 512);
+  if (!s) return `${fallbackOrigin}/`;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return `${fallbackOrigin}/`;
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+      return `${fallbackOrigin}/`;
+    }
+    if ((net.isIP(host) || /^[0-9.]+$/.test(host) || host.includes(':')) && isPrivateOrLoopbackIp(host)) {
+      return `${fallbackOrigin}/`;
+    }
+    u.username = '';
+    u.password = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return `${fallbackOrigin}/`;
+  }
+}
+
 async function handleAtlasProxyOrFetchGet(req, res) {
   const rl = enforceRateLimit(`atlas-fetch:${getClientIp(req)}`, 60, 60_000);
   if (rl.blocked) {
@@ -1758,6 +2036,15 @@ async function handleAtlasProxyOrFetchGet(req, res) {
   const acceptLang = resolveAtlasAcceptLang(req.query.lang);
   const clientCookieRaw = sanitizeClientAtlasCookieHeader(req.headers['x-atlas-cookie']);
   const t0 = Date.now();
+  const ctrl = new AbortController();
+  let timer = null;
+  const armTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => ctrl.abort(), wantStream ? 30_000 : 12_000);
+  };
+  req.on('close', () => {
+    if (!res.writableEnded) ctrl.abort();
+  });
   try {
     const dnsMod = await import('node:dns');
     let curUrl = normalizeAtlasFetchUrl(rawUrl, req.query.lang);
@@ -1765,14 +2052,15 @@ async function handleAtlasProxyOrFetchGet(req, res) {
       try { return new URL(curUrl).origin; } catch { return ''; }
     })();
     let redirects = 0;
-    const redirectCookies = new Map();
+    const redirectCookies = new ScopedCookieJar();
     const collectedSetCookies = [];
-    while (redirects < 6) {
+    while (redirects < 8) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
       if (!check.ok) {
+        clearTimeout(timer);
         return res.status(403).json(check);
       }
-      const parsedCur = new URL(curUrl);
+      const parsedCur = check.parsed;
       const curHost = parsedCur.hostname.toLowerCase();
       const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(curHost);
       const reqHeaders = {
@@ -1780,131 +2068,134 @@ async function handleAtlasProxyOrFetchGet(req, res) {
         'Accept': 'text/html,application/xhtml+xml,text/css,application/json,*/*;q=0.8',
         'Accept-Language': acceptLang,
       };
-      // Scope client PartitionedCookieJar cookies strictly to the initial origin + replay redirect Set-Cookies.
+      // Scope client PartitionedCookieJar cookies strictly to the initial origin + host/domain-scoped redirect cookies.
       const cookieParts = [];
       if (clientCookieRaw && parsedCur.origin === initialOrigin) {
         cookieParts.push(clientCookieRaw);
       }
-      for (const [ck, cv] of redirectCookies.entries()) {
-        cookieParts.push(`${ck}=${cv}`);
+      const scopedRedirectCookie = redirectCookies.getCookieHeader(parsedCur);
+      if (scopedRedirectCookie) {
+        cookieParts.push(scopedRedirectCookie);
       }
       if (cookieParts.length > 0) {
         reqHeaders['Cookie'] = cookieParts.join('; ');
       }
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), wantStream ? 30_000 : 10_000);
-      try {
-        const upstream = await fetch(curUrl, {
-          method: 'GET',
-          redirect: 'manual',
-          signal: ctrl.signal,
-          headers: reqHeaders,
-        });
-        const hopSetCookies = extractSetCookies(upstream.headers);
+      armTimer();
+      const upstream = await pinnedAtlasRequest(parsedCur, check.pinned, {
+        method: 'GET',
+        signal: ctrl.signal,
+        headers: reqHeaders,
+        decompress: !wantStream,
+      });
+      const hopSetCookies = extractSetCookies(upstream.headers);
+      if (hopSetCookies.length > 0) {
+        redirectCookies.setFromHeaders(parsedCur, hopSetCookies);
         for (const sc of hopSetCookies) {
           if (collectedSetCookies.length < 16) collectedSetCookies.push(sc);
-          const pair = sc.split(';')[0].trim();
-          const eq = pair.indexOf('=');
-          if (eq > 0) {
-            redirectCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+        }
+      }
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        await upstream.body?.cancel?.().catch(() => {});
+        const loc = upstream.headers.get('location');
+        if (!loc) break;
+        curUrl = normalizeAtlasFetchUrl(new URL(loc, curUrl).toString(), req.query.lang);
+        redirects += 1;
+        continue;
+      }
+      const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
+      const ctypeLow = ctype.toLowerCase();
+      const disposition = upstream.headers.get('content-disposition') || '';
+      if (atlasIsDownloadResponse(ctypeLow, disposition, curUrl)) {
+        const declared = Number(upstream.headers.get('content-length') || 0);
+        const filename = atlasDownloadFilename(disposition, curUrl);
+        if (wantStream && upstream.body) {
+          if (Number.isFinite(declared) && declared > ATLAS_DOWNLOAD_MAX_BYTES) {
+            clearTimeout(timer);
+            await upstream.body.cancel().catch(() => {});
+            return res.status(413).json({ ok: false, error: `File is ${declared} bytes; Atlas download limit is ${ATLAS_DOWNLOAD_MAX_BYTES}` });
           }
-        }
-        if ([301, 302, 303, 307, 308].includes(upstream.status)) {
-          await upstream.body?.cancel?.().catch(() => {});
-          const loc = upstream.headers.get('location');
-          if (!loc) break;
-          curUrl = normalizeAtlasFetchUrl(new URL(loc, curUrl).toString(), req.query.lang);
-          redirects += 1;
-          continue;
-        }
-        const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
-        const ctypeLow = ctype.toLowerCase();
-        const disposition = upstream.headers.get('content-disposition') || '';
-        if (atlasIsDownloadResponse(ctypeLow, disposition, curUrl)) {
-          const declared = Number(upstream.headers.get('content-length') || 0);
-          const filename = atlasDownloadFilename(disposition, curUrl);
-          if (wantStream && upstream.body) {
-            if (Number.isFinite(declared) && declared > ATLAS_DOWNLOAD_MAX_BYTES) {
-              await upstream.body.cancel().catch(() => {});
-              return res.status(413).json({ ok: false, error: `File is ${declared} bytes; Atlas download limit is ${ATLAS_DOWNLOAD_MAX_BYTES}` });
+          res.status(200);
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Atlas-Final-Url', encodeURIComponent(curUrl));
+          res.setHeader('X-Atlas-Filename', encodeURIComponent(filename));
+          res.setHeader('X-Atlas-Upstream-Type', encodeURIComponent(ctype));
+          if (declared > 0) res.setHeader('Content-Length', String(declared));
+          const reader = upstream.body.getReader();
+          let total = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            // Reset idle timer on every received chunk so 250-512 MiB downloads never abort on total duration!
+            armTimer();
+            total += value.length;
+            if (total > ATLAS_DOWNLOAD_MAX_BYTES || (declared > 0 && total > declared)) {
+              clearTimeout(timer);
+              await reader.cancel().catch(() => {});
+              res.destroy(new Error('Atlas download size limit exceeded'));
+              return undefined;
             }
-            res.status(200);
-            res.setHeader('Content-Type', 'application/octet-stream');
-            res.setHeader('X-Content-Type-Options', 'nosniff');
-            res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-            res.setHeader('Cache-Control', 'no-store');
-            res.setHeader('X-Atlas-Final-Url', encodeURIComponent(curUrl));
-            res.setHeader('X-Atlas-Filename', encodeURIComponent(filename));
-            res.setHeader('X-Atlas-Upstream-Type', encodeURIComponent(ctype));
-            if (declared > 0) res.setHeader('Content-Length', String(declared));
-            const reader = upstream.body.getReader();
-            let total = 0;
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              total += value.length;
-              if (total > ATLAS_DOWNLOAD_MAX_BYTES || (declared > 0 && total > declared)) {
-                await reader.cancel().catch(() => {});
-                res.destroy(new Error('Atlas download size limit exceeded'));
-                return undefined;
-              }
-              if (!res.write(Buffer.from(value))) {
-                await new Promise((resolve) => res.once('drain', resolve));
-              }
+            if (!res.write(Buffer.from(value))) {
+              await new Promise((resolve) => res.once('drain', resolve));
             }
-            return res.end();
           }
-          // Binary payload: do NOT buffer it here. Tell the client to stream it via /api/v1/atlas/download (real byte progress).
-          await upstream.body?.cancel?.().catch(() => {});
-          return res.json({
-            ok: true,
-            download: true,
-            downloadUrl: `/api/v1/atlas/download?url=${encodeURIComponent(curUrl)}`,
-            final_url: curUrl,
-            finalUrl: curUrl,
-            status: upstream.status,
-            contentType: ctype,
-            contentLength: Number.isFinite(declared) && declared > 0 ? declared : 0,
-            filename,
-            maxBytes: ATLAS_DOWNLOAD_MAX_BYTES,
-            elapsedMs: Date.now() - t0,
-          });
+          clearTimeout(timer);
+          return res.end();
         }
-        const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
-        const isText = ctypeLow.includes('text') || ctypeLow.includes('json') || ctypeLow.includes('xml') || ctypeLow.includes('javascript');
-        let textBody = isText ? decodeHtmlBufferCharset(buf, ctype) : undefined;
-        if (textBody && ctypeLow.includes('html') && (rewriteMode || req.path.endsWith('/proxy'))) {
-          textBody = rewriteAtlasHtmlAssets(textBody, curUrl, req.query.rewrite === 'proxy');
-        }
-        const safeReqHeaders = {
-          'User-Agent': reqHeaders['User-Agent'],
-          'Accept': reqHeaders['Accept'],
-          'Accept-Language': reqHeaders['Accept-Language'],
-        };
-        if (reqHeaders['Cookie']) {
-          safeReqHeaders['Cookie'] = `(scoped, ${reqHeaders['Cookie'].length}B)`;
-        }
-        return sendCompressedJson(req, res, {
+        // Binary payload: do NOT buffer it here. Tell the client to stream it via /api/v1/atlas/download (real byte progress).
+        clearTimeout(timer);
+        await upstream.body?.cancel?.().catch(() => {});
+        return res.json({
           ok: true,
+          download: true,
+          downloadUrl: `/api/v1/atlas/download?url=${encodeURIComponent(curUrl)}`,
           final_url: curUrl,
           finalUrl: curUrl,
           status: upstream.status,
           contentType: ctype,
+          contentLength: Number.isFinite(declared) && declared > 0 ? declared : 0,
+          filename,
+          maxBytes: ATLAS_DOWNLOAD_MAX_BYTES,
           elapsedMs: Date.now() - t0,
-          bytes: buf.length,
-          redirects,
-          requestHeaders: safeReqHeaders,
-          responseHeaders: extractSafeInspectHeaders(upstream.headers),
-          setCookies: collectedSetCookies,
-          html: textBody,
-          bodyBase64: !isText ? buf.toString('base64') : undefined,
         });
-      } finally {
-        clearTimeout(timer);
       }
+      const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
+      clearTimeout(timer);
+      const isText = ctypeLow.includes('text') || ctypeLow.includes('json') || ctypeLow.includes('xml') || ctypeLow.includes('javascript');
+      let textBody = isText ? decodeHtmlBufferCharset(buf, ctype) : undefined;
+      if (textBody && ctypeLow.includes('html') && (rewriteMode || req.path.endsWith('/proxy'))) {
+        textBody = rewriteAtlasHtmlAssets(textBody, curUrl, req.query.rewrite === 'proxy');
+      }
+      const safeReqHeaders = {
+        'User-Agent': reqHeaders['User-Agent'],
+        'Accept': reqHeaders['Accept'],
+        'Accept-Language': reqHeaders['Accept-Language'],
+      };
+      if (reqHeaders['Cookie']) {
+        safeReqHeaders['Cookie'] = `(scoped, ${reqHeaders['Cookie'].length}B)`;
+      }
+      return sendCompressedJson(req, res, {
+        ok: true,
+        final_url: curUrl,
+        finalUrl: curUrl,
+        status: upstream.status,
+        contentType: ctype,
+        elapsedMs: Date.now() - t0,
+        bytes: buf.length,
+        redirects,
+        requestHeaders: safeReqHeaders,
+        responseHeaders: extractSafeInspectHeaders(upstream.headers),
+        setCookies: collectedSetCookies,
+        html: textBody,
+        bodyBase64: !isText ? buf.toString('base64') : undefined,
+      });
     }
+    clearTimeout(timer);
     return res.status(502).json({ ok: false, error: 'Too many redirects' });
   } catch (err) {
+    clearTimeout(timer);
     if (res.headersSent) {
       res.destroy(err instanceof Error ? err : new Error(String(err)));
       return undefined;
@@ -1916,9 +2207,8 @@ async function handleAtlasProxyOrFetchGet(req, res) {
 app.get('/api/v1/atlas/fetch', handleAtlasProxyOrFetchGet);
 app.get('/api/v1/atlas/proxy', handleAtlasProxyOrFetchGet);
 
-// Atlas SSRF-guarded, size-bounded streaming download endpoint (real bytes, real Content-Length progress).
-// Every redirect hop is re-validated against the SSRF shield; the body is streamed (never fully buffered here)
-// and aborted the moment it exceeds ATLAS_DOWNLOAD_MAX_BYTES.
+// Atlas SSRF-guarded, size-bounded streaming download endpoint (up to 512 MiB, real Content-Length progress).
+// Every redirect hop is re-validated against the SSRF shield with DNS pinning and domain-scoped cookies.
 app.get('/api/v1/atlas/download', async (req, res) => {
   const rl = enforceRateLimit(`atlas-download:${getClientIp(req)}`, 20, 60_000);
   if (rl.blocked) {
@@ -1932,41 +2222,40 @@ app.get('/api/v1/atlas/download', async (req, res) => {
   let idle = null;
   const armIdle = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => ctrl.abort(), 20_000);
+    idle = setTimeout(() => ctrl.abort(), 30_000);
   };
   req.on('close', () => { if (!res.writableEnded) ctrl.abort(); });
   try {
     const dnsMod = await import('node:dns');
     let curUrl = rawUrl;
     let redirects = 0;
-    const dlCookies = new Map();
+    const dlCookies = new ScopedCookieJar();
     armIdle();
-    while (redirects < 6) {
+    while (redirects < 10) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
       if (!check.ok) {
         clearTimeout(idle);
         return res.status(403).json(check);
       }
-      const host = new URL(curUrl).hostname;
+      const parsedCur = check.parsed;
+      const host = parsedCur.hostname;
       const dlHeaders = {
         'User-Agent': /(^|\.)(wikimedia|wikipedia)\.org$/i.test(host) ? ATLAS_UA_WIKIMEDIA : ATLAS_UA,
         'Accept': '*/*',
       };
-      if (dlCookies.size > 0) {
-        dlHeaders['Cookie'] = [...dlCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+      const scopedCookie = dlCookies.getCookieHeader(parsedCur);
+      if (scopedCookie) {
+        dlHeaders['Cookie'] = scopedCookie;
       }
-      const upstream = await fetch(curUrl, {
+      armIdle();
+      const upstream = await pinnedAtlasRequest(parsedCur, check.pinned, {
         method: 'GET',
-        redirect: 'manual',
         signal: ctrl.signal,
         headers: dlHeaders,
+        decompress: false,
       });
       if ([301, 302, 303, 307, 308].includes(upstream.status)) {
-        for (const sc of extractSetCookies(upstream.headers)) {
-          const pair = sc.split(';')[0].trim();
-          const eq = pair.indexOf('=');
-          if (eq > 0) dlCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-        }
+        dlCookies.setFromHeaders(parsedCur, extractSetCookies(upstream.headers));
         await upstream.body?.cancel?.().catch(() => {});
         const loc = upstream.headers.get('location');
         if (!loc) break;
@@ -2027,7 +2316,8 @@ app.get('/api/v1/atlas/download', async (req, res) => {
   }
 });
 
-// Atlas v3 SSRF-hardened POST Form Bridge (`application/x-www-form-urlencoded` / JSON)
+// Atlas v4 SSRF-hardened POST Form Bridge (`application/x-www-form-urlencoded` / JSON) with redirect following (up to 8 hops,
+// SSRF re-validation & DNS pinning on each hop, 301/302/303 -> GET, 307/308 -> POST, domain-scoped cookies).
 async function handleAtlasProxyOrFetchPost(req, res) {
   const rl = enforceRateLimit(`atlas-post:${getClientIp(req)}`, 30, 60_000);
   if (rl.blocked) {
@@ -2040,48 +2330,100 @@ async function handleAtlasProxyOrFetchPost(req, res) {
     return res.status(400).json({ ok: false, error: 'Invalid URL or body size' });
   }
   const t0 = Date.now();
+  const ctrl = new AbortController();
+  let timer = null;
+  const armTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => ctrl.abort(), 12_000);
+  };
   try {
     const dnsMod = await import('node:dns');
-    const check = await assertPublicAtlasUrl(rawUrl, dnsMod);
-    if (!check.ok) {
-      return res.status(403).json(check);
-    }
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
-    try {
-      const clientCookieRaw = sanitizeClientAtlasCookieHeader(req.headers['x-atlas-cookie']);
+    const clientCookieRaw = sanitizeClientAtlasCookieHeader(req.headers['x-atlas-cookie']);
+    let curUrl = rawUrl;
+    const initialOrigin = (() => {
+      try { return new URL(curUrl).origin; } catch { return ''; }
+    })();
+    let curMethod = 'POST';
+    let curBody = payload;
+    let curCtype = reqCtype;
+    let redirects = 0;
+    const postCookies = new ScopedCookieJar();
+    const collectedSetCookies = [];
+
+    while (redirects < 8) {
+      const check = await assertPublicAtlasUrl(curUrl, dnsMod);
+      if (!check.ok) {
+        clearTimeout(timer);
+        return res.status(403).json(check);
+      }
+      const parsedCur = check.parsed;
+      const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(parsedCur.hostname);
       const postHeaders = {
-        'User-Agent': ATLAS_UA,
-        'Content-Type': reqCtype,
+        'User-Agent': isWikimedia ? ATLAS_UA_WIKIMEDIA : ATLAS_UA,
         'Accept': 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
         'Sec-GPC': '1',
       };
-      if (clientCookieRaw) postHeaders['Cookie'] = clientCookieRaw;
-      const upstream = await fetch(rawUrl, {
-        method: 'POST',
-        redirect: 'manual',
+      if (curMethod === 'POST' && curCtype) {
+        postHeaders['Content-Type'] = curCtype;
+      }
+      const cookieParts = [];
+      if (clientCookieRaw && parsedCur.origin === initialOrigin) {
+        cookieParts.push(clientCookieRaw);
+      }
+      const scopedCookie = postCookies.getCookieHeader(parsedCur);
+      if (scopedCookie) cookieParts.push(scopedCookie);
+      if (cookieParts.length > 0) postHeaders['Cookie'] = cookieParts.join('; ');
+
+      armTimer();
+      const upstream = await pinnedAtlasRequest(parsedCur, check.pinned, {
+        method: curMethod,
         signal: ctrl.signal,
         headers: postHeaders,
-        body: payload,
+        body: curMethod === 'POST' ? curBody : null,
+        decompress: true,
       });
+      const hopSetCookies = extractSetCookies(upstream.headers);
+      if (hopSetCookies.length > 0) {
+        postCookies.setFromHeaders(parsedCur, hopSetCookies);
+        for (const sc of hopSetCookies) {
+          if (collectedSetCookies.length < 16) collectedSetCookies.push(sc);
+        }
+      }
+      if ([301, 302, 303, 307, 308].includes(upstream.status)) {
+        await upstream.body?.cancel?.().catch(() => {});
+        const loc = upstream.headers.get('location');
+        if (!loc) break;
+        curUrl = new URL(loc, curUrl).toString();
+        if (upstream.status === 301 || upstream.status === 302 || upstream.status === 303) {
+          curMethod = 'GET';
+          curBody = null;
+          curCtype = '';
+        }
+        // 307 / 308 preserve POST method & body
+        redirects += 1;
+        continue;
+      }
       const buf = await readBoundedBody(upstream, 2 * 1024 * 1024);
+      clearTimeout(timer);
       const ctype = upstream.headers.get('content-type') || 'text/html; charset=utf-8';
       return sendCompressedJson(req, res, {
         ok: true,
-        final_url: rawUrl,
-        finalUrl: rawUrl,
+        final_url: curUrl,
+        finalUrl: curUrl,
         status: upstream.status,
         contentType: ctype,
         elapsedMs: Date.now() - t0,
         bytes: buf.length,
+        redirects,
         responseHeaders: extractSafeInspectHeaders(upstream.headers),
-        setCookies: extractSetCookies(upstream.headers),
+        setCookies: collectedSetCookies,
         html: decodeHtmlBufferCharset(buf, ctype),
       });
-    } finally {
-      clearTimeout(timer);
     }
+    clearTimeout(timer);
+    return res.status(502).json({ ok: false, error: 'Too many redirects' });
   } catch (err) {
+    clearTimeout(timer);
     return res.status(502).json({ ok: false, error: String(err?.message || err) });
   }
 }
@@ -2089,8 +2431,35 @@ async function handleAtlasProxyOrFetchPost(req, res) {
 app.post('/api/v1/atlas/fetch', handleAtlasProxyOrFetchPost);
 app.post('/api/v1/atlas/proxy', handleAtlasProxyOrFetchPost);
 
-// Atlas v3 SSRF-hardened Subresource Asset Proxy (Images/WebP/SVG / CSS / JSON / Fonts / Safe Sandboxed JS Data — NO raw JS execution on same origin, sandboxed CSP)
-const ATLAS_ASSET_ALLOWED_MIME = ['image/', 'text/css', 'application/json', 'font/', 'application/javascript', 'text/javascript', 'application/x-javascript'];
+// Atlas v4 SSRF-hardened Subresource Asset Proxy (Images/WebP/SVG / CSS / JSON / Web Fonts / Sandboxed Script Data —
+// executable JS MIME types are ALWAYS neutralized to `text/plain; charset=utf-8` with `sandbox; default-src 'none'`).
+const ATLAS_ASSET_ALLOWED_MIME = [
+  'image/',
+  'text/css',
+  'application/json',
+  'font/',
+  'font/woff2',
+  'font/woff',
+  'font/ttf',
+  'font/otf',
+  'application/font-woff',
+  'application/font-woff2',
+  'application/javascript',
+  'text/javascript',
+  'application/x-javascript',
+];
+
+function neutralizeAssetContentType(ctype) {
+  const low = String(ctype || '').toLowerCase().trim();
+  const isJs =
+    low.startsWith('application/javascript') ||
+    low.startsWith('text/javascript') ||
+    low.startsWith('application/x-javascript') ||
+    low.startsWith('application/ecmascript') ||
+    low.startsWith('text/ecmascript');
+  return isJs ? 'text/plain; charset=utf-8' : low || 'application/octet-stream';
+}
+
 app.get('/api/v1/atlas/asset', async (req, res) => {
   const rl = enforceRateLimit(`atlas-asset:${getClientIp(req)}`, 450, 60_000);
   if (rl.blocked) {
@@ -2100,44 +2469,40 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
   if (!rawUrl || rawUrl.length > 2048) {
     return res.status(400).json({ ok: false, error: 'Missing asset url' });
   }
+  const rawPageReferer = req.query.referer || req.headers['x-atlas-referer'] || '';
   try {
     const dnsMod = await import('node:dns');
     let curUrl = rawUrl;
     let redirects = 0;
-    const assetCookies = new Map();
-    while (redirects < 6) {
+    const assetCookies = new ScopedCookieJar();
+    while (redirects < 8) {
       const check = await assertPublicAtlasUrl(curUrl, dnsMod);
       if (!check.ok) {
         return res.status(403).json(check);
       }
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 8000);
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
       try {
-        const parsedAsset = new URL(curUrl);
+        const parsedAsset = check.parsed;
         const isWikimedia = /(^|\.)(wikimedia|wikipedia)\.org$/i.test(parsedAsset.hostname);
         const assetReqHeaders = {
-          'User-Agent': isWikimedia
-            ? 'AmmqrOS-Atlas/3.0 (https://ammqr.org; contact@ammqr.org)'
-            : ATLAS_UA,
-          'Accept': 'image/webp,image/png,image/svg+xml,image/jpeg,image/*,text/css,application/javascript,*/*;q=0.8',
-          'Referer': `${parsedAsset.origin}/`,
+          'User-Agent': isWikimedia ? ATLAS_UA_WIKIMEDIA : ATLAS_UA,
+          'Accept': 'image/webp,image/png,image/svg+xml,image/jpeg,image/*,text/css,font/woff2,font/woff,application/javascript,*/*;q=0.8',
+          'Referer': sanitizeAtlasReferer(rawPageReferer, parsedAsset.origin),
           'Sec-GPC': '1',
         };
-        if (assetCookies.size > 0) {
-          assetReqHeaders['Cookie'] = [...assetCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+        const scopedCookie = assetCookies.getCookieHeader(parsedAsset);
+        if (scopedCookie) {
+          assetReqHeaders['Cookie'] = scopedCookie;
         }
-        const upstream = await fetch(curUrl, {
+        const upstream = await pinnedAtlasRequest(parsedAsset, check.pinned, {
           method: 'GET',
-          redirect: 'manual',
           signal: ctrl.signal,
           headers: assetReqHeaders,
+          decompress: true,
         });
         if ([301, 302, 303, 307, 308].includes(upstream.status)) {
-          for (const sc of extractSetCookies(upstream.headers)) {
-            const pair = sc.split(';')[0].trim();
-            const eq = pair.indexOf('=');
-            if (eq > 0) assetCookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-          }
+          assetCookies.setFromHeaders(parsedAsset, extractSetCookies(upstream.headers));
           await upstream.body?.cancel?.().catch(() => {});
           const loc = upstream.headers.get('location');
           if (!loc) break;
@@ -2155,8 +2520,7 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
             return res.status(415).json({ ok: false, blocked: 'mime', contentType: ctype || 'unknown' });
           }
         }
-        const isJs = ctype.startsWith('application/javascript') || ctype.startsWith('text/javascript') || ctype.startsWith('application/x-javascript');
-        const outType = isJs ? 'text/plain; charset=utf-8' : ctype;
+        const outType = neutralizeAssetContentType(ctype);
         const safeHdrs = extractSafeInspectHeaders(upstream.headers);
         res.setHeader('Content-Type', outType);
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
@@ -2176,7 +2540,8 @@ app.get('/api/v1/atlas/asset', async (req, res) => {
   }
 });
 
-// Atlas v3 Live Clean Web Search API (DuckDuckGo HTML — zero ads, zero Google CAPTCHA wall!)
+// Atlas v4 Live Web Search API — defaults to Google (Programmable Search API -> Serper -> real Google Compat-Tab).
+// NEVER silently substitutes DuckDuckGo for Google; DuckDuckGo is only queried when explicitly requested via `engine=ddg`.
 const atlasSearchCache = new Map();
 function decodeBasicHtmlEntities(str) {
   return String(str || '')
@@ -2210,6 +2575,50 @@ function unwrapDdgHref(rawHref) {
   return full.startsWith('http://') || full.startsWith('https://') ? full : '';
 }
 
+function extractDomainFromUrl(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '');
+  } catch {
+    return rawUrl;
+  }
+}
+
+async function fetchWikimediaOpenSearch(q, hl) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const resp = await fetch(
+      `https://${encodeURIComponent(hl)}.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=8&format=json`,
+      {
+        method: 'GET',
+        signal: ctrl.signal,
+        headers: { 'User-Agent': ATLAS_UA_WIKIMEDIA, 'Accept': 'application/json' },
+      },
+    );
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    const titles = Array.isArray(data?.[1]) ? data[1] : [];
+    const descs = Array.isArray(data?.[2]) ? data[2] : [];
+    const urls = Array.isArray(data?.[3]) ? data[3] : [];
+    const out = [];
+    for (let i = 0; i < titles.length && i < urls.length; i++) {
+      const u = String(urls[i] || '');
+      if (!u.startsWith('http://') && !u.startsWith('https://')) continue;
+      out.push({
+        title: String(titles[i] || '').trim(),
+        url: u,
+        domain: extractDomainFromUrl(u),
+        snippet: String(descs[i] || '').trim(),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 app.get('/api/v1/atlas/search', async (req, res) => {
   const rl = enforceRateLimit(`atlas-search:${getClientIp(req)}`, 30, 60_000);
   if (rl.blocked) {
@@ -2219,13 +2628,158 @@ app.get('/api/v1/atlas/search', async (req, res) => {
   if (!q) {
     return res.status(400).json({ ok: false, error: 'Missing query parameter q' });
   }
+  const rawEngine = String(req.query.engine || 'google').trim().toLowerCase();
+  const engineMode =
+    rawEngine === 'ddg' || rawEngine === 'duckduckgo'
+      ? 'ddg'
+      : rawEngine === 'wikimedia' || rawEngine === 'wikipedia'
+        ? 'wikimedia'
+        : 'google';
   const acceptLang = resolveAtlasAcceptLang(req.query.lang);
-  const cacheKey = `${acceptLang.slice(0, 5)}:${q.toLowerCase()}`;
+  const { hl, gl } = resolveAtlasLangPair(req.query.lang);
+  const fallbackParam = String(req.query.fallback || '').trim().toLowerCase();
+  const cacheKey = `${engineMode}:${fallbackParam}:${hl}:${q.toLowerCase()}`;
   const cached = atlasSearchCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < 60_000) {
     return sendCompressedJson(req, res, cached.payload);
   }
   const t0 = Date.now();
+
+  // 1. Default engine: Google (Official Google Programmable Search -> Serper -> real Google Compat-Tab)
+  if (engineMode === 'google') {
+    const compatUrl = `https://www.google.com/search?q=${encodeURIComponent(q)}&hl=${encodeURIComponent(hl)}`;
+    const cseKey = String(process.env.GOOGLE_CSE_KEY || '').trim();
+    const cseCx = String(process.env.GOOGLE_CSE_CX || '').trim();
+    const serperKey = String(process.env.SERPER_API_KEY || '').trim();
+
+    if (cseKey && cseCx) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 9000);
+        try {
+          const apiUrl = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(cseKey)}&cx=${encodeURIComponent(cseCx)}&q=${encodeURIComponent(q)}&hl=${encodeURIComponent(hl)}&gl=${encodeURIComponent(gl)}&num=10`;
+          const resp = await fetch(apiUrl, { method: 'GET', signal: ctrl.signal, headers: { 'Accept': 'application/json' } });
+          if (resp.ok) {
+            const data = await resp.json();
+            const items = Array.isArray(data?.items) ? data.items : [];
+            const results = items
+              .filter((it) => typeof it?.link === 'string' && /^https?:\/\//i.test(it.link))
+              .slice(0, 10)
+              .map((it) => ({
+                title: String(it.title || '').trim(),
+                url: it.link,
+                domain: extractDomainFromUrl(it.link),
+                snippet: String(it.snippet || '').trim(),
+              }));
+            const payload = {
+              ok: true,
+              query: q,
+              engine: 'Google',
+              source: 'google_cse',
+              useCompatTab: false,
+              compatUrl,
+              elapsedMs: Date.now() - t0,
+              results,
+            };
+            if (results.length > 0) {
+              if (atlasSearchCache.size > 128) atlasSearchCache.clear();
+              atlasSearchCache.set(cacheKey, { ts: Date.now(), payload });
+            }
+            return sendCompressedJson(req, res, payload);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        // Fall through cleanly to Serper or Compat-Tab directive
+      }
+    }
+
+    if (serperKey) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 9000);
+        try {
+          const resp = await fetch('https://google.serper.dev/search', {
+            method: 'POST',
+            signal: ctrl.signal,
+            headers: {
+              'X-API-KEY': serperKey,
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+            },
+            body: JSON.stringify({ q, hl, gl, num: 10 }),
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            const organic = Array.isArray(data?.organic) ? data.organic : [];
+            const results = organic
+              .filter((it) => typeof it?.link === 'string' && /^https?:\/\//i.test(it.link))
+              .slice(0, 10)
+              .map((it) => ({
+                title: String(it.title || '').trim(),
+                url: it.link,
+                domain: extractDomainFromUrl(it.link),
+                snippet: String(it.snippet || '').trim(),
+              }));
+            const payload = {
+              ok: true,
+              query: q,
+              engine: 'Google',
+              source: 'serper',
+              useCompatTab: false,
+              compatUrl,
+              elapsedMs: Date.now() - t0,
+              results,
+            };
+            if (results.length > 0) {
+              if (atlasSearchCache.size > 128) atlasSearchCache.clear();
+              atlasSearchCache.set(cacheKey, { ts: Date.now(), payload });
+            }
+            return sendCompressedJson(req, res, payload);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        // Fall through cleanly to Compat-Tab directive
+      }
+    }
+
+    // No Google API key configured -> instruct Atlas to open real google.com in Compat-Tab!
+    // Never silently substitute DuckDuckGo for Google. Optional non-DDG Wikimedia results only if explicitly requested.
+    const results = fallbackParam === 'wikimedia' ? await fetchWikimediaOpenSearch(q, hl) : [];
+    const payload = {
+      ok: true,
+      query: q,
+      engine: 'Google',
+      useCompatTab: true,
+      compatUrl,
+      elapsedMs: Date.now() - t0,
+      results,
+    };
+    return sendCompressedJson(req, res, payload);
+  }
+
+  // 2. Explicit Wikimedia OpenSearch (`engine=wikimedia`)
+  if (engineMode === 'wikimedia') {
+    const results = await fetchWikimediaOpenSearch(q, hl);
+    const payload = {
+      ok: true,
+      query: q,
+      engine: 'Wikimedia',
+      useCompatTab: false,
+      elapsedMs: Date.now() - t0,
+      results,
+    };
+    if (results.length > 0) {
+      if (atlasSearchCache.size > 128) atlasSearchCache.clear();
+      atlasSearchCache.set(cacheKey, { ts: Date.now(), payload });
+    }
+    return sendCompressedJson(req, res, payload);
+  }
+
+  // 3. Explicit DuckDuckGo (`engine=ddg`)
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 9000);
@@ -2236,7 +2790,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
         redirect: 'follow',
         signal: ctrl.signal,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'User-Agent': ATLAS_UA,
           'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
           'Accept-Language': acceptLang,
         },
@@ -2246,7 +2800,6 @@ app.get('/api/v1/atlas/search', async (req, res) => {
     }
     const html = await upstream.text();
     const results = [];
-    // Parse each DuckDuckGo result block independently so attribute order & missing snippets never shift!
     const blocks = html.split(/<div[^>]+class="[^"]*\bresult\b[^"]*"[^>]*>/i).slice(1);
     for (const blk of blocks) {
       if (results.length >= 10) break;
@@ -2261,18 +2814,12 @@ app.get('/api/v1/atlas/search', async (req, res) => {
       const snippet = snipMatch
         ? decodeBasicHtmlEntities(snipMatch[1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
         : '';
-      let domain = destUrl;
-      try {
-        domain = new URL(destUrl).hostname.replace(/^www\./, '');
-      } catch {
-        // Keep fallback
-      }
+      const domain = extractDomainFromUrl(destUrl);
       if (title) {
         results.push({ title, url: destUrl, domain, snippet });
       }
     }
     let engineName = 'DuckDuckGo';
-    // Fallback to DuckDuckGo Lite if HTML endpoint returned bot-anomaly page with 0 results
     if (results.length === 0) {
       try {
         const ctrlLite = new AbortController();
@@ -2283,7 +2830,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
             redirect: 'follow',
             signal: ctrlLite.signal,
             headers: {
-              'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+              'User-Agent': ATLAS_UA,
               'Accept-Language': acceptLang,
             },
           });
@@ -2297,8 +2844,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
             const snippet = liteSnips[i]
               ? decodeBasicHtmlEntities(liteSnips[i][1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim()
               : '';
-            let domain = destUrl;
-            try { domain = new URL(destUrl).hostname.replace(/^www\./, ''); } catch {}
+            const domain = extractDomainFromUrl(destUrl);
             if (title) results.push({ title, url: destUrl, domain, snippet });
           }
           if (results.length > 0) engineName = 'DuckDuckGo Lite';
@@ -2313,6 +2859,7 @@ app.get('/api/v1/atlas/search', async (req, res) => {
       ok: true,
       query: q,
       engine: engineName,
+      useCompatTab: false,
       elapsedMs: Date.now() - t0,
       results,
     };
@@ -2774,7 +3321,12 @@ export {
   enforceRateLimit,
   isPrivateOrLoopbackIp,
   assertPublicAtlasUrl,
+  ScopedCookieJar,
   ATLAS_ASSET_ALLOWED_MIME,
+  ATLAS_DOWNLOAD_MAX_BYTES,
+  ATLAS_UA,
+  neutralizeAssetContentType,
+  sanitizeAtlasReferer,
 };
 
 export function createApp() {

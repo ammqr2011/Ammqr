@@ -23,11 +23,23 @@ import zlib
 from PIL import Image
 from Xlib import X, Xatom, display, error
 
+try:
+    import numpy as _np
+    from turbojpeg import TurboJPEG, TJPF_BGRX, TJSAMP_420, TJSAMP_444
+    _TURBO = TurboJPEG()
+except Exception:
+    _np = None
+    _TURBO = None
+    TJPF_BGRX = TJSAMP_420 = TJSAMP_444 = None
+
 SCREEN_W, SCREEN_H = [
     int(v) for v in os.environ.get("SCREEN_GEOMETRY", "1280x800x24").split("x")[:2]
 ]
-TARGET_FPS = max(5, min(60, int(os.environ.get("CAPTURE_FPS", "25"))))
+TARGET_FPS = max(5, min(60, int(os.environ.get("CAPTURE_FPS", "30"))))
+ACTIVE_FPS = max(30, TARGET_FPS)
+IDLE_FPS = min(12, TARGET_FPS)
 JPEG_QUALITY = max(55, min(95, int(os.environ.get("CAPTURE_JPEG_QUALITY", "84"))))
+MOTION_JPEG_QUALITY = max(65, JPEG_QUALITY - 8)
 CROP_PATH = "/tmp/win_crop.json"
 CLIP_ECHO_PATH = "/tmp/clip_echo.txt"
 WINEPREFIX = os.environ.get("WINEPREFIX", "/opt/bottles/default-software")
@@ -414,12 +426,31 @@ def grab_cropped_rgb(bx: int, by: int, bw: int, bh: int):
     return raw
 
 
+def encode_jpeg_frame(raw: bytes, bw: int, bh: int, high_motion: bool) -> bytes:
+    quality = MOTION_JPEG_QUALITY if high_motion else JPEG_QUALITY
+    if _TURBO is not None and _np is not None:
+        try:
+            arr = _np.frombuffer(raw, dtype=_np.uint8).reshape((bh, bw, 4))
+            samp = TJSAMP_420 if high_motion else TJSAMP_444
+            return _TURBO.encode(arr, quality=quality, pixel_format=TJPF_BGRX, jpeg_subsample=samp)
+        except Exception:
+            pass
+    img = Image.frombuffer("RGB", (bw, bh), raw, "raw", "BGRX", 0, 1)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, subsampling=2 if high_motion else 0)
+    return buf.getvalue()
+
+
 def main() -> None:
-    frame_interval = 1.0 / float(TARGET_FPS)
+    active_interval = 1.0 / float(ACTIVE_FPS)
+    idle_interval = 1.0 / float(max(5, IDLE_FPS))
     last_meta = None
     last_crc = None
     last_sent_at = 0.0
+    last_change_at = 0.0
     last_size = (0, 0)
+    motion_streak = 0
+    needs_crisp_refine = False
 
     start_background_watchers()
 
@@ -431,6 +462,7 @@ def main() -> None:
 
     while True:
         t0 = time.monotonic()
+        pixel_changed = False
         try:
             bx, by, bw, bh, active_wid, top_wid, title, count, resizable, win_summary = inspect_visible_windows()
             geom_key = (bx, by, bw, bh, active_wid, top_wid, title, count, resizable, len(win_summary))
@@ -460,20 +492,40 @@ def main() -> None:
                 last_meta = geom_key
                 # Force fresh frame immediately after geometry change
                 last_crc = None
+                pixel_changed = True
 
             if count > 0 and bw >= 24 and bh >= 18:
                 raw = grab_cropped_rgb(bx, by, bw, bh)
                 crc = zlib.crc32(raw)
                 now = time.monotonic()
-                if crc != last_crc or (bw, bh) != last_size or (now - last_sent_at) >= 2.0:
-                    img = Image.frombuffer("RGB", (bw, bh), raw, "raw", "BGRX", 0, 1)
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=JPEG_QUALITY, subsampling=0)
-                    jpeg = buf.getvalue()
+                changed = crc != last_crc or (bw, bh) != last_size
+                if changed:
+                    pixel_changed = True
+                    if (now - last_change_at) < 0.25:
+                        motion_streak = min(motion_streak + 1, 30)
+                    else:
+                        motion_streak = 1
+                    last_change_at = now
+                    high_motion = motion_streak >= 2
+                    jpeg = encode_jpeg_frame(raw, bw, bh, high_motion=high_motion)
                     write_packet(1, bw, bh, jpeg)
                     last_crc = crc
                     last_size = (bw, bh)
                     last_sent_at = now
+                    needs_crisp_refine = high_motion
+                elif needs_crisp_refine and (now - last_change_at) >= 0.18:
+                    # Motion settled -> emit one razor-sharp 4:4:4 still frame
+                    motion_streak = 0
+                    jpeg = encode_jpeg_frame(raw, bw, bh, high_motion=False)
+                    write_packet(1, bw, bh, jpeg)
+                    last_sent_at = now
+                    needs_crisp_refine = False
+                elif (now - last_sent_at) >= 2.0:
+                    motion_streak = 0
+                    jpeg = encode_jpeg_frame(raw, bw, bh, high_motion=False)
+                    write_packet(1, bw, bh, jpeg)
+                    last_sent_at = now
+                    needs_crisp_refine = False
         except (BrokenPipeError, KeyboardInterrupt):
             break
         except (error.BadMatch, error.BadWindow, error.BadDrawable):
@@ -482,8 +534,11 @@ def main() -> None:
             print(f"capture-agent error: {e}", file=sys.stderr, flush=True)
             time.sleep(0.08)
 
-        elapsed = time.monotonic() - t0
-        sleep_s = frame_interval - elapsed
+        now_end = time.monotonic()
+        elapsed = now_end - t0
+        # Adaptive 30 FPS when pixels change (stay hot for 0.6s after last change), relaxed idle poll when static
+        target_interval = active_interval if (pixel_changed or (now_end - last_change_at) < 0.6) else idle_interval
+        sleep_s = target_interval - elapsed
         if sleep_s > 0.002:
             time.sleep(sleep_s)
 

@@ -20,11 +20,7 @@ use ammqr_core::win_installer::{
 };
 use ammqr_core::wine_wayland::{RunnerBridgeStatus, WineProcRole, WineWaylandRuntime};
 
-use crate::gfx::{
-    FB_LEN, WIDTH, blit_rgba_squircle_icon, draw_aa_line, draw_rounded_border, draw_soft_shadow,
-    draw_subtle_shadow, draw_sym_doc, draw_sym_refresh, draw_sym_shield, fill_aa_circle,
-    fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass,
-};
+use crate::gfx::{blit_rgba_squircle_icon, draw_aa_line, draw_rounded_border, draw_soft_shadow, draw_subtle_shadow, draw_sym_doc, draw_sym_refresh, draw_sym_shield, fill_aa_circle, fill_rect_alpha, fill_rounded_rect, fill_vibrancy_glass};
 use crate::text::{FontKind, TextEngine};
 use crate::theme::ThemePalette;
 use crate::widgets::{draw_neutral_btn_themed, draw_toggle_themed};
@@ -162,7 +158,9 @@ pub struct WinePrismUiState {
     pub prev_studio_rect: Option<(i32, i32, i32, i32)>,
     pub focused_app: Option<u8>,
     pub drag_state: Option<(u8, i32, i32)>,
-    pub resize_state: Option<(i32, i32, i32, i32)>,
+    #[allow(clippy::type_complexity)]
+    pub resize_state: Option<(u8, u8, i32, i32, (i32, i32, i32, i32))>, // (which, edge_mask 1=L 2=R 4=T 8=B, sx, sy, orig_rect)
+    pub runner_minimized: bool,
     pub runner_user_dragged: bool,
     pub runner_remote_resizable: bool,
     pub last_title_click_ms: u32,
@@ -191,6 +189,7 @@ impl WinePrismUiState {
             focused_app: None,
             drag_state: None,
             resize_state: None,
+            runner_minimized: false,
             runner_user_dragged: false,
             runner_remote_resizable: true,
             last_title_click_ms: 0,
@@ -208,7 +207,18 @@ impl WinePrismUiState {
     }
 
     pub fn runner_is_open(&self) -> bool {
+        !self.runner_minimized && self.rt.dynamic_app.as_ref().is_some_and(|d| d.open)
+    }
+
+    pub fn runner_is_alive(&self) -> bool {
         self.rt.dynamic_app.as_ref().is_some_and(|d| d.open)
+    }
+
+    pub fn restore_runner(&mut self) {
+        if self.runner_is_alive() {
+            self.runner_minimized = false;
+            self.focused_app = Some(WIN_RUNNER);
+        }
     }
 
     pub fn has_open_window(&self) -> bool {
@@ -230,7 +240,8 @@ impl WinePrismUiState {
     }
 
     pub fn focus_runner(&mut self) {
-        if self.runner_is_open() {
+        if self.runner_is_alive() {
+            self.runner_minimized = false;
             self.focused_app = Some(WIN_RUNNER);
         }
     }
@@ -266,16 +277,16 @@ impl WinePrismUiState {
             }
         }
         if win_w >= 120 && win_h >= 80 && self.resize_state.is_none() {
-            let max_w = (WIDTH as i32 - 40).max(480);
+            let max_w = (crate::gfx::view_w() as i32 - 40).max(480);
             let max_h = (dock_top - min_y - 12).clamp(260, 628);
             let target_w = (win_w + 4).clamp(320, max_w);
             let target_h = (win_h + 42).clamp(180, max_h);
             let (cur_x, cur_y, cur_w, cur_h) = self.dynamic_rect;
             if (cur_w - target_w).abs() > 3 || (cur_h - target_h).abs() > 3 {
                 let nx = if self.runner_user_dragged {
-                    cur_x.clamp(16, (WIDTH as i32 - target_w - 16).max(16))
+                    cur_x.clamp(16, (crate::gfx::view_w() as i32 - target_w - 16).max(16))
                 } else {
-                    ((WIDTH as i32 - target_w) / 2).clamp(16, (WIDTH as i32 - target_w - 16).max(16))
+                    ((crate::gfx::view_w() as i32 - target_w) / 2).clamp(16, (crate::gfx::view_w() as i32 - target_w - 16).max(16))
                 };
                 let ny = if self.runner_user_dragged {
                     cur_y.clamp(min_y + 4, (dock_top - target_h - 8).max(min_y + 4))
@@ -407,6 +418,47 @@ impl WinePrismUiState {
             .map_err(|_| "Blocked or invalid PE/MSI binary")
     }
 
+    /// Opens a seamless rootless Wine64 runner window immediately for a server-streamed URL installer
+    /// (e.g., 250 MiB Visual Studio Code via `POST /api/v1/bottle/sessions/from-url`) using ZERO browser RAM!
+    pub fn open_remote_url_runner(&mut self, display_name: &str, filename: &str) {
+        let bottle_slug = self.selected_bottle_slug();
+        let pid = self
+            .rt
+            .wineserver
+            .spawn_bottle_process(&bottle_slug, filename, "x64", 128);
+        self.rt.jail.bind_pid(&bottle_slug, pid);
+        self.rt.dynamic_app = Some(ammqr_core::wine_wayland::DynamicWin32Window {
+            open: true,
+            pid,
+            title: format!("{display_name} — Wine64 Bottle"),
+            exe_filename: filename.to_string(),
+            installed_win_path: None,
+            bottle_slug,
+            arch: ammqr_core::pe_loader::PeArch::X86_64,
+            flavor: ammqr_core::pe_loader::ExeFlavor::NativeGui,
+            product_name: display_name.to_string(),
+            publisher: String::from("Official Upstream (Direct Bottle Stream)"),
+            version: String::from("Latest"),
+            entry_rva: 0,
+            section_count: 0,
+            file_size: 0,
+            sha256_prefix: String::from("streamed"),
+            dll_imports: Vec::new(),
+            security_summary: String::from("Direct server-side Wine64 Bottle stream (0 MiB browser RAM)"),
+            icon_rgba: None,
+            console_lines: vec![
+                format!("[bottles] Streaming '{filename}' directly into Wine64 Bottle..."),
+                String::from("[bridge] Connecting live 60 FPS rootless window stream..."),
+            ],
+            pending_install: None,
+            installed_done: false,
+            bridge_status: RunnerBridgeStatus::Connecting,
+        });
+        self.runner_minimized = false;
+        self.focused_app = Some(WIN_RUNNER);
+        self.console_scroll = 0;
+    }
+
     /// Opens an already-registered Bottle program by `slug` / `display_name` / `exe_win_path`.
     pub fn open_installed_bottle_app(&mut self, query: &str) -> Result<u32, &'static str> {
         let pid = self.rt.launch_installed_app(query)?;
@@ -424,7 +476,7 @@ impl WinePrismUiState {
 
     fn toggle_maximize_wine(&mut self, which: u8, min_y: i32, dock_top: i32) {
         let max_h = (dock_top - min_y - 10).clamp(440, 624);
-        let full = (24, min_y, WIDTH as i32 - 48, max_h);
+        let full = (24, min_y, crate::gfx::view_w() as i32 - 48, max_h);
         if which == WIN_RUNNER {
             if let Some(prev) = self.prev_runner_rect.take() {
                 self.dynamic_rect = prev;
@@ -441,11 +493,38 @@ impl WinePrismUiState {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32, min_y: i32, dock_top: i32) -> bool {
-        if let Some((sx, sy, ow, oh)) = self.resize_state {
-            let max_w = (WIDTH as i32 - self.dynamic_rect.0 - 16).max(320);
-            let max_h = (dock_top - self.dynamic_rect.1 - 8).max(200);
-            self.dynamic_rect.2 = (ow + (x - sx)).clamp(320, max_w);
-            self.dynamic_rect.3 = (oh + (y - sy)).clamp(200, max_h);
+        if let Some((which, mask, sx, sy, (ox, oy, ow, oh))) = self.resize_state {
+            let vw = crate::gfx::view_w() as i32;
+            let dx = x - sx;
+            let dy = y - sy;
+            let (min_w, min_h) = if which == WIN_RUNNER { (320, 200) } else { (680, 420) };
+            let mut nx = ox;
+            let mut ny = oy;
+            let mut nw = ow;
+            let mut nh = oh;
+            if (mask & 2) != 0 {
+                nw = (ow + dx).clamp(min_w, (vw - ox - 10).max(min_w));
+            }
+            if (mask & 1) != 0 {
+                let max_dx = ow - min_w;
+                let clamped_dx = dx.clamp(10 - ox, max_dx);
+                nx = ox + clamped_dx;
+                nw = ow - clamped_dx;
+            }
+            if (mask & 8) != 0 {
+                nh = (oh + dy).clamp(min_h, (dock_top - oy - 8).max(min_h));
+            }
+            if (mask & 4) != 0 {
+                let max_dy = oh - min_h;
+                let clamped_dy = dy.clamp(min_y - oy, max_dy);
+                ny = oy + clamped_dy;
+                nh = oh - clamped_dy;
+            }
+            if which == WIN_RUNNER {
+                self.dynamic_rect = (nx, ny, nw, nh);
+            } else {
+                self.studio_rect = (nx, ny, nw, nh);
+            }
             return true;
         }
         if let Some((which, ox, oy)) = self.drag_state {
@@ -455,7 +534,7 @@ impl WinePrismUiState {
             } else {
                 &mut self.studio_rect
             };
-            let max_x = (WIDTH as i32 - r.2 - 12).max(12);
+            let max_x = (crate::gfx::view_w() as i32 - r.2 - 12).max(12);
             let max_y = (dock_top - 48).max(min_y);
             r.0 = (x - ox).clamp(12, max_x);
             r.1 = (y - oy).clamp(min_y, max_y);
@@ -732,8 +811,8 @@ impl WinePrismUiState {
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         mouse_x: i32,
@@ -788,7 +867,7 @@ impl WinePrismUiState {
     }
 
     fn draw_traffic_lights_themed(
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         wx: i32,
         wy: i32,
         mouse_x: i32,
@@ -879,8 +958,8 @@ impl WinePrismUiState {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_window_frame(
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         wx: i32,
         wy: i32,
         ww: i32,
@@ -925,7 +1004,7 @@ impl WinePrismUiState {
     }
 
     fn draw_exe_glyph_or_icon(
-        fb: &mut [u8; FB_LEN],
+        fb: &mut [u8],
         x: i32,
         y: i32,
         sz: i32,
@@ -951,8 +1030,8 @@ impl WinePrismUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_runner_window(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         mouse_x: i32,
@@ -1329,8 +1408,8 @@ impl WinePrismUiState {
     #[allow(clippy::too_many_arguments)]
     fn draw_bottles_studio_window(
         &self,
-        fb: &mut [u8; FB_LEN],
-        blur: &[u8; FB_LEN],
+        fb: &mut [u8],
+        blur: &[u8],
         text: &mut TextEngine,
         pal: &ThemePalette,
         mouse_x: i32,
@@ -2555,7 +2634,8 @@ impl WinePrismUiState {
                         self.focused_app = Some(WIN_RUNNER);
                         let lay = self.compute_runner_layout();
                         if button == 0 {
-                            if lay.close_btn.contains(x, y) || lay.min_btn.contains(x, y) {
+                            if lay.close_btn.contains(x, y) {
+                                self.runner_minimized = false;
                                 self.rt.close_dynamic_app();
                                 self.recompute_focus();
                                 return WineUiAction {
@@ -2564,6 +2644,20 @@ impl WinePrismUiState {
                                         "Şişe çalıştırıcısı kapatıldı"
                                     } else {
                                         "Bottle runner closed · process terminated"
+                                    })),
+                                    ..Default::default()
+                                };
+                            }
+                            if lay.min_btn.contains(x, y) {
+                                // Minimize cleanly WITHOUT killing the running Wine process!
+                                self.runner_minimized = true;
+                                self.recompute_focus();
+                                return WineUiAction {
+                                    consumed: true,
+                                    toast: Some(String::from(if tr {
+                                        "Pencere arka plana küçültüldü (çalışmaya devam ediyor)"
+                                    } else {
+                                        "Minimized Windows app to Dock (still running)"
                                     })),
                                     ..Default::default()
                                 };
@@ -2614,16 +2708,21 @@ impl WinePrismUiState {
                                     ..Default::default()
                                 };
                             }
-                            // Bottom-right corner resize grip for resizable seamless Win32 apps
-                            if self.runner_remote_resizable
-                                && x >= wx + ww - 16
-                                && y >= wy + wh - 16
-                            {
-                                self.resize_state = Some((x, y, ww, wh));
-                                return WineUiAction {
-                                    consumed: true,
-                                    ..Default::default()
-                                };
+                            // Full 8-edge resize grip for resizable seamless Win32 apps
+                            if self.runner_remote_resizable {
+                                let mut mask = 0u8;
+                                if x <= wx + 8 { mask |= 1; }
+                                if x >= wx + ww - 8 { mask |= 2; }
+                                if y <= wy + 6 { mask |= 4; }
+                                if y >= wy + wh - 8 { mask |= 8; }
+                                if x >= wx + ww - 16 && y >= wy + wh - 16 { mask = 2 | 8; }
+                                if mask != 0 {
+                                    self.resize_state = Some((WIN_RUNNER, mask, x, y, self.dynamic_rect));
+                                    return WineUiAction {
+                                        consumed: true,
+                                        ..Default::default()
+                                    };
+                                }
                             }
                             if lay.title_drag.contains(x, y) {
                                 if self.last_title_click_which == Some(WIN_RUNNER)

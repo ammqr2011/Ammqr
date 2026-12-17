@@ -10,7 +10,7 @@
 //! - `css`    -> `LibWeb/CSS`  (CSS3 cascade, specificity, `@media`, `:root`/`var()`, Tailwind JIT + `tailwind.config`)
 //! - `layout` -> `LibWeb/Layout` (BFC, IFC line boxes, Flexbox, CSS Grid, `relative`/`absolute` positioning)
 //! - `paint`  -> `LibWeb/Painting` + `LibGfx` (z-ordered display list, directional borders, gradients, images, Lucide SVG)
-//! - `search` -> Live DuckDuckGo/Web search result JSON parser & clean native SERP renderer.
+//! - `search` -> Live Google/Web search result JSON parser & clean native SERP renderer.
 
 extern crate alloc;
 
@@ -25,7 +25,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-pub use css::{ComputedStyle, CssRule, Display, Rgba, StyleContext, TextAlign};
+pub use css::{BoxSizing, ComputedStyle, CssLength, CssRule, Display, LengthContext, Rgba, StyleContext, TextAlign};
 pub use dom::{DevToolsDomRow, DomNode, DomTree, NodeKind, decode_html_entities, parse_html5};
 pub use layout::{HitKind, HitTarget, InspectBox, LayoutResult};
 pub use paint::{PaintList, PaintOp, RenderDiagnostic};
@@ -61,12 +61,24 @@ pub fn render_html_document(
     base_url: &str,
     viewport_w: i32,
 ) -> (DomTree, WebRenderOutput) {
+    render_html_document_with_viewport(html, extra_css, image_dims, base_url, viewport_w, 620)
+}
+
+/// High-level entry point with explicit viewport width AND height.
+pub fn render_html_document_with_viewport(
+    html: &str,
+    extra_css: &[String],
+    image_dims: &BTreeMap<String, (u32, u32)>,
+    base_url: &str,
+    viewport_w: i32,
+    viewport_h: i32,
+) -> (DomTree, WebRenderOutput) {
     let dom = parse_html5(html);
-    let out = render_dom_tree(&dom, extra_css, image_dims, base_url, viewport_w);
+    let out = render_dom_tree_with_dims_and_viewport(&dom, extra_css, image_dims, base_url, viewport_w, viewport_h);
     (dom, out)
 }
 
-/// Re-renders an already-parsed (and potentially JS/DOM-mutated) `DomTree`.
+/// Re-renders an already-parsed (and potentially JS/DOM-mutated) `DomTree` using default viewport height (`620px`).
 pub fn render_dom_tree(
     dom: &DomTree,
     extra_css: &[String],
@@ -74,25 +86,82 @@ pub fn render_dom_tree(
     base_url: &str,
     viewport_w: i32,
 ) -> WebRenderOutput {
+    render_dom_tree_with_dims_and_viewport(dom, extra_css, image_dims, base_url, viewport_w, 620)
+}
+
+/// Re-renders an already-parsed `DomTree` with explicit viewport width & height (`vw`, `vh`, `dvh`, `@media`).
+pub fn render_dom_tree_with_viewport(
+    dom: &DomTree,
+    viewport_w: i32,
+    viewport_h: i32,
+    base_url: &str,
+    stylesheets: &[String],
+) -> WebRenderOutput {
+    render_dom_tree_with_dims_and_viewport(dom, stylesheets, &BTreeMap::new(), base_url, viewport_w, viewport_h)
+}
+
+/// Full-featured DOM renderer accepting explicit viewport width/height, external stylesheets, and decoded `image_dims`.
+pub fn render_dom_tree_with_dims_and_viewport(
+    dom: &DomTree,
+    extra_css: &[String],
+    image_dims: &BTreeMap<String, (u32, u32)>,
+    base_url: &str,
+    viewport_w: i32,
+    viewport_h: i32,
+) -> WebRenderOutput {
     let vw = viewport_w.max(320);
+    let vh = viewport_h.max(200);
+    let effective_base = dom.effective_base_url(base_url);
 
     // 1. Collect inline `<style>` + external stylesheets + `tailwind.config` theme tokens
-    let mut style_ctx = StyleContext::new(vw);
+    let mut style_ctx = StyleContext::with_viewport(vw, vh);
     for raw_js in dom.collect_tag_raw_text("script") {
         style_ctx.parse_tailwind_config(&raw_js);
     }
-    for raw_css in dom.collect_tag_raw_text("style") {
-        style_ctx.add_stylesheet(&raw_css);
+    let inline_styles = dom.collect_tag_raw_text("style");
+    let mut all_raw_refs: Vec<&str> = Vec::with_capacity(inline_styles.len() + extra_css.len());
+    for raw_css in &inline_styles {
+        all_raw_refs.push(raw_css.as_str());
+    }
+    for ext in extra_css {
+        all_raw_refs.push(ext.as_str());
+    }
+    style_ctx.detect_prefers_dark(dom, &all_raw_refs);
+
+    for raw_css in &inline_styles {
+        style_ctx.add_stylesheet(raw_css);
     }
     for ext in extra_css {
         style_ctx.add_stylesheet(ext);
     }
 
-    // 2. Discover external stylesheets, images, and same-origin data scripts
+    // 2. Discover external stylesheets (`<link rel="stylesheet">`, `<link rel="preload" as="style">`, `@import url(...)`),
+    //    images (`<img>`, `<picture><source media>`, `srcset`), and same-origin scripts
     let mut external_stylesheets = Vec::new();
     let mut external_images = Vec::new();
     let mut external_scripts = Vec::new();
     let mut trackers_blocked = 0u32;
+
+    let allow_img_url = |u: &str| -> bool {
+        if u.starts_with("data:") {
+            !cfg!(feature = "native-raster") && u.starts_with("data:image/")
+        } else {
+            true
+        }
+    };
+
+    // Queue CSS `@import url(...)` sub-stylesheets discovered during stylesheet parsing
+    for imp in &style_ctx.imported_urls {
+        if let Some(resolved) = resolve_url(&effective_base, imp)
+            && !resolved.contains("fonts.googleapis.com")
+        {
+            if is_known_tracker(&resolved) {
+                trackers_blocked += 1;
+            } else if !external_stylesheets.contains(&resolved) {
+                external_stylesheets.push(resolved);
+            }
+        }
+    }
 
     for node in &dom.nodes {
         if dom.has_ancestor_tag(node.id, &["noscript", "template"]) {
@@ -105,17 +174,23 @@ pub fn render_dom_tree(
                     continue;
                 }
                 if let Some(media) = node.attr("media") {
-                    let ml = media.trim().to_ascii_lowercase();
-                    if ml == "print" || ml == "not all" || ml == "speech" {
+                    let ml = media.trim();
+                    if !ml.is_empty() && !css::eval_media_query(ml, vw, vh, style_ctx.prefers_dark) {
                         continue;
                     }
                 }
-                let is_css = node
-                    .attr("rel")
-                    .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"));
+                let is_css = node.attr("rel").is_some_and(|r| {
+                    let rl = r.to_ascii_lowercase();
+                    let has_stylesheet = rl.split_whitespace().any(|tok| tok == "stylesheet");
+                    let is_preload_style = rl.split_whitespace().any(|tok| tok == "preload")
+                        && node
+                            .attr("as")
+                            .is_some_and(|a| a.trim().eq_ignore_ascii_case("style"));
+                    has_stylesheet || is_preload_style
+                });
                 if is_css
                     && let Some(href) = node.attr("href")
-                    && let Some(resolved) = resolve_url(base_url, href)
+                    && let Some(resolved) = resolve_url(&effective_base, href)
                     && !resolved.contains("fonts.googleapis.com")
                 {
                     if is_known_tracker(&resolved) {
@@ -130,8 +205,14 @@ pub fn render_dom_tree(
                 if tag == "img" && dom.has_ancestor_tag(node.id, &["picture"]) {
                     continue;
                 }
-                if let Some(resolved) = layout::resolve_image_src(dom, node.id, base_url)
-                    && !resolved.starts_with("data:")
+                if let Some(resolved) = layout::resolve_image_src_for_viewport(
+                    dom,
+                    node.id,
+                    &effective_base,
+                    vw,
+                    vh,
+                    style_ctx.prefers_dark,
+                ) && allow_img_url(&resolved)
                 {
                     if is_known_tracker(&resolved) {
                         trackers_blocked += 1;
@@ -142,7 +223,7 @@ pub fn render_dom_tree(
             }
             "script" => {
                 if let Some(src) = node.attr("src")
-                    && let Some(resolved) = resolve_url(base_url, src)
+                    && let Some(resolved) = resolve_url(&effective_base, src)
                 {
                     if is_known_tracker(&resolved) {
                         trackers_blocked += 1;
@@ -159,7 +240,7 @@ pub fn render_dom_tree(
     }
 
     // 3. Layout + Display List generation (html5ever + cssparser + Taffy Flex/Grid + resvg/tiny-skia)
-    let mut layout_res = layout::layout_and_paint(dom, &style_ctx, image_dims, base_url, vw);
+    let mut layout_res = layout::layout_and_paint_with_viewport(dom, &style_ctx, image_dims, &effective_base, vw, vh);
 
     // Discover & resolve `<link rel="icon">` (or fallback `<origin>/favicon.ico`)
     let favicon_url = if let Some(raw_fav) = dom.discover_favicon_href() {
@@ -171,27 +252,27 @@ pub fn render_dom_tree(
             }
             Some(raw_fav)
         } else {
-            resolve_url(base_url, &raw_fav)
+            resolve_url(&effective_base, &raw_fav)
         }
-    } else if base_url.starts_with("https://") || base_url.starts_with("http://") {
-        resolve_url(base_url, "/favicon.ico")
+    } else if effective_base.starts_with("https://") || effective_base.starts_with("http://") {
+        resolve_url(&effective_base, "/favicon.ico")
     } else {
         None
     };
     if let Some(ref fav) = favicon_url
-        && !fav.starts_with("data:")
+        && allow_img_url(fav)
         && !is_known_tracker(fav)
         && !external_images.contains(fav)
     {
         external_images.push(fav.clone());
     }
 
-    // Also queue any `background-image: url(...)` discovered during layout!
+    // Also queue any `background-image: url(...)` (and `data:image/*` when `native-raster` is disabled) discovered during layout!
     for op in &layout_res.paint_ops {
         if let PaintOp::DrawImage { resolved_url, .. } = op
             && !resolved_url.is_empty()
             && !resolved_url.starts_with("svg://")
-            && !resolved_url.starts_with("data:")
+            && allow_img_url(resolved_url)
             && !is_known_tracker(resolved_url)
             && !external_images.contains(resolved_url)
         {
@@ -218,9 +299,16 @@ pub fn render_dom_tree(
     }
 }
 
-/// Resolves relative URLs (`assets/logo.png`, `/img/a.jpg`, `//cdn...`) against `base_url`.
+/// Resolves relative URLs (`assets/logo.png`, `/img/a.jpg`, `//cdn...`) against `base_url`,
+/// decoding any HTML character references (`&#x3D;` -> `=`, `&amp;` -> `&`) when present.
 pub fn resolve_url(base_url: &str, raw: &str) -> Option<String> {
-    let s = raw.trim();
+    let decoded_owned: String;
+    let s = if raw.contains("&#") || raw.contains("&amp;") {
+        decoded_owned = decode_html_entities(raw);
+        decoded_owned.trim()
+    } else {
+        raw.trim()
+    };
     if s.is_empty()
         || s.starts_with('#')
         || s.starts_with("javascript:")
@@ -512,7 +600,8 @@ mod tests {
           .R0DW9c:not(.vpR9sb) { display: none; }
         </style></head><body>
           <noscript><style>table,div,span,p{display:none}</style></noscript>
-          <div class="gb_a F6Q4e R0DW9c"><a href="/mail">Gmail</a></div>
+          <div class="gb_a F6Q4e R0DW9c vpR9sb"><a href="/mail">Gmail</a></div>
+          <div class="R0DW9c"><span>HiddenByNotSelector</span></div>
           <div id="logo"><svg width="272" height="92" viewBox="0 0 272 92"><path d="M10 10 L260 80" fill="#4285F4"/></svg></div>
           <form action="/search">
             <div style="display:flex"><div style="flex:1"><textarea name="q" aria-label="Search"></textarea></div></div>
@@ -521,10 +610,12 @@ mod tests {
           <section id="features"><picture><source type="image/webp" srcset="hero.webp"><img src="hero.png" alt="Hero"></picture></section>
         </body></html>"##;
         let (_, out) = render_html_document(google_html, &[], &BTreeMap::new(), "https://www.google.com/", 1080);
-        assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Gmail"))), "Google Gmail link must survive <noscript> style & case-sensitive classes & pseudo-selector rejection!");
+        assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Gmail"))), "Google Gmail link must survive <noscript> style & case-sensitive classes & :not(.vpR9sb)!");
+        assert!(!out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("HiddenByNotSelector"))), ".R0DW9c:not(.vpR9sb) must hide element lacking .vpR9sb!");
         assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawInput { placeholder, w, .. } if placeholder == "Search" && *w >= 200)), "Google search box must expand via flex:1!");
         assert!(out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains("Google Search"))), "Google Search submit button must render!");
         assert!(!out.inline_svgs.is_empty(), "Google inline <svg> logo must be queued for native SVG rasterization!");
+        #[cfg(feature = "native-raster")]
         assert!(!out.rasterized_images.is_empty(), "Google inline <svg> logo must be rasterized via resvg + tiny-skia!");
         assert!(out.external_images.iter().any(|u| u.ends_with("/hero.webp")), "<picture><source type=image/webp> must discover WebP URL!");
         assert!(out.anchor_offsets.contains_key("features"), "#features anchor offset must be recorded!");
@@ -592,10 +683,13 @@ mod tests {
         assert!(main_x >= side_x + 215, "Taffy 200px + 20px gap grid track must place main column >= 220px (side_x={side_x}, main_x={main_x})");
 
         // resvg + tiny-skia rasterized complex <path> SVG and AA rounded box helper
-        assert!(out.rasterized_images.values().any(|(w, h, px)| *w == 24 && *h == 24 && px.len() == 24 * 24 * 4));
-        let aa_box = rasterize_aa_rounded_box(48, 24, 8.0, Some(Rgba::rgb(0x0EA5E9)), None, 1.5, Some(Rgba::WHITE))
-            .expect("tiny-skia AA rounded box must rasterize");
-        assert_eq!(aa_box.len(), 48 * 24 * 4);
+        #[cfg(feature = "native-raster")]
+        {
+            assert!(out.rasterized_images.values().any(|(w, h, px)| *w == 24 && *h == 24 && px.len() == 24 * 24 * 4));
+            let aa_box = rasterize_aa_rounded_box(48, 24, 8.0, Some(Rgba::rgb(0x0EA5E9)), None, 1.5, Some(Rgba::WHITE))
+                .expect("tiny-skia AA rounded box must rasterize");
+            assert_eq!(aa_box.len(), 48 * 24 * 4);
+        }
 
         // Unified multi-row table column alignment: "64-bit x64" column X must align with "Windows" header column X!
         let win_hdr_x = out.paint_ops.iter().find_map(|op| match op {
@@ -680,5 +774,359 @@ mod tests {
         }).expect("body text after <b>7-Zip</b> missing");
         assert!(after_x - b_x <= 46, "Gap after <b>7-Zip</b> must be tight Inter width (delta={})", after_x - b_x);
         assert!(!zout.inspect_boxes.is_empty(), "InspectBox list must be populated for DevTools!");
+    }
+
+    #[test]
+    fn vscode_viewport_math_hf_column_hf_edge_and_viewport_units() {
+        // Exact `code.visualstudio.com` fluid layout grid CSS custom property math!
+        let html = r##"<!doctype html><html><head><style>
+          :root {
+            color-scheme: dark;
+            --hf-column: min(1200px, max(min(100vw - 48px, 560px), 66vw));
+            --hf-edge: max(24px, calc((100vw - var(--hf-column)) / 2));
+          }
+          body { margin: 0; background: #0d1117; color: #e6edf3; }
+          .shell {
+            display: grid;
+            grid-template-columns: var(--hf-edge) var(--hf-column) var(--hf-edge);
+          }
+          .hero {
+            grid-column: 2 / 3;
+            height: 50dvh;
+            background: #161b22;
+          }
+          .clamped { width: clamp(200px, 50%, 600px); height: 25vh; }
+          .mixed-pct { width: calc(100% - 80px); height: 40px; }
+          @media (width >= 768px) {
+            .mq-wide { color: #38bdf8; }
+          }
+          @media (prefers-color-scheme: dark) {
+            .dark-only { color: #a78bfa; }
+          }
+        </style></head><body>
+          <div class="shell">
+            <div class="hero" id="hero">
+              <h1 class="mq-wide dark-only">Visual Studio Code</h1>
+              <div class="clamped" id="clamped">Clamped</div>
+              <div class="mixed-pct" id="mixed">MixedPct</div>
+            </div>
+          </div>
+        </body></html>"##;
+
+        let dom = parse_html5(html);
+        // At 1440x900:
+        //   --hf-column = min(1200, max(min(1392, 560), 950.4)) = 950.4 -> 950px
+        //   --hf-edge   = max(24, (1440 - 950.4) / 2) = 244.8 -> 245px
+        //   50dvh       = 450px, 25vh = 225px
+        let out = render_dom_tree_with_viewport(&dom, 1440, 900, "https://code.visualstudio.com/", &[]);
+        assert_eq!(out.page_bg, Rgba::rgb(0x0D1117));
+
+        let hero_box = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("hero")).expect("hero box missing");
+        assert!((hero_box.x - 245).abs() <= 2, "hero x must match --hf-edge (~245px), got {}", hero_box.x);
+        assert!((hero_box.w - 950).abs() <= 2, "hero w must match --hf-column (~950px, NOT clamped to avail_w/2!), got {}", hero_box.w);
+        assert!((hero_box.h - 450).abs() <= 2, "hero h must match 50dvh of 900px (450px), got {}", hero_box.h);
+
+        let clamped_box = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("clamped")).expect("clamped box missing");
+        // 50% of 950 = 475px (between 200 and 600), 25vh of 900 = 225px
+        assert!((clamped_box.w - 475).abs() <= 2, "clamp(200px, 50%, 600px) on 950px must be ~475px, got {}", clamped_box.w);
+        assert!((clamped_box.h - 225).abs() <= 2, "25vh on 900px must be 225px, got {}", clamped_box.h);
+
+        let mixed_box = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("mixed")).expect("mixed box missing");
+        assert!((mixed_box.w - 870).abs() <= 2, "calc(100% - 80px) on 950px must be 870px, got {}", mixed_box.w);
+
+        // Both `@media (width >= 768px)` AND `@media (prefers-color-scheme: dark)` applied (dark color-scheme root!)
+        let title_col = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawText { text, color, .. } if text.contains("Visual Studio Code") => Some(*color),
+            _ => None,
+        }).expect("title missing");
+        assert_eq!(title_col, Rgba::rgb(0xA78BFA), "Dark root must activate @media (prefers-color-scheme: dark)!");
+
+        // At narrow 500x700: --hf-column = min(1200, max(min(452, 560), 330)) = 452px, --hf-edge = max(24, 24) = 24px
+        let out_sm = render_dom_tree_with_viewport(&dom, 500, 700, "https://code.visualstudio.com/", &[]);
+        let hero_sm = out_sm.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("hero")).expect("hero sm missing");
+        assert!((hero_sm.x - 24).abs() <= 2, "narrow --hf-edge must be 24px, got {}", hero_sm.x);
+        assert!((hero_sm.w - 452).abs() <= 2, "narrow --hf-column must be 452px, got {}", hero_sm.w);
+    }
+
+    #[test]
+    fn modern_css_selectors_and_tailwind_non_clobbering() {
+        let html = r##"<!doctype html><html><head><style>
+          /* Author classes that collide with Tailwind utility names MUST NOT be clobbered! */
+          .fixed { position: relative; color: #10B981; }
+          .border { border-bottom: 2px solid #EF4444; }
+          .card.rounded { border-radius: 20px; background: #1E293B; color: #FFFFFF; }
+          #nav .flex { display: block; }
+
+          /* Modern Selectors 4: :not(), :is(), :where(), :first-child, :last-child, :nth-child, +, ~, attr ops */
+          :where(.spec-test) { color: #FF0000; }
+          .spec-test { color: #22C55E; }
+          li:first-child { color: #2563EB; }
+          li:last-child { color: #D97706; }
+          li:nth-child(2n) { color: #9333EA; }
+          h2 + p { color: #0EA5E9; }
+          h2 ~ span.sib { color: #EC4899; }
+          a[href*="vscode"] { color: #0078D4; }
+          a[href^="https://docs"] { color: #059669; }
+          a[href$=".zip"] { color: #B45309; }
+          span[data-tags~="featured"] { color: #7C3AED; }
+          span[lang|="en"] { color: #0891B2; }
+          :is(.alpha, .beta):not(.muted) { color: #F43F5E; }
+        </style></head><body>
+          <div class="fixed border" id="auth-box">AuthorBox</div>
+          <div class="card rounded" id="card-rounded">CardRounded</div>
+          <div id="nav"><div class="flex" id="nav-flex"><span>RowA</span><div>RowB</div></div></div>
+          <p class="spec-test">WhereZeroSpec</p>
+          <ul>
+            <li>Item1</li>
+            <li>Item2</li>
+            <li>Item3</li>
+            <li>Item4</li>
+          </ul>
+          <h2>Heading</h2>
+          <p>AdjacentP</p>
+          <div>Spacer</div>
+          <span class="sib">GeneralSib</span>
+          <a href="https://code.visualstudio.com/vscode-insiders">AttrContains</a>
+          <a href="https://docs.example.com/guide">AttrPrefix</a>
+          <a href="/files/archive.zip">AttrSuffix</a>
+          <span data-tags="new featured top">AttrWord</span>
+          <span lang="en-US">AttrDash</span>
+          <div class="beta">IsNotActive</div>
+          <div class="beta muted">IsNotMuted</div>
+        </body></html>"##;
+
+        let (_, out) = render_html_document(html, &[], &BTreeMap::new(), "https://example.com/", 960);
+        let text_color = |needle: &str| {
+            out.paint_ops.iter().find_map(|op| match op {
+                PaintOp::DrawText { text, color, .. } if text == needle => Some(*color),
+                _ => None,
+            })
+        };
+
+        // Tailwind non-clobbering: `.fixed` stayed relative (in flow, green), `.card.rounded` kept 20px radius,
+        // `#nav .flex` stayed Display::Block!
+        assert_eq!(text_color("AuthorBox"), Some(Rgba::rgb(0x10B981)));
+        let card_box = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("card-rounded")).expect("card-rounded missing");
+        assert_eq!(card_box.border_radius, 20, "Author .card.rounded radius 20px must beat Tailwind .rounded (5px)!");
+        let nav_flex = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("nav-flex")).expect("nav-flex missing");
+        assert_eq!(nav_flex.display, Display::Block, "Author #nav .flex display:block must beat Tailwind .flex!");
+        // Author `.border { border-bottom: 2px solid #EF4444 }` must emit ONLY bottom border, NO phantom Tailwind all-4-sides border!
+        assert!(
+            !out.paint_ops.iter().any(|op| matches!(op, PaintOp::StrokeRoundedBorder { .. })),
+            "Author standalone .border must NOT trigger Tailwind 4-sided StrokeRoundedBorder!"
+        );
+
+        // Selectors 4 accuracy
+        assert_eq!(text_color("WhereZeroSpec"), Some(Rgba::rgb(0x22C55E)));
+        assert_eq!(text_color("Item1"), Some(Rgba::rgb(0x2563EB)));
+        assert_eq!(text_color("Item2"), Some(Rgba::rgb(0x9333EA)));
+        assert_eq!(text_color("Item4"), Some(Rgba::rgb(0x9333EA))); // 2n matches 4th child too (later rule wins on equal spec!)
+        assert_eq!(text_color("AdjacentP"), Some(Rgba::rgb(0x0EA5E9)));
+        assert_eq!(text_color("GeneralSib"), Some(Rgba::rgb(0xEC4899)));
+        assert_eq!(text_color("AttrContains"), Some(Rgba::rgb(0x0078D4)));
+        assert_eq!(text_color("AttrPrefix"), Some(Rgba::rgb(0x059669)));
+        assert_eq!(text_color("AttrSuffix"), Some(Rgba::rgb(0xB45309)));
+        assert_eq!(text_color("AttrWord"), Some(Rgba::rgb(0x7C3AED)));
+        assert_eq!(text_color("AttrDash"), Some(Rgba::rgb(0x0891B2)));
+        assert_eq!(text_color("IsNotActive"), Some(Rgba::rgb(0xF43F5E)));
+        assert_ne!(text_color("IsNotMuted"), Some(Rgba::rgb(0xF43F5E)));
+    }
+
+    #[test]
+    fn fixed_navbar_preserved_modals_hidden_absolute_cb_zindex_and_skip_link_transform() {
+        let html = r##"<!doctype html><html><head><style>
+          body { margin: 0; }
+          .skip { position: fixed; top: 0; left: 0; transform: translateY(-200%); }
+          .topbar { position: fixed; top: 0; left: 0; right: 0; height: 54px; background: #111827; color: #FFFFFF; z-index: 50; }
+          .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); }
+          .modal-hidden { position: fixed; top: 0; left: 0; height: 48px; opacity: 0; }
+          .modal-vis { position: fixed; top: 0; left: 0; height: 48px; visibility: hidden; }
+          .stage { position: relative; margin-top: 60px; width: 400px; height: 200px; background: #F1F5F9; }
+          .static-wrap { position: static; padding: 20px; }
+          .scrim { position: absolute; inset: 0; background: rgba(15, 23, 42, 0.25); z-index: 1; }
+          .badge-hi { position: absolute; top: 10px; right: 10px; z-index: 10; color: #FFFFFF; }
+          .badge-lo { position: absolute; top: 10px; right: 10px; z-index: 2; color: #000000; }
+          .abs-img { position: absolute; width: 80px; height: 80px; }
+          .root-abs { position: absolute; top: 8px; right: 12px; color: #16A34A; }
+        </style></head><body>
+          <a href="#main" class="skip">SkipToContent</a>
+          <div class="topbar" id="topbar"><span>TopNavBrand</span></div>
+          <div class="modal-bg"><span>BackdropModalText</span></div>
+          <div class="modal-hidden"><span>OpacityZeroModal</span></div>
+          <div class="modal-vis"><span>VisibilityHiddenModal</span></div>
+          <div class="root-abs">RootAbsChild</div>
+          <main id="main">
+            <div class="stage">
+              <div class="static-wrap">
+                <div class="scrim"><span>ScrimOverlay</span></div>
+                <div class="badge-hi">HighZ</div>
+                <div class="badge-lo">LowZ</div>
+                <img class="abs-img" src="badge.png" alt="AbsImg">
+              </div>
+            </div>
+          </main>
+        </body></html>"##;
+
+        let (_, out) = render_html_document_with_viewport(html, &[], &BTreeMap::new(), "https://example.com/", 1000, 700);
+        let has_text = |s: &str| out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawText { text, .. } if text.contains(s)));
+
+        // Visible fixed navbar (`height <= 160px`) renders at top of viewport!
+        assert!(has_text("TopNavBrand"), "Visible position:fixed navbar must be rendered!");
+        let topbar = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("topbar")).expect("topbar box missing");
+        assert_eq!(topbar.y, 0);
+        assert_eq!(topbar.w, 1000);
+        assert_eq!(topbar.h, 54);
+
+        // Skip-link (`translateY(-200%)`) & invisible/backdrop fixed modals MUST stay hidden!
+        assert!(!has_text("SkipToContent"), "transform: translateY(-200%) skip link must be hidden!");
+        assert!(!has_text("BackdropModalText"), "Fullscreen fixed inset:0 backdrop must be hidden!");
+        assert!(!has_text("OpacityZeroModal"), "opacity:0 fixed modal must be hidden!");
+        assert!(!has_text("VisibilityHiddenModal"), "visibility:hidden fixed modal must be hidden!");
+
+        // Root viewport absolute `<body>` child renders!
+        assert!(has_text("RootAbsChild"), "position:absolute child of <body> must render!");
+
+        // Non-gradient `inset: 0` overlay & `<img>` without top/bottom MUST NOT be dropped!
+        assert!(has_text("ScrimOverlay"), "inset:0 overlay without gradient must NOT be dropped!");
+        assert!(
+            out.paint_ops.iter().any(|op| matches!(op, PaintOp::DrawImage { resolved_url, .. } if resolved_url.ends_with("/badge.png"))),
+            "position:absolute <img> without top/bottom must NOT be dropped!"
+        );
+
+        // z-index ordering: LowZ (z=2) must paint BEFORE HighZ (z=10)!
+        let lo_idx = out.paint_ops.iter().position(|op| matches!(op, PaintOp::DrawText { text, .. } if text == "LowZ")).expect("LowZ missing");
+        let hi_idx = out.paint_ops.iter().position(|op| matches!(op, PaintOp::DrawText { text, .. } if text == "HighZ")).expect("HighZ missing");
+        assert!(lo_idx < hi_idx, "Lower z-index ({lo_idx}) must paint before higher z-index ({hi_idx})!");
+    }
+
+    #[test]
+    fn taffy_flex_basis_50pct_repeat_grid_tracks_aspect_ratio_colors_and_subresources() {
+        let html = r##"<!doctype html><html><head>
+          <base href="https://cdn.example.com/v2/">
+          <link rel="preload" as="style" href="theme.css?v&#x3D;42&amp;mode&#x3D;full">
+          <style>
+            @import url("extra.css?k&#x3D;1");
+            @import url("print-only.css") print;
+            body { margin: 0; color: #1E40AF; }
+            .row50 { display: flex; width: 800px; }
+            .col50 { flex: 0 0 50%; max-width: 50%; }
+            .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px; width: 820px; }
+            .span-all { grid-column: 1 / -1; }
+            .ratio-box { width: 320px; aspect-ratio: 16 / 9; background: color-mix(in srgb, currentColor 50%, white); }
+            .oklch-box { background: oklch(0.65 0.2 250); color: #fff; height: 30px; }
+            .tall-hero { width: 600px; height: 640px; }
+            .big-svg { width: 520px; height: 340px; }
+          </style>
+        </head><body>
+          <header><img id="hdr-logo" src="logo.png" width="160" height="44" alt="Logo"></header>
+          <div class="row50">
+            <div class="col50" id="c1">ColOne</div>
+            <div class="col50" id="c2">ColTwo</div>
+          </div>
+          <div class="grid2">
+            <div class="span-all" id="gspan">FullRow</div>
+            <div id="ga">CellA</div>
+            <div id="gb">CellB</div>
+          </div>
+          <div class="ratio-box" id="rbox">Ratio16x9</div>
+          <div class="oklch-box" id="obox">OklchColor</div>
+          <img class="tall-hero" id="hero-img" src="hero.png" alt="Hero">
+          <svg class="big-svg icon-cls" id="big-svg" viewBox="0 0 520 340"><path d="M0 0 L520 340" stroke="#0EA5E9" stroke-width="4"/></svg>
+          <picture>
+            <source media="(max-width: 500px)" srcset="mobile.webp">
+            <source media="(min-width: 768px)" srcset="desk-480.webp 480w, desk-1200.webp 1200w">
+            <img src="fallback.png" alt="Pic">
+          </picture>
+          <img src="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2216%22%20height%3D%2216%22%3E%3Crect%20width%3D%2216%22%20height%3D%2216%22%20fill%3D%22%230A84FF%22/%3E%3C/svg%3E" width="16" height="16" alt="DataImg">
+        </body></html>"##;
+
+        let (dom, out) = render_html_document_with_viewport(html, &[], &BTreeMap::new(), "https://example.com/page.html", 1024, 768);
+
+        // 1. `<base href>` + `<link rel="preload" as="style">` + `@import url(...)` + `&#x3D;` hex entity decoding!
+        assert!(
+            out.external_stylesheets.contains(&String::from("https://cdn.example.com/v2/theme.css?v=42&mode=full")),
+            "preload as=style + <base href> + &#x3D; must resolve cleanly: {:?}",
+            out.external_stylesheets
+        );
+        assert!(
+            out.external_stylesheets.contains(&String::from("https://cdn.example.com/v2/extra.css?k=1")),
+            "@import url(...) must be extracted and &#x3D; decoded: {:?}",
+            out.external_stylesheets
+        );
+        assert!(
+            !out.external_stylesheets.iter().any(|u| u.contains("print-only.css")),
+            "@import print must be skipped!"
+        );
+
+        // 2. `flex: 0 0 50%; max-width: 50%;` on 800px row -> two 400px columns!
+        let c1 = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("c1")).expect("c1 missing");
+        let c2 = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("c2")).expect("c2 missing");
+        assert!((c1.w - 400).abs() <= 2 && (c2.w - 400).abs() <= 2, "flex: 0 0 50% must give 400px each, got {} & {}", c1.w, c2.w);
+        assert!((c2.x - c1.x - 400).abs() <= 2, "c2 must sit directly right of c1 (c1.x={}, c2.x={})", c1.x, c2.x);
+
+        // 3. `repeat(2, minmax(0, 1fr))` + `gap: 10px 20px` + `grid-column: 1 / -1` on 820px grid -> 400px + 20px + 400px!
+        let gspan = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("gspan")).expect("gspan missing");
+        let ga = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("ga")).expect("ga missing");
+        let gb = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("gb")).expect("gb missing");
+        assert!((gspan.w - 820).abs() <= 2, "grid-column: 1 / -1 must span full 820px, got {}", gspan.w);
+        assert!((ga.w - 400).abs() <= 2 && (gb.w - 400).abs() <= 2, "repeat(2, minmax(0, 1fr)) with 20px col-gap must give 400px each, got {} & {}", ga.w, gb.w);
+        assert!((gb.x - ga.x - 420).abs() <= 2, "20px col-gap must place CellB at +420px");
+
+        // 4. Standard CSS `aspect-ratio: 16 / 9` + `color-mix(in srgb, currentColor 50%, white)` + `oklch(...)`!
+        let rbox = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("rbox")).expect("rbox missing");
+        assert!((rbox.h - 180).abs() <= 2, "320px at aspect-ratio: 16/9 must be 180px tall, got {}", rbox.h);
+        let rbg = rbox.bg.expect("color-mix background missing");
+        // 50% #1E40AF (30,64,175) + 50% #FFFFFF (255,255,255) = ~(143, 160, 215)
+        assert!((rbg.r as i32 - 143).abs() <= 3 && (rbg.b as i32 - 215).abs() <= 3, "color-mix with currentColor wrong: {:?}", rbg);
+        let obox = out.inspect_boxes.iter().find(|b| b.dom_id.as_deref() == Some("obox")).expect("obox missing");
+        assert!(obox.bg.is_some_and(|c| c.b > c.r && c.a == 255), "oklch(0.65 0.2 250) must decode to bluish sRGB: {:?}", obox.bg);
+
+        // 5. `<img>` & `<svg>` clamps removed (640px hero height, 160x44 header logo, 520x340 SVG),
+        //    and `<svg>` preserves `class` & does NOT force root `fill=` on stroke-only SVG!
+        let logo_img = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawImage { w, h, resolved_url, .. } if resolved_url.ends_with("/logo.png") => Some((*w, *h)),
+            _ => None,
+        }).expect("header logo missing");
+        assert_eq!(logo_img, (160, 44), "Header logo must NOT be squished to 24x24!");
+        let hero_img = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawImage { w, h, resolved_url, .. } if resolved_url.ends_with("/hero.png") => Some((*w, *h)),
+            _ => None,
+        }).expect("hero img missing");
+        assert_eq!(hero_img, (600, 640), "Hero image height 640px must NOT be clamped to 460px!");
+        let svg_op = out.paint_ops.iter().find_map(|op| match op {
+            PaintOp::DrawImage { w, h, resolved_url, .. } if resolved_url.starts_with("svg://inline/") => Some((*w, *h)),
+            _ => None,
+        }).expect("big svg missing");
+        assert_eq!(svg_op, (520, 340), "SVG 520x340 must NOT be clamped to 360x240!");
+
+        let svg_nid = dom.get_element_by_id("big-svg").expect("big-svg nid");
+        let svg_xml = dom.serialize_svg_standalone(svg_nid, "#1E40AF", 520, 340);
+        assert!(svg_xml.contains("class=\"big-svg icon-cls\""), "SVG class attribute must be preserved: {svg_xml}");
+        assert!(!svg_xml.contains("fill=\"#1E40AF\""), "Stroke-only SVG must NOT receive forced root fill=: {svg_xml}");
+
+        // 6. `<picture><source media="...">` + best `srcset` candidate (1200w for 1024px viewport!)
+        assert!(
+            out.external_images.iter().any(|u| u == "https://cdn.example.com/v2/desk-1200.webp"),
+            "<picture> media + best srcset must pick desk-1200.webp: {:?}",
+            out.external_images
+        );
+        assert!(
+            !out.external_images.iter().any(|u| u.contains("mobile.webp")),
+            "non-matching (max-width: 500px) <source> must be skipped!"
+        );
+
+        // 7. `data:image/*` must NOT be skipped when `native-raster` is disabled!
+        #[cfg(not(feature = "native-raster"))]
+        assert!(
+            out.external_images.iter().any(|u| u.starts_with("data:image/svg+xml,")),
+            "data:image/* must be preserved in external_images when native-raster is disabled!"
+        );
+
+        // 8. Default search engine is now `"Google"` while explicit `"DuckDuckGo"` remains backward-compatible!
+        let (q_def, eng_def, _) = parse_search_json(r#"{"ok":true,"query":"rust lang","results":[]}"#);
+        assert_eq!(q_def, "rust lang");
+        assert_eq!(eng_def, "Google", "parse_search_json default engine must be Google!");
+        let (_, eng_ddg, _) = parse_search_json(r#"{"ok":true,"query":"rust","engine":"DuckDuckGo","results":[]}"#);
+        assert_eq!(eng_ddg, "DuckDuckGo");
     }
 }
