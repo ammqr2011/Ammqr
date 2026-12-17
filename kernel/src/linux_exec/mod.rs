@@ -5267,8 +5267,11 @@ pub fn run_real_linux_binary(
                 // Preempt smoothly to next runnable thread!
             }
             UserTrapReason::PageFault { addr, err } => {
-                // 1. Lazy VMA Demand Paging (supports 16+ GiB PROT_NONE/MAP_NORESERVE & MemFd MAP_SHARED!)
-                if proc.handle_vma_page_fault(addr, err) {
+                // 0. Live XNU-modeled In-RAM VM Compressor transparent decompress-on-#PF!
+                if mm::try_fault_in_compressed_page(proc.aspace, addr) {
+                    proc.page_faults_handled += 1;
+                } else if proc.handle_vma_page_fault(addr, err) {
+                    // 1. Lazy VMA Demand Paging (supports 16+ GiB PROT_NONE/MAP_NORESERVE & MemFd MAP_SHARED!)
                     proc.page_faults_handled += 1;
                 } else if (0x0000_7FFF_EE00_0000..0x0000_7FFF_F000_0000).contains(&addr)
                     && proc.ensure_user_page(addr, true, false)
@@ -9148,7 +9151,7 @@ pub fn verify_phase50_atlas_v3_ladybird_libweb() {
         .any(|h| h.href.as_deref() == Some("https://mbaai.com.tr/"));
 
     diag::assert::kassert(
-        search_route == "atlas://search?q=mbaai%20robotik"
+        search_route == "atlas://search?q=mbaai%20robotik&engine=google"
             && white_bg_ok
             && no_hidden_leak
             && nav_horizontal
@@ -9160,7 +9163,7 @@ pub fn verify_phase50_atlas_v3_ladybird_libweb() {
         LogLevel::Info,
         "ATLAS-50",
         format_args!(
-            "AtlasV3_LadybirdLibWeb(CSS3+TailwindJIT+FlexNav=OK WhiteCanvas=#FFFFFF HiddenCull=OK DuckDuckGoSERP=OK SafeRust=0unsafe)"
+            "AtlasV3_LadybirdLibWeb(CSS3+TailwindJIT+FlexNav=OK WhiteCanvas=#FFFFFF HiddenCull=OK GoogleSERP=OK SafeRust=0unsafe)"
         ),
     );
     diag::logger::log(

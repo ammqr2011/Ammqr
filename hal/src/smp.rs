@@ -17,12 +17,39 @@ static WORK_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static WORK_CHECKSUM: AtomicU64 = AtomicU64::new(0);
 static AP_TASKS_BY_CPU: [AtomicU64; MAX_TRACKED_CPUS] = [const { AtomicU64::new(0) }; MAX_TRACKED_CPUS];
 
-/// Active lock-free IPI-driven work-stealing loop executed by every secondary AP core!
+pub type ApSchedulerHook = fn(usize) -> bool;
+
+static AP_SCHED_HOOK: AtomicUsize = AtomicUsize::new(0);
+static AP_SCHED_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Registers a safe kernel scheduler tick function invoked directly on secondary AP cores
+/// whenever woken by a Reschedule IPI or pending work!
+pub fn register_ap_scheduler_hook(hook: ApSchedulerHook) {
+    AP_SCHED_HOOK.store(hook as usize, Ordering::Release);
+}
+
+pub fn ap_sched_ticks_total() -> u64 {
+    AP_SCHED_TICKS.load(Ordering::Acquire)
+}
+
+/// Active lock-free IPI-driven SMP scheduler & work-stealing loop executed by every secondary AP core!
 /// Uses `halt_once()` (0% idle CPU) when no work is pending and wakes instantaneously
-/// on cross-core wakeup IPIs from `dispatch_ap_work()`.
+/// on cross-core Reschedule / Wakeup IPIs.
 fn ap_worker_loop(proc_id: usize) -> ! {
     let slot = proc_id.min(MAX_TRACKED_CPUS - 1);
     loop {
+        let mut did_work = false;
+        // 1. Run real Clutch/Edge SMP scheduler hook on this AP core if registered!
+        let hook_raw = AP_SCHED_HOOK.load(Ordering::Acquire);
+        if hook_raw != 0 {
+            // SAFETY: `AP_SCHED_HOOK` stores a valid `ApSchedulerHook` registered by the safe kernel.
+            let hook: ApSchedulerHook = unsafe { core::mem::transmute(hook_raw) };
+            if crate::percpu::take_resched() || hook(slot) {
+                AP_SCHED_TICKS.fetch_add(1, Ordering::AcqRel);
+                did_work = true;
+            }
+        }
+        // 2. Also service direct parallel compute tasks if queued
         let claimed = loop {
             let cur = WORK_PENDING.load(Ordering::Acquire);
             if cur == 0 {
@@ -36,7 +63,7 @@ fn ap_worker_loop(proc_id: usize) -> ! {
             }
         };
         if claimed {
-            // Execute deterministic parallel compute slice directly on this AP core
+            did_work = true;
             let seq = AP_TASKS_BY_CPU[slot].fetch_add(1, Ordering::AcqRel);
             let mut acc = 0x9E37_79B9_7F4A_7C15u64
                 ^ ((proc_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
@@ -46,8 +73,9 @@ fn ap_worker_loop(proc_id: usize) -> ! {
             }
             WORK_CHECKSUM.fetch_add(acc | 1, Ordering::AcqRel);
             WORK_COMPLETED.fetch_add(1, Ordering::Release);
-        } else {
-            // Sleep at 0% CPU until woken by hardware IPI from BSP!
+        }
+        if !did_work {
+            // Sleep at 0% CPU until woken by hardware IPI from BSP or another core!
             crate::halt_once();
         }
     }
@@ -59,6 +87,7 @@ extern "C" fn ap_entry(info: *const MpInfo) -> ! {
     let proc_id = unsafe { (*info).processor_id } as usize;
     crate::arch::x86_64::cpu::load_gdt_ap();
     crate::arch::x86_64::idt::load_on_current_cpu();
+    crate::usermode::init_user_mode();
     let _ = crate::arch::x86_64::cpu::enable_hw_security_protections();
     crate::arch::x86_64::cpu::enable_user_sse_fpu();
     let _ = crate::arch::x86_64::cpu::enable_pcid_support();
@@ -185,6 +214,48 @@ pub fn ap_tasks_executed_total() -> u64 {
 
 pub fn ap_work_checksum() -> u64 {
     WORK_CHECKSUM.load(Ordering::Acquire)
+}
+
+/// Broadcasts a real hardware Reschedule IPI to all other online cores (`VEC_IPI_RESCHED` / GIC SGI 1)
+/// and returns total Reschedule IPIs acknowledged across the system.
+pub fn send_resched_ipi_all() -> u64 {
+    if ONLINE_CPUS.load(Ordering::Acquire) <= 1 {
+        return 0;
+    }
+    let before = crate::percpu::total_resched_ipis();
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::apic::send_ipi_all_excluding_self(
+        crate::arch::x86_64::apic::VEC_IPI_RESCHED,
+    );
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::gic::send_sgi_all_excluding_self(
+        crate::arch::aarch64::gic::IRQ_SGI_RESCHED,
+    );
+
+    let freq = crate::timer_freq_hz().max(1_000_000);
+    let timeout = freq / 10; // 100 ms
+    let t0 = crate::read_timestamp();
+    while crate::percpu::total_resched_ipis() == before {
+        if crate::read_timestamp().wrapping_sub(t0) > timeout {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    crate::percpu::total_resched_ipis()
+}
+
+/// Sends a directed hardware Reschedule IPI to one specific online CPU core.
+pub fn send_resched_ipi_to(target_cpu: usize) {
+    if ONLINE_CPUS.load(Ordering::Acquire) <= 1 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::x86_64::apic::send_ipi_to(
+        target_cpu as u8,
+        crate::arch::x86_64::apic::VEC_IPI_RESCHED,
+    );
+    #[cfg(target_arch = "aarch64")]
+    crate::arch::aarch64::gic::send_resched_sgi_to(target_cpu);
 }
 
 /// Broadcasts a real cross-core TLB shootdown IPI and returns total acks received.

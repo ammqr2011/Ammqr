@@ -447,3 +447,82 @@ pub fn mmio_write_u32(phys: u64, offset: usize, val: u32) {
     // SAFETY: Mapped via `ensure_hhdm_mapped(..., device = true)`.
     unsafe { core::ptr::write_volatile(ptr, val) }
 }
+
+/// Real PCIe MSI (`CapID 0x05`) & MSI-X (`CapID 0x11`) capability summary probed from config space.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PciMsiCaps {
+    pub msi_offset: Option<u8>,
+    pub msix_offset: Option<u8>,
+    pub msix_table_size: u16,
+    pub msi_64bit: bool,
+}
+
+/// Walks the hardware PCIe Capability Linked List (`Status[4]`, `CapPtr 0x34`) to locate
+/// real MSI (`0x05`) and MSI-X (`0x11`) capabilities on any discovered PCIe endpoint!
+pub fn probe_msi_caps(dev: &PciDeviceInfo) -> PciMsiCaps {
+    let mut out = PciMsiCaps::default();
+    if dev.transport == PciTransport::VirtioMmio {
+        return out;
+    }
+    let status = config_read_u16(dev, 0x06);
+    if (status & (1 << 4)) == 0 {
+        return out;
+    }
+    let mut ptr = config_read_u8(dev, 0x34) & !3;
+    let mut hops = 0u8;
+    while ptr >= 0x40 && hops < 48 {
+        let cap_id = config_read_u8(dev, ptr as u16);
+        let next = config_read_u8(dev, (ptr as u16) + 1) & !3;
+        match cap_id {
+            0x05 => {
+                out.msi_offset = Some(ptr);
+                let ctrl = config_read_u16(dev, (ptr as u16) + 2);
+                out.msi_64bit = (ctrl & (1 << 7)) != 0;
+            }
+            0x11 => {
+                out.msix_offset = Some(ptr);
+                let ctrl = config_read_u16(dev, (ptr as u16) + 2);
+                out.msix_table_size = (ctrl & 0x07FF) + 1;
+            }
+            _ => {}
+        }
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+        hops += 1;
+    }
+    out
+}
+
+/// Writes an aligned 32-bit value into a PCIe device's config space.
+pub fn device_config_write_u32(dev: &PciDeviceInfo, off: u16, val: u32) {
+    config_write_u32(dev.transport, dev.bus, dev.device, dev.function, off, val);
+}
+
+/// Programs a hardware PCIe MSI (`CapID 0x05`) delivery address & vector (`x86_64` LAPIC `0xFEE0_0000`)
+/// and disables legacy INTx (`Command[10]`), returning `true` when MSI is enabled.
+pub fn enable_msi_interrupt(dev: &PciDeviceInfo, vector: u8, dest_apic_id: u8) -> bool {
+    let caps = probe_msi_caps(dev);
+    let Some(off) = caps.msi_offset else {
+        return false;
+    };
+    let o = off as u16;
+    let msg_addr: u32 = 0xFEE0_0000 | ((dest_apic_id as u32) << 12);
+    let msg_data: u32 = vector as u32;
+    device_config_write_u32(dev, o + 4, msg_addr);
+    if caps.msi_64bit {
+        device_config_write_u32(dev, o + 8, 0);
+        device_config_write_u32(dev, o + 12, msg_data);
+    } else {
+        device_config_write_u32(dev, o + 8, msg_data);
+    }
+    let header = config_read_u32(dev.transport, dev.bus, dev.device, dev.function, o);
+    // Enable MSI (bit 16 in dword = bit 0 of Message Control) & single message (bits 22:20 = 0)
+    let new_header = (header & !(0x7 << 20)) | (1 << 16);
+    device_config_write_u32(dev, o, new_header);
+    // Disable legacy INTx pin (Command register bit 10)
+    let cmd_stat = config_read_u32(dev.transport, dev.bus, dev.device, dev.function, 0x04);
+    device_config_write_u32(dev, 0x04, (cmd_stat & 0xFFFF) | (1 << 10));
+    true
+}

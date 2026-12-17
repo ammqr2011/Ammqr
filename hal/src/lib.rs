@@ -25,10 +25,12 @@ pub mod frame;
 pub mod heap;
 pub mod input;
 pub mod io_alloc;
+pub mod iommu;
 pub mod limine;
 pub mod mm;
 pub mod nvme;
 pub mod pci;
+pub mod percpu;
 pub mod simd;
 pub mod smp;
 pub mod sync;
@@ -233,6 +235,21 @@ pub fn get_cpu_local_ptr() -> usize {
 
 pub fn walk_stack(out: &mut [u64]) -> usize {
     arch::Current::walk_stack(out)
+}
+
+/// Probes hardware ARM64 PAC/BTI (returns `(has_pac, has_bti, pac_seeded)` on AArch64;
+/// `(false, false, false)` on x86_64) cleanly across the safe HAL boundary.
+pub fn probe_and_init_pac_bti(entropy_lo: u64, entropy_hi: u64) -> (bool, bool, bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let st = arch::aarch64::cpu::probe_and_init_pac_bti(entropy_lo, entropy_hi);
+        (st.has_pac, st.has_bti, st.pac_keys_seeded)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = (entropy_lo, entropy_hi);
+        (false, false, false)
+    }
 }
 
 pub fn shutdown(exit_code: u32) -> ! {

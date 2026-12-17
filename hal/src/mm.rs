@@ -1915,3 +1915,149 @@ pub fn resolve_user_cow_fault_in(aspace: u64, virt: u64) -> Option<u64> {
     }
     Some(new_phys)
 }
+
+// =============================================================================
+// XNU-GRADE HARDWARE VM EXTENSIONS: 4K/16K GRANULE, COMMPAGE, MAP_JIT, KPTI & KASLR
+// =============================================================================
+
+/// Hardware virtual memory page granule abstraction (`4 KiB` on x86_64/ARM64,
+/// `16 KiB` Apple Silicon / ARMv8.2+ granule detection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageGranule {
+    G4K = 4096,
+    G16K = 16384,
+}
+
+impl PageGranule {
+    pub const fn bytes(self) -> usize {
+        self as usize
+    }
+
+    pub const fn subpages_4k(self) -> usize {
+        (self as usize) / 4096
+    }
+}
+
+/// Probes hardware `16 KiB` granule support (`ID_AA64MMFR0_EL1.TGran16` on AArch64;
+/// `false` on x86_64) and reports active boot granule.
+pub fn probe_page_granule() -> (PageGranule, bool) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mmfr0: u64;
+        // SAFETY: Reading `ID_AA64MMFR0_EL1` in EL1 has no side effects.
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, id_aa64mmfr0_el1",
+                out(reg) mmfr0,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        // TGran16 [23:20]: 0b0001 = 16 KiB granule supported in hardware!
+        let hw_16k = ((mmfr0 >> 20) & 0xF) == 0b0001;
+        (PageGranule::G4K, hw_16k)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        (PageGranule::G4K, false)
+    }
+}
+
+/// Maps a 16 KiB logical super-granule (`4 × 4 KiB` contiguous physical frames)
+/// cleanly into `root_phys` with strict W^X enforcement.
+pub fn map_user_16k_granule_in(
+    root_phys: u64,
+    virt_16k: u64,
+    phys_16k: u64,
+    writable: bool,
+    executable: bool,
+) -> bool {
+    if !virt_16k.is_multiple_of(16384) || !phys_16k.is_multiple_of(16384) {
+        return false;
+    }
+    if writable && executable {
+        return false; // Strict W^X invariant
+    }
+    for sub in 0..4u64 {
+        let off = sub * 4096;
+        if !map_user_4k_in(root_phys, virt_16k + off, phys_16k + off, writable, executable) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Maps the shared Read-Only, Non-Executable zero-syscall `Commpage` physical frame
+/// into `root_phys` at `commpage_va` (XNU `commpage` equivalent).
+pub fn map_commpage_in(root_phys: u64, commpage_va: u64, commpage_phys: u64) -> bool {
+    map_user_4k_in(root_phys, commpage_va, commpage_phys, false, false)
+}
+
+/// Fast W^X `MAP_JIT` toggle for JIT engines (toggles a user page atomically between
+/// `RW-` write mode and `R-X` execute mode with I-cache coherency — NEVER `RWX`!).
+pub fn toggle_user_jit_page_in(root_phys: u64, virt: u64, execute_mode: bool) -> bool {
+    let page = virt & !0xFFF;
+    let ok = if execute_mode {
+        protect_user_4k_in(root_phys, page, false, true)
+    } else {
+        protect_user_4k_in(root_phys, page, true, false)
+    };
+    if ok && execute_mode {
+        flush_icache_range(page, 4096);
+    }
+    ok
+}
+
+/// XNU / Linux-class **KPTI** (Kernel Page Table Isolation) dual-root context:
+/// `user_root_phys` contains ONLY lower-half user mappings + minimal syscall trampoline
+/// & commpage (stripping full kernel HHDM/data PML4 entries to mitigate Meltdown on x86_64!),
+/// paired with `kernel_root_phys` and PCID/ASID tags.
+#[derive(Clone, Copy, Debug)]
+pub struct KptiContext {
+    pub kernel_root_phys: u64,
+    pub user_root_phys: u64,
+    pub kernel_pcid: u16,
+    pub user_pcid: u16,
+    pub kernel_entries_stripped: usize,
+}
+
+/// Creates a Meltdown-resistant KPTI shadow page table root from an existing user address space:
+/// copies lower-half user PML4/L0 entries (`0..256`) and strips non-essential higher-half kernel
+/// HHDM entries (`256..511`), keeping only the active trampoline entry (`511`) so Ring-3 cannot
+/// speculatively read arbitrary physical RAM!
+pub fn create_kpti_shadow_root(user_aspace: u64) -> Option<KptiContext> {
+    let hhdm = hhdm_offset();
+    if hhdm == 0 || user_aspace == 0 {
+        return None;
+    }
+    let (shadow_phys, shadow_va) = alloc_dma_page()?;
+    let src = hhdm.wrapping_add(user_aspace & !0xFFF) as *const u64;
+    let dst = shadow_va as *mut u64;
+    let mut stripped = 0usize;
+    for i in 0..512usize {
+        // SAFETY: Both `src` and `dst` are valid 4 KiB page-table roots in HHDM.
+        let val = unsafe { core::ptr::read_volatile(src.add(i)) };
+        if i < 256 || i == 511 {
+            unsafe { core::ptr::write_volatile(dst.add(i), val) };
+        } else if val != 0 {
+            stripped += 1;
+            unsafe { core::ptr::write_volatile(dst.add(i), 0) };
+        }
+    }
+    let tag = allocate_address_space_tag();
+    let k_pcid = tag.hw_id.max(1);
+    let u_pcid = (k_pcid | 0x0800) & 0x0FFF; // Distinct user PCID avoids TLB flush on KPTI switch!
+    Some(KptiContext {
+        kernel_root_phys: user_aspace,
+        user_root_phys: shadow_phys,
+        kernel_pcid: k_pcid,
+        user_pcid: u_pcid,
+        kernel_entries_stripped: stripped,
+    })
+}
+
+/// Computes a deterministic-yet-CSPRNG-derived KASLR virtual slide offset (`2 MiB`-aligned,
+/// 256-slot entropy window) for kernel higher-half / dynamic region randomization.
+pub fn compute_kaslr_slide(entropy: u64) -> u64 {
+    let slot = entropy & 0xFF; // 256 × 2 MiB = 512 MiB randomized slide window
+    slot.wrapping_mul(2 * 1024 * 1024)
+}

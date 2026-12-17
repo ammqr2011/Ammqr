@@ -516,6 +516,7 @@ pub fn init_and_verify_m2(boot: &BootInfo) -> DriversSummary {
     );
 
     let _ = dhcp_offer;
+    populate_live_ioregistry();
     DriversSummary {
         blk_present: blk.present,
         blk_sectors: blk.capacity_sectors,
@@ -531,4 +532,113 @@ pub fn init_and_verify_m2(boot: &BootInfo) -> DriversSummary {
         xhci_count,
         audio_hw_count,
     }
+}
+
+use alloc::string::String;
+use ammqr_core::ioregistry::{
+    DriverKitManager, DriverPersonality, IoPmRootDomain, IoPropVal, IoRegistry,
+};
+use ammqr_core::lockdep::LockClass;
+use crate::concurrency::OrderedLock;
+
+struct IoKitState {
+    registry: Option<IoRegistry>,
+    pm: Option<IoPmRootDomain>,
+}
+
+static IO_KIT: OrderedLock<IoKitState> = OrderedLock::new(
+    LockClass::Device,
+    IoKitState {
+        registry: None,
+        pm: None,
+    },
+);
+static DRIVERKIT: OrderedLock<DriverKitManager> =
+    OrderedLock::new(LockClass::Device, DriverKitManager::new());
+
+/// Populates the live XNU-modeled `IoRegistry` directly from real discovered PCIe/VirtIO hardware
+/// and probes hardware MSI/MSI-X capabilities on every endpoint!
+pub fn populate_live_ioregistry() -> (usize, usize, usize) {
+    let mut reg = IoRegistry::new();
+    for (name, class, score, dext) in [
+        ("AmmqrNvmeDriver", "NVMe", 900, true),
+        ("AmmqrAhciDriver", "SATA/AHCI", 850, false),
+        ("AmmqrVirtioBlkDriver", "Storage/VirtIO-Blk", 820, true),
+        ("AmmqrNetDriver", "Network", 860, true),
+        ("AmmqrGpuDriver", "Display/GPU", 880, false),
+        ("AmmqrAudioHdaDriver", "Audio/Multimedia", 840, false),
+        ("AmmqrXhciDriver", "USB-xHCI", 870, true),
+        ("AmmqrHidDriver", "Input-HID", 810, true),
+        ("AmmqrPciBridge", "PCI-Bridge", 500, false),
+    ] {
+        reg.register_driver(DriverPersonality {
+            driver_name: String::from(name),
+            match_vendor: None,
+            match_class: Some(String::from(class)),
+            probe_score: score,
+            userspace_dext: dext,
+        });
+    }
+    let root = reg.root_id();
+    let (pci_bus_id, _) = reg.attach_device(root, "PCI0", "PCI-Bridge", 0x8086, 0x29C0, 0, 0);
+
+    let mut msi_capable = 0usize;
+    for dev in pci::devices() {
+        let caps = pci::probe_msi_caps(dev);
+        let vecs = if caps.msix_table_size > 0 {
+            caps.msix_table_size
+        } else if caps.msi_offset.is_some() {
+            1
+        } else {
+            0
+        };
+        if vecs > 0 {
+            msi_capable += 1;
+        }
+        let bdf = ((dev.bus as u32) << 8) | ((dev.device as u32) << 3) | (dev.function as u32);
+        let dev_name = alloc::format!("pci{:02x}:{:02x}.{}", dev.bus, dev.device, dev.function);
+        let (nid, _) = reg.attach_device(
+            pci_bus_id,
+            &dev_name,
+            dev.class_name(),
+            dev.vendor_id,
+            dev.device_id,
+            bdf,
+            vecs,
+        );
+        reg.set_property(nid, "mmio_base", IoPropVal::U64(dev.mmio_base));
+        reg.set_property(nid, "msi_capable", IoPropVal::Bool(vecs > 0));
+    }
+
+    let entries = reg.entry_count();
+    let matched = reg.matched_count();
+    {
+        let mut kit = IO_KIT.lock_checked();
+        kit.registry = Some(reg);
+        kit.pm = Some(IoPmRootDomain::new());
+    }
+    (entries, matched, msi_capable)
+}
+
+pub fn format_proc_ioreg() -> String {
+    IO_KIT
+        .lock_checked()
+        .registry
+        .as_ref()
+        .map(IoRegistry::format_tree)
+        .unwrap_or_else(|| String::from("(IORegistry uninitialized)\n"))
+}
+
+pub fn with_ioreg_and_pm<R, F: FnOnce(&mut IoRegistry, &mut IoPmRootDomain) -> R>(f: F) -> Option<R> {
+    let mut kit = IO_KIT.lock_checked();
+    let kit = &mut *kit;
+    match (kit.registry.as_mut(), kit.pm.as_mut()) {
+        (Some(reg), Some(pm)) => Some(f(reg, pm)),
+        _ => None,
+    }
+}
+
+pub fn with_driverkit<R, F: FnOnce(&mut DriverKitManager) -> R>(f: F) -> R {
+    let mut g = DRIVERKIT.lock_checked();
+    f(&mut g)
 }

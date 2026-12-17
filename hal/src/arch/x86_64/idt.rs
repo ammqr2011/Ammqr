@@ -7,7 +7,9 @@
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::apic::{self, VEC_IPI_SHOOTDOWN, VEC_KBD, VEC_MOUSE, VEC_SPURIOUS, VEC_TIMER};
+use super::apic::{
+    self, VEC_IPI_RESCHED, VEC_IPI_SHOOTDOWN, VEC_KBD, VEC_MOUSE, VEC_SPURIOUS, VEC_TIMER,
+};
 use super::cpu::{KERNEL_CS, read_cr2};
 
 static KBD_IRQS: AtomicU64 = AtomicU64::new(0);
@@ -138,6 +140,7 @@ isr_no_err!(isr_timer, VEC_TIMER);
 isr_no_err!(isr_kbd, VEC_KBD);
 isr_no_err!(isr_mouse, VEC_MOUSE);
 isr_no_err!(isr_ipi, VEC_IPI_SHOOTDOWN);
+isr_no_err!(isr_resched, VEC_IPI_RESCHED);
 isr_no_err!(isr_spurious, VEC_SPURIOUS);
 isr_no_err!(isr_default, 254);
 
@@ -209,6 +212,16 @@ extern "C" fn exception_dispatch(frame: &InterruptFrame) {
         }
         VEC_IPI_SHOOTDOWN => {
             apic::on_ipi_shootdown();
+            return;
+        }
+        VEC_IPI_RESCHED => {
+            apic::on_ipi_resched();
+            if from_user {
+                crate::usermode::bounce_from_x86_interrupt(
+                    frame,
+                    crate::usermode::UserTrapReason::TimerIrq,
+                );
+            }
             return;
         }
         VEC_SPURIOUS => return,
@@ -294,6 +307,7 @@ pub fn init() {
         IDT[VEC_KBD as usize] = IdtEntry::new(isr_kbd as *const () as usize as u64, 0);
         IDT[VEC_MOUSE as usize] = IdtEntry::new(isr_mouse as *const () as usize as u64, 0);
         IDT[VEC_IPI_SHOOTDOWN as usize] = IdtEntry::new(isr_ipi as *const () as usize as u64, 0);
+        IDT[VEC_IPI_RESCHED as usize] = IdtEntry::new(isr_resched as *const () as usize as u64, 0);
         IDT[VEC_SPURIOUS as usize] = IdtEntry::new(isr_spurious as *const () as usize as u64, 0);
     }
     load_on_current_cpu();

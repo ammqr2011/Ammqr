@@ -36,6 +36,7 @@ pub fn format_proc_pci() -> String {
 
 pub fn init_and_verify_m1(boot: &BootInfo) -> PlatformInfo {
     let plat = ammqr_hal::init_hardware_platform(boot);
+    let _ = ammqr_hal::iommu::probe_from_acpi(&plat.acpi);
 
     // 1. Verify real hardware enumeration discovered at least 1 real PCIe/VirtIO device!
     diag::assert::kassert(

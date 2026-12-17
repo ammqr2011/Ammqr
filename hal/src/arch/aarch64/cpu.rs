@@ -306,6 +306,53 @@ pub fn enable_hw_security_protections() -> CpuSecurityFeatures {
     }
 }
 
+/// Hardware ARMv8.3+ Pointer Authentication (`PAC`) & ARMv8.5+ Branch Target Identification (`BTI`)
+/// capability status (XNU `osfmk/arm64/machine_routines.c` equivalent).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arm64PacBtiStatus {
+    pub has_pac: bool,
+    pub has_bti: bool,
+    pub pac_keys_seeded: bool,
+}
+
+/// Probes `ID_AA64ISAR1_EL1` (`APA`/`API`) & `ID_AA64PFR1_EL1` (`BT`) for ARM64 PAC/BTI
+/// and safely seeds `APIAKey` with hardware entropy when Pointer Authentication is present!
+pub fn probe_and_init_pac_bti(entropy_lo: u64, entropy_hi: u64) -> Arm64PacBtiStatus {
+    let isar1: u64;
+    let pfr1: u64;
+    // SAFETY: Reading ARMv8 ID registers in EL1 has no side effects.
+    unsafe {
+        asm!("mrs {}, id_aa64isar1_el1", out(reg) isar1, options(nomem, nostack, preserves_flags));
+        asm!("mrs {}, id_aa64pfr1_el1", out(reg) pfr1, options(nomem, nostack, preserves_flags));
+    }
+    let apa = (isar1 >> 4) & 0xF;
+    let api = (isar1 >> 8) & 0xF;
+    let has_pac = apa != 0 || api != 0;
+    let has_bti = (pfr1 & 0xF) != 0;
+    let mut pac_keys_seeded = false;
+    if has_pac {
+        // Seed `APIAKeyLo_EL1` (`S3_0_C2_C1_0`) & `APIAKeyHi_EL1` (`S3_0_C2_C1_1`) safely
+        // without enabling `SCTLR_EL1.EnIA` retroactively mid-stack-frame (safe on next entry).
+        // SAFETY: Valid ARMv8.3+ system register write gated strictly by `ID_AA64ISAR1_EL1`.
+        unsafe {
+            asm!(
+                "msr s3_0_c2_c1_0, {lo}",
+                "msr s3_0_c2_c1_1, {hi}",
+                "isb",
+                lo = in(reg) entropy_lo | 1,
+                hi = in(reg) entropy_hi | 1,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        pac_keys_seeded = true;
+    }
+    Arm64PacBtiStatus {
+        has_pac,
+        has_bti,
+        pac_keys_seeded,
+    }
+}
+
 pub fn info() -> CpuInfo {
     // SAFETY: Immutable after `probe_features()`.
     unsafe { CPU_INFO }

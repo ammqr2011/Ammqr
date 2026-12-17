@@ -56,10 +56,9 @@ impl TaskStateSegment {
 #[repr(C, align(16))]
 struct AlignedStack<const N: usize>([u8; N]);
 
-static mut DOUBLE_FAULT_STACK: AlignedStack<16384> = AlignedStack([0; 16384]);
-static mut TSS: TaskStateSegment = TaskStateSegment::new();
-// 7 qwords: null, kcode, kdata, udata, ucode, tss_lo, tss_hi
-static mut GDT: [u64; 7] = [
+const MAX_CPU_SLOTS: usize = crate::cpu_local::MAX_CPUS;
+
+const BASE_GDT: [u64; 7] = [
     0x0000_0000_0000_0000, // 0x00 null
     0x00AF_9A00_0000_FFFF, // 0x08 kernel 64-bit code
     0x00CF_9200_0000_FFFF, // 0x10 kernel data
@@ -68,6 +67,12 @@ static mut GDT: [u64; 7] = [
     0,                     // 0x28 TSS low
     0,                     // 0x30 TSS high
 ];
+
+static mut DOUBLE_FAULT_STACKS: [AlignedStack<8192>; MAX_CPU_SLOTS] =
+    [const { AlignedStack([0; 8192]) }; MAX_CPU_SLOTS];
+static mut TSS_PER_CPU: [TaskStateSegment; MAX_CPU_SLOTS] =
+    [const { TaskStateSegment::new() }; MAX_CPU_SLOTS];
+static mut GDT_PER_CPU: [[u64; 7]; MAX_CPU_SLOTS] = [BASE_GDT; MAX_CPU_SLOTS];
 
 static mut CPU_INFO: CpuInfo = CpuInfo {
     arch: ArchId::X86_64,
@@ -84,13 +89,15 @@ static HAS_PCID: AtomicBool = AtomicBool::new(false);
 static PCIDE_ENABLED: AtomicBool = AtomicBool::new(false);
 static HAS_INVPCID: AtomicBool = AtomicBool::new(false);
 
-pub fn init_gdt_tss() {
-    // SAFETY: Executed once on BSP during early boot with interrupts disabled.
+fn install_gdt_tss_for_slot(slot: usize) {
+    let idx = slot % MAX_CPU_SLOTS;
+    // SAFETY: Each CPU exclusively initializes its own GDT/TSS/IST1 slot with interrupts masked.
     unsafe {
-        let ist1_top = core::ptr::addr_of!(DOUBLE_FAULT_STACK) as u64 + 16384;
-        TSS.ist[0] = ist1_top;
+        let ist1_top = (core::ptr::addr_of!(DOUBLE_FAULT_STACKS[idx]) as u64 + 8192) & !0xFu64;
+        TSS_PER_CPU[idx].ist[0] = ist1_top;
+        TSS_PER_CPU[idx].rsp[0] = crate::percpu::trap_stack_top(idx);
 
-        let tss_base = core::ptr::addr_of!(TSS) as u64;
+        let tss_base = core::ptr::addr_of!(TSS_PER_CPU[idx]) as u64;
         let tss_limit = (core::mem::size_of::<TaskStateSegment>() - 1) as u64;
         let low = (tss_limit & 0xFFFF)
             | ((tss_base & 0x00FF_FFFF) << 16)
@@ -99,12 +106,13 @@ pub fn init_gdt_tss() {
             | (((tss_base >> 24) & 0xFF) << 56);
         let high = tss_base >> 32;
 
-        GDT[5] = low;
-        GDT[6] = high;
+        GDT_PER_CPU[idx] = BASE_GDT;
+        GDT_PER_CPU[idx][5] = low;
+        GDT_PER_CPU[idx][6] = high;
 
         let gdtr = DescriptorTablePointer {
             limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: core::ptr::addr_of!(GDT) as u64,
+            base: core::ptr::addr_of!(GDT_PER_CPU[idx]) as u64,
         };
 
         asm!(
@@ -130,33 +138,14 @@ pub fn init_gdt_tss() {
     }
 }
 
-/// Loads the kernel GDT and reloads 64-bit kernel segments on secondary AP cores.
+pub fn init_gdt_tss() {
+    install_gdt_tss_for_slot(crate::cpu_local::current_cpu_id());
+}
+
+/// Loads a dedicated per-CPU GDT + TSS (`ltr`) on secondary AP cores so every AP
+/// can safely run Ring-3 threads and take hardware interrupts/faults independently!
 pub fn load_gdt_ap() {
-    // SAFETY: `GDT` is initialized once on BSP and immutable across all AP cores.
-    unsafe {
-        let gdtr = DescriptorTablePointer {
-            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: core::ptr::addr_of!(GDT) as u64,
-        };
-        asm!(
-            "lgdt [{gdtr}]",
-            "push {kcs}",
-            "lea rax, [rip + 2f]",
-            "push rax",
-            "retfq",
-            "2:",
-            "mov ax, {kds}",
-            "mov ds, ax",
-            "mov es, ax",
-            "mov fs, ax",
-            "mov gs, ax",
-            "mov ss, ax",
-            gdtr = in(reg) &gdtr,
-            kcs = const KERNEL_CS as u64,
-            kds = const KERNEL_DS,
-            out("rax") _,
-        );
-    }
+    install_gdt_tss_for_slot(crate::cpu_local::current_cpu_id());
 }
 
 fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
@@ -359,11 +348,13 @@ pub fn invpcid_invalidate(pcid: u16, va: Option<u64>) {
     }
 }
 
-/// Updates `TSS.rsp[0]` so Ring-3 -> Ring-0 hardware interrupts/faults switch to a valid kernel stack.
+/// Updates the current CPU's `TSS.rsp[0]` so Ring-3 -> Ring-0 hardware interrupts/faults
+/// switch to THIS core's dedicated kernel trap stack (true SMP-safe!).
 pub fn set_tss_rsp0(rsp0: u64) {
-    // SAFETY: Single-BSP Ring-0 update of TSS privilege-0 stack pointer before `iretq`.
+    let idx = crate::cpu_local::current_cpu_id() % MAX_CPU_SLOTS;
+    // SAFETY: Each CPU exclusively mutates its own `TSS_PER_CPU[idx]` with IRQs masked.
     unsafe {
-        TSS.rsp[0] = rsp0;
+        TSS_PER_CPU[idx].rsp[0] = rsp0;
     }
 }
 

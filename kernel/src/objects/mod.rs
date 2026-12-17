@@ -6,9 +6,14 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use ammqr_abi::{Errno, LogLevel, Rights};
+use ammqr_abi::{Errno, LogLevel, QosClass, Rights};
 use ammqr_core::ipc::{ChannelMsg, EventBus, EventTopic, HalfQueue};
+use ammqr_core::kqueue::{EvFilter, KEventQos, KQueue, UlockOp, UlockTable, UlockWaitResult};
 use ammqr_core::lockdep::LockClass;
+use ammqr_core::mach_ipc::{
+    CorpseNotice, ExceptionKind, IpcVoucher, MachIpcMsg, MachIpcSpace, MachIpcStats, PortGuard,
+    PortNotification, PortRight,
+};
 use ammqr_core::objects::{HandleTable, ObjectKind, ObjectRef, SandboxProfile, SandboxTier};
 
 use crate::concurrency::OrderedLock;
@@ -16,6 +21,102 @@ use crate::diag;
 
 static NEXT_OBJ_ID: AtomicU64 = AtomicU64::new(1);
 static EVENT_BUS: OrderedLock<EventBus> = OrderedLock::new(LockClass::Object, EventBus::new());
+static MACH_IPC: OrderedLock<MachIpcSpace> =
+    OrderedLock::new(LockClass::Object, MachIpcSpace::new());
+static SYSTEM_KQUEUE: OrderedLock<Option<KQueue>> = OrderedLock::new(LockClass::Object, None);
+static ULOCKS: OrderedLock<UlockTable> = OrderedLock::new(LockClass::Object, UlockTable::new());
+
+pub fn alloc_mach_port(owner_pid: u32, guard: Option<PortGuard>) -> u32 {
+    MACH_IPC.lock_checked().alloc_port(owner_pid, guard)
+}
+
+pub fn mach_send(port_id: u32, right: PortRight, msg: MachIpcMsg) -> Result<(), Errno> {
+    let qos = msg.voucher.map(|v| v.donated_qos);
+    MACH_IPC.lock_checked().send(port_id, right, msg)?;
+    // Automatically wake any kqueue monitoring `EVFILT_MACHPORT` with the Voucher's QoS!
+    if let Some(kq) = SYSTEM_KQUEUE.lock_checked().as_mut() {
+        kq.trigger(EvFilter::MachPort, port_id as u64, 0, 1, qos);
+    }
+    Ok(())
+}
+
+pub fn mach_recv(port_or_set_id: u32) -> Result<(u32, MachIpcMsg), Errno> {
+    MACH_IPC.lock_checked().recv(port_or_set_id)
+}
+
+pub fn mach_create_voucher(origin_pid: u32, qos: QosClass, boost: u8, uid: u32) -> IpcVoucher {
+    MACH_IPC
+        .lock_checked()
+        .create_voucher(origin_pid, qos, boost, uid)
+}
+
+pub fn mach_destroy_port(port_id: u32, pid: u32, guard: Option<u64>) -> Result<(), Errno> {
+    MACH_IPC
+        .lock_checked()
+        .destroy_receive_right(port_id, pid, guard)
+}
+
+pub fn mach_request_dead_name(port_id: u32, watcher_pid: u32) -> Result<(), Errno> {
+    MACH_IPC
+        .lock_checked()
+        .request_dead_name_notify(port_id, watcher_pid)
+}
+
+pub fn mach_pop_notification() -> Option<PortNotification> {
+    MACH_IPC.lock_checked().pop_notification()
+}
+
+pub fn mach_register_exception_port(pid: u32, kind: ExceptionKind, port_id: u32) {
+    MACH_IPC
+        .lock_checked()
+        .register_exception_port(pid, kind, port_id);
+}
+
+pub fn mach_raise_corpse(notice: CorpseNotice) -> bool {
+    MACH_IPC.lock_checked().raise_corpse(notice)
+}
+
+pub fn mach_ipc_stats() -> MachIpcStats {
+    MACH_IPC.lock_checked().stats()
+}
+
+pub fn kqueue_apply(ev: KEventQos, now_ns: u64) -> Result<(), Errno> {
+    let mut g = SYSTEM_KQUEUE.lock_checked();
+    let kq = g.get_or_insert_with(|| KQueue::new(1));
+    kq.apply_change(ev, now_ns)
+}
+
+pub fn kqueue_trigger(filter: EvFilter, ident: u64, fflags: u32, data: i64, qos: Option<QosClass>) -> bool {
+    let mut g = SYSTEM_KQUEUE.lock_checked();
+    let kq = g.get_or_insert_with(|| KQueue::new(1));
+    kq.trigger(filter, ident, fflags, data, qos)
+}
+
+pub fn kqueue_drain_qos(max_events: usize) -> (alloc::vec::Vec<KEventQos>, QosClass) {
+    let mut g = SYSTEM_KQUEUE.lock_checked();
+    let kq = g.get_or_insert_with(|| KQueue::new(1));
+    kq.drain_qos(max_events)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ulock_wait(
+    aspace_id: u64,
+    uaddr: u64,
+    op: UlockOp,
+    cur: u32,
+    exp: u32,
+    waiter_tid: u32,
+    waiter_qos: QosClass,
+    owner_tid: Option<u32>,
+) -> UlockWaitResult {
+    ULOCKS
+        .lock_checked()
+        .ulock_wait(aspace_id, uaddr, op, cur, exp, waiter_tid, waiter_qos, owner_tid)
+}
+
+pub fn ulock_wake(aspace_id: u64, uaddr: u64, op: UlockOp, wake_all: bool) -> alloc::vec::Vec<u32> {
+    ULOCKS.lock_checked().ulock_wake(aspace_id, uaddr, op, wake_all)
+}
 
 pub fn alloc_object_id() -> u64 {
     NEXT_OBJ_ID.fetch_add(1, Ordering::Relaxed)

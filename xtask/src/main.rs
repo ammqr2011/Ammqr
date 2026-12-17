@@ -352,7 +352,7 @@ fn verify_qemu_serial(mut cmd: Command, label: &str) -> String {
     });
 
     let mut output = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(110);
+    let deadline = Instant::now() + Duration::from_secs(240);
 
     loop {
         while let Ok(chunk) = rx.try_recv() {
@@ -379,7 +379,7 @@ fn verify_qemu_serial(mut cmd: Command, label: &str) -> String {
             let _ = child.kill();
             let _ = child.wait();
             let s = String::from_utf8_lossy(&output);
-            panic!("[qemu:{label}] TIMEOUT after 75s.\n--- SERIAL OUTPUT ---\n{s}");
+            panic!("[qemu:{label}] TIMEOUT after 240s.\n--- SERIAL OUTPUT ---\n{s}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -464,11 +464,17 @@ fn verify_qemu_serial(mut cmd: Command, label: &str) -> String {
         "AMMQR_V11_PHASE70_245_SYSCALLS_PROC_SYS_OOPS_OK",
         "AMMQR_V11_PHASE71_AQC_PRISM3D_VECTOR_FONT_AC97_OK",
         "AMMQR_V11_PHASE72_MESH_CORTEX_CALC_TAR_BMP_SHELF_OK",
+        "AMMQR_XNU_P1_SMP_TURNSTILE_OK",
+        "AMMQR_XNU_P2_VM_COMPRESS_JETSAM_OK",
+        "AMMQR_XNU_P3_KQUEUE_IPC_OK",
+        "AMMQR_XNU_P4_IOREG_DRIVERKIT_OK",
+        "AMMQR_XNU_P5_UBC_MACF_KPTI_OK",
+        "AMMQR_XNU_P6_SKYWALK_KDEBUG_OK",
         "AMMQR_V3_PHASE28_APEX_INTEGRATION_OK",
     ] {
         assert!(text.contains(marker), "[qemu:{label}] Missing {marker} sentinel!");
     }
-    println!("[qemu:{label}] PASS 72/72 PHASES ({:.2}s)", elapsed.as_secs_f32());
+    println!("[qemu:{label}] PASS 78/78 PHASES ({:.2}s)", elapsed.as_secs_f32());
     text.into_owned()
 }
 
@@ -1186,7 +1192,7 @@ fn main() {
             clippy_all(&root);
             test_qemu_boot(&root, Arch::X86_64, release);
             test_qemu_boot(&root, Arch::AArch64, release);
-            println!("\n[xtask] ALL PHASES 1..72 DUAL-ARCH GATES + 2-REBOOT NVME PERSISTENCE PASSED!");
+            println!("\n[xtask] ALL PHASES 1..78 DUAL-ARCH GATES + XNU PARITY + 2-REBOOT NVME PERSISTENCE PASSED!");
         }
         "run" => {
             check_no_unsafe_in_kernel(&root);

@@ -24,6 +24,7 @@ pub const VEC_TIMER: u8 = 32;
 pub const VEC_KBD: u8 = 33;
 pub const VEC_MOUSE: u8 = 44;
 pub const VEC_IPI_SHOOTDOWN: u8 = 240;
+pub const VEC_IPI_RESCHED: u8 = 241;
 pub const VEC_SPURIOUS: u8 = 255;
 
 static LAPIC_VIRT: AtomicU64 = AtomicU64::new(0);
@@ -185,7 +186,13 @@ pub fn on_ipi_shootdown() {
     eoi();
 }
 
-/// Broadcasts a fixed-delivery IPI to all other online cores (TLB shootdown).
+pub fn on_ipi_resched() {
+    crate::percpu::on_resched_ipi();
+    crate::signal_timer_resched();
+    eoi();
+}
+
+/// Broadcasts a fixed-delivery IPI to all other online cores (TLB shootdown or Reschedule).
 pub fn send_ipi_all_excluding_self(vector: u8) {
     if X2APIC_ACTIVE.load(Ordering::Acquire) {
         // x2APIC ICR is a single 64-bit MSR at 0x830.
@@ -195,6 +202,17 @@ pub fn send_ipi_all_excluding_self(vector: u8) {
     lapic_write(LAPIC_ICR_HI, 0);
     // Shorthand = 0b11 (All Excluding Self), Level=Assert (1<<14), Fixed delivery
     lapic_write(LAPIC_ICR_LO, (0b11 << 18) | (1 << 14) | (vector as u32));
+}
+
+/// Sends a directed fixed-delivery IPI to a specific target LAPIC ID (e.g. `VEC_IPI_RESCHED`).
+pub fn send_ipi_to(target_lapic_id: u8, vector: u8) {
+    if X2APIC_ACTIVE.load(Ordering::Acquire) {
+        let icr = ((target_lapic_id as u64) << 32) | (1u64 << 14) | (vector as u64);
+        super::cpu::wrmsr(0x830, icr);
+        return;
+    }
+    lapic_write(LAPIC_ICR_HI, (target_lapic_id as u32) << 24);
+    lapic_write(LAPIC_ICR_LO, (1 << 14) | (vector as u32));
 }
 
 pub fn timer_ticks() -> u64 {

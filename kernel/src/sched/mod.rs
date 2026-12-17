@@ -9,6 +9,7 @@ use ammqr_abi::{LogLevel, QosClass};
 use ammqr_core::ipc::EventTopic;
 use ammqr_core::lockdep::LockClass;
 use ammqr_core::sched::{BudgetDomain, BudgetStatus, MemoryBudgetManager, PowerProfile, QosScheduler};
+use ammqr_core::sched_clutch::{ClutchEdgeScheduler, ClutchEdgeStats, WorkloopPool};
 
 use crate::concurrency::OrderedLock;
 use crate::{diag, mm, objects};
@@ -17,6 +18,74 @@ static SCHED: OrderedLock<QosScheduler> =
     OrderedLock::new(LockClass::Scheduler, QosScheduler::new(4));
 static BUDGETS: OrderedLock<MemoryBudgetManager> =
     OrderedLock::new(LockClass::Service, MemoryBudgetManager::balanced_desktop_defaults());
+static CLUTCH: OrderedLock<Option<ClutchEdgeScheduler>> =
+    OrderedLock::new(LockClass::Scheduler, None);
+static WORKLOOPS: OrderedLock<Option<WorkloopPool>> =
+    OrderedLock::new(LockClass::Service, None);
+
+/// Live SMP AP scheduler hook registered into `ammqr_hal::smp` so secondary AP cores
+/// drain pending `WorkloopPool` items and execute real `ClutchEdgeScheduler` quanta!
+fn ap_clutch_tick(cpu_id: usize) -> bool {
+    let mut ran = false;
+    {
+        let mut wl = WORKLOOPS.lock_checked();
+        if let Some(pool) = wl.as_mut()
+            && pool.pop_highest_qos().is_some()
+        {
+            ran = true;
+        }
+    }
+    {
+        let mut cs = CLUTCH.lock_checked();
+        if let Some(sched) = cs.as_mut()
+            && let Some(tid) = sched.pick_next_for_cpu(cpu_id)
+        {
+            ammqr_hal::percpu::set_current_tid(tid as u64);
+            sched.finish_quantum(cpu_id, 250_000);
+            ran = true;
+        }
+    }
+    ran
+}
+
+/// Initializes the global XNU-modeled `ClutchEdgeScheduler` + `WorkloopPool` for all online SMP cores
+/// and hooks secondary AP cores directly into `ap_clutch_tick`.
+pub fn init_clutch_edge_smp(online_cpus: usize) {
+    {
+        let mut cs = CLUTCH.lock_checked();
+        let mut sched = ClutchEdgeScheduler::default();
+        sched.configure_online_cpus(online_cpus.max(1));
+        *cs = Some(sched);
+    }
+    {
+        let mut wl = WORKLOOPS.lock_checked();
+        *wl = Some(WorkloopPool::new(online_cpus.max(2) * 2));
+    }
+    ammqr_hal::smp::register_ap_scheduler_hook(ap_clutch_tick);
+}
+
+pub fn enqueue_workloop(workloop_id: u32, qos: QosClass, tag: u64) -> Option<u64> {
+    let id = {
+        let mut wl = WORKLOOPS.lock_checked();
+        wl.as_mut().map(|p| p.enqueue(workloop_id, qos, tag))
+    };
+    if id.is_some() && ammqr_hal::smp::online_cpus() > 1 {
+        ammqr_hal::smp::send_resched_ipi_to(1);
+    }
+    id
+}
+
+pub fn clutch_stats() -> Option<ClutchEdgeStats> {
+    CLUTCH.lock_checked().as_ref().map(|s| s.stats())
+}
+
+pub fn workloop_dispatched() -> u64 {
+    WORKLOOPS
+        .lock_checked()
+        .as_ref()
+        .map(|p| p.dispatched())
+        .unwrap_or(0)
+}
 
 /// Runs Phase 6 live verification: Unified QoS ordering, Priority Inheritance,
 /// 4-core SMP work-stealing, App-Nap Background Freezing, Power/Thermal policy,

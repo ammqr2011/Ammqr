@@ -9,7 +9,9 @@
 //! Confines 100% of privilege-transition assembly inside `ammqr-hal` so
 //! `kernel/src/linux_exec/` remains `#![forbid(unsafe_code)]`.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
+
+use crate::percpu::{PerCpuData, current as current_percpu, ptr_for as percpu_ptr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserTrapReason {
@@ -19,53 +21,45 @@ pub enum UserTrapReason {
     Exception { vector: u64, err: u64, addr: u64 },
 }
 
-static IN_USER_MODE: AtomicBool = AtomicBool::new(false);
-static ACTIVE_REGS_PTR: AtomicUsize = AtomicUsize::new(0);
-static KERNEL_SAVED_RSP: AtomicU64 = AtomicU64::new(0);
-static TRAP_KIND: AtomicU64 = AtomicU64::new(0); // 1=Syscall, 2=PF, 3=TimerIrq, 4=Exception
-static TRAP_A: AtomicU64 = AtomicU64::new(0);
-static TRAP_B: AtomicU64 = AtomicU64::new(0);
-static TRAP_C: AtomicU64 = AtomicU64::new(0);
-
 #[inline]
 pub fn is_active() -> bool {
-    IN_USER_MODE.load(Ordering::Acquire)
+    current_percpu().in_user_mode.load(Ordering::Acquire)
 }
 
-fn read_trap_reason() -> UserTrapReason {
-    match TRAP_KIND.load(Ordering::Acquire) {
+fn read_trap_reason(pcpu: &PerCpuData) -> UserTrapReason {
+    match pcpu.trap_kind.load(Ordering::Acquire) {
         1 => UserTrapReason::Syscall,
         2 => UserTrapReason::PageFault {
-            addr: TRAP_A.load(Ordering::Relaxed),
-            err: TRAP_B.load(Ordering::Relaxed),
+            addr: pcpu.trap_a.load(Ordering::Relaxed),
+            err: pcpu.trap_b.load(Ordering::Relaxed),
         },
         3 => UserTrapReason::TimerIrq,
         _ => UserTrapReason::Exception {
-            vector: TRAP_A.load(Ordering::Relaxed),
-            err: TRAP_B.load(Ordering::Relaxed),
-            addr: TRAP_C.load(Ordering::Relaxed),
+            vector: pcpu.trap_a.load(Ordering::Relaxed),
+            err: pcpu.trap_b.load(Ordering::Relaxed),
+            addr: pcpu.trap_c.load(Ordering::Relaxed),
         },
     }
 }
 
-fn store_trap_reason(reason: UserTrapReason) {
+fn store_trap_reason(pcpu: &PerCpuData, reason: UserTrapReason) {
     match reason {
         UserTrapReason::Syscall => {
-            TRAP_KIND.store(1, Ordering::Release);
+            pcpu.trap_kind.store(1, Ordering::Release);
         }
         UserTrapReason::PageFault { addr, err } => {
-            TRAP_A.store(addr, Ordering::Relaxed);
-            TRAP_B.store(err, Ordering::Relaxed);
-            TRAP_KIND.store(2, Ordering::Release);
+            pcpu.trap_a.store(addr, Ordering::Relaxed);
+            pcpu.trap_b.store(err, Ordering::Relaxed);
+            pcpu.trap_kind.store(2, Ordering::Release);
         }
         UserTrapReason::TimerIrq => {
-            TRAP_KIND.store(3, Ordering::Release);
+            pcpu.trap_kind.store(3, Ordering::Release);
         }
         UserTrapReason::Exception { vector, err, addr } => {
-            TRAP_A.store(vector, Ordering::Relaxed);
-            TRAP_B.store(err, Ordering::Relaxed);
-            TRAP_C.store(addr, Ordering::Relaxed);
-            TRAP_KIND.store(4, Ordering::Release);
+            pcpu.trap_a.store(vector, Ordering::Relaxed);
+            pcpu.trap_b.store(err, Ordering::Relaxed);
+            pcpu.trap_c.store(addr, Ordering::Relaxed);
+            pcpu.trap_kind.store(4, Ordering::Release);
         }
     }
 }
@@ -80,8 +74,7 @@ mod arch_um {
     use core::sync::atomic::Ordering;
 
     use super::{
-        ACTIVE_REGS_PTR, IN_USER_MODE, KERNEL_SAVED_RSP, TRAP_KIND, UserTrapReason,
-        read_trap_reason, store_trap_reason,
+        PerCpuData, UserTrapReason, percpu_ptr, read_trap_reason, store_trap_reason,
     };
     use crate::arch::x86_64::cpu::{
         MSR_EFER, MSR_FS_BASE, MSR_GS_BASE, MSR_KERNEL_GS_BASE, USER_CS, USER_DS,
@@ -260,32 +253,20 @@ mod arch_um {
         }
     }
 
-    #[repr(C, align(16))]
-    struct TrapStack([u8; 32768]);
-    static mut USER_TRAP_STACK: TrapStack = TrapStack([0; 32768]);
-
-    #[unsafe(no_mangle)]
-    static mut __AMMQR_X86_SCRATCH_RSP: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut __AMMQR_X86_SCRATCH_R15: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut __AMMQR_X86_ACTIVE_REGS: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut __AMMQR_X86_KERNEL_RSP: u64 = 0;
-
     global_asm!(
         r#"
 .section .text
 .global __ammqr_x86_enter_user_asm
 __ammqr_x86_enter_user_asm:
+    // rdi = *mut UserRegs, rsi = *mut PerCpuData (0x00=kernel_rsp, 0x08=active_regs_ptr)
     push rbp
     push rbx
     push r12
     push r13
     push r14
     push r15
-    mov [rip + __AMMQR_X86_KERNEL_RSP], rsp
-    mov [rip + __AMMQR_X86_ACTIVE_REGS], rdi
+    mov [rsi + 0x00], rsp
+    mov [rsi + 0x08], rdi
 
     // Restore user FPU/SSE2/MXCSR state
     fxrstor64 [rdi + 0xA0]
@@ -320,9 +301,11 @@ __ammqr_x86_enter_user_asm:
 .global __ammqr_x86_user_syscall_asm
 __ammqr_x86_user_syscall_asm:
     // IF=0 (masked by SFMASK). RCX=user RIP, R11=user RFLAGS, RSP=user RSP.
-    mov [rip + __AMMQR_X86_SCRATCH_RSP], rsp
-    mov [rip + __AMMQR_X86_SCRATCH_R15], r15
-    mov r15, [rip + __AMMQR_X86_ACTIVE_REGS]
+    // XNU-style SMP per-CPU swapgs: GS now points to THIS CPU's `PerCpuData`!
+    swapgs
+    mov gs:[0x10], rsp
+    mov gs:[0x18], r15
+    mov r15, gs:[0x08]
 
     mov [r15 + 0x00], rax
     mov [r15 + 0x08], rbx
@@ -331,7 +314,7 @@ __ammqr_x86_user_syscall_asm:
     mov [r15 + 0x20], rsi
     mov [r15 + 0x28], rdi
     mov [r15 + 0x30], rbp
-    mov rax, [rip + __AMMQR_X86_SCRATCH_RSP]
+    mov rax, gs:[0x10]
     mov [r15 + 0x38], rax
     mov [r15 + 0x40], r8
     mov [r15 + 0x48], r9
@@ -340,7 +323,7 @@ __ammqr_x86_user_syscall_asm:
     mov [r15 + 0x60], r12
     mov [r15 + 0x68], r13
     mov [r15 + 0x70], r14
-    mov rax, [rip + __AMMQR_X86_SCRATCH_R15]
+    mov rax, gs:[0x18]
     mov [r15 + 0x78], rax
     mov [r15 + 0x80], rcx
     mov [r15 + 0x88], r11
@@ -348,8 +331,9 @@ __ammqr_x86_user_syscall_asm:
     // Save user FPU/SSE2 state
     fxsave64 [r15 + 0xA0]
 
-    // Switch back to kernel stack & return to run_user_once with rax=1 (Syscall)
-    mov rsp, [rip + __AMMQR_X86_KERNEL_RSP]
+    // Switch back to THIS CPU's kernel stack, restore user GS_BASE for Rust readout, return rax=1
+    mov rsp, gs:[0x00]
+    swapgs
     mov eax, 1
     pop r15
     pop r14
@@ -361,10 +345,10 @@ __ammqr_x86_user_syscall_asm:
 
 .global __ammqr_x86_bounce_kernel_asm
 __ammqr_x86_bounce_kernel_asm:
-    // Called from IDT handler after copying InterruptFrame into ACTIVE_REGS.
-    // rdi = active_regs ptr
+    // Called from IDT handler after copying InterruptFrame into this CPU's active_regs.
+    // rdi = active_regs ptr, rsi = this CPU's saved kernel_rsp
     fxsave64 [rdi + 0xA0]
-    mov rsp, [rip + __AMMQR_X86_KERNEL_RSP]
+    mov rsp, rsi
     xor eax, eax
     pop r15
     pop r14
@@ -379,9 +363,9 @@ __ammqr_x86_bounce_kernel_asm:
     );
 
     unsafe extern "C" {
-        fn __ammqr_x86_enter_user_asm(regs: *mut UserRegs) -> u64;
+        fn __ammqr_x86_enter_user_asm(regs: *mut UserRegs, pcpu: *mut PerCpuData) -> u64;
         fn __ammqr_x86_user_syscall_asm();
-        fn __ammqr_x86_bounce_kernel_asm(regs: *mut UserRegs) -> !;
+        fn __ammqr_x86_bounce_kernel_asm(regs: *mut UserRegs, kernel_rsp: u64) -> !;
     }
 
     pub fn init() {
@@ -394,8 +378,8 @@ __ammqr_x86_bounce_kernel_asm:
         wrmsr(MSR_STAR, star);
         wrmsr(MSR_LSTAR, entry);
         wrmsr(MSR_SFMASK, 0x200 | (1 << 18)); // Mask IF + AC (SMAP protection on syscall entry!)
-        let stack_top = (core::ptr::addr_of!(USER_TRAP_STACK) as u64 + 32768) & !0xFu64;
-        set_tss_rsp0(stack_top);
+        let cpu_id = crate::cpu_local::current_cpu_id();
+        set_tss_rsp0(crate::percpu::trap_stack_top(cpu_id));
     }
 
     /// Validates canonical lower-half Ring-3 RIP/RSP/RCX/FS/GS & strips privileged RFLAGS
@@ -430,41 +414,53 @@ __ammqr_x86_bounce_kernel_asm:
         let prev_if = crate::interrupts_enabled();
         crate::disable_interrupts();
         enable_user_sse_fpu();
-        let stack_top = (core::ptr::addr_of!(USER_TRAP_STACK) as u64 + 32768) & !0xFu64;
-        set_tss_rsp0(stack_top);
+
+        let cpu_id = crate::cpu_local::current_cpu_id();
+        let pcpu = percpu_ptr(cpu_id);
+        set_tss_rsp0(crate::percpu::trap_stack_top(cpu_id));
+
         let saved_kernel_gs = rdmsr(MSR_GS_BASE);
+        let saved_shadow_gs = rdmsr(MSR_KERNEL_GS_BASE);
         wrmsr(MSR_FS_BASE, regs.fs_base);
         wrmsr(MSR_GS_BASE, regs.gs_base);
-        wrmsr(MSR_KERNEL_GS_BASE, saved_kernel_gs);
+        wrmsr(MSR_KERNEL_GS_BASE, pcpu as u64);
 
         let ptr = regs as *mut UserRegs;
-        ACTIVE_REGS_PTR.store(ptr as usize, Ordering::Release);
-        TRAP_KIND.store(0, Ordering::Release);
-        IN_USER_MODE.store(true, Ordering::Release);
-
-        // SAFETY: Enters Ring-3 via `iretq` and returns via syscall or IDT bounce.
-        let is_syscall = unsafe { __ammqr_x86_enter_user_asm(ptr) };
+        // SAFETY: `pcpu` belongs exclusively to `cpu_id` with IRQs masked until `iretq`.
+        let is_syscall = unsafe {
+            (*pcpu).trap_kind.store(0, Ordering::Release);
+            (*pcpu).in_user_mode.store(true, Ordering::Release);
+            __ammqr_x86_enter_user_asm(ptr, pcpu)
+        };
 
         regs.fs_base = rdmsr(MSR_FS_BASE);
         regs.gs_base = rdmsr(MSR_GS_BASE);
         wrmsr(MSR_GS_BASE, saved_kernel_gs);
-        IN_USER_MODE.store(false, Ordering::Release);
-        let reason = if is_syscall == 1 {
-            UserTrapReason::Syscall
-        } else {
-            read_trap_reason()
+        wrmsr(MSR_KERNEL_GS_BASE, saved_shadow_gs);
+
+        // SAFETY: `pcpu` is our CPU's static `PerCpuData`.
+        let reason = unsafe {
+            (*pcpu).in_user_mode.store(false, Ordering::Release);
+            if is_syscall == 1 {
+                (*pcpu).syscalls_handled.fetch_add(1, Ordering::Relaxed);
+                UserTrapReason::Syscall
+            } else {
+                read_trap_reason(&*pcpu)
+            }
         };
         if prev_if {
             crate::enable_interrupts();
         }
-        let _ = KERNEL_SAVED_RSP.load(Ordering::Relaxed);
         reason
     }
 
     pub fn bounce_from_interrupt(frame: &InterruptFrame, reason: UserTrapReason) -> ! {
-        let ptr = ACTIVE_REGS_PTR.load(Ordering::Acquire) as *mut UserRegs;
-        // SAFETY: `ptr` is the live `&mut UserRegs` borrowed by `run_user_once` on this core.
+        let cpu_id = crate::cpu_local::current_cpu_id();
+        let pcpu = percpu_ptr(cpu_id);
+        // SAFETY: `pcpu` is THIS core's `PerCpuData`, holding the live `&mut UserRegs` and `kernel_rsp`.
         unsafe {
+            let ptr = (*pcpu).active_regs_ptr as *mut UserRegs;
+            let krsp = (*pcpu).kernel_rsp;
             let r = &mut *ptr;
             r.rax = frame.rax;
             r.rbx = frame.rbx;
@@ -484,10 +480,10 @@ __ammqr_x86_bounce_kernel_asm:
             r.r15 = frame.r15;
             r.rip = frame.rip;
             r.rflags = frame.rflags;
-            store_trap_reason(reason);
-            IN_USER_MODE.store(false, Ordering::Release);
+            store_trap_reason(&*pcpu, reason);
+            (*pcpu).in_user_mode.store(false, Ordering::Release);
             let _ = asm!("cli", options(nomem, nostack));
-            __ammqr_x86_bounce_kernel_asm(ptr)
+            __ammqr_x86_bounce_kernel_asm(ptr, krsp)
         }
     }
 }
@@ -502,8 +498,7 @@ mod arch_um {
     use core::sync::atomic::Ordering;
 
     use super::{
-        ACTIVE_REGS_PTR, IN_USER_MODE, KERNEL_SAVED_RSP, TRAP_KIND, UserTrapReason,
-        read_trap_reason, store_trap_reason,
+        PerCpuData, UserTrapReason, percpu_ptr, read_trap_reason, store_trap_reason,
     };
 
     #[repr(C, align(16))]
@@ -623,16 +618,12 @@ mod arch_um {
         }
     }
 
-    #[unsafe(no_mangle)]
-    static mut __AMMQR_A64_ACTIVE_REGS: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut __AMMQR_A64_KERNEL_SP: u64 = 0;
-
     global_asm!(
         r#"
 .section .text
 .global __ammqr_a64_enter_user_asm
 __ammqr_a64_enter_user_asm:
+    // x0 = *mut UserRegs, x1 = *mut PerCpuData (0x00=kernel_rsp, 0x08=active_regs_ptr)
     sub sp, sp, #112
     stp x19, x20, [sp, #0]
     stp x21, x22, [sp, #16]
@@ -641,14 +632,9 @@ __ammqr_a64_enter_user_asm:
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
 
-    adrp x9, __AMMQR_A64_KERNEL_SP
-    add  x9, x9, :lo12:__AMMQR_A64_KERNEL_SP
     mov  x10, sp
-    str  x10, [x9]
-
-    adrp x9, __AMMQR_A64_ACTIVE_REGS
-    add  x9, x9, :lo12:__AMMQR_A64_ACTIVE_REGS
-    str  x0, [x9]
+    str  x10, [x1, #0x00]
+    str  x0,  [x1, #0x08]
 
     // Restore EL0 sysregs + NEON Q0..Q31
     ldr x9,  [x0, #0x0F8]
@@ -699,11 +685,11 @@ __ammqr_a64_enter_user_asm:
 
 .global __ammqr_el0_trap_common
 __ammqr_el0_trap_common:
-    // Called from Lower-EL vectors with [sp, #0]=orig_x0, [sp, #8]=orig_x1, x0=is_irq (0 or 1)
+    // Called from Lower-EL vectors with [sp, #0]=orig_x0, [sp, #8]=orig_x1, x0=is_irq (0 or 1).
+    // XNU-style per-CPU TPIDR_EL1 points to THIS core's `PerCpuData`!
     mov x1, x0
-    adrp x0, __AMMQR_A64_ACTIVE_REGS
-    add  x0, x0, :lo12:__AMMQR_A64_ACTIVE_REGS
-    ldr  x0, [x0]
+    mrs x0, tpidr_el1
+    ldr x0, [x0, #0x08]
 
     // Save x2..x30
     stp x2,  x3,  [x0, #0x10]
@@ -752,18 +738,17 @@ __ammqr_el0_trap_common:
     stp q28, q29, [x2, #0x1C0]
     stp q30, q31, [x2, #0x1E0]
 
-    // Call Rust classifier(is_irq=x1, esr=x2, far=x3, elr=x4)
+    // Call Rust classifier(is_irq=x0, esr=x1, far=x2, elr=x3)
     mov x0, x1
     mrs x1, esr_el1
     mrs x2, far_el1
     mrs x3, elr_el1
     bl __ammqr_a64_classify_el0_trap
 
-    // Return to kernel stack in run_user_once
-    adrp x9, __AMMQR_A64_KERNEL_SP
-    add  x9, x9, :lo12:__AMMQR_A64_KERNEL_SP
-    ldr  x10, [x9]
-    mov  sp, x10
+    // Return to THIS CPU's kernel stack in run_user_once
+    mrs x9, tpidr_el1
+    ldr x10, [x9, #0x00]
+    mov sp, x10
     ldp x19, x20, [sp, #0]
     ldp x21, x22, [sp, #16]
     ldp x23, x24, [sp, #32]
@@ -776,23 +761,24 @@ __ammqr_el0_trap_common:
     );
 
     unsafe extern "C" {
-        fn __ammqr_a64_enter_user_asm(regs: *mut UserRegs);
+        fn __ammqr_a64_enter_user_asm(regs: *mut UserRegs, pcpu: *mut PerCpuData);
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn __ammqr_a64_classify_el0_trap(is_irq: u64, esr: u64, far: u64, elr: u64) {
+        let pcpu = crate::percpu::current();
         if is_irq != 0 {
             crate::arch::aarch64::gic::handle_irq();
-            store_trap_reason(UserTrapReason::TimerIrq);
+            store_trap_reason(pcpu, UserTrapReason::TimerIrq);
             return;
         }
         let ec = (esr >> 26) & 0x3F;
         match ec {
-            0x15 => store_trap_reason(UserTrapReason::Syscall),
+            0x15 => {
+                pcpu.syscalls_handled.fetch_add(1, Ordering::Relaxed);
+                store_trap_reason(pcpu, UserTrapReason::Syscall);
+            }
             0x20 | 0x24 => {
-                // Normalize ARMv8 ESR_EL1 Data/Instruction Abort into arch-neutral page-fault flags:
-                // bit 0 = permission fault (DFSC/IFSC 0b0011xx), bit 1 = write (WnR = ESR[6]),
-                // bit 2 = user mode, bit 4 = instruction fetch (EC = 0x20).
                 let is_insn = ec == 0x20;
                 let is_write = !is_insn && ((esr >> 6) & 1) != 0;
                 let fsc = esr & 0x3F;
@@ -801,16 +787,22 @@ __ammqr_el0_trap_common:
                     | ((is_write as u64) << 1)
                     | (1u64 << 2)
                     | ((is_insn as u64) << 4);
-                store_trap_reason(UserTrapReason::PageFault {
-                    addr: far,
-                    err: norm_err,
-                })
+                store_trap_reason(
+                    pcpu,
+                    UserTrapReason::PageFault {
+                        addr: far,
+                        err: norm_err,
+                    },
+                )
             }
-            _ => store_trap_reason(UserTrapReason::Exception {
-                vector: ec,
-                err: esr,
-                addr: elr,
-            }),
+            _ => store_trap_reason(
+                pcpu,
+                UserTrapReason::Exception {
+                    vector: ec,
+                    err: esr,
+                    addr: elr,
+                },
+            ),
         }
     }
 
@@ -852,20 +844,24 @@ __ammqr_el0_trap_common:
         crate::disable_interrupts();
         init();
 
+        let cpu_id = crate::cpu_local::current_cpu_id();
+        let pcpu = percpu_ptr(cpu_id);
+        let saved_tpidr = crate::get_cpu_local_ptr();
+        crate::set_cpu_local_ptr(pcpu as usize);
+
         let ptr = regs as *mut UserRegs;
-        ACTIVE_REGS_PTR.store(ptr as usize, Ordering::Release);
-        TRAP_KIND.store(0, Ordering::Release);
-        IN_USER_MODE.store(true, Ordering::Release);
-
-        // SAFETY: Enters EL0 via `eret` and returns cleanly from Lower-EL vector trap.
-        unsafe { __ammqr_a64_enter_user_asm(ptr) };
-
-        IN_USER_MODE.store(false, Ordering::Release);
-        let reason = read_trap_reason();
+        // SAFETY: `pcpu` belongs exclusively to `cpu_id`; `TPIDR_EL1` points to `pcpu` during EL0.
+        let reason = unsafe {
+            (*pcpu).trap_kind.store(0, Ordering::Release);
+            (*pcpu).in_user_mode.store(true, Ordering::Release);
+            __ammqr_a64_enter_user_asm(ptr, pcpu);
+            (*pcpu).in_user_mode.store(false, Ordering::Release);
+            read_trap_reason(&*pcpu)
+        };
+        crate::set_cpu_local_ptr(saved_tpidr);
         if prev_if {
             crate::enable_interrupts();
         }
-        let _ = KERNEL_SAVED_RSP.load(Ordering::Relaxed);
         reason
     }
 }

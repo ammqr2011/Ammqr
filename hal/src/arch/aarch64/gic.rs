@@ -27,6 +27,7 @@ const GICC_AIAR: usize = 0x020;
 const GICC_AEOIR: usize = 0x024;
 
 pub const IRQ_SGI_SHOOTDOWN: u32 = 0;
+pub const IRQ_SGI_RESCHED: u32 = 1;
 pub const IRQ_VIRT_TIMER: u32 = 27;
 
 static GIC_VERSION: AtomicU8 = AtomicU8::new(0);
@@ -94,8 +95,11 @@ pub fn early_init(hhdm_offset: u64, dtb_ptr: Option<usize>) {
         for reg in 0..8usize {
             gicd_write(GICD_IPRIORITYR + reg * 4, 0x8080_8080);
         }
-        // Enable SGI 0 (TLB shootdown) and PPI 27 (ARM Virtual Timer)
-        gicd_write(GICD_ISENABLER0, (1 << IRQ_SGI_SHOOTDOWN) | (1 << IRQ_VIRT_TIMER));
+        // Enable SGI 0 (TLB shootdown), SGI 1 (Reschedule), and PPI 27 (ARM Virtual Timer)
+        gicd_write(
+            GICD_ISENABLER0,
+            (1 << IRQ_SGI_SHOOTDOWN) | (1 << IRQ_SGI_RESCHED) | (1 << IRQ_VIRT_TIMER),
+        );
         gicd_write(GICD_CTLR, 0x3); // Enable Group 0 + Group 1
 
         gicc_write(GICC_BPR, 0);
@@ -140,7 +144,7 @@ pub fn init_ap() {
         gicd_write(GICD_ICENABLER0, 0xFFFF_FFFF);
         gicd_write(GICD_IGROUPR0, 0);
         gicd_write(GICD_IPRIORITYR, 0x8080_8080);
-        gicd_write(GICD_ISENABLER0, 1 << IRQ_SGI_SHOOTDOWN);
+        gicd_write(GICD_ISENABLER0, (1 << IRQ_SGI_SHOOTDOWN) | (1 << IRQ_SGI_RESCHED));
         gicc_write(GICC_BPR, 0);
         gicc_write(GICC_PMR, 0xFF);
         gicc_write(GICC_CTLR, 0x3);
@@ -188,6 +192,10 @@ pub fn handle_irq() {
                 }
                 IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
             }
+            IRQ_SGI_RESCHED => {
+                crate::percpu::on_resched_ipi();
+                crate::signal_timer_resched();
+            }
             _ => {}
         }
         // SAFETY: Writing GICv3 `ICC_EOIR1_EL1` (`s3_0_c12_c12_1`) to signal end-of-interrupt.
@@ -226,6 +234,10 @@ pub fn handle_irq() {
             }
             IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
         }
+        IRQ_SGI_RESCHED => {
+            crate::percpu::on_resched_ipi();
+            crate::signal_timer_resched();
+        }
         other => {
             let reg = (other as usize / 32) * 4;
             let bit = 1u32 << (other % 32);
@@ -239,13 +251,13 @@ pub fn handle_irq() {
     }
 }
 
-/// Sends SGI 0 (TLB shootdown IPI) to all other online CPUs via GICv2 `GICD_SGIR`
-/// or GICv3 `ICC_SGI1R_EL1` (`IRM = 1`).
-pub fn send_ipi_all_excluding_self() {
+/// Sends a specified SGI (`IRQ_SGI_SHOOTDOWN` or `IRQ_SGI_RESCHED`) to all other online CPUs.
+pub fn send_sgi_all_excluding_self(sgi_id: u32) {
+    let id = sgi_id & 0xF;
     if version() == 2 {
-        gicd_write(GICD_SGIR, (0b01 << 24) | IRQ_SGI_SHOOTDOWN);
+        gicd_write(GICD_SGIR, (0b01 << 24) | id);
     } else {
-        let sgi1r: u64 = (1u64 << 40) | ((IRQ_SGI_SHOOTDOWN as u64) << 24);
+        let sgi1r: u64 = (1u64 << 40) | ((id as u64) << 24);
         // SAFETY: Standard GICv3 `ICC_SGI1R_EL1` (`s3_0_c12_c11_5`) broadcast SGI.
         unsafe {
             asm!(
@@ -257,6 +269,34 @@ pub fn send_ipi_all_excluding_self() {
             );
         }
     }
+}
+
+/// Sends a directed Reschedule SGI (`IRQ_SGI_RESCHED`) to a specific target CPU (`0..7` in GICv2).
+pub fn send_resched_sgi_to(target_cpu: usize) {
+    let id = IRQ_SGI_RESCHED & 0xF;
+    if version() == 2 {
+        let mask = 1u32 << (target_cpu.min(7));
+        gicd_write(GICD_SGIR, (mask << 16) | id);
+    } else {
+        let aff0 = 1u64 << (target_cpu.min(15));
+        let sgi1r: u64 = ((id as u64) << 24) | aff0;
+        // SAFETY: Standard GICv3 `ICC_SGI1R_EL1` targeted SGI.
+        unsafe {
+            asm!(
+                "dsb ishst",
+                "msr s3_0_c12_c11_5, {v}",
+                "isb",
+                v = in(reg) sgi1r,
+                options(nomem, nostack),
+            );
+        }
+    }
+}
+
+/// Sends SGI 0 (TLB shootdown IPI) to all other online CPUs via GICv2 `GICD_SGIR`
+/// or GICv3 `ICC_SGI1R_EL1` (`IRM = 1`).
+pub fn send_ipi_all_excluding_self() {
+    send_sgi_all_excluding_self(IRQ_SGI_SHOOTDOWN);
 }
 
 pub fn version() -> u8 {

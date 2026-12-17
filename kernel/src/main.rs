@@ -30,6 +30,7 @@ mod services;
 mod storage;
 mod time;
 mod userland;
+mod xnu_phases;
 
 use ammqr_abi::{ABI_VERSION, ArchId, LogLevel};
 use ammqr_core::lockdep::{LockClass, LockViolation};

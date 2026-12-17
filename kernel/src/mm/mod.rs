@@ -17,12 +17,17 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ammqr_abi::{LogLevel, MemoryBuckets, MemoryPressure};
+use ammqr_core::commpage::{COMMPAGE_USER_VA, CommpageHeader};
+use ammqr_core::ledger_jetsam::{
+    JETSAM_BAND_COMPOSITOR, JETSAM_BAND_CRITICAL, JetsamAction, JetsamManager, JetsamStats,
+};
 use ammqr_core::lockdep::LockClass;
 use ammqr_core::mm::buddy::{BuddyAllocator, HUGE_PAGE_ORDER, PAGE_SIZE, PerCpuFrameCache};
 use ammqr_core::mm::lz4;
 use ammqr_core::mm::mglru::{MglruEngine, PageClass, ReclaimAction};
 use ammqr_core::mm::pressure::{ProcessMemoryProfile, PsiMetrics, evaluate_pressure};
 use ammqr_core::mm::vm::{AddressSpace, FaultResolution, VmObjectKind, VmProt};
+use ammqr_core::vm_compressor::{CompressorSlot, VmCompressorPool, VmCompressorStats};
 use ammqr_hal::boot::{BootInfo, MemoryKind};
 use ammqr_hal::mm::MapFlags;
 
@@ -33,6 +38,15 @@ static PMM: OrderedLock<BuddyAllocator> = OrderedLock::new(LockClass::Pmm, Buddy
 static PCPU_CACHE: OrderedLock<PerCpuFrameCache> =
     OrderedLock::new(LockClass::ArchIrq, PerCpuFrameCache::new());
 static MGLRU: OrderedLock<MglruEngine> = OrderedLock::new(LockClass::Vmm, MglruEngine::new());
+static VM_COMPRESSOR: OrderedLock<VmCompressorPool> =
+    OrderedLock::new(LockClass::Vmm, VmCompressorPool::new());
+static COMPRESSED_PTE_MAP: OrderedLock<BTreeMap<(u64, u64), (CompressorSlot, bool)>> =
+    OrderedLock::new(LockClass::Vmm, BTreeMap::new());
+static JETSAM: OrderedLock<JetsamManager> =
+    OrderedLock::new(LockClass::Service, JetsamManager::new());
+
+static COMMPAGE_PHYS: AtomicU64 = AtomicU64::new(0);
+static KASLR_SLIDE: AtomicU64 = AtomicU64::new(0);
 
 static ESSENTIAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECLAIMABLE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -135,6 +149,157 @@ pub fn init(boot: &BootInfo) {
     ESSENTIAL_BYTES.store(kernel_img.saturating_add(4 * 1024 * 1024), Ordering::Release);
     ammqr_hal::mm::register_frame_allocator(alloc_frame);
     ammqr_hal::mm::register_frame_deallocator(free_frame);
+    ammqr_hal::heap::register_arena_grower(grow_heap_arena_2m);
+
+    // Initialize XNU-modeled zero-syscall Commpage frame & KASLR entropy slide
+    let slide = ammqr_hal::mm::compute_kaslr_slide(diag::entropy::next_u64());
+    KASLR_SLIDE.store(slide, Ordering::Release);
+    if let Some(cp_phys) = alloc_frame() {
+        ammqr_hal::mm::zero_frame(cp_phys);
+        COMMPAGE_PHYS.store(cp_phys, Ordering::Release);
+        refresh_commpage();
+    }
+    // Register protected system tasks in 20-band Jetsam immediately
+    {
+        let mut jm = JETSAM.lock_checked();
+        jm.register_task(0, "ammqr-kernel", JETSAM_BAND_CRITICAL, 0, 0);
+        jm.register_task(1, "initd", JETSAM_BAND_CRITICAL, 0, 0);
+        jm.register_task(2, "prism-compositor", JETSAM_BAND_COMPOSITOR, 0, 0);
+    }
+}
+
+fn grow_heap_arena_2m() -> Option<(u64, usize)> {
+    let phys = alloc_huge_2m()?;
+    Some((phys, 2 * 1024 * 1024))
+}
+
+/// Writes fresh calibrated timekeeping & hardware flags into the shared read-only `Commpage`.
+pub fn refresh_commpage() {
+    let phys = COMMPAGE_PHYS.load(Ordering::Acquire);
+    if phys == 0 {
+        return;
+    }
+    let (granule, hw_16k) = ammqr_hal::mm::probe_page_granule();
+    let flags = 1u32 | (1u32 << 1) | if hw_16k { 1u32 << 4 } else { 0 };
+    let mut hdr = CommpageHeader::new(
+        granule.bytes() as u32,
+        time::freq_hz().max(1),
+        ammqr_hal::smp::online_cpus().max(1) as u32,
+        flags,
+    );
+    hdr.base_ticks = ammqr_hal::read_timestamp();
+    hdr.base_mono_ns = time::monotonic_ns();
+    hdr.wall_epoch_ns = time::now_ns(time::ClockDomain::WallClock);
+    let bytes = hdr.to_bytes();
+    let _ = ammqr_hal::mm::write_frame(phys, 0, &bytes);
+}
+
+pub fn commpage_phys() -> u64 {
+    COMMPAGE_PHYS.load(Ordering::Acquire)
+}
+
+pub fn map_commpage_into_user(aspace_root: u64) -> bool {
+    let phys = commpage_phys();
+    if phys == 0 {
+        return false;
+    }
+    refresh_commpage();
+    ammqr_hal::mm::map_commpage_in(aspace_root, COMMPAGE_USER_VA, phys)
+}
+
+pub fn kaslr_slide() -> u64 {
+    KASLR_SLIDE.load(Ordering::Acquire)
+}
+
+/// Compresses a live 4 KiB physical user frame into the packed C-Segment VM Compressor pool
+/// and returns its `CompressorSlot` handle (freeing the physical frame immediately!).
+pub fn compress_user_frame(phys: u64) -> Option<CompressorSlot> {
+    let mut buf = alloc::vec![0u8; PAGE_SIZE];
+    if !ammqr_hal::mm::read_frame(phys, 0, &mut buf) {
+        return None;
+    }
+    let slot = VM_COMPRESSOR.lock_checked().compress_page(&buf)?;
+    let st = VM_COMPRESSOR.lock_checked().stats();
+    COMPRESSED_BYTES.store(st.compressed_bytes, Ordering::Release);
+    free_frame(phys);
+    Some(slot)
+}
+
+/// Transparently decompresses `slot` into a newly allocated physical 4 KiB frame on live `#PF`!
+pub fn decompress_user_frame(slot: CompressorSlot) -> Option<u64> {
+    let mut buf = alloc::vec![0u8; PAGE_SIZE];
+    let n = VM_COMPRESSOR.lock_checked().decompress_and_free(slot, &mut buf)?;
+    if n != PAGE_SIZE {
+        return None;
+    }
+    let new_phys = alloc_frame()?;
+    if !ammqr_hal::mm::write_frame(new_phys, 0, &buf) {
+        free_frame(new_phys);
+        return None;
+    }
+    let st = VM_COMPRESSOR.lock_checked().stats();
+    COMPRESSED_BYTES.store(st.compressed_bytes, Ordering::Release);
+    Some(new_phys)
+}
+
+pub fn vm_compressor_stats() -> VmCompressorStats {
+    VM_COMPRESSOR.lock_checked().stats()
+}
+
+/// Live hardware VM pageout: unmaps `virt` in `aspace`, invalidates TLB, compresses the
+/// physical 4 KiB page into packed `CSegment` RAM, frees the frame, and records its slot
+/// so a subsequent hardware `#PF` / Data Abort transparently restores the page!
+pub fn pageout_user_va(aspace: u64, virt: u64, writable: bool) -> bool {
+    let page = virt & !0xFFF;
+    let Some(phys) = ammqr_hal::mm::unmap_user_4k_in(aspace, page) else {
+        return false;
+    };
+    ammqr_hal::mm::tlb_shootdown_range(page, PAGE_SIZE as u64);
+    let Some(slot) = compress_user_frame(phys) else {
+        let _ = ammqr_hal::mm::map_user_4k_in(aspace, page, phys, writable, false);
+        return false;
+    };
+    COMPRESSED_PTE_MAP
+        .lock_checked()
+        .insert((aspace, page), (slot, writable));
+    true
+}
+
+/// Live hardware `#PF` / AArch64 Data Abort hook: if `(aspace, fault_addr)` was paged out
+/// to the In-RAM VM Compressor, transparently decompresses it into a fresh physical frame,
+/// remaps the hardware PTE, and returns `true` so Ring-3 resumes seamlessly!
+pub fn try_fault_in_compressed_page(aspace: u64, fault_addr: u64) -> bool {
+    let page = fault_addr & !0xFFF;
+    let entry = COMPRESSED_PTE_MAP.lock_checked().remove(&(aspace, page));
+    let Some((slot, writable)) = entry else {
+        return false;
+    };
+    let Some(new_phys) = decompress_user_frame(slot) else {
+        return false;
+    };
+    ammqr_hal::mm::map_user_4k_in(aspace, page, new_phys, writable, false)
+}
+
+pub fn jetsam_register_task(pid: u32, name: &str, band: u8, soft: u64, hard: u64) {
+    JETSAM.lock_checked().register_task(pid, name, band, soft, hard);
+}
+
+pub fn jetsam_update_memory(pid: u32, internal: u64, compressed: u64, volatile: u64) {
+    JETSAM
+        .lock_checked()
+        .update_memory(pid, internal, compressed, volatile);
+}
+
+pub fn jetsam_bill_voucher_cpu(origin_pid: u32, cpu_ns: u64) {
+    JETSAM.lock_checked().bill_voucher_cpu(origin_pid, cpu_ns);
+}
+
+pub fn jetsam_evaluate(pressure: MemoryPressure) -> JetsamAction {
+    JETSAM.lock_checked().evaluate_step(pressure)
+}
+
+pub fn jetsam_stats() -> JetsamStats {
+    JETSAM.lock_checked().stats()
 }
 
 pub fn alloc_frame() -> Option<u64> {

@@ -7,6 +7,7 @@
 
 pub mod assert;
 pub mod entropy;
+pub mod kdebug;
 pub mod logger;
 pub mod oops;
 pub mod panic;

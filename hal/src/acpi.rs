@@ -34,6 +34,8 @@ pub struct AcpiInfo {
     pub mcfg_bus_end: u8,
     pub irq_overrides: usize,
     pub gicd_phys: Option<u64>,
+    pub dmar_drhd_phys: Option<u64>,
+    pub iort_smmu_phys: Option<u64>,
 }
 
 impl AcpiInfo {
@@ -53,6 +55,8 @@ impl AcpiInfo {
         mcfg_bus_end: 0,
         irq_overrides: 0,
         gicd_phys: None,
+        dmar_drhd_phys: None,
+        iort_smmu_phys: None,
     };
 }
 
@@ -249,6 +253,49 @@ fn parse_mcfg(base: *const u8, len: usize, out: &mut AcpiInfo) {
     }
 }
 
+fn parse_dmar(base: *const u8, len: usize, out: &mut AcpiInfo) {
+    // DMAR header = 48 bytes, followed by remapping structures (type 0 = DRHD with register base at +8)
+    let mut off = 48usize;
+    while off + 16 <= len {
+        // SAFETY: Bounds `off + 16 <= len` checked above.
+        let rtype = unsafe { ptr::read_unaligned(base.add(off) as *const u16) };
+        let rlen = unsafe { ptr::read_unaligned(base.add(off + 2) as *const u16) } as usize;
+        if rlen < 4 || off + rlen > len {
+            break;
+        }
+        if rtype == 0 && rlen >= 16 {
+            let reg_base = unsafe { ptr::read_unaligned(base.add(off + 8) as *const u64) };
+            if reg_base != 0 && out.dmar_drhd_phys.is_none() {
+                out.dmar_drhd_phys = Some(reg_base);
+            }
+        }
+        off += rlen;
+    }
+}
+
+fn parse_iort(base: *const u8, len: usize, out: &mut AcpiInfo) {
+    if len < 48 {
+        return;
+    }
+    // SAFETY: IORT node offset sits at byte 40..44 within validated table.
+    let mut off = unsafe { ptr::read_unaligned(base.add(40) as *const u32) } as usize;
+    while off + 16 <= len {
+        let ntype = unsafe { ptr::read_volatile(base.add(off)) };
+        let nlen = unsafe { ptr::read_unaligned(base.add(off + 1) as *const u16) } as usize;
+        if nlen < 4 || off + nlen > len {
+            break;
+        }
+        // IORT Node Type 4 = SMMUv3 (Base Address at offset +16)
+        if ntype == 4 && nlen >= 24 {
+            let reg_base = unsafe { ptr::read_unaligned(base.add(off + 16) as *const u64) };
+            if reg_base != 0 && out.iort_smmu_phys.is_none() {
+                out.iort_smmu_phys = Some(reg_base);
+            }
+        }
+        off += nlen;
+    }
+}
+
 fn inspect_sdt(_hhdm: u64, table_phys: u64, out: &mut AcpiInfo) {
     if table_phys == 0 {
         return;
@@ -272,6 +319,8 @@ fn inspect_sdt(_hhdm: u64, table_phys: u64, out: &mut AcpiInfo) {
         b"APIC" => parse_madt(ptr, len, out),
         b"FACP" => parse_fadt(ptr, len, out),
         b"MCFG" => parse_mcfg(ptr, len, out),
+        b"DMAR" => parse_dmar(ptr, len, out),
+        b"IORT" => parse_iort(ptr, len, out),
         _ => {}
     }
 }

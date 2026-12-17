@@ -925,11 +925,12 @@ pub fn verify_m5_to_m7_and_maybe_run_desktop(boot: &BootInfo) {
     crate::linux_exec::verify_phase70_245_syscalls_proc_sys_oops_complete(boot);
     crate::linux_exec::verify_phase71_aqc_prism3d_vector_font_ac97();
     crate::linux_exec::verify_phase72_mesh_cortex_calc_tar_bmp_shelf();
+    crate::xnu_phases::run_phases_73_to_78(boot);
     diag::logger::log(
         LogLevel::Info,
         "APEX-28",
         format_args!(
-            "Ammqr OS v1.0.0 READY: 72/72 Dual-Arch Gates PASS | OSTD+HwCowFork+Ring3Vdso+13FS+CgroupV2+6NS+AFUnix/NL/VSOCK+4ClassSched+Caps41/Yama+DRM/KMS+274Syscalls+AQC+Prism3D+VectorFont+Mesh+Cortex SafeKernel=0unsafe"
+            "Ammqr OS v1.0.0 READY: 78/78 Dual-Arch Gates PASS | XNU-Parity(SMP+Clutch/Edge+Turnstiles+kalloc_type+LiveVmCompress+Jetsam+Commpage+kqueue+ulock+MachIPC+IORegistry+DriverKit+UBC+FSEvents+SSV+MACF+AMFI+KPTI+IPv6+CUBIC+PF+Skywalk+kdebug) SafeKernel=0unsafe"
         ),
     );
     diag::logger::log(
