@@ -7971,7 +7971,7 @@ impl Desktop {
                                 }
                             }
                             let card_y = 94;
-                            let vis_h = (w.h - card_y - 18).max(80);
+                            let vis_h = (((w.h - card_y - 18) / row_h).max(1)) * row_h;
                             let items = self.orb_discover_indices();
                             if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + vis_h).contains(&ry) {
                                 let rel_y = ry - card_y + self.orb_scroll;
@@ -7991,7 +7991,7 @@ impl Desktop {
                         } else {
                             let card_y = 74;
                             let installed = self.orb_installed_entries();
-                            let vis_h = (w.h - card_y - 18).max(80);
+                            let vis_h = (((w.h - card_y - 18) / row_h).max(1)) * row_h;
                             if (lx..=lx + lw_card).contains(&rx) && (card_y..card_y + vis_h).contains(&ry) {
                                 let rel_y = ry - card_y + self.orb_scroll;
                                 if rel_y >= 0 {
@@ -8506,10 +8506,11 @@ impl Desktop {
                         } else {
                             self.orb_installed_entries().len()
                         };
-                        let total_h = (count as i32) * 78;
-                        let vis_h = (w.h - if self.orb_tab == 0 { 112 } else { 92 }).max(80);
+                        let row_h = 78;
+                        let total_h = (count as i32) * row_h;
+                        let vis_h = (((w.h - if self.orb_tab == 0 { 112 } else { 92 }) / row_h).max(1)) * row_h;
                         let max_scroll = (total_h - vis_h).max(0);
-                        let step = if adj_delta > 0 { 42 } else { -42 };
+                        let step = if adj_delta > 0 { row_h } else { -row_h };
                         self.orb_scroll = (self.orb_scroll + step).clamp(0, max_scroll);
                     }
                     AppId::Monitor | AppId::XRay | AppId::PacketScope => {
@@ -12651,7 +12652,7 @@ impl Desktop {
             let card_y = w.y + 94;
             let items = self.orb_discover_indices();
             let total_h = (items.len() as i32) * row_h;
-            let vis_h = (w.h - 112).max(80);
+            let vis_h = (((w.h - 112) / row_h).max(1)) * row_h;
             let card_h = total_h.min(vis_h).max(row_h);
             let max_scroll = (total_h - vis_h).max(0);
             self.orb_scroll = self.orb_scroll.clamp(0, max_scroll);
@@ -12662,7 +12663,7 @@ impl Desktop {
             for (pos, &i) in items.iter().enumerate() {
                 let entry = STORE_CATALOG[i];
                 let ry = card_y + (pos as i32) * row_h - self.orb_scroll;
-                if ry + row_h <= card_y || ry >= card_y + card_h {
+                if ry < card_y || ry + row_h > card_y + card_h {
                     continue;
                 }
                 let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
@@ -12672,10 +12673,14 @@ impl Desktop {
                 if ry > card_y + 4 {
                     fill_rect_alpha(fb, lx + 74, ry, lw_card - 90, 1, pal.divider, pal.divider_alpha);
                 }
-                if entry.is_win_exe {
+                if entry.is_win_exe && entry.icon_app == AppId::ArchiveBox {
                     draw_win_exe_icon(fb, lx + 16, ry + 17, 44, acc, false);
                 } else {
                     blit_squircle_icon(fb, lx + 16, ry + 17, 44, 11.0, atlas, entry.icon_app.icon_idx(), atlas_ready, pal.card_border, 46);
+                    if entry.is_win_exe {
+                        fill_rounded_rect(fb, lx + 37, ry + 47, 25, 14, 4.0, acc, 245);
+                        self.text.draw(fb, FontKind::SansSemiBold, 8, lx + 40, ry + 49, "EXE", acc_fg, 255);
+                    }
                 }
                 let title_str = if entry.is_win_exe {
                     format!("{}  v{} · Win64", entry.name, entry.version)
@@ -12720,8 +12725,8 @@ impl Desktop {
             let card_y = w.y + 74;
             let installed = self.orb_installed_entries();
             let total_h = (installed.len() as i32) * row_h;
-            let vis_h = (w.h - 92).max(80);
-            let card_h = total_h.min(vis_h);
+            let vis_h = (((w.h - 92) / row_h).max(1)) * row_h;
+            let card_h = total_h.min(vis_h).max(row_h);
             let max_scroll = (total_h - vis_h).max(0);
             self.orb_scroll = self.orb_scroll.clamp(0, max_scroll);
 
@@ -12730,7 +12735,7 @@ impl Desktop {
 
             for (i, row) in installed.iter().enumerate() {
                 let ry = card_y + (i as i32) * row_h - self.orb_scroll;
-                if ry + row_h <= card_y || ry >= card_y + card_h {
+                if ry < card_y || ry + row_h > card_y + card_h {
                     continue;
                 }
                 let row_hov = (lx..=lx + lw_card).contains(&self.mouse_x) && (ry..ry + row_h).contains(&self.mouse_y);
