@@ -764,6 +764,7 @@ export const CompatTabPortal = forwardRef<CompatTabPortalHandle, CompatTabPortal
             style={{
               position: 'absolute',
               inset: 0,
+              background: '#0d1320',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -773,13 +774,14 @@ export const CompatTabPortal = forwardRef<CompatTabPortalHandle, CompatTabPortal
             <span
               className="mono"
               style={{
-                padding: '6px 14px',
+                padding: '7px 16px',
                 borderRadius: 999,
-                background: 'rgba(15, 23, 42, 0.78)',
-                border: '1px solid rgba(56, 189, 248, 0.35)',
+                background: 'rgba(15, 23, 42, 0.92)',
+                border: '1px solid rgba(56, 189, 248, 0.4)',
                 color: '#e0f2fe',
-                fontSize: '0.72rem',
-                letterSpacing: '0.04em',
+                fontSize: '0.75rem',
+                letterSpacing: '0.03em',
+                boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
               }}
             >
               {statusNote || 'Starting Chromium Compat-Tab…'}

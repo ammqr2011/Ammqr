@@ -602,6 +602,7 @@ export class CompatManager {
 
   async startScreencast(s) {
     if (s.destroyed || !s.cdp) return;
+    const seqBefore = s.seq;
     try {
       await s.cdp.send('Page.startScreencast', {
         format: 'jpeg',
@@ -610,6 +611,17 @@ export class CompatManager {
         maxHeight: s.height,
         everyNthFrame: 1,
       });
+      // Kick an immediate frame if the page already finished painting before WS attached
+      setTimeout(async () => {
+        if (s.destroyed || !s.cdp || !s.ws || s.ws.readyState !== 1 || s.seq !== seqBefore) return;
+        try {
+          const snap = await s.cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 82 });
+          if (snap?.data && !s.destroyed && s.ws && s.ws.readyState === 1 && s.seq === seqBefore) {
+            const jpeg = Buffer.from(snap.data, 'base64');
+            s.ws.send(encodeWindowFrame(++s.seq, s.width, s.height, jpeg), { binary: true });
+          }
+        } catch { /* ignore */ }
+      }, 350).unref?.();
     } catch (e) {
       this.log.warn?.(`compat ${s.id} startScreencast: ${e?.message || e}`);
     }
